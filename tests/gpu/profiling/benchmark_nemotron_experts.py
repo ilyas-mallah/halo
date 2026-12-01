@@ -21,9 +21,8 @@ from transformers.activations import ACT2FN
 from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
-from halo.distributed.expert_parallel.moe_layer import layer as ep_layer_module
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.gateless_expert_ffn import FfnTiles, GemmTile, gateless_expert_ffn, grouped_gemm
+from halo.kernels.gateless_expert_ffn import HOPPER_TILES, FfnTiles, GemmTile, gateless_expert_ffn, grouped_gemm
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.relu_squared import FusedReLUSquared
@@ -198,13 +197,14 @@ def bench_routed(tokens: int, skew: bool, generator) -> None:
     grad = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=generator)
     label = f"{tokens}{'skew' if skew else ''}"
     best = bench_gemms(tokens, x, idx, w, up, down)
-    tiles = FfnTiles(best["up"], best["down_dgrad"])
     emit(kind="tiles", tokens=label, tiles={k: list(v) for k, v in best.items()})
+    best_tiles = FfnTiles(best["up"], best["down_dgrad"])
 
     variants = {
         "base": (routed_block(grouped_ffn(ACT2FN["relu2"], up, down)), [up, down]),
         "relu2_fused": (routed_block(grouped_ffn(fused_relu2, up, down)), [up, down]),
-        "triton_ffn": (routed_block(lambda t, o: gateless_expert_ffn(t, up, down, o, tiles)), [up, down]),
+        "triton_ffn": (routed_block(lambda t, o: gateless_expert_ffn(t, up, down, o, HOPPER_TILES)), [up, down]),
+        "triton_ffn_best": (routed_block(lambda t, o: gateless_expert_ffn(t, up, down, o, best_tiles)), [up, down]),
     }
     reference = None
     if tokens <= 8192:
@@ -283,9 +283,9 @@ def build_layer() -> EPNemotronHMoELayer:
 
 
 def bench_layer(tokens: int, generator) -> None:
-    """``before`` puts transformers' ``relu2`` back on the routed and the shared expert. ``ckpt_ms`` is the row's
-    reentrant-checkpoint pattern, a no-grad forward then a forward and backward. ``overlap`` turns on
-    ``HALO_EP_SHARED_OVERLAP``, which here overlaps the shared expert with the routed compute alone."""
+    """``before`` puts transformers' ``relu2`` back on the routed and the shared expert, ``after`` keeps the fused
+    ``relu2`` around torch's GEMMs, ``after_ffn`` takes the Triton FFN at every size. ``ckpt_ms`` is the row's
+    reentrant-checkpoint pattern, a no-grad forward then a forward and backward."""
     layer = build_layer()
     shared = getattr(layer, layer._shared_expert_attr)
     fused = (layer.act_fn, shared.act_fn)
@@ -296,12 +296,12 @@ def bench_layer(tokens: int, generator) -> None:
     variants = {
         "before": (ACT2FN["relu2"], ACT2FN["relu2"], False),
         "after": (*fused, False),
-        "after_overlap": (*fused, True),
+        "after_ffn": (*fused, True),
     }
     outputs = {}
-    for name, (routed_act, shared_act, overlap) in variants.items():
+    for name, (routed_act, shared_act, ffn) in variants.items():
         layer.act_fn, shared.act_fn = routed_act, shared_act
-        ep_layer_module._SHARED_OVERLAP_ENABLED = overlap
+        layer.FUSED_FFN_MIN_ROWS = 0 if ffn else 1 << 62
 
         def fwd_bwd():
             for p in (x, *params):
@@ -326,7 +326,6 @@ def bench_layer(tokens: int, generator) -> None:
         outputs[name] = [layer(x).detach(), x.grad.clone(), layer.up_proj.grad.clone(), layer.down_proj.grad.clone()]
         fields["rel_diff_vs_before"] = [rel_err(a, b) for a, b in zip(outputs[name], outputs["before"], strict=True)]
         emit(kind="layer", tokens=tokens, variant=name, **fields)
-    ep_layer_module._SHARED_OVERLAP_ENABLED = False
 
 
 def main():

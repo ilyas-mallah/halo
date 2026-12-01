@@ -204,6 +204,10 @@ class FfnTiles(NamedTuple):
     down_dgrad: GemmTile
 
 
+# Descriptor tiles for Lightning's widths on SM90, the fastest of the H100 sweep (competition/notes/e13/).
+HOPPER_TILES = FfnTiles(GemmTile(256, 128, 64, 8, 3, tma=True), GemmTile(128, 128, 64, 8, 4, tma=True))
+
+
 class _UpRelu2(torch.autograd.Function):
     """``h = relu(x @ up)^2``. Its backward receives the gradient of the pre-activation, not of ``h``: ``h`` feeds only
     :class:`_Down`, whose backward applies the derivative in its epilogue."""

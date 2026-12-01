@@ -4,7 +4,7 @@ and at uneven ones, with empty experts and groups off every tile boundary."""
 
 import torch
 
-from halo.kernels.gateless_expert_ffn import FfnTiles, GemmTile, gateless_expert_ffn
+from halo.kernels.gateless_expert_ffn import HOPPER_TILES, FfnTiles, GemmTile, gateless_expert_ffn
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -13,7 +13,7 @@ SMALL = GemmTile(64, 64, 32, 4, 2)
 TILE_SETS = {
     "small": FfnTiles(SMALL, SMALL),
     "hopper": FfnTiles(GemmTile(128, 256, 64, 8, 3), GemmTile(128, 128, 64, 8, 4)),
-    "hopper_tma": FfnTiles(GemmTile(128, 256, 64, 8, 3, tma=True), GemmTile(128, 256, 64, 8, 3, tma=True)),
+    "hopper_tma": HOPPER_TILES,
 }
 # (K, M, rows per expert): Lightning's widths, then a contraction off every tile and a group of every edge case.
 SHAPES = ((2688, 1856, (384, 401, 0, 350)), (256, 192, (5, 0, 130, 64, 1, 77)), (200, 96, (33, 17, 0, 0)))
