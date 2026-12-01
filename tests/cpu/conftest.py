@@ -4,6 +4,7 @@ import, so it is set here; ``SCRATCH_DIR_TAG`` lets the root conftest reclaim it
 freed by the process that made it."""
 
 import gc
+import importlib
 import os
 import shutil
 import sys
@@ -47,6 +48,19 @@ def pytest_runtest_protocol(item, nextitem):
     finally:
         if _gloo_work_loop_threads() > threads:
             gc.collect()
+
+
+@pytest.fixture(autouse=True)
+def cpu_simple_gla(monkeypatch):
+    """FLA's Triton kernel has no CPU driver, so the fused Mamba scan calls a float64 recurrence of its contract. The
+    hosted conventions job installs no torch and runs no scan."""
+    try:
+        simple_gla_reference = importlib.import_module("tests.common.simple_gla_reference")
+    except ModuleNotFoundError:
+        return
+    monkeypatch.setattr(
+        simple_gla_reference.mamba2_scan, "chunk_simple_gla", simple_gla_reference.naive_chunk_simple_gla
+    )
 
 
 def pytest_unconfigure(config):
