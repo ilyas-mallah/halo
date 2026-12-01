@@ -91,7 +91,8 @@ def _backward_kernel(
         normed = u * rstd[:, None]
         d_u = rstd[:, None] * (grad * weight[None, :] - normed * mean[:, None])
         columns = head * P + ps[None, :]
-        tl.store(dy_ptr + tokens[:, None] * heads * P + columns, d_u * gate * sig, mask=valid[:, None])
+        dy = d_u * gate * sig
+        tl.store(dy_ptr + tokens[:, None] * heads * P + columns, dy.to(dy_ptr.dtype.element_ty), mask=valid[:, None])
         d_gate = d_u * y * (sig * (1.0 + gate * (1.0 - sig)))
         tl.store(
             d_gate_ptr + tokens[:, None] * stride_dg + columns, d_gate.to(d_gate_ptr.dtype.element_ty),
@@ -120,7 +121,7 @@ def scan_norm_forward(x, step, a, d, c, scores, states, layout, gate, weight, ep
 
 
 def scan_norm_backward(grad, x, step, a, d, c, scores, states, layout, gate, weight, eps, dy, d_gate):
-    """Writes the gradient of the scan output into ``dy`` (fp32 ``[tokens, heads, P]``) and of the gate into
+    """Writes the gradient of the scan output into ``dy`` (``[tokens, heads, P]``, contiguous) and of the gate into
     ``d_gate`` rows; returns the weight's gradient."""
     grid, pointers, strides, dims, meta = _common(x, step, a, d, c, scores, states, layout, gate)
     partial = torch.empty(layout.chunks, weight.numel(), device=x.device, dtype=torch.float32)

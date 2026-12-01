@@ -85,7 +85,7 @@ class _Mixer(torch.autograd.Function):
         gate, conv_in, raw = s.columns(rows)
         d_rows = torch.empty_like(rows)
         d_gate, d_conv_in, d_raw = s.columns(d_rows)
-        d_y = x.new_empty(x.shape, dtype=torch.float32)
+        d_y = x.new_empty(x.shape)
         grad = grad.reshape(-1, s.inner)
         d_norm = scan_norm_backward(grad, x, step, A, D, c, scores, states, ctx.layout, gate, norm_weight, s.eps, d_y,
                                     d_gate)  # fmt: skip
