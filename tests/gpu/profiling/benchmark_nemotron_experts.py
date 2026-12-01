@@ -273,7 +273,9 @@ def bench_shared(tokens: int, generator) -> None:
 def build_layer() -> EPNemotronHMoELayer:
     """Lightning's MoE layer with 16 experts, all local: the GEMM shapes of one ``ep8`` rank, with no dispatch."""
     torch.manual_seed(0)
-    block = NemotronHMoE(NemotronHConfig(**{**nemotron_h_lightning_config(), "n_routed_experts": EXPERTS}), layer_idx=1)
+    block = NemotronHMoE(
+        NemotronHConfig(**{**nemotron_h_lightning_config(), "n_routed_experts": EXPERTS}), layer_idx=1
+    )
     for parameter in block.parameters():
         nn.init.normal_(parameter, std=0.02)
     layer = EPNemotronHMoELayer(block.to(torch.bfloat16), single_process_ep_config(EXPERTS, use_grouped_gemm=True))

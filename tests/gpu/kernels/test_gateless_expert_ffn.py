@@ -60,7 +60,9 @@ def _fits(tiles: FfnTiles) -> bool:
     props = torch.cuda.get_device_properties(0)
     if any(t.tma for t in tiles) and props.major < 9:
         return False
-    return all((t.block_m + t.block_n) * t.block_k * 2 * t.stages <= props.shared_memory_per_block_optin for t in tiles)
+    return all(
+        (t.block_m + t.block_n) * t.block_k * 2 * t.stages <= props.shared_memory_per_block_optin for t in tiles
+    )
 
 
 @gpu_test_main()

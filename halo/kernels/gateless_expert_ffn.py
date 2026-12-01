@@ -150,7 +150,13 @@ def _grouped_gemm_tma_kernel(
 
 
 def grouped_gemm(
-    a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, tile: GemmTile, *, epilogue: int, aux: torch.Tensor | None = None
+    a: torch.Tensor,
+    b: torch.Tensor,
+    offs: torch.Tensor,
+    tile: GemmTile,
+    *,
+    epilogue: int,
+    aux: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``epilogue([rows, K] @ b)``, rows sorted by expert, ``b`` ``[E, K, N]`` contiguous or the transpose of a
     contiguous ``[E, N, K]``."""
