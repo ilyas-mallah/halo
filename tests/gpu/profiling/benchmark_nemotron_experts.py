@@ -33,6 +33,7 @@ from tests.common.parallelism import single_process_ep_config
 HIDDEN, WIDTH, SHARED_WIDTH, EXPERTS, TOP_K = 2688, 1856, 3712, 16, 6
 TOKENS = (1024, 2048, 4096, 8192, 16384, 32768, 49152)
 SECTIONS = ("shared", "routed", "layer")
+LAYER_ROUNDS = 5
 fused_relu2 = FusedReLUSquared()
 # Tiles of the two fused GEMMs (rows, columns, contraction, warps, stages, descriptor loads), within an H100's shared
 # memory. The pointer tiles are the fastest four of the first H100 sweep (competition/notes/e13/h100-run1.jsonl).
@@ -298,30 +299,39 @@ def bench_layer(tokens: int, generator) -> None:
         "after": (*fused, False),
         "after_ffn": (*fused, True),
     }
-    outputs = {}
-    for name, (routed_act, shared_act, ffn) in variants.items():
+
+    def configure(name):
+        routed_act, shared_act, ffn = variants[name]
         layer.act_fn, shared.act_fn = routed_act, shared_act
         layer.FUSED_FFN_MIN_ROWS = 0 if ffn else 1 << 62
 
-        def fwd_bwd():
-            for p in (x, *params):
-                p.grad = None
-            layer(x).backward(grad)
-
-        def ckpt():
-            with torch.no_grad():
-                layer(x)
-            fwd_bwd()
-
+    def fwd():
         with torch.no_grad():
-            fwd_ms = time_ms(lambda: layer(x))
-        fields = {
-            "fwd_ms": fwd_ms,
-            "fwd_bwd_ms": time_ms(fwd_bwd),
-            "ckpt_ms": time_ms(ckpt),
-            "peak_extra_mib": peak_extra_mib(fwd_bwd),
-            "saved_mib": saved_mib(lambda: layer(x), [x, *params]),
-        }
+            layer(x)
+
+    def fwd_bwd():
+        for p in (x, *params):
+            p.grad = None
+        layer(x).backward(grad)
+
+    def ckpt():
+        fwd()
+        fwd_bwd()
+
+    # Interleaved rounds, so clock and allocator drift reach every variant alike; the medians are reported.
+    rounds = {name: {"fwd_ms": [], "fwd_bwd_ms": [], "ckpt_ms": []} for name in variants}
+    for _ in range(LAYER_ROUNDS):
+        for name, timings in rounds.items():
+            configure(name)
+            for key, fn in (("fwd_ms", fwd), ("fwd_bwd_ms", fwd_bwd), ("ckpt_ms", ckpt)):
+                timings[key].append(time_ms(fn))
+    outputs = {}
+    for name, timings in rounds.items():
+        configure(name)
+        fields = {key: statistics.median(values) for key, values in timings.items()}
+        fields["ckpt_rounds_ms"] = timings["ckpt_ms"]
+        fields["peak_extra_mib"] = peak_extra_mib(fwd_bwd)
+        fields["saved_mib"] = saved_mib(lambda: layer(x), [x, *params])
         fwd_bwd()
         outputs[name] = [layer(x).detach(), x.grad.clone(), layer.up_proj.grad.clone(), layer.down_proj.grad.clone()]
         fields["rel_diff_vs_before"] = [rel_err(a, b) for a, b in zip(outputs[name], outputs["before"], strict=True)]
