@@ -21,6 +21,12 @@ _LAUNCH = {
 
 
 @triton.jit
+def _dot(a, b):
+    """A matmul in the operands' own precision: bf16 on the tensor cores, exact fp32 for fp32 inputs."""
+    return tl.dot(a, b, input_precision="ieee")
+
+
+@triton.jit
 def _decay(dt_ptr, a_head, tokens, valid, head, stride_t):
     """A chunk's step, its running log decay and the whole chunk's. A padded token has step 0 and so decays nothing."""
     dt = tl.load(dt_ptr + tokens * stride_t + head, mask=valid, other=0.0)
@@ -39,7 +45,7 @@ def _group_scores_kernel(
     c = tl.load(c_ptr + offsets, mask=valid[:, None], other=0.0)
     b = tl.load(b_ptr + offsets, mask=valid[:, None], other=0.0)
     tl.store(
-        scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + rows[None, :], tl.dot(c, tl.trans(b))
+        scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + rows[None, :], _dot(c, tl.trans(b))
     )
 
 
@@ -77,7 +83,7 @@ def _state_forward_kernel(
             b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + ns[None, :], mask=valid[:, None], other=0.0
         )
         weighted = (x.to(tl.float32) * (tl.exp(total - running) * dt)[:, None]).to(x.dtype)
-        state = state * tl.exp(total) + tl.dot(tl.trans(weighted), b)
+        state = state * tl.exp(total) + _dot(tl.trans(weighted), b)
     tl.store(final_ptr + doc_offsets, state)
 
 
@@ -97,7 +103,7 @@ def _scan_forward_kernel(
     scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + cols)
     reach = tl.where(rows[:, None] >= cols, running[:, None] - running[None, :], -float("inf"))
     x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
-    y = tl.dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
+    y = _dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
     c = tl.load(
         c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + tl.arange(0, N)[None, :],
         mask=valid[:, None],
@@ -106,7 +112,7 @@ def _scan_forward_kernel(
     state = tl.load(
         states_ptr + (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + tl.arange(0, N)[None, :]
     )
-    y += tl.exp(running)[:, None] * tl.dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
+    y += tl.exp(running)[:, None] * _dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
     tl.store(y_ptr + tokens[:, None] * heads * P + head * P + ps[None, :], y, mask=valid[:, None])
 
 
@@ -142,7 +148,7 @@ def _state_backward_kernel(
             c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + ns[None, :], mask=valid[:, None], other=0.0
         )
         read = (dy * tl.exp(running)[:, None]).to(c.dtype)
-        grad = grad * tl.exp(total) + tl.dot(tl.trans(read), c)
+        grad = grad * tl.exp(total) + _dot(tl.trans(read), c)
     if HAS_DINITIAL:
         tl.store(dinitial_ptr + doc_offsets, grad)
 
@@ -177,14 +183,14 @@ def _head_backward_kernel(
     dy16 = dy.to(x.dtype)
 
     decay = tl.exp(tl.where(rows[:, None] >= cols, running[:, None] - running[None, :], -float("inf")))
-    d_mixing = scores * tl.dot(dy16, tl.trans(x)) * dt[None, :] * decay
+    d_mixing = scores * _dot(dy16, tl.trans(x)) * dt[None, :] * decay
     d_running = tl.sum(d_mixing, axis=1) - tl.sum(d_mixing, axis=0)
-    d_values = tl.dot(tl.trans((scores * decay).to(x.dtype)), dy16)
+    d_values = _dot(tl.trans((scores * decay).to(x.dtype)), dy16)
 
     carried = tl.exp(running)
-    d_running += carried * tl.sum(dy * tl.dot(c, tl.trans(state.to(c.dtype))), axis=1)
+    d_running += carried * tl.sum(dy * _dot(c, tl.trans(state.to(c.dtype))), axis=1)
     into = tl.exp(total - running)
-    d_into = tl.dot(b, tl.trans(grad.to(b.dtype))) * into[:, None]
+    d_into = _dot(b, tl.trans(grad.to(b.dtype))) * into[:, None]
     d_state = tl.sum(d_into * x32, axis=1) * dt
     d_running -= d_state
     edge = tl.sum(d_state, axis=0) + tl.exp(total) * tl.sum(
@@ -233,12 +239,12 @@ def _group_backward_kernel(
         grad = tl.load(grads_ptr + state_offsets).to(b.dtype)
 
         decay = tl.exp(tl.where(rows[:, None] >= cols, running[:, None] - running[None, :], -float("inf")))
-        d_scores += tl.dot(dy.to(x.dtype), tl.trans(x)) * dt[None, :] * decay
-        d_c += tl.dot((dy * tl.exp(running)[:, None]).to(c.dtype), state)
-        d_b += tl.dot((x.to(tl.float32) * (tl.exp(total - running) * dt)[:, None]).to(b.dtype), grad)
+        d_scores += _dot(dy.to(x.dtype), tl.trans(x)) * dt[None, :] * decay
+        d_c += _dot((dy * tl.exp(running)[:, None]).to(c.dtype), state)
+        d_b += _dot((x.to(tl.float32) * (tl.exp(total - running) * dt)[:, None]).to(b.dtype), grad)
     d_scores = d_scores.to(b.dtype)
-    d_c += tl.dot(d_scores, b)
-    d_b += tl.dot(tl.trans(d_scores), c)
+    d_c += _dot(d_scores, b)
+    d_b += _dot(tl.trans(d_scores), c)
     tl.store(db_ptr + bc_offsets, d_b.to(b.dtype), mask=valid[:, None])
     tl.store(dc_ptr + bc_offsets, d_c.to(c.dtype), mask=valid[:, None])
 
@@ -283,6 +289,7 @@ class _Scan(torch.autograd.Function):
         tokens, heads, head_dim = x.shape
         groups, state_size = b.shape[1:]
         chunks, documents = layout.chunks, layout.documents
+        tile = min(state_size, _STATE_TILE)
         scores = torch.empty(chunks, groups, _CHUNK, _CHUNK, device=x.device)
         states = torch.empty(chunks, heads, head_dim, state_size, device=x.device, dtype=x.dtype)
         final = torch.empty(documents, heads, head_dim, state_size, device=x.device)
@@ -300,10 +307,10 @@ class _Scan(torch.autograd.Function):
             N=state_size,
             **_LAUNCH["scores"],
         )
-        _state_forward_kernel[(documents, heads, state_size // _STATE_TILE)](
+        _state_forward_kernel[(documents, heads, state_size // tile)](
             x, dt, a, b, initial, states, final, layout.chunk_start, layout.chunk_len, layout.doc_first, layout.doc_chunks,
             x.stride(0), x.stride(1), dt.stride(0), b.stride(0), b.stride(1), heads, heads // groups,
-            HAS_INITIAL=initial is not None, BQ=_CHUNK, P=head_dim, N=state_size, BN=_STATE_TILE,
+            HAS_INITIAL=initial is not None, BQ=_CHUNK, P=head_dim, N=state_size, BN=tile,
             **_LAUNCH['state_forward'],
         )  # fmt: skip
         _scan_forward_kernel[(chunks, heads)](
@@ -324,17 +331,18 @@ class _Scan(torch.autograd.Function):
         tokens, heads, head_dim = x.shape
         groups, state_size = b.shape[1:]
         chunks, documents = layout.chunks, layout.documents
+        tile = min(state_size, _STATE_TILE)
         if dy is None:
             dy = torch.zeros(x.shape, device=x.device)
         dy = dy.contiguous()
         dfinal = None if dfinal is None else dfinal.contiguous()
         grads = torch.empty_like(states)
         dinitial = torch.empty(documents, heads, head_dim, state_size, device=x.device) if ctx.has_initial else None
-        _state_backward_kernel[(documents, heads, state_size // _STATE_TILE)](
+        _state_backward_kernel[(documents, heads, state_size // tile)](
             dy, c, dt, a, dfinal, grads, dinitial, layout.chunk_start, layout.chunk_len, layout.doc_first, layout.doc_chunks,
             c.stride(0), c.stride(1), dt.stride(0), heads, heads // groups,
             HAS_DFINAL=dfinal is not None, HAS_DINITIAL=dinitial is not None,
-            BQ=_CHUNK, P=head_dim, N=state_size, BN=_STATE_TILE,
+            BQ=_CHUNK, P=head_dim, N=state_size, BN=tile,
             **_LAUNCH['state_backward'],
         )  # fmt: skip
         dx, db, dc = torch.empty_like(x), torch.empty_like(b), torch.empty_like(c)
@@ -379,6 +387,11 @@ def mamba2_scan(
     ``cu_seqlens`` (``[sequences + 1]`` offsets into the ``batch * length`` tokens in row-major order, ``cu_seqlens_cpu``
     its host copy) makes each span a sequence of its own from a zero state, however the rows cut it."""
     batch, length, heads, head_dim = hidden_states.shape
+    groups, state_size = B.shape[2:]
+    if heads % groups:
+        raise ValueError(f"{heads} heads do not split into {groups} groups")
+    if any(size < 16 or size & (size - 1) for size in (head_dim, state_size)):
+        raise ValueError(f"head_dim {head_dim} and state size {state_size} must be powers of two of at least 16")
     dt = dt + dt_bias.to(dt.dtype)
     if dt_softplus:
         dt = F.softplus(dt)
@@ -393,7 +406,7 @@ def mamba2_scan(
     x = hidden_states.reshape(-1, heads, head_dim)
     b, c = (tensor.to(hidden_states.dtype).reshape(batch * length, *tensor.shape[2:]) for tensor in (B, C))
     output, final = _Scan.apply(
-        x.contiguous(), dt.reshape(-1, heads).contiguous(), A.float(), D.float(), b.contiguous(), c.contiguous(),
+        x.contiguous(), dt.reshape(-1, heads).contiguous(), A.float().contiguous(), D.float().contiguous(), b.contiguous(), c.contiguous(),
         None if initial_states is None else initial_states.float().contiguous(), layout,
     )  # fmt: skip
     return output.reshape(hidden_states.shape), final if return_final_states else None
