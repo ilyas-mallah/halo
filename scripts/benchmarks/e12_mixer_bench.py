@@ -1,7 +1,10 @@
 """One Lightning Mamba mixer, forward and backward, per sweep point: the base's einsum scan, E2's scan with E8's
 pointwise kernels, and E12's fused mixer. Prints a JSON line per arm and point, and with --profile the kernels by time.
 
-    python scripts/benchmarks/e12_mixer_bench.py --points 1024x1 4096x1 16384x1 --profile
+    python scripts/benchmarks/e12_mixer_bench.py                      # the 12 sweep points, profiles at 1k, 4k, 16k
+    python scripts/benchmarks/e12_mixer_bench.py --points 4096x1 --arms e2e8 e12 --profile 0
+
+``saved_kib_per_token`` is what autograd holds for the backward of one unchecked mixer (parameters left out).
 """
 
 import argparse
@@ -62,13 +65,21 @@ def e2e8(mixer, hidden):
     return m.out_proj(normed)
 
 
-def e12(mixer, hidden):
+def e12(mixer, hidden, keep=False):
+    from halo.kernels.mamba2_mixer import MixerShape  # noqa: F401  (absent before E12, which skips the arm)
     from halo.models.families.nemotron_h import _mixer_forward_without_cache
 
+    mixer.keep_scan_intermediates = keep
     return _mixer_forward_without_cache(mixer, hidden, None)
 
 
-ARMS = {"einsum": einsum, "e2e8": e2e8, "e12": e12}
+def e12_keep(mixer, hidden):
+    return e12(mixer, hidden, keep=True)
+
+
+ARMS = {"einsum": einsum, "e2e8": e2e8, "e12": e12, "e12_keep": e12_keep}
+SWEEP = ["1024x1", "2048x1", "4096x1", "8192x1", "16384x1", "32768x1", "1024x48", "2048x24", "4096x12", "8192x6"]
+SWEEP += ["16384x3"]
 
 
 def build_mixer():
@@ -153,10 +164,11 @@ def measure(arm, mixer, batch, length, reps, profile):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--points", nargs="+", default=["1024x1", "4096x1", "16384x1"])
+    parser.add_argument("--points", nargs="+", default=SWEEP)
     parser.add_argument("--arms", nargs="+", default=list(ARMS))
     parser.add_argument("--reps", type=int, default=10)
-    parser.add_argument("--profile", type=int, default=0, help="kernels to list per arm and point")
+    parser.add_argument("--profile", type=int, default=25, help="kernels to list per arm at the profiled points")
+    parser.add_argument("--profile-points", nargs="+", default=["1024x1", "4096x1", "16384x1"])
     parser.add_argument("--memory-fraction", type=float, default=0.0)
     args = parser.parse_args()
     if args.memory_fraction:
@@ -166,10 +178,13 @@ def main():
     for point in args.points:
         length, batch = (int(v) for v in point.split("x"))
         for arm in args.arms:
+            profile = args.profile if point in args.profile_points else 0
             try:
-                row = measure(arm, mixer, batch, length, args.reps, args.profile)
+                row = measure(arm, mixer, batch, length, args.reps, profile)
             except torch.OutOfMemoryError:
                 row = {"arm": arm, "point": point, "error": "out of memory"}
+            except ImportError as error:
+                row = {"arm": arm, "point": point, "error": f"not in this tree: {error}"}
             print(json.dumps(row), flush=True)
             gc.collect()
             torch.cuda.empty_cache()

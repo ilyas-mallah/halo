@@ -85,10 +85,12 @@ class _Mixer(torch.autograd.Function):
         grad = grad.reshape(-1, s.inner)
         d_norm, _ = norm_backward(grad, y, None, None, gate, norm_weight, s.eps, s.group_size, s.head_dim, d_y, None,
                                   d_gate)  # fmt: skip
+        del y, kept, grad
         d_xbc = torch.empty_like(xbc)
         dx, db, dc = s.operands(d_xbc)
         d_y = d_y.view(-1, s.heads, s.head_dim)
         dA, dD, d_bias, _ = scan_backward(saved, ctx.layout, d_y, None, False, raw, steps, dx, db, dc, d_raw)
+        del saved, xbc, d_y, dx, db, dc
         if mask is not None:
             d_xbc.mul_(mask)
         d_weight, d_bias_conv = conv_backward(d_xbc, conv_in, conv_weight, conv_bias, seq, s.length, d_conv_in)
