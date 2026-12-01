@@ -1,4 +1,4 @@
-"""One Lightning Mamba mixer, forward and backward, per sweep point: the base's einsum scan, E3's scan with E8's
+"""One Lightning Mamba mixer, forward and backward, per sweep point: the base's einsum scan, E2's scan with E8's
 pointwise kernels, and E12's fused mixer. Prints a JSON line per arm and point, and with --profile the kernels by time.
 
     python scripts/benchmarks/e12_mixer_bench.py --points 1024x1 4096x1 16384x1 --profile
@@ -42,10 +42,10 @@ def einsum(mixer, hidden):
         return STOCK_FORWARD(mixer, hidden)
 
 
-def e3e8(mixer, hidden):
+def e2e8(mixer, hidden):
     from halo.kernels.mamba2_conv import causal_conv1d_silu
     from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
-    from halo.kernels.mamba2_triton import mamba2_scan
+    from halo.kernels.mamba2_scan import mamba2_scan
 
     m = mixer
     batch, length, _ = hidden.shape
@@ -57,10 +57,8 @@ def e3e8(mixer, hidden):
     grouped = (batch, length, m.n_groups, m.ssm_state_size)
     A = -torch.exp(m.A_log.float())
     with torch.autocast("cuda", enabled=False):
-        y, _ = mamba2_scan(x, dt, A, B.view(grouped), C.view(grouped), None, m.dt_bias, True, m.time_step_limit)
-    normed = gated_group_rms_norm(
-        y, gate, m.norm.weight, m.norm.variance_epsilon, m.norm.group_size, hidden.dtype, x, m.D, m.head_dim
-    )
+        y, _ = mamba2_scan(x, dt, A, B.view(grouped), C.view(grouped), m.D, m.dt_bias, True, m.time_step_limit)
+    normed = gated_group_rms_norm(y, gate, m.norm.weight, m.norm.variance_epsilon, m.norm.group_size, hidden.dtype)
     return m.out_proj(normed)
 
 
@@ -70,7 +68,7 @@ def e12(mixer, hidden):
     return fused_mixer(mixer, hidden, None)
 
 
-ARMS = {"einsum": einsum, "e3e8": e3e8, "e12": e12}
+ARMS = {"einsum": einsum, "e2e8": e2e8, "e12": e12}
 
 
 def build_mixer():
@@ -93,6 +91,23 @@ def kernel_table(run, top):
             counts[event.name[:70]] += 1
     ranked = sorted(totals.items(), key=lambda item: -item[1])
     return sum(counts.values()), sum(totals.values()), [(n, round(t, 3), counts[n]) for n, t in ranked[:top]]
+
+
+def saved_bytes(run, params):
+    """Bytes autograd holds for the backward of one forward, each storage once, parameters left out."""
+    storages = {}
+    skip = {p.untyped_storage().data_ptr() for p in params}
+
+    def pack(tensor):
+        storage = tensor.untyped_storage()
+        if storage.data_ptr() not in skip:
+            storages[storage.data_ptr()] = storage.nbytes()
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        out = run()
+    del out
+    return sum(storages.values())
 
 
 def measure(arm, mixer, batch, length, reps, profile):
@@ -128,6 +143,7 @@ def measure(arm, mixer, batch, length, reps, profile):
     total = statistics.median(s.elapsed_time(e) for s, _, e in events)
     row = {"arm": arm, "point": f"{length}x{batch}", "fwd_ms": round(fwd, 3), "fwd_bwd_ms": round(total, 3)}
     row["peak_mib"] = round(peak, 1)
+    row["saved_kib_per_token"] = round(saved_bytes(forward, params) / (batch * length) / 1024, 2)
     if profile:
         launches, device_ms, top = kernel_table(step, profile)
         row.update(launches=launches, device_ms=round(device_ms, 3), kernels=top)
