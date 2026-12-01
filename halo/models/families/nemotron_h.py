@@ -1,7 +1,6 @@
 """Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on FLA's fused kernel, split per
-document, ``relu2`` on a fused kernel, and the two values no serving engine reads the way upstream's trainer does.
-Idempotent; a moved upstream signature fails loud. The composite's head accessors, which change no forward, are set at
-import."""
+document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
+signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
 import functools
 import itertools
@@ -17,7 +16,6 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.mamba2_scan import mamba2_scan
-from halo.kernels.relu_squared import ReluSquared, is_relu_squared_activation
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -121,20 +119,6 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
-def _patch_relu_squared(module_cls: type[nn.Module]) -> None:
-    """``relu2`` on the fused kernel, which keeps no tensor of its own for the backward (the MLP, the shared expert and
-    the routed experts all build it from ``ACT2FN``)."""
-    original_init = module_cls.__init__
-
-    @functools.wraps(original_init)
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        if is_relu_squared_activation(self.act_fn):
-            self.act_fn = ReluSquared()
-
-    module_cls.__init__ = __init__
-
-
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -229,12 +213,10 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
-    _patch_relu_squared(nemotron_modeling.NemotronHMLP)
-    _patch_relu_squared(nemotron_modeling.NemotronHExperts)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan onto FLA's kernel, its time-step limit, relu2 onto a fused kernel, "
-            "Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan onto FLA's kernel, its time-step limit, Radio's lambda1, and PEFT's "
+            "Mamba target check to admit out_proj"
         )
