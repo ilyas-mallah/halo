@@ -16,10 +16,11 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+import triton
 
 from halo.kernels import moe_permute, moe_route_sort
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
-from halo.kernels.relu_squared import FusedReLUSquared
+from halo.kernels.relu_squared import FusedReLUSquared, _relu_squared_kernel
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "tests/common/nemotron_h_lightning_config.json"
@@ -250,7 +251,39 @@ def case(tokens, cfg, old_sort, old_perm):
         parity[f"{label} grad new vs eager"] = diff(*(torch.autograd.grad(r, inp, gr)[0] for r in (yf, ye)))
         time[f"{label} eager"] = timed(fn_e, (inp,))
         time[f"{label} fused"] = timed(fn_f, (inp,))
+    out["sweep"] = relu2_sweep(up, eager_act(up))
     return out
+
+
+def relu2_sweep(up, expected):
+    """Device time of the routed ReLU squared kernel per tile and warp count, against a plain HBM copy."""
+    n = up.numel()
+    dst = torch.empty_like(up)
+    dy = torch.randn_like(up)
+    slope = up.detach().float() * 2.0
+    expected_dx = torch.where(up.detach() <= 0, 0.0, slope * dy.float()).to(up.dtype)
+    sweep = {"copy_us": graph_time(lambda: dst.copy_(up))[0], "bytes": 2 * up.numel() * up.element_size()}
+    for block in (1024, 2048, 4096, 8192):
+        for warps in (4, 8):
+            grid = (triton.cdiv(n, block),)
+            kernel = _relu_squared_kernel[grid]
+
+            def forward(kernel=kernel, block=block, warps=warps):
+                kernel(up, up, dst, n, BACKWARD=False, CAST_SQUARE=False, BLOCK=block, num_warps=warps)
+
+            def backward(kernel=kernel, block=block, warps=warps):
+                kernel(up, dy, dst, n, BACKWARD=True, CAST_SQUARE=False, BLOCK=block, num_warps=warps)
+
+            forward()
+            exact_fwd = diff(dst, expected)
+            backward()
+            sweep[f"{block}x{warps}"] = {
+                "fwd_us": graph_time(forward)[0],
+                "bwd_us": graph_time(backward)[0],
+                "fwd_diff": exact_fwd,
+                "bwd_diff": diff(dst, expected_dx),
+            }
+    return sweep
 
 
 # A float result may differ in the last bit or two; integer routing and exact kernels must be bit equal.
