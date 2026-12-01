@@ -265,7 +265,7 @@ def bench_routed(tokens: int, skew: bool, generator) -> None:
         if reference is not None:
             fwd_bwd()
             got = [fwd().detach(), x.grad, weights[0].grad[..., :WIDTH], weights[1].grad[:, :WIDTH]]
-            fields["rel_err_fp32"] = [rel_err(a, b) for a, b in zip(got, reference)]
+            fields["rel_err_fp32"] = [rel_err(a, b) for a, b in zip(got, reference, strict=True)]
         emit(kind="routed", tokens=label, variant=name, **fields)
 
 

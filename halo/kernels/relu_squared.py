@@ -12,7 +12,6 @@ import triton
 import triton.language as tl
 from transformers.activations import ReLUSquaredActivation
 
-
 # Eight warps per 1024 elements reach the HBM copy rate on H100, four warps run at 0.4 of it.
 _WARPS = 8
 
@@ -48,9 +47,7 @@ def _relu_squared_kernel(
 
 def _launch(x: torch.Tensor, dy: torch.Tensor, out: torch.Tensor, *, backward: bool) -> None:
     launch = cast(Callable[..., None], _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)])
-    launch(
-        x, dy, out, x.numel(), BACKWARD=backward, CAST_SQUARE=False, BLOCK=1024, FROM_OUTPUT=True, num_warps=_WARPS
-    )
+    launch(x, dy, out, x.numel(), BACKWARD=backward, CAST_SQUARE=False, BLOCK=1024, FROM_OUTPUT=True, num_warps=_WARPS)
 
 
 class _ReLUSquared(torch.autograd.Function):

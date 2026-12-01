@@ -54,7 +54,7 @@ def test_ffn_matches_float64(tiles: FfnTiles, k: int, m: int, counts: tuple[int,
     reference = _grads(lambda *t: _loop_ffn(*t, counts), [x.double(), up.double(), down.double()], grad.double())
     eager = _grads(lambda *t: _loop_ffn(*t, counts), [x, up, down], grad)
     fused = _grads(lambda *t: gateless_expert_ffn(*t, offs, tiles), [x, up, down], grad)
-    for name, got, base, ref in zip(("out", "grad_x", "grad_up", "grad_down"), fused, eager, reference):
+    for name, got, base, ref in zip(("out", "grad_x", "grad_up", "grad_down"), fused, eager, reference, strict=True):
         assert _rel(got, ref) <= 2 * _rel(base, ref) + 1e-3, f"{name}: fused {_rel(got, ref)} eager {_rel(base, ref)}"
     empty = [e for e, count in enumerate(counts) if count == 0]
     assert all(fused[2][e].abs().max() == 0 and fused[3][e].abs().max() == 0 for e in empty), "empty expert grads"
