@@ -1,4 +1,6 @@
-"""ReLU squared with the same forward and backward rounding as the two PyTorch operators."""
+"""ReLU squared in one launch per direction. The forward rounds as the two PyTorch operators do and returns the input's
+dtype under autocast too; the backward reads the saved output, which the next projection saves anyway, so the
+activation holds no tensor of its own: ``d/dx relu(x)^2 = 2 sqrt(relu(x)^2)``."""
 
 from __future__ import annotations
 
@@ -17,61 +19,74 @@ _WARPS = 8
 
 @triton.jit(do_not_specialize=["n"])
 def _relu_squared_kernel(
-    x_ptr, dy_ptr, out_ptr, n, BACKWARD: tl.constexpr, CAST_SQUARE: tl.constexpr, BLOCK: tl.constexpr
+    x_ptr,
+    dy_ptr,
+    out_ptr,
+    n,
+    BACKWARD: tl.constexpr,
+    CAST_SQUARE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FROM_OUTPUT: tl.constexpr = False,
 ):
+    """``FROM_OUTPUT`` reads the forward's output at ``x_ptr`` in the backward instead of its input."""
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + i, mask=i < n, other=0).to(tl.float32)
     if BACKWARD:
         dy = tl.load(dy_ptr + i, mask=i < n, other=0).to(tl.float32)
-        slope = x * 2.0
-        if not CAST_SQUARE:
-            slope = slope.to(x_ptr.dtype.element_ty).to(tl.float32)
-        out = tl.where(x <= 0, 0.0, slope * dy)
+        if FROM_OUTPUT:
+            out = tl.where(x <= 0, 0.0, 2.0 * tl.sqrt(x) * dy)
+        else:
+            slope = x * 2.0
+            if not CAST_SQUARE:
+                slope = slope.to(x_ptr.dtype.element_ty).to(tl.float32)
+            out = tl.where(x <= 0, 0.0, slope * dy)
     else:
         y = tl.where(x <= 0, 0.0, x)
         out = y * y
     tl.store(out_ptr + i, out, mask=i < n)
 
 
+def _launch(x: torch.Tensor, dy: torch.Tensor, out: torch.Tensor, *, backward: bool) -> None:
+    launch = cast(Callable[..., None], _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)])
+    launch(
+        x, dy, out, x.numel(), BACKWARD=backward, CAST_SQUARE=False, BLOCK=1024, FROM_OUTPUT=True, num_warps=_WARPS
+    )
+
+
 class _ReLUSquared(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, cast_square: bool):
-        ctx.save_for_backward(x)
-        ctx.cast_square = cast_square
-        out = torch.empty_like(x, dtype=torch.float32 if cast_square else x.dtype)
-        launch = cast(Callable[..., None], _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)])
-        launch(x, x, out, x.numel(), BACKWARD=False, CAST_SQUARE=cast_square, BLOCK=1024, num_warps=_WARPS)
+    def forward(ctx, x: torch.Tensor):
+        out = torch.empty_like(x)
+        _launch(x, x, out, backward=False)
+        ctx.save_for_backward(out)
         return out
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        (x,) = ctx.saved_tensors
-        dx = torch.empty_like(x)
-        launch = cast(Callable[..., None], _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)])
-        launch(
-            x, dy.contiguous(), dx, x.numel(), BACKWARD=True, CAST_SQUARE=ctx.cast_square, BLOCK=1024, num_warps=_WARPS
-        )
-        return dx, None
+        (out,) = ctx.saved_tensors
+        dx = torch.empty_like(out)
+        _launch(out, dy.contiguous(), dx, backward=True)
+        return dx
 
 
 class FusedReLUSquared(ReLUSquaredActivation):
-    """Use one launch per direction on contiguous CUDA tensors."""
+    """Use one launch per direction on contiguous CUDA tensors. Under autocast the output keeps the input's dtype,
+    where eager's square returns fp32 that the next projection casts back."""
 
     def __init__(self, *, warm_backward: bool = False) -> None:
         super().__init__()
         self._warm_backward = warm_backward
-        self._warmed: set[tuple[torch.device, torch.dtype, bool]] = set()
+        self._warmed: set[tuple[torch.device, torch.dtype]] = set()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.is_cuda and x.numel() and x.is_contiguous() and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
-            cast_square = x.dtype != torch.float32 and torch.is_autocast_enabled("cuda")
             if self._warm_backward:
-                self._warm(x, cast_square)
-            return _ReLUSquared.apply(x, cast_square)
+                self._warm(x)
+            return _ReLUSquared.apply(x)
         return super().forward(x)
 
-    def _warm(self, x: torch.Tensor, cast_square: bool) -> None:
-        key = (x.device, x.dtype, cast_square)
+    def _warm(self, x: torch.Tensor) -> None:
+        key = (x.device, x.dtype)
         if key in self._warmed:
             return
         # A reentrant checkpoint can reach the shared expert first with gradients disabled.
@@ -81,5 +96,5 @@ class FusedReLUSquared(ReLUSquaredActivation):
             torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
         ):
             probe = torch.zeros(1024, device=x.device, dtype=x.dtype, requires_grad=True)
-            torch.autograd.grad(_ReLUSquared.apply(probe, cast_square).sum(), probe)
+            torch.autograd.grad(_ReLUSquared.apply(probe).sum(), probe)
         self._warmed.add(key)

@@ -26,10 +26,11 @@ from halo.kernels.gateless_expert_ffn import (
 )
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
-from halo.kernels.relu_squared import relu_squared
+from halo.kernels.relu_squared import FusedReLUSquared
 
 HIDDEN, WIDTH, SHARED_WIDTH, EXPERTS, TOP_K, PADDED_WIDTH = 2688, 1856, 3712, 16, 6, 1920
 TOKENS = (1024, 2048, 4096, 8192, 16384, 32768, 49152)
+fused_relu2 = FusedReLUSquared()
 # Forward and input-gradient tiles (rows, columns, contraction, warps, stages), each within an H100's shared memory.
 GEMM_TILES = (
     GemmTile(128, 256, 64, 8, 3),
@@ -149,13 +150,13 @@ def reference_block(x, idx, w, up, down):
 def bench_gemms(tokens: int, x, idx, w, up, down) -> dict:
     """Each GEMM of the FFN, torch's grouped kernel against ours per tile; returns the best tile of each."""
     sorted_tokens, offs, *_ = sort_tokens(x, idx, w)
-    h = relu_squared(F.grouped_mm(sorted_tokens, up, offs=offs))
+    h = fused_relu2(F.grouped_mm(sorted_tokens, up, offs=offs))
     grad_y = torch.randn_like(sorted_tokens)
     grad_u = torch.randn_like(h)
     rows = sorted_tokens.shape[0]
     cases = {
         "up": (
-            lambda: relu_squared(F.grouped_mm(sorted_tokens, up, offs=offs)),
+            lambda: fused_relu2(F.grouped_mm(sorted_tokens, up, offs=offs)),
             lambda t: grouped_gemm(sorted_tokens, up, offs, t, epilogue=1),
             2 * rows * HIDDEN * WIDTH,
             GEMM_TILES,
@@ -231,10 +232,10 @@ def bench_routed(tokens: int, skew: bool, generator) -> None:
     down_pad = F.pad(down.detach(), (0, 0, 0, pad)).requires_grad_()
     variants = {
         "base": (routed_block(grouped_ffn(ACT2FN["relu2"], up, down)), [up, down]),
-        "relu2_fused": (routed_block(grouped_ffn(relu_squared, up, down)), [up, down]),
+        "relu2_fused": (routed_block(grouped_ffn(fused_relu2, up, down)), [up, down]),
         "triton_ffn": (routed_block(lambda t, o: gateless_expert_ffn(t, up, down, o, tiles)), [up, down]),
         "pad1920": (routed_block(grouped_ffn(ACT2FN["relu2"], up_pad, down_pad)), [up_pad, down_pad]),
-        "pad1920_relu2_fused": (routed_block(grouped_ffn(relu_squared, up_pad, down_pad)), [up_pad, down_pad]),
+        "pad1920_relu2_fused": (routed_block(grouped_ffn(fused_relu2, up_pad, down_pad)), [up_pad, down_pad]),
     }
     reference = None
     if tokens <= 8192:
@@ -274,7 +275,7 @@ def bench_shared(tokens: int, generator) -> None:
     up = torch.nn.Linear(HIDDEN, SHARED_WIDTH, bias=False, device="cuda", dtype=torch.bfloat16)
     down = torch.nn.Linear(SHARED_WIDTH, HIDDEN, bias=False, device="cuda", dtype=torch.bfloat16)
     for autocast in (False, True):
-        for name, act in (("base", ACT2FN["relu2"]), ("relu2_fused", relu_squared)):
+        for name, act in (("base", ACT2FN["relu2"]), ("relu2_fused", fused_relu2)):
             context = torch.autocast("cuda", dtype=torch.bfloat16) if autocast else nullcontext()
 
             def fwd(act=act, context=context):

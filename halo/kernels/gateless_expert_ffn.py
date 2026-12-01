@@ -96,7 +96,7 @@ def _grouped_gemm_kernel(
             acc = acc * acc
         elif EPILOGUE == 2:
             aux = tl.load(aux_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-            acc = acc * (2.0 * tl.sqrt(aux))
+            acc = tl.where(aux <= 0, 0.0, acc * (2.0 * tl.sqrt(aux)))
         tl.store(c_ptr + c_offs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 

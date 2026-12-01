@@ -10,20 +10,35 @@ from tests.common.harness import gpu_test_main, record_check
 
 
 def test_relu_squared(dtype, autocast):
+    """The output equals PyTorch's rounded to the input's dtype, which is what the next projection reads under autocast
+    too. The gradient, rebuilt from that output, stays within 1.5x of eager's error against float64."""
     x = torch.randn(259, 1856, device="cuda", dtype=dtype).requires_grad_()
     x.detach()[0, :7] = torch.tensor(
         [0.0, -0.0, float("nan"), float("inf"), -float("inf"), 0.25, -0.25], device="cuda"
     )
+    x.detach()[1, :2] = torch.tensor([0.5, -0.5], device="cuda")  # a NaN gradient through either side of the kink
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
         expected = F.relu(x).square()
         actual = FusedReLUSquared()(x)
-    grad = torch.randn_like(expected)
+    grad = torch.randn_like(actual)
     grad[0, :7] = 0
-    grad[1, 0] = float("nan")
-    (expected_dx,) = torch.autograd.grad(expected, x, grad)
+    grad[1, :2] = float("nan")
+    (expected_dx,) = torch.autograd.grad(expected, x, grad.to(expected.dtype))
     (actual_dx,) = torch.autograd.grad(actual, x, grad)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
-    torch.testing.assert_close(actual_dx, expected_dx, atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(actual, expected.to(dtype), atol=0, rtol=0, equal_nan=True)
+    assert torch.equal(actual_dx.isnan(), expected_dx.isnan()), "NaN positions differ from eager"
+    exact = 2 * F.relu(x.detach().double()) * grad.double()
+    finite = exact.isfinite()
+    errors = [(dx[finite].double() - exact[finite]).norm() / exact[finite].norm() for dx in (actual_dx, expected_dx)]
+    assert errors[0] <= 1.5 * errors[1] + 1e-6, f"gradient error {errors[0]:.3g} against eager's {errors[1]:.3g}"
+
+
+def test_relu_squared_saves_only_its_output():
+    x = torch.randn(259, 1856, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
+        out = FusedReLUSquared()(x)
+    assert len(saved) == 1 and saved[0].data_ptr() == out.data_ptr()
 
 
 def test_shared_backward_warms_before_recompute():
@@ -74,6 +89,7 @@ def run(ctx) -> dict:
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         for autocast in (False, True):
             record_check(checks, f"relu_squared[{dtype}-{autocast}]", lambda: test_relu_squared(dtype, autocast))
+    record_check(checks, "relu_squared_saves_only_its_output", test_relu_squared_saves_only_its_output)
     record_check(checks, "shared_backward_warms_before_recompute", test_shared_backward_warms_before_recompute)
     for experts, top_k in ((128, 6), (64, 4), (29, 3)):
         for mode in ("normalized", "unnormalized", "replay"):

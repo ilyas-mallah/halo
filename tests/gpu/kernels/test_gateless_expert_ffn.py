@@ -1,12 +1,10 @@
 #!/usr/bin/env python
-"""``relu_squared`` and the Triton gateless expert FFN against float64, forward and every gradient, at Nemotron 3.5
-Lightning's expert widths and at uneven ones, with empty experts and groups off every tile boundary."""
+"""The Triton gateless expert FFN against float64, forward and every gradient, at Nemotron 3.5 Lightning's expert widths
+and at uneven ones, with empty experts and groups off every tile boundary."""
 
 import torch
-from transformers.activations import ACT2FN
 
 from halo.kernels.gateless_expert_ffn import FfnTiles, GemmTile, gateless_expert_ffn
-from halo.kernels.relu_squared import relu_squared
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -45,21 +43,6 @@ def _grads(fn, leaves, grad_out):
     return [out.detach()] + [leaf.grad for leaf in leaves]
 
 
-def test_relu_squared_matches_float64_and_saves_only_its_output():
-    generator = torch.Generator(device="cuda").manual_seed(0)
-    x = (torch.randn(3, 777, 1856, device="cuda", generator=generator) * 2).bfloat16()
-    grad = torch.randn(x.shape, device="cuda", generator=generator).bfloat16()
-    reference = _grads(lambda t: torch.relu(t) ** 2, [x.double()], grad.double())
-    eager = _grads(ACT2FN["relu2"], [x], grad)
-    saved = []
-    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
-        fused = _grads(relu_squared, [x], grad)
-    for name, got, base, ref in zip(("out", "grad"), fused, eager, reference):
-        assert _rel(got, ref) <= 1.5 * _rel(base, ref) + 1e-4, f"{name}: fused {_rel(got, ref)} eager {_rel(base, ref)}"
-    assert fused[0].dtype == torch.bfloat16
-    assert len(saved) == 1 and saved[0].shape == x.shape, [t.shape for t in saved]
-
-
 def test_ffn_matches_float64(tiles: FfnTiles, k: int, m: int, counts: tuple[int, ...]):
     generator = torch.Generator(device="cuda").manual_seed(k + m)
     experts, rows = len(counts), sum(counts)
@@ -86,11 +69,6 @@ def _fits(tiles: FfnTiles) -> bool:
 @gpu_test_main()
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
-    record_check(
-        checks,
-        "relu_squared_matches_float64_and_saves_only_its_output",
-        test_relu_squared_matches_float64_and_saves_only_its_output,
-    )
     for tile_name, tiles in TILE_SETS.items():
         if not _fits(tiles):
             log(f"ffn tiles {tile_name} not run: over this device's shared memory")
