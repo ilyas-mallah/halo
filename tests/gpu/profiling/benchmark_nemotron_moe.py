@@ -21,15 +21,22 @@ CONFIG = Path(__file__).resolve().parents[2] / "common/nemotron_h_lightning_conf
 def samples(fn):
     for _ in range(5):
         fn()
-    pairs = []
-    for _ in range(17):
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True, external=True)
+    end = torch.cuda.Event(enable_timing=True, external=True)
+    graph = torch.cuda.CUDAGraph()
+    iterations = 4
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
         start.record()
-        fn()
+        for _ in range(iterations):
+            fn()
         end.record()
-        pairs.append((start, end))
-    pairs[-1][1].synchronize()
-    times = sorted(start.elapsed_time(end) * 1000 for start, end in pairs)
+    times = []
+    for _ in range(17):
+        graph.replay()
+        end.synchronize()
+        times.append(start.elapsed_time(end) * 1000 / iterations)
+    times.sort()
     return [round(x, 2) for x in (statistics.median(times), times[1], times[-2])]
 
 
@@ -174,9 +181,15 @@ def main():
     torch.cuda.set_per_process_memory_fraction(0.65)
     route_sort = load_baseline(args.baseline_root, "moe_route_sort") if args.baseline_root else moe_route_sort
     permute = load_baseline(args.baseline_root, "moe_permute") if args.baseline_root else moe_permute
-    print(json.dumps({"device": torch.cuda.get_device_name(), "torch": torch.__version__}), flush=True)
+    print(
+        json.dumps({"device": torch.cuda.get_device_name(), "torch": torch.__version__, "timer": "cuda_graph"}),
+        flush=True,
+    )
+    stream = torch.cuda.Stream()
     for tokens in args.tokens:
-        print(json.dumps(profile(tokens, config, not args.baseline_only, route_sort, permute)), flush=True)
+        with torch.cuda.stream(stream):
+            row = profile(tokens, config, not args.baseline_only, route_sort, permute)
+        print(json.dumps(row), flush=True)
         torch.cuda.empty_cache()
 
 
