@@ -2,6 +2,7 @@
 """Independent recurrence checks for the public mamba2_scan function."""
 
 import argparse
+import functools
 import gc
 import importlib
 import math
@@ -180,7 +181,7 @@ def main():
         (65, torch.float32, None, True, False, False),
         (65, torch.float32, None, False, True, True),
     ]
-    checks = [(str(case), lambda case=case: run_case(scan, *case)) for case in cases]
+    checks = [(str(case), functools.partial(run_case, scan, *case)) for case in cases]
     checks.extend(
         [("invalid_groups", lambda: invalid_groups(scan)), ("allocation_scaling", lambda: allocation_scaling(scan))]
     )
