@@ -2,9 +2,35 @@
 with queries C, keys B, values x * dt and the scalar log decay A * dt per head, so one fused forward and backward
 replaces the chunked einsum pipeline and its per-layer intermediates."""
 
+import functools
+import logging
+
 import torch
 import torch.nn.functional as F
+import triton
 from fla.ops.simple_gla import chunk_simple_gla
+from packaging.version import Version
+
+from halo.kernels.mamba2_einsum import mamba2_einsum_scan
+
+logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def fla_refuses_gated_backward(device: torch.device) -> bool:
+    """Whether FLA's gated backward raises on ``device``: a Hopper GPU under Triton 3.4.0 up to 3.7.1, where it computes
+    wrong gradients (FLA issue 640). Read from the device and the installed Triton, as FLA reads them."""
+    if device.type != "cuda":
+        return False
+    hopper = torch.cuda.get_device_capability(device)[0] == 9 or "NVIDIA H" in torch.cuda.get_device_name(device)
+    refused = hopper and Version("3.4.0") <= Version(triton.__version__) < Version("3.7.1")
+    if refused:
+        logger.warning(
+            "FLA refuses its gated backward on %s under Triton %s, so the Mamba scan runs on the einsum pipeline",
+            torch.cuda.get_device_name(device),
+            triton.__version__,
+        )
+    return refused
 
 
 def mamba2_scan(
@@ -30,6 +56,22 @@ def mamba2_scan(
 
     ``cu_seqlens`` (``[sequences + 1]`` offsets into the ``batch * length`` tokens in row-major order, ``cu_seqlens_cpu``
     its host copy) makes each span a sequence of its own from a zero state, however the rows cut it."""
+    if fla_refuses_gated_backward(hidden_states.device):
+        return mamba2_einsum_scan(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            dt_softplus,
+            dt_limit,
+            initial_states,
+            return_final_states,
+            cu_seqlens,
+            cu_seqlens_cpu,
+        )
     heads = hidden_states.shape[2]
     dt = dt + dt_bias.to(dt.dtype)
     if dt_softplus:

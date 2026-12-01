@@ -9,10 +9,10 @@ import math
 
 import torch
 
+from halo.kernels.mamba2_einsum import grouped_chunk_scan
 from halo.kernels.mamba2_scan import mamba2_scan
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.mamba2_reference import discretized_dt, mamba2_reference
-from tests.common.nemotron_scan_oracle import grouped_chunk_scan
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 

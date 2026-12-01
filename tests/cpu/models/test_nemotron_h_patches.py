@@ -23,6 +23,7 @@ import halo.kernels.mamba2_scan as mamba2_scan_module
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.mamba2_einsum import grouped_chunk_scan
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
@@ -33,7 +34,6 @@ from halo.models.segment_markers import reject_pipeline_packed_rows, segment_mar
 from tests.common.mamba2_reference import discretized_dt, mamba2_reference
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
-from tests.common.nemotron_scan_oracle import grouped_chunk_scan
 from tests.common.packed_flash_varlen import padding_tokenizer
 from tests.common.simple_gla_reference import naive_chunk_simple_gla
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, word_level_tokenizer

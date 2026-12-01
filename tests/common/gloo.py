@@ -2,7 +2,6 @@
 
 import datetime
 import faulthandler
-import importlib
 import os
 import signal
 import time
@@ -99,8 +98,6 @@ def _gloo_rank(
     # A rank that crashes on a fatal signal, or that the harness is about to kill as hung, prints its threads' stacks.
     faulthandler.enable()
     faulthandler.register(signal.SIGUSR1, all_threads=True)
-    # A spawned rank does not inherit the test process's patches, and a model with Mamba layers needs the CPU scan.
-    importlib.import_module("tests.common.simple_gla_reference").install_cpu_simple_gla()
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),

@@ -53,5 +53,14 @@ def naive_chunk_simple_gla(
 
 
 def install_cpu_simple_gla() -> None:
-    """Run the fused Mamba scan on ``naive_chunk_simple_gla`` for the rest of this process, as a spawned rank needs."""
-    mamba2_scan.chunk_simple_gla = naive_chunk_simple_gla
+    """Make the fused Mamba scan call ``naive_chunk_simple_gla`` for CPU tensors and FLA's kernel for CUDA ones, in this
+    process from now on. A spawned rank or a probe subprocess installs it where it builds its model."""
+    kernel = mamba2_scan.chunk_simple_gla
+    if getattr(kernel, "_cpu_reference", False):
+        return
+
+    def chunk_simple_gla(q, *args, **kwargs):
+        return (kernel if q.is_cuda else naive_chunk_simple_gla)(q, *args, **kwargs)
+
+    chunk_simple_gla._cpu_reference = True
+    mamba2_scan.chunk_simple_gla = chunk_simple_gla

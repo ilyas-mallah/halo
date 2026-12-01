@@ -1,9 +1,12 @@
-"""Nemotron-H's chunked Mamba scan with the state contractions per group, in fp32 einsums: the oracle the fused scan is
-held to beside the float64 reference. Upstream's chunk scan copies B and C per head, which this one does not."""
+"""Mamba-2's scan as the chunked einsum pipeline with the state contractions per group, in fp32: the path for GPUs where
+FLA's gated backward is refused, and the oracle the fused scan is held to beside the float64 reference. Upstream's chunk
+scan copies B and C per head, which this one does not."""
 
 import torch
 import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
+
+_CHUNK_SIZE = 128
 
 
 def grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -61,3 +64,40 @@ def grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initi
 
     output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
     return (output[:, :length] if pad_size > 0 else output), final_state
+
+
+def mamba2_einsum_scan(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor,
+    dt_softplus: bool,
+    dt_limit: tuple[float, float],
+    initial_states: torch.Tensor | None = None,
+    return_final_states: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``mamba2_scan``'s contract on the einsum pipeline. With ``cu_seqlens`` each span of the ``batch * length`` tokens
+    in row-major order runs as a sequence of its own, one after another."""
+    if cu_seqlens is None:
+        output, final_state = grouped_chunk_scan(
+            hidden_states, dt, A, B, C, _CHUNK_SIZE, D, dt_bias, initial_states, dt_softplus, dt_limit
+        )
+        return output, (final_state if return_final_states else None)
+    flat = [tensor.reshape(1, -1, *tensor.shape[2:]) for tensor in (hidden_states, dt, B, C)]
+    offsets = (cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens).tolist()
+    outputs, finals = [], []
+    for index, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
+        x, step, keys, queries = (tensor[:, start:stop] for tensor in flat)
+        start_state = None if initial_states is None else initial_states[index : index + 1]
+        output, final_state = grouped_chunk_scan(
+            x, step, A, keys, queries, _CHUNK_SIZE, D, dt_bias, start_state, dt_softplus, dt_limit
+        )
+        outputs.append(output)
+        finals.append(final_state)
+    output = torch.cat(outputs, dim=1).reshape(hidden_states.shape)
+    return output, (torch.cat(finals) if return_final_states else None)
