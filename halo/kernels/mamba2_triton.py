@@ -10,7 +10,10 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 _CHUNK = 64
-_STATE_TILE = 64
+_SUMMARY_TILE = 64
+_CARRY_TILE = 32
+_OUTPUT_WARPS = 8
+_GRADIENT_WARPS = 8
 _jit = cast(Callable[..., Any], tr.jit)
 
 
@@ -114,8 +117,6 @@ def _carry(
     Carry,
     Start,
     End,
-    ForwardStart,
-    Edge,
     chunks_per_row,
     H: tl.constexpr,
     P: tl.constexpr,
@@ -150,10 +151,6 @@ def _carry(
         summary = tl.load(Carry + offset, mask, 0)
         tl.store(Carry + offset, state, mask)
         decay = tl.exp(tl.load(Prefix + index * T + T - 1))
-        if REVERSE:
-            before = tl.load(ForwardStart + offset, mask, 0)
-            inner = tl.sum(tl.sum(state * before, axis=1), axis=0)
-            tl.store(Edge + index * (tl.cdiv(P, B) * pn) + tile, inner * decay)
         state = state * decay + summary
     if HAS_END:
         tl.store(End + doc_offset, state, mask)
@@ -226,7 +223,6 @@ def _gradients(
     Prefix,
     Before,
     After,
-    Edge,
     DY,
     DV,
     DK,
@@ -244,8 +240,6 @@ def _gradients(
     T: tl.constexpr,
     BP: tl.constexpr,
     BN: tl.constexpr,
-    NS: tl.constexpr,
-    BE: tl.constexpr,
     PACKED: tl.constexpr,
 ):
     chunk, head = tl.program_id(0), tl.program_id(1)
@@ -266,13 +260,16 @@ def _gradients(
     q = _sequence_tile(Q, token, stop, group, N, G, BN)
     k = _sequence_tile(K, token, stop, group, N, G, BN)
     before = _state_tile(Before, index, P, N, BP, BN)
+    after = _state_tile(After, index, P, N, BP, BN)
+    end_prefix = tl.load(Prefix + index * T + T - 1)
+    # Each step in the chunk gets the carry's decay gradient.
+    boundary = tl.exp(end_prefix) * tl.sum(tl.sum(before * after, axis=1), axis=0)
     incoming = tl.exp(prefix)[:, None] * _dot(dy, before, dtype)
     dq = _dot(ds, k, dtype) + incoming
     tl.store(DQ + key_offset, dq, key_mask)
     incoming_inner = tl.sum(q.to(tl.float32) * incoming, axis=1)
 
-    after = _state_tile(After, index, P, N, BP, BN)
-    tail = tl.exp(tl.load(Prefix + index * T + T - 1) - prefix)[:, None]
+    tail = tl.exp(end_prefix - prefix)[:, None]
     dk = _dot(ds.T, q, dtype) + tail * _dot(v, after, dtype)
     tl.store(DK + key_offset, dk, key_mask)
     gram = tl.load(Gram + (chunk * G + group) * T * T + time[:, None] * T + time[None, :])
@@ -286,8 +283,6 @@ def _gradients(
     outgoing_inner = tl.sum(v * outgoing, axis=1)
     # A state's write decays only at the later steps on its path out of the chunk.
     outgoing_prefix = tl.cumsum(outgoing_inner) - outgoing_inner
-    edge = tl.arange(0, BE)
-    boundary = tl.sum(tl.load(Edge + index * NS + edge, edge < NS, 0), axis=0)
     dlog = tl.cumsum(token_inner, reverse=True) + outgoing_prefix + boundary
     tl.store(DLog + token * H + head, dlog, token < stop)
 
@@ -316,7 +311,8 @@ class _SSD(torch.autograd.Function):
         _, length, heads, width = v.shape
         groups, state = k.shape[-2:]
         bp, bn = max(16, tr.next_power_of_2(width)), max(16, tr.next_power_of_2(state))
-        tiles = tr.cdiv(width, _STATE_TILE) * tr.cdiv(state, _STATE_TILE)
+        summary_tiles = tr.cdiv(width, _SUMMARY_TILE) * tr.cdiv(state, _SUMMARY_TILE)
+        carry_tiles = tr.cdiv(width, _CARRY_TILE) * tr.cdiv(state, _CARRY_TILE)
         dims = (heads, groups, width, state, _CHUNK)
         packed = layout is not None
         bounds = (layout, length, chunks_per_row, chunks, docs)
@@ -324,7 +320,7 @@ class _SSD(torch.autograd.Function):
         prefix = v.new_empty((chunks, heads, _CHUNK))
         gram = v.new_empty((chunks, groups, _CHUNK, _CHUNK))
         before = v.new_empty((chunks, heads, width, state))
-        final = v.new_empty((docs, heads, width, state))
+        final = v.new_empty((docs, heads, width, state)) if output_final else None
         y = torch.empty_like(v)
         _prepare[(chunks, groups)](
             log,
@@ -341,31 +337,29 @@ class _SSD(torch.autograd.Function):
             tr.next_power_of_2(heads // groups),
             packed,
         )
-        _summaries[(*grid, tiles)](v, k, prefix, before, *bounds, *dims, _STATE_TILE, packed, False)
-        _carry[(docs, heads, tiles)](
+        _summaries[(*grid, summary_tiles)](v, k, prefix, before, *bounds, *dims, _SUMMARY_TILE, packed, False)
+        _carry[(docs, heads, carry_tiles)](
             prefix,
             layout,
             before,
             initial,
             final,
-            None,
-            None,
             chunks_per_row,
             heads,
             width,
             state,
             _CHUNK,
-            _STATE_TILE,
+            _CARRY_TILE,
             packed,
             False,
             initial is not None,
-            True,
+            output_final,
         )
-        _output[grid](v, q, gram, prefix, before, y, *bounds, *dims, bp, bn, packed, num_warps=8)
+        _output[grid](v, q, gram, prefix, before, y, *bounds, *dims, bp, bn, packed, num_warps=_OUTPUT_WARPS)
         ctx.save_for_backward(v, k, q, gram, prefix, before, layout)
         ctx.shape = chunks, docs, chunks_per_row
         ctx.set_materialize_grads(False)
-        return y, final if output_final else None
+        return y, final
 
     @staticmethod
     @once_differentiable
@@ -375,7 +369,8 @@ class _SSD(torch.autograd.Function):
         groups, state = k.shape[-2:]
         chunks, docs, chunks_per_row = ctx.shape
         bp, bn = max(16, tr.next_power_of_2(width)), max(16, tr.next_power_of_2(state))
-        tiles = tr.cdiv(width, _STATE_TILE) * tr.cdiv(state, _STATE_TILE)
+        summary_tiles = tr.cdiv(width, _SUMMARY_TILE) * tr.cdiv(state, _SUMMARY_TILE)
+        carry_tiles = tr.cdiv(width, _CARRY_TILE) * tr.cdiv(state, _CARRY_TILE)
         dims = (heads, groups, width, state, _CHUNK)
         packed = layout is not None
         bounds = (layout, length, chunks_per_row, chunks, docs)
@@ -384,26 +379,23 @@ class _SSD(torch.autograd.Function):
         dfinal = None if dfinal is None else dfinal.contiguous()
         dinitial = v.new_empty((docs, heads, width, state)) if ctx.needs_input_grad[4] else None
         after = torch.empty_like(before)
-        edge = v.new_empty((chunks, heads, tiles))
         dv = torch.empty_like(v)
         dk = v.new_empty((batch, length, heads, state), dtype=k.dtype)
         dq = torch.empty_like(dk, dtype=q.dtype)
         dlog = v.new_empty((batch, length, heads))
-        _summaries[(*grid, tiles)](dy, q, prefix, after, *bounds, *dims, _STATE_TILE, packed, True)
-        _carry[(docs, heads, tiles)](
+        _summaries[(*grid, summary_tiles)](dy, q, prefix, after, *bounds, *dims, _SUMMARY_TILE, packed, True)
+        _carry[(docs, heads, carry_tiles)](
             prefix,
             layout,
             after,
             dfinal,
             dinitial,
-            before,
-            edge,
             chunks_per_row,
             heads,
             width,
             state,
             _CHUNK,
-            _STATE_TILE,
+            _CARRY_TILE,
             packed,
             True,
             dfinal is not None,
@@ -417,7 +409,6 @@ class _SSD(torch.autograd.Function):
             prefix,
             before,
             after,
-            edge,
             dy,
             dv,
             dk,
@@ -427,14 +418,12 @@ class _SSD(torch.autograd.Function):
             *dims,
             bp,
             bn,
-            tiles,
-            tr.next_power_of_2(tiles),
             packed,
-            num_warps=8,
+            num_warps=_GRADIENT_WARPS,
         )
         group_shape = (batch, length, groups, heads // groups, state)
-        dk = dk.reshape(group_shape).sum(dim=3, dtype=torch.float32).to(k.dtype)
-        dq = dq.reshape(group_shape).sum(dim=3, dtype=torch.float32).to(q.dtype)
+        dk = dk.reshape(group_shape).sum(dim=3)
+        dq = dq.reshape(group_shape).sum(dim=3)
         return dv, dk, dq, dlog, dinitial, None, None, None, None, None
 
 

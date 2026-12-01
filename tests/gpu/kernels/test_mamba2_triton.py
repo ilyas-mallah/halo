@@ -95,6 +95,7 @@ def run(ctx):
     record_check(checks, "init_ranges", functools.partial(_check, ctx.device, 1, 2048))
     record_check(checks, "mixer_init", functools.partial(_check, ctx.device, 1, 512, mixer_init=True))
     record_check(checks, "fast_decay", functools.partial(_check, ctx.device, 1, 1024, stress=True))
+    record_check(checks, "dense_partial_tail", functools.partial(_check, ctx.device, 2, 129))
     record_check(checks, "packed_with_initial_state", functools.partial(_check, ctx.device, 2, 257, packed=True))
     return {"checks": checks}
 

@@ -115,9 +115,10 @@ def sweep(length):
 def profile_scan():
     inputs, _ = _inputs("cuda", 1, 8192, False)
     values = tuple(t.detach().requires_grad_() for t in inputs.values())
+    x, dt, decay, key, query, skip, bias = values
     dy = torch.ones_like(values[0], dtype=torch.float32)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
-        y, _ = mamba2_scan(*values, True, _LIMIT)
+        y, _ = mamba2_scan(x, dt, decay, key, query, skip, bias, True, _LIMIT)
         torch.autograd.grad(y, values, dy)
         torch.cuda.synchronize()
     events = sorted(profile.key_averages(), key=lambda event: event.self_device_time_total, reverse=True)
