@@ -746,7 +746,7 @@ def test_upstreams_accessor_reports_no_head(stock_head_accessors):
     assert _tiny_composite().get_output_embeddings() is None
 
 
-def test_a_resize_grows_the_composites_head_with_its_embedding():
+def test_a_resize_grows_the_composites_head_with_its_embedding(stock):
     model = _tiny_composite()
     vocab = model.config.text_config.vocab_size
     head_rows = model.get_output_embeddings().weight.detach().clone()
