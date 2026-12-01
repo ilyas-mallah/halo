@@ -225,27 +225,41 @@ class FfnTiles(NamedTuple):
     wgrad: GemmTile
 
 
-class _GatelessExpertFFN(torch.autograd.Function):
+class _UpRelu2(torch.autograd.Function):
+    """``h = relu(x @ up)^2``. Its backward receives the gradient of the pre-activation, not of ``h``: ``h`` feeds only
+    :class:`_Down`, whose backward applies the derivative in its epilogue."""
+
     @staticmethod
-    def forward(ctx, x, up, down, offs, tiles: FfnTiles):
-        h = grouped_gemm(x, up, offs, tiles.up, epilogue=_EPILOGUE_RELU_SQUARED)
-        y = grouped_gemm(h, down, offs, tiles.down)
-        ctx.save_for_backward(x, up, down, offs, h)
+    def forward(ctx, x, up, offs, tiles: FfnTiles):
+        ctx.save_for_backward(x, up, offs)
         ctx.tiles = tiles
-        return y
+        return grouped_gemm(x, up, offs, tiles.up, epilogue=_EPILOGUE_RELU_SQUARED)
+
+    @staticmethod
+    def backward(ctx, grad_u):
+        x, up, offs = ctx.saved_tensors
+        grad_x = grouped_gemm(grad_u, up.transpose(1, 2), offs, ctx.tiles.up_dgrad)
+        return grad_x, grouped_wgrad(x, grad_u, offs, up.shape[0], ctx.tiles.wgrad, up.dtype), None, None
+
+
+class _Down(torch.autograd.Function):
+    """``h @ down``; the input gradient it returns is ``relu2``'s pre-activation gradient, ``(grad_y @ down^T) 2
+    sqrt(h)``. Two nodes rather than one, so ``h`` and ``grad_y`` are freed before the ``up`` backward runs."""
+
+    @staticmethod
+    def forward(ctx, h, down, offs, tiles: FfnTiles):
+        ctx.save_for_backward(h, down, offs)
+        ctx.tiles = tiles
+        return grouped_gemm(h, down, offs, tiles.down)
 
     @staticmethod
     def backward(ctx, grad_y):
-        x, up, down, offs, h = ctx.saved_tensors
-        tiles: FfnTiles = ctx.tiles
+        h, down, offs = ctx.saved_tensors
         grad_y = grad_y.contiguous()
         grad_u = grouped_gemm(
-            grad_y, down.transpose(1, 2), offs, tiles.down_dgrad, epilogue=_EPILOGUE_RELU_SQUARED_GRAD, aux=h
+            grad_y, down.transpose(1, 2), offs, ctx.tiles.down_dgrad, epilogue=_EPILOGUE_RELU_SQUARED_GRAD, aux=h
         )
-        grad_down = grouped_wgrad(h, grad_y, offs, down.shape[0], tiles.wgrad, down.dtype)
-        grad_x = grouped_gemm(grad_u, up.transpose(1, 2), offs, tiles.up_dgrad)
-        grad_up = grouped_wgrad(x, grad_u, offs, up.shape[0], tiles.wgrad, up.dtype)
-        return grad_x, grad_up, grad_down, None, None
+        return grad_u, grouped_wgrad(h, grad_y, offs, down.shape[0], ctx.tiles.wgrad, down.dtype), None, None
 
 
 def gateless_expert_ffn(
@@ -253,4 +267,4 @@ def gateless_expert_ffn(
 ) -> torch.Tensor:
     """``relu(x @ up[e])^2 @ down[e]`` per expert ``e`` over the rows ``offs`` (int32 group ends) assigns it; ``up`` is
     ``[E, K, M]`` and ``down`` ``[E, M, K]``, all in one dtype."""
-    return _GatelessExpertFFN.apply(x, up, down, offs, tiles)
+    return _Down.apply(_UpRelu2.apply(x, up, offs, tiles), down, offs, tiles)
