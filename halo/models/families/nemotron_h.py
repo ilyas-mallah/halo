@@ -1,4 +1,4 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on FLA's fused kernel, split per
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on a Triton kernel, split per
 document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
 signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
@@ -15,9 +15,10 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.kernels.mamba2_scan import mamba2_scan
+from halo.kernels.mamba2_triton import mamba2_scan, warm_mamba2_scan
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 class _RowBoundaries(NamedTuple):
     """Where the documents of a batch of rows start, as the scan's offsets into the ``batch * length`` tokens, on the
-    device and as the host copy FLA reads its chunk grid from."""
+    device and as the host copy the scan reads its chunk grid from."""
 
     documents: int
     cu_seqlens: torch.Tensor
@@ -117,6 +118,18 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
+
+def _warm_mamba_mixers(model: nn.Module) -> None:
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            weight = module.in_proj.weight
+            if weight.is_cuda:
+                shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size)
+                layouts.update((weight.device, dtype, *shape) for dtype in (weight.dtype, torch.bfloat16))
+    for layout in sorted(layouts, key=str):
+        warm_mamba2_scan(*layout)
 
 
 def _require_peft_mamba_target_check():
@@ -213,10 +226,11 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    register_kernel_warmup(_warm_mamba_mixers)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan onto FLA's kernel, its time-step limit, Radio's lambda1, and PEFT's "
+            "Patched Nemotron-H's Mamba scan onto Triton, its time-step limit, Radio's lambda1, and PEFT's "
             "Mamba target check to admit out_proj"
         )
