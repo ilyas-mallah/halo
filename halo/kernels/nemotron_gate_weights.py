@@ -7,12 +7,13 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["scale", "epsilon"])
+@triton.jit(do_not_specialize=["rows", "scale", "epsilon"])
 def _gate_weights_kernel(
     scores_ptr,
     indices_ptr,
     grad_ptr,
     out_ptr,
+    rows,
     scale,
     epsilon,
     EXPERTS: tl.constexpr,
@@ -21,28 +22,36 @@ def _gate_weights_kernel(
     E_PAD: tl.constexpr,
     NORMALIZE: tl.constexpr,
     BACKWARD: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     k = tl.arange(0, K_PAD)
-    idx = tl.load(indices_ptr + row * TOP_K + k, k < TOP_K, other=0).to(tl.int32)
+    slot = row[:, None] * TOP_K + k[None, :]
+    valid_slot = (row[:, None] < rows) & (k[None, :] < TOP_K)
+    idx = tl.load(indices_ptr + slot, valid_slot, other=0).to(tl.int32)
+    picked_ptrs = scores_ptr + row[:, None] * EXPERTS + idx
     if NORMALIZE:
-        picked = tl.load(scores_ptr + row * EXPERTS + idx, k < TOP_K, other=0.0)
-        denom = tl.sum(picked, axis=0) + epsilon
-        normalized = tl.div_rn(picked, denom)
+        picked = tl.load(picked_ptrs, valid_slot, other=0.0)
+        denom = tl.sum(picked, axis=1) + epsilon
+        normalized = tl.div_rn(picked, denom[:, None])
     if not BACKWARD:
         if not NORMALIZE:
-            normalized = tl.load(scores_ptr + row * EXPERTS + idx, k < TOP_K, other=0.0)
-        tl.store(out_ptr + row * TOP_K + k, normalized * scale, k < TOP_K)
+            normalized = tl.load(picked_ptrs, valid_slot, other=0.0)
+        tl.store(out_ptr + slot, normalized * scale, valid_slot)
     else:
-        grad = tl.load(grad_ptr + row * TOP_K + k, k < TOP_K, other=0.0) * scale
+        grad = tl.load(grad_ptr + slot, valid_slot, other=0.0) * scale
         if NORMALIZE:
-            denom_grad = tl.sum(tl.where(k < TOP_K, -grad * tl.div_rn(normalized, denom), 0.0), axis=0)
-            grad = tl.div_rn(grad, denom) + denom_grad
+            terms = -grad * tl.div_rn(normalized, denom[:, None])
+            denom_grad = tl.sum(tl.where(valid_slot, terms, 0.0), axis=1)
+            grad = tl.div_rn(grad, denom[:, None]) + denom_grad[:, None]
         e = tl.arange(0, E_PAD)
         # Replay may pick the same expert more than once for a token.
-        grad_score = tl.sum(tl.where((e[:, None] == idx[None, :]) & (k[None, :] < TOP_K), grad[None, :], 0.0), 1)
-        scores = tl.load(scores_ptr + row * EXPERTS + e, e < EXPERTS, other=0.0)
-        tl.store(out_ptr + row * EXPERTS + e, (grad_score * (1.0 - scores)) * scores, e < EXPERTS)
+        selected = (e[None, :, None] == idx[:, None, :]) & valid_slot[:, None, :]
+        grad_score = tl.sum(tl.where(selected, grad[:, None, :], 0.0), axis=2)
+        offset = row[:, None] * EXPERTS + e[None, :]
+        valid_expert = (row[:, None] < rows) & (e[None, :] < EXPERTS)
+        scores = tl.load(scores_ptr + offset, valid_expert, other=0.0)
+        tl.store(out_ptr + offset, (grad_score * (1.0 - scores)) * scores, valid_expert)
 
 
 class _NemotronGateWeights(torch.autograd.Function):
@@ -62,15 +71,29 @@ class _NemotronGateWeights(torch.autograd.Function):
             "enable_fp_fusion": False,
         }
         ctx.scale, ctx.epsilon = scale, epsilon
-        _gate_weights_kernel[(rows,)](scores, indices, out, out, scale, epsilon, BACKWARD=False, **ctx.launch)
+        block_rows = 16
+        _gate_weights_kernel[(triton.cdiv(rows, block_rows),)](
+            scores, indices, out, out, rows, scale, epsilon, BACKWARD=False, BLOCK_ROWS=block_rows, **ctx.launch
+        )
         return out
 
     @staticmethod
     def backward(ctx, dy):
         scores, indices = ctx.saved_tensors
         dx = torch.empty_like(scores)
-        _gate_weights_kernel[(scores.shape[0],)](
-            scores, indices, dy.contiguous(), dx, ctx.scale, ctx.epsilon, BACKWARD=True, **ctx.launch
+        rows = scores.shape[0]
+        block_rows = 4
+        _gate_weights_kernel[(triton.cdiv(rows, block_rows),)](
+            scores,
+            indices,
+            dy.contiguous(),
+            dx,
+            rows,
+            ctx.scale,
+            ctx.epsilon,
+            BACKWARD=True,
+            BLOCK_ROWS=block_rows,
+            **ctx.launch,
         )
         return dx, None, None, None, None, None
 

@@ -22,7 +22,7 @@ def _gather_reduce_kernel(
     inv_map_ptr,
     out_ptr,
     n_src,
-    hidden,
+    hidden: tl.constexpr,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -50,7 +50,7 @@ def _weighted_unpermute_bwd_kernel(
     token_idx_ptr,
     grad_expert_ptr,
     grad_weight_ptr,
-    hidden,
+    hidden: tl.constexpr,
     grad_out_stride,
     weight_grad,
     BLOCK_H: tl.constexpr,
@@ -60,7 +60,7 @@ def _weighted_unpermute_bwd_kernel(
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     weight = tl.load(weight_ptr + row).to(tl.float32)
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK_H):
+    for start in tl.static_range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
         mask = cols < hidden
         grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
