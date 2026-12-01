@@ -115,7 +115,6 @@ def _carry(
     Start,
     End,
     ForwardStart,
-    ForwardEnd,
     Edge,
     chunks_per_row,
     H: tl.constexpr,
@@ -144,19 +143,17 @@ def _carry(
     state = tl.full((B, B), 0, tl.float32)
     if HAS_START:
         state = tl.load(Start + doc_offset, mask, 0).to(tl.float32)
-    if REVERSE:
-        after = tl.load(ForwardEnd + doc_offset, mask, 0)
     for step in range(last - first):
         chunk = last - step - 1 if REVERSE else first + step
         index = chunk * H + head
         offset = index.to(tl.int64) * P * N + cell
         summary = tl.load(Carry + offset, mask, 0)
         tl.store(Carry + offset, state, mask)
-        if REVERSE:
-            inner = tl.sum(tl.sum(state * after, axis=1), axis=0)
-            tl.store(Edge + index * (tl.cdiv(P, B) * pn) + tile, inner)
-            after = tl.load(ForwardStart + offset, mask, 0)
         decay = tl.exp(tl.load(Prefix + index * T + T - 1))
+        if REVERSE:
+            before = tl.load(ForwardStart + offset, mask, 0)
+            inner = tl.sum(tl.sum(state * before, axis=1), axis=0)
+            tl.store(Edge + index * (tl.cdiv(P, B) * pn) + tile, inner * decay)
         state = state * decay + summary
     if HAS_END:
         tl.store(End + doc_offset, state, mask)
@@ -289,10 +286,13 @@ def _gradients(
         # A token's own write carries no decay, so the diagonal contributes zero.
         mix = tl.where(time[:, None] > time[None, :], gram * ds, 0)
         incoming = tl.load(DLog + token * H + head, token < stop, 0)
-        token_inner = tl.sum(mix, axis=1) - tl.sum(mix, axis=0) + incoming - tl.sum(v * outgoing, axis=1)
+        token_inner = tl.sum(mix, axis=1) - tl.sum(mix, axis=0) + incoming
+        outgoing_inner = tl.sum(v * outgoing, axis=1)
+        # A state's write decays only at the later steps on its path out of the chunk.
+        outgoing_prefix = tl.cumsum(outgoing_inner) - outgoing_inner
         edge = tl.arange(0, BE)
         boundary = tl.sum(tl.load(Edge + index * NS + edge, edge < NS, 0), axis=0)
-        dlog = tl.cumsum(token_inner, reverse=True) + boundary
+        dlog = tl.cumsum(token_inner, reverse=True) + outgoing_prefix + boundary
         tl.store(DLog + token * H + head, dlog, token < stop)
 
 
@@ -354,7 +354,6 @@ class _SSD(torch.autograd.Function):
             final,
             None,
             None,
-            None,
             chunks_per_row,
             heads,
             width,
@@ -367,7 +366,7 @@ class _SSD(torch.autograd.Function):
             True,
         )
         _output[grid](v, q, gram, prefix, before, y, *bounds, *dims, bp, bn, packed, num_warps=8)
-        ctx.save_for_backward(v, k, q, gram, prefix, before, final, layout)
+        ctx.save_for_backward(v, k, q, gram, prefix, before, layout)
         ctx.shape = chunks, docs, chunks_per_row
         ctx.set_materialize_grads(False)
         return y, final if output_final else None
@@ -375,7 +374,7 @@ class _SSD(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, dfinal):
-        v, k, q, gram, prefix, before, final, layout = ctx.saved_tensors
+        v, k, q, gram, prefix, before, layout = ctx.saved_tensors
         batch, length, heads, width = v.shape
         groups, state = k.shape[-2:]
         chunks, docs, chunks_per_row = ctx.shape
@@ -387,7 +386,7 @@ class _SSD(torch.autograd.Function):
         grid = (chunks, heads)
         dy = torch.zeros_like(v) if dy is None else dy.contiguous()
         dfinal = None if dfinal is None else dfinal.contiguous()
-        dinitial = torch.empty_like(final) if ctx.needs_input_grad[4] else None
+        dinitial = v.new_empty((docs, heads, width, state)) if ctx.needs_input_grad[4] else None
         after = torch.empty_like(before)
         edge = v.new_empty((chunks, heads, tiles))
         dv = torch.empty_like(v)
@@ -402,7 +401,6 @@ class _SSD(torch.autograd.Function):
             dfinal,
             dinitial,
             before,
-            final,
             edge,
             chunks_per_row,
             heads,
