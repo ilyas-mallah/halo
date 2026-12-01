@@ -41,7 +41,15 @@ def main() -> None:
 
         def forward():
             return kernel.gated_group_rms_norm(
-                leaves[0], leaves[2], weight, 1e-5, _GROUP, torch.bfloat16, skip_input=leaves[1], skip_scale=scale, head_dim=_HEAD_DIM
+                leaves[0],
+                leaves[2],
+                weight,
+                1e-5,
+                _GROUP,
+                torch.bfloat16,
+                skip_input=leaves[1],
+                skip_scale=scale,
+                head_dim=_HEAD_DIM,
             )
 
         out = forward()

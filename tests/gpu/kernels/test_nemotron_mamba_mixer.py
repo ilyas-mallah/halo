@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
+"""Nemotron-H's Mamba block at the release's shape on the toolkit's fused conv, whose packed path and recompute only run
 here: documents equal themselves alone, each GC mode equals no GC, the fused scan equals upstream's, and the recompute
 stays under its per-token memory bar."""
 
@@ -84,10 +84,10 @@ def _graph_names(output: torch.Tensor) -> set[str]:
 
 
 def test_the_conv_kernel_runs(device: torch.device) -> None:
-    """The stack's proof of what it measured: the graph holds the kernel's backward, not a cuDNN convolution."""
+    """The stack's proof of what it measured: the graph holds the fused kernel's backward, not a cuDNN convolution."""
     block = _block(device)
     names = _graph_names(block(_hidden(2048, device)))
-    assert any("CausalConv1d" in name for name in names), sorted(names)
+    assert any("CausalConvBackward" in name for name in names), sorted(names)
     assert not any(name.startswith("Convolution") for name in names), sorted(names)
 
 
@@ -144,6 +144,9 @@ def test_the_fused_scan_equals_upstreams(device: torch.device, stock_scan) -> No
     finally:
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
+    if kwargs["D"] is None:
+        # The mixer leaves the skip to its epilogue; both scans are compared with one.
+        kwargs = {**kwargs, "D": 1 + 0.1 * torch.randn(A.shape, device=device)}
     results = []
     for function in (stock_scan, nemotron_h._document_chunk_scan):
         # At fp32, where a leaf's stored gradient keeps what the body computed.

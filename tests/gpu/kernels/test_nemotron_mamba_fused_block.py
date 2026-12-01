@@ -79,6 +79,24 @@ def _check(device, tokens, batch):
         assert fused_error[name] <= _AS_GOOD * eager_error[name] + 1e-4, f"{name} worse than the eager block"
 
 
+def _check_packed(device):
+    """A document inside a packed row against the same document alone, through the fused block."""
+    lengths = (700, 333, 1, 64, 1000, 17, 1, 8, 128, 128, 128, 128, 3, 505)
+    block = _block(device, torch.bfloat16)
+    generator = torch.Generator(device=device).manual_seed(_SEED + 2)
+    hidden = torch.randn(1, sum(lengths), block.mixer.hidden_size, generator=generator, device=device).bfloat16()
+    seq_idx = torch.cat([torch.full((n,), i, device=device) for i, n in enumerate(lengths)]).int()[None]
+    with torch.no_grad():
+        packed = block(hidden, seq_idx=seq_idx).double()
+        whole = block(hidden).double()
+        edges = [0, *torch.tensor(lengths).cumsum(0).tolist()]
+        alone = torch.cat([block(hidden[:, a:b]).double() for a, b in zip(edges[:-1], edges[1:], strict=True)], dim=1)
+    apart, crossed = fro_rel_err(packed, alone), fro_rel_err(whole, alone)
+    log(f"  packed against each document alone {apart:.1e}, the row without seq_idx {crossed:.1e}")
+    assert apart <= 1e-2, f"a document moved by {apart:.2e} inside its row"
+    assert crossed >= 5 * apart, "the whole row moved no more, so the row tests nothing"
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba_fused_block")
 def run(ctx):
     apply_nemotron_h_patches()
@@ -88,6 +106,7 @@ def run(ctx):
             record_check(
                 checks, f"matches_unfused[{batch}x{tokens}]", lambda t=tokens, b=batch: _check(ctx.device, t, b)
             )
+    record_check(checks, "packed_documents_equal_themselves_alone", lambda: _check_packed(ctx.device))
     return {"checks": checks}
 
 

@@ -7,10 +7,10 @@ import torch
 import triton
 import triton.language as tl
 
-_ROWS = 2
-_WARPS = 4
+_ROWS = 1
+_WARPS = 2
 # Resident programs per SM that share the backward's rows; each holds one weight partial for its group.
-_PROGRAMS_PER_SM = 8
+_PROGRAMS_PER_SM = 16
 
 
 @triton.jit
