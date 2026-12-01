@@ -245,8 +245,9 @@ def _group_backward_kernel(
     d_scores = d_scores.to(b.dtype)
     d_c += _dot(d_scores, b)
     d_b += _dot(tl.trans(d_scores), c)
-    tl.store(db_ptr + bc_offsets, d_b.to(b.dtype), mask=valid[:, None])
-    tl.store(dc_ptr + bc_offsets, d_c.to(c.dtype), mask=valid[:, None])
+    out_offsets = tokens[:, None] * groups * N + group * N + ns[None, :]
+    tl.store(db_ptr + out_offsets, d_b.to(b.dtype), mask=valid[:, None])
+    tl.store(dc_ptr + out_offsets, d_c.to(c.dtype), mask=valid[:, None])
 
 
 class _Layout(NamedTuple):
@@ -345,7 +346,7 @@ class _Scan(torch.autograd.Function):
             BQ=_CHUNK, P=head_dim, N=state_size, BN=tile,
             **_LAUNCH['state_backward'],
         )  # fmt: skip
-        dx, db, dc = torch.empty_like(x), torch.empty_like(b), torch.empty_like(c)
+        dx, db, dc = (torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in (x, b, c))
         ddt = torch.empty_like(dt)
         da, dd = torch.empty(chunks, heads, device=x.device), torch.empty(chunks, heads, device=x.device)
         _head_backward_kernel[(chunks, heads)](
@@ -361,6 +362,11 @@ class _Scan(torch.autograd.Function):
             **_LAUNCH['group_backward'],
         )  # fmt: skip
         return dx, ddt, da.sum(0), dd.sum(0), db, dc, dinitial, None
+
+
+def _unit_stride(tensor: torch.Tensor) -> torch.Tensor:
+    """The kernels read any row and head stride but need the last axis dense."""
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
 def mamba2_scan(
@@ -406,7 +412,7 @@ def mamba2_scan(
     x = hidden_states.reshape(-1, heads, head_dim)
     b, c = (tensor.to(hidden_states.dtype).reshape(batch * length, *tensor.shape[2:]) for tensor in (B, C))
     output, final = _Scan.apply(
-        x.contiguous(), dt.reshape(-1, heads).contiguous(), A.float().contiguous(), D.float().contiguous(), b.contiguous(), c.contiguous(),
+        _unit_stride(x), dt.reshape(-1, heads).contiguous(), A.float().contiguous(), D.float().contiguous(), _unit_stride(b), _unit_stride(c),
         None if initial_states is None else initial_states.float().contiguous(), layout,
     )  # fmt: skip
     return output.reshape(hidden_states.shape), final if return_final_states else None
