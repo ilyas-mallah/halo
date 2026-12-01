@@ -19,6 +19,7 @@ from halo.data.collators.factory import select_data_collator
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import segment_markers_for
+from tests.common.simple_gla_reference import install_cpu_simple_gla
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -303,7 +304,7 @@ def family_findings(name: str) -> list[str]:
     if name in SET_DROPPING_FAMILIES:
         return [f"{SKIP_PREFIX} its model forward drops the varlen set, so its attention derives its own"]
     torch.manual_seed(SEED)
-    model = tiny_family_model(PACKING_FAMILIES[name]).eval()
+    model = _packing_model(name).eval()
     config = model.config
     if segment_markers_for(config).cu_seq_lens:
         return [f"{SKIP_PREFIX} its GatedDeltaNet mixers always take the set, which this path leaves unchanged"]
@@ -398,11 +399,18 @@ def checkpointed_then_plain(model, step: Callable, batch: dict) -> tuple[dict | 
     return checkpointed, refused, step(batch)[0]
 
 
+def _packing_model(name: str):
+    """The tiny model of a packing family, whose Mamba layers run the CPU scan: these probes run in a process of their
+    own, where no test fixture has patched the kernel."""
+    install_cpu_simple_gla()
+    return tiny_family_model(PACKING_FAMILIES[name])
+
+
 def recompute_findings(name: str, gc_mode: str) -> list[str]:
     """What breaks when a GC training step hands flash its varlen set; a shifted boundary tells a recompute's
     re-derivation from reading the set."""
     torch.manual_seed(SEED)
-    model = tiny_family_model(PACKING_FAMILIES[name]).train()
+    model = _packing_model(name).train()
     attn_implementation, batch = _packed_flash_batch(name, model.config)
     if not all(key in batch for key in VARLEN_KEYS):
         return ["the flash run's multi-document batch carried no varlen set"]
@@ -445,7 +453,7 @@ def mask_probe_findings(name: str) -> list[str]:
     patches skip. A host read left in mask construction, a differing loss, logit or gradient, or an SDPA forward that
     no longer runs the probe it needs."""
     torch.manual_seed(SEED)
-    model = tiny_family_model(PACKING_FAMILIES[name]).train()
+    model = _packing_model(name).train()
     if not getattr(model, "_supports_flash_attn", False):
         return [f"{SKIP_PREFIX} its model class declares no flash support, so its runs never resolve to flash"]
     if segment_markers_for(model.config).cu_seq_lens:
