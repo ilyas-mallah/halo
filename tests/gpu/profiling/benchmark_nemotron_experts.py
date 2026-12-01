@@ -23,40 +23,31 @@ from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer_module
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.gateless_expert_ffn import (
-    FfnTiles,
-    GemmTile,
-    gateless_expert_ffn,
-    grouped_gemm,
-    grouped_wgrad,
-)
+from halo.kernels.gateless_expert_ffn import FfnTiles, GemmTile, gateless_expert_ffn, grouped_gemm
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.relu_squared import FusedReLUSquared
+from halo.kernels.relu_squared import _launch as relu_squared_launch
 from tests.common.nemotron_h import nemotron_h_lightning_config
 from tests.common.parallelism import single_process_ep_config
 
-HIDDEN, WIDTH, SHARED_WIDTH, EXPERTS, TOP_K, PADDED_WIDTH = 2688, 1856, 3712, 16, 6, 1920
+HIDDEN, WIDTH, SHARED_WIDTH, EXPERTS, TOP_K = 2688, 1856, 3712, 16, 6
 TOKENS = (1024, 2048, 4096, 8192, 16384, 32768, 49152)
 SECTIONS = ("shared", "routed", "layer")
 fused_relu2 = FusedReLUSquared()
-# Forward and input-gradient tiles (rows, columns, contraction, warps, stages), each within an H100's shared memory.
+# Tiles of the two fused GEMMs (rows, columns, contraction, warps, stages, descriptor loads), within an H100's shared
+# memory. The pointer tiles are the fastest four of the first H100 sweep (competition/notes/e13/h100-run1.jsonl).
 GEMM_TILES = (
     GemmTile(128, 256, 64, 8, 3),
     GemmTile(256, 128, 64, 8, 3),
     GemmTile(128, 128, 64, 8, 4),
-    GemmTile(128, 128, 64, 4, 4),
-    GemmTile(64, 256, 64, 4, 4),
     GemmTile(128, 128, 128, 8, 3),
-    GemmTile(64, 128, 64, 4, 4),
-)
-# Weight-gradient tiles: output rows, output columns, rows contracted per step.
-WGRAD_TILES = (
-    GemmTile(128, 128, 64, 8, 4),
-    GemmTile(128, 256, 64, 8, 3),
-    GemmTile(256, 128, 64, 8, 3),
-    GemmTile(128, 128, 32, 4, 4),
-    GemmTile(128, 128, 128, 8, 3),
+    GemmTile(128, 256, 64, 8, 3, tma=True),
+    GemmTile(128, 256, 64, 8, 4, tma=True),
+    GemmTile(256, 128, 64, 8, 3, tma=True),
+    GemmTile(128, 128, 64, 8, 4, tma=True),
+    GemmTile(128, 128, 64, 4, 5, tma=True),
+    GemmTile(128, 256, 32, 8, 5, tma=True),
 )
 
 
@@ -157,68 +148,42 @@ def reference_block(x, idx, w, up, down):
 
 @torch.no_grad()
 def bench_gemms(tokens: int, x, idx, w, up, down) -> dict:
-    """Each GEMM of the FFN, torch's grouped kernel against ours per tile; returns the best tile of each."""
+    """The two fused GEMMs on our kernel per tile against torch's GEMM plus the fused ``relu2`` pass; returns the best
+    tile of each."""
     sorted_tokens, offs, *_ = sort_tokens(x, idx, w)
     h = fused_relu2(F.grouped_mm(sorted_tokens, up, offs=offs))
     grad_y = torch.randn_like(sorted_tokens)
-    grad_u = torch.randn_like(h)
-    rows = sorted_tokens.shape[0]
+
+    def torch_dgrad():
+        grad_h = F.grouped_mm(grad_y, down.transpose(-2, -1), offs=offs)
+        grad_u = torch.empty_like(grad_h)
+        relu_squared_launch(h, grad_h, grad_u, backward=True)
+        return grad_u
+
+    flops = 2 * sorted_tokens.shape[0] * HIDDEN * WIDTH
     cases = {
         "up": (
             lambda: fused_relu2(F.grouped_mm(sorted_tokens, up, offs=offs)),
             lambda t: grouped_gemm(sorted_tokens, up, offs, t, epilogue=1),
-            2 * rows * HIDDEN * WIDTH,
-            GEMM_TILES,
         ),
-        "down": (
-            lambda: F.grouped_mm(h, down, offs=offs),
-            lambda t: grouped_gemm(h, down, offs, t),
-            2 * rows * HIDDEN * WIDTH,
-            GEMM_TILES,
-        ),
-        "down_dgrad": (
-            lambda: F.grouped_mm(grad_y, down.transpose(-2, -1), offs=offs) * (2 * h.float().sqrt()),
-            lambda t: grouped_gemm(grad_y, down.transpose(1, 2), offs, t, epilogue=2, aux=h),
-            2 * rows * HIDDEN * WIDTH,
-            GEMM_TILES,
-        ),
-        "up_dgrad": (
-            lambda: F.grouped_mm(grad_u, up.transpose(-2, -1), offs=offs),
-            lambda t: grouped_gemm(grad_u, up.transpose(1, 2), offs, t),
-            2 * rows * HIDDEN * WIDTH,
-            GEMM_TILES,
-        ),
-        "wgrad": (
-            lambda: F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_u, offs=offs),
-            lambda t: grouped_wgrad(sorted_tokens, grad_u, offs, EXPERTS, t, torch.bfloat16),
-            2 * rows * HIDDEN * WIDTH,
-            WGRAD_TILES,
-        ),
+        "down_dgrad": (torch_dgrad, lambda t: grouped_gemm(grad_y, down.transpose(1, 2), offs, t, epilogue=2, aux=h)),
     }
     best = {}
-    for name, (torch_fn, ours, flops, tiles) in cases.items():
+    for name, (torch_fn, ours) in cases.items():
         torch_ms = time_ms(torch_fn)
         emit(kind="gemm", tokens=tokens, gemm=name, impl="torch", ms=torch_ms, tflops=flops / torch_ms / 1e9)
         reference = torch_fn().float()
         timed = []
-        for tile in tiles:
+        for tile in GEMM_TILES:
             try:
                 ms = time_ms(lambda tile=tile: ours(tile))
                 err = rel_err(ours(tile), reference)
             except Exception as error:  # a tile over the device's shared memory refuses to launch
-                emit(kind="gemm", tokens=tokens, gemm=name, impl="triton", tile=list(tile), error=str(error)[:200])
+                emit(kind="gemm", tokens=tokens, gemm=name, impl="triton", tile=list(tile), error=str(error)[:300])
                 continue
             timed.append((ms, tile))
-            emit(
-                kind="gemm",
-                tokens=tokens,
-                gemm=name,
-                impl="triton",
-                tile=list(tile),
-                ms=ms,
-                tflops=flops / ms / 1e9,
-                rel_err_vs_torch=err,
-            )
+            fields = {"ms": ms, "tflops": flops / ms / 1e9, "rel_err_vs_torch": err}
+            emit(kind="gemm", tokens=tokens, gemm=name, impl="triton", tile=list(tile), **fields)
         best[name] = min(timed)[1]
     return best
 
@@ -233,18 +198,13 @@ def bench_routed(tokens: int, skew: bool, generator) -> None:
     grad = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=generator)
     label = f"{tokens}{'skew' if skew else ''}"
     best = bench_gemms(tokens, x, idx, w, up, down)
-    tiles = FfnTiles(best["up"], best["down"], best["down_dgrad"], best["up_dgrad"], best["wgrad"])
+    tiles = FfnTiles(best["up"], best["down_dgrad"])
     emit(kind="tiles", tokens=label, tiles={k: list(v) for k, v in best.items()})
 
-    pad = PADDED_WIDTH - WIDTH
-    up_pad = F.pad(up.detach(), (0, pad)).requires_grad_()
-    down_pad = F.pad(down.detach(), (0, 0, 0, pad)).requires_grad_()
     variants = {
         "base": (routed_block(grouped_ffn(ACT2FN["relu2"], up, down)), [up, down]),
         "relu2_fused": (routed_block(grouped_ffn(fused_relu2, up, down)), [up, down]),
         "triton_ffn": (routed_block(lambda t, o: gateless_expert_ffn(t, up, down, o, tiles)), [up, down]),
-        "pad1920": (routed_block(grouped_ffn(ACT2FN["relu2"], up_pad, down_pad)), [up_pad, down_pad]),
-        "pad1920_relu2_fused": (routed_block(grouped_ffn(fused_relu2, up_pad, down_pad)), [up_pad, down_pad]),
     }
     reference = None
     if tokens <= 8192:
@@ -269,11 +229,11 @@ def bench_routed(tokens: int, skew: bool, generator) -> None:
             "fwd_ms": fwd_ms,
             "fwd_bwd_ms": time_ms(fwd_bwd),
             "peak_extra_mib": peak_extra_mib(fwd_bwd),
-            "saved_mib": saved_mib(fwd, [x, w, up, down, up_pad, down_pad]),
+            "saved_mib": saved_mib(fwd, [x, w, up, down]),
         }
         if reference is not None:
             fwd_bwd()
-            got = [fwd().detach(), x.grad, weights[0].grad[..., :WIDTH], weights[1].grad[:, :WIDTH]]
+            got = [fwd().detach(), x.grad, weights[0].grad, weights[1].grad]
             fields["rel_err_fp32"] = [rel_err(a, b) for a, b in zip(got, reference, strict=True)]
         emit(kind="routed", tokens=label, variant=name, **fields)
 

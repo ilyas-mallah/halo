@@ -8,17 +8,12 @@ from halo.kernels.gateless_expert_ffn import FfnTiles, GemmTile, gateless_expert
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
-# Fits an SM86 card's shared memory; the H100 tiles run where the device has the room.
+# Fits an SM86 card's shared memory; the H100 tiles, descriptor loads among them, run where the device has the room.
 SMALL = GemmTile(64, 64, 32, 4, 2)
 TILE_SETS = {
-    "small": FfnTiles(SMALL, SMALL, SMALL, SMALL, SMALL),
-    "hopper": FfnTiles(
-        GemmTile(128, 256, 64, 8, 3),
-        GemmTile(128, 256, 64, 8, 3),
-        GemmTile(128, 256, 64, 8, 3),
-        GemmTile(128, 256, 64, 8, 3),
-        GemmTile(128, 128, 64, 8, 4),
-    ),
+    "small": FfnTiles(SMALL, SMALL),
+    "hopper": FfnTiles(GemmTile(128, 256, 64, 8, 3), GemmTile(128, 128, 64, 8, 4)),
+    "hopper_tma": FfnTiles(GemmTile(128, 256, 64, 8, 3, tma=True), GemmTile(128, 256, 64, 8, 3, tma=True)),
 }
 # (K, M, rows per expert): Lightning's widths, then a contraction off every tile and a group of every edge case.
 SHAPES = ((2688, 1856, (384, 401, 0, 350)), (256, 192, (5, 0, 130, 64, 1, 77)), (200, 96, (33, 17, 0, 0)))
@@ -61,9 +56,11 @@ def test_ffn_matches_float64(tiles: FfnTiles, k: int, m: int, counts: tuple[int,
 
 
 def _fits(tiles: FfnTiles) -> bool:
-    """Whether every tile's pipelined operands fit this device's shared memory per block."""
-    limit = torch.cuda.get_device_properties(0).shared_memory_per_block_optin
-    return all((t.block_m + t.block_n) * t.block_k * 2 * t.stages <= limit for t in tiles)
+    """Whether every tile's pipelined operands fit this device's shared memory per block, and descriptor loads exist."""
+    props = torch.cuda.get_device_properties(0)
+    if any(t.tma for t in tiles) and props.major < 9:
+        return False
+    return all((t.block_m + t.block_n) * t.block_k * 2 * t.stages <= props.shared_memory_per_block_optin for t in tiles)
 
 
 @gpu_test_main()
@@ -74,6 +71,8 @@ def run(ctx) -> dict:
             log(f"ffn tiles {tile_name} not run: over this device's shared memory")
             continue
         for k, m, counts in SHAPES:
+            if any(t.tma and k % t.block_k for t in tiles):
+                continue
             record_check(
                 checks,
                 f"ffn_matches_float64[{tile_name}-{k}x{m}-{len(counts)}]",
