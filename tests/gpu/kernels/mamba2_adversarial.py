@@ -22,7 +22,7 @@ def reference(values, initial, offsets, softplus, limits):
     x, step, b, c = (v.reshape(batch * length, *v.shape[2:]) for v in (x, step, b, c))
     edges = offsets if offsets is not None else list(range(0, (batch + 1) * length, length))
     outputs, finals = [], []
-    for seq, (start, end) in enumerate(zip(edges, edges[1:])):
+    for seq, (start, end) in enumerate(zip(edges[:-1], edges[1:], strict=True)):
         state = (
             torch.zeros(heads, width, state_size, device=x.device, dtype=torch.float64)
             if initial is None
@@ -56,6 +56,8 @@ def make_values(length, dtype, noncontiguous, stress):
     c = rand((2, length, 2, 16))
     a = (-torch.linspace(0.01 if stress else 1, 80 if stress else 16, 8, device=device)).requires_grad_()
     d = torch.linspace(-1, 1, 8, device=device).requires_grad_()
+    with torch.no_grad():
+        d[3] = 0
     bias = torch.linspace(-8 if stress else -4, 3 if stress else -2, 8, device=device).requires_grad_()
     return x, dt, a, b, c, d, bias
 
@@ -85,7 +87,7 @@ def evaluate(scan, values, start, offsets, softplus, limits, weights):
 def compare(got, expected):
     names = ("output", "state", "dx", "ddt", "dA", "dB", "dC", "dD", "dbias", "dinitial")
     result = {}
-    for name, actual, target in zip(names, got, expected):
+    for name, actual, target in zip(names[: len(got)], got, expected, strict=True):
         error = torch.linalg.vector_norm(actual - target).item()
         scale = torch.linalg.vector_norm(target).item()
         result[name] = error / max(scale, 1e-12)
@@ -117,7 +119,7 @@ def run_case(scan, length, dtype, packed, noncontiguous, stress, carry):
     if failures:
         raise AssertionError(f"relative L2 errors exceed {threshold}: {failures}")
     repeat = evaluate(scan, values, start, offsets, softplus, limits, weights)
-    if any(not torch.equal(a, b) for a, b in zip(got, repeat)):
+    if any(not torch.equal(a, b) for a, b in zip(got, repeat, strict=True)):
         raise AssertionError("repeat produced different outputs or gradients")
 
 

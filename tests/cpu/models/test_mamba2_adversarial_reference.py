@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 import torch
 
-
 path = Path(__file__).resolve().parents[2] / "gpu/kernels/mamba2_adversarial.py"
 spec = importlib.util.spec_from_file_location("mamba2_adversarial", path)
 module = importlib.util.module_from_spec(spec)
