@@ -7,8 +7,11 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.nemotron_gate_weights import nemotron_gate_weights, warm_nemotron_gate_weights
+from halo.kernels.relu_squared import FusedReLUSquared
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -22,6 +25,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
+    _gate_weights_warmed = False
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -32,6 +36,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        if type(self.act_fn) is ReLUSquaredActivation:
+            self.act_fn = FusedReLUSquared()
+        shared = getattr(self, self._shared_expert_attr)
+        if type(getattr(shared, "act_fn", None)) is ReLUSquaredActivation:
+            shared.act_fn = FusedReLUSquared(warm_backward=True)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -60,6 +69,19 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
+
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not router_logits.is_cuda or router_logits.dtype != torch.float32 or not router_logits.numel():
+            return super().route_tokens_to_experts(router_logits)
+
+        scale, epsilon, normalize = self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS, self.norm_topk_prob
+        if not self._gate_weights_warmed:
+            warm_nemotron_gate_weights(router_logits, self.top_k, scale, epsilon, normalize)
+            self._gate_weights_warmed = True
+
+        scores = self._routing_scores(router_logits.detach())
+        indices = self._group_limited_indices(self._selection_scores(scores))
+        return indices, nemotron_gate_weights(router_logits, scores, indices, scale, epsilon, normalize)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

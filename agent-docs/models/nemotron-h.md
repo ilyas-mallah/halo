@@ -109,6 +109,7 @@ At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and
 
 - **Wire.** The latent travels between ranks, so `fc1_latent_proj` and `fc2_latent_proj` stay replicated around the dispatch. Routing reads the hidden state, in fp32 from the router's bf16 weight.
 - **Experts.** `up_proj` and `down_proj` with no gate, on the grouped kernel: two calls per layer. Autocast is off around `relu2`, which it would return in fp32 where `grouped_mm` casts nothing back. Keep `use_grouped_gemm` on: the stock per-expert loop's backward takes 2.0–2.2 s per layer at every length, against 14 ms grouped at 8,192.
+- **Activation.** The routed and shared experts fuse CUDA `relu2` into one pointwise launch in each direction. The routed result keeps its input dtype. The shared result keeps PyTorch's fp32 square under CUDA autocast.
 - **Layouts.** `ep8` is the production shape on 8 GPUs, 64 experts per rank. `ep4` on 8 GPUs is rejected by the [single-domain rule](../parallelism/README.md#supported-combinations). By arithmetic `ep2` fits LoRA only. A dispatch across NVLink domains is bounded by the [DeepEP token ceiling](../infrastructure/deepep.md#dispatch-token-ceiling). Pure ETP and EP+ETP (`up_proj` split on its intermediate axis) run on tiny models; on one node EP+ETP's expert share equals `ep8`'s.
 
 FSDP2 alone, at its default ZeRO-2 analog, cannot hold the model: about 241 GB gathered plus 93 GB of sharded gradients and moments per GPU.

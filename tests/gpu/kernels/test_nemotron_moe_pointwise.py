@@ -1,0 +1,87 @@
+#!/usr/bin/env python
+"""Check Nemotron's fused activation and selected gate weights against PyTorch."""
+
+import torch
+import torch.nn.functional as F
+
+from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
+from halo.kernels.relu_squared import FusedReLUSquared, _relu_squared_kernel
+from tests.common.harness import gpu_test_main, record_check
+
+
+def test_relu_squared(dtype, autocast):
+    x = torch.randn(259, 1856, device="cuda", dtype=dtype).requires_grad_()
+    x.detach()[0, :7] = torch.tensor(
+        [0.0, -0.0, float("nan"), float("inf"), -float("inf"), 0.25, -0.25], device="cuda"
+    )
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        expected = F.relu(x).square()
+        actual = FusedReLUSquared()(x)
+    grad = torch.randn_like(expected)
+    grad[0, :7] = 0
+    grad[1, 0] = float("nan")
+    (expected_dx,) = torch.autograd.grad(expected, x, grad)
+    (actual_dx,) = torch.autograd.grad(actual, x, grad)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(actual_dx, expected_dx, atol=0, rtol=0, equal_nan=True)
+
+
+def test_shared_backward_warms_before_recompute():
+    activation = FusedReLUSquared(warm_backward=True)
+    x = torch.randn(259, 1856, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    _relu_squared_kernel.device_caches.clear()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad():
+            activation(x)
+        cache = _relu_squared_kernel.device_caches[torch.cuda.current_device()][0]
+        assert len(cache) == 2
+        output = activation(x)
+    torch.autograd.grad(output, x, torch.randn_like(output))
+    assert len(cache) == 2
+
+
+def test_gate_weights(experts, top_k, mode):
+    logits = torch.randn(257, experts, device="cuda", requires_grad=True)
+    with torch.no_grad():
+        logits[0].zero_()
+        logits[1, : experts // 2] = 100.0
+    bias = torch.randn(experts, device="cuda").mul_(0.01)
+    bias[: experts // 2] = 0
+    scale, epsilon = 2.5, 1e-20
+    normalize = mode != "unnormalized"
+    scores = logits.sigmoid()
+    idx = (scores.detach() + bias).topk(top_k, sorted=False).indices
+    forced = idx.clone()
+    if mode == "replay":
+        forced[3, 1:] = forced[3, 0]
+    picked = scores.gather(1, forced)
+    expected = (picked / (picked.sum(1, keepdim=True) + epsilon) if normalize else picked) * scale
+    actual = nemotron_gate_weights(logits, logits.detach().sigmoid(), forced, scale, epsilon, normalize)
+    grad = torch.randn_like(expected)
+    (expected_dx,) = torch.autograd.grad(expected, logits, grad)
+    (actual_dx,) = torch.autograd.grad(actual, logits, grad)
+    torch.testing.assert_close(actual, expected, atol=5e-7, rtol=2e-6)
+    torch.testing.assert_close(actual_dx, expected_dx, atol=5e-7, rtol=2e-6)
+    print(
+        f"{experts=} {top_k=} {mode=} weight {(actual - expected).abs().max().item():.3g}, "
+        f"gradient {(actual_dx - expected_dx).abs().max().item():.3g}"
+    )
+
+
+@gpu_test_main(exact_world_size=1, prefix="nemotron_moe_pointwise", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        for autocast in (False, True):
+            record_check(checks, f"relu_squared[{dtype}-{autocast}]", lambda: test_relu_squared(dtype, autocast))
+    record_check(checks, "shared_backward_warms_before_recompute", test_shared_backward_warms_before_recompute)
+    for experts, top_k in ((128, 6), (64, 4), (29, 3)):
+        for mode in ("normalized", "unnormalized", "replay"):
+            record_check(
+                checks, f"gate_weights[{experts}-{top_k}-{mode}]", lambda: test_gate_weights(experts, top_k, mode)
+            )
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()
