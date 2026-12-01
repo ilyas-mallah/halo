@@ -5,6 +5,7 @@ import gc
 import json
 import os
 import statistics
+from typing import TypedDict
 
 import torch
 import triton
@@ -18,6 +19,14 @@ _MAX_BATCH_TOKENS = 49152
 _MEMORY_FRACTION = 0.80
 
 
+class ScanTiming(TypedDict):
+    forward: list[float]
+    backward: list[float]
+    total: list[float]
+    allocated_mib: float
+    reserved_mib: float
+
+
 def einsum(x, dt, A, B, C, D, bias, softplus, limits):
     return grouped_chunk_scan(x, dt, A, B, C, 128, D, bias, None, softplus, limits)
 
@@ -26,7 +35,7 @@ def emit(**data):
     print(json.dumps(data), flush=True)
 
 
-def measure(scan, batch, length, warmups, samples):
+def measure(scan, batch, length, warmups, samples) -> ScanTiming:
     inputs, _ = _inputs("cuda", batch, length, False)
     values = tuple(t.detach().requires_grad_() for t in inputs.values())
     torch.manual_seed(20261201)
@@ -46,12 +55,14 @@ def measure(scan, batch, length, warmups, samples):
             wall["backward"].append(middle.elapsed_time(end))
             wall["total"].append(start.elapsed_time(end))
         del y, grads
-    memory = {
+    result = {key: [statistics.median(times), min(times), max(times)] for key, times in wall.items()}
+    return {
+        "forward": result["forward"],
+        "backward": result["backward"],
+        "total": result["total"],
         "allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
         "reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
     }
-    result = {key: [statistics.median(times), min(times), max(times)] for key, times in wall.items()}
-    return dict(result, **memory)
 
 
 def attempt(name, scan, batch, length, probe=False):
