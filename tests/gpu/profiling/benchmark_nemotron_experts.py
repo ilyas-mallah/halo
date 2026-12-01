@@ -2,7 +2,8 @@
 """One ``ep8`` rank's Nemotron 3.5 Lightning expert compute, forward and backward on one GPU.
 
 The routed block (sort, permute, ``up``, ``relu2``, ``down``, weighted unpermute) over 16 local experts at top 6, so a
-rank of ``T`` tokens computes the ``6T`` rows it would receive, and the shared expert over the ``T`` tokens. Each
+rank of ``T`` tokens computes the ``6T`` rows it would receive, the shared expert over the ``T`` tokens, each GEMM of
+the FFN on torch's kernel and on ours, and the whole ``EPNemotronHMoELayer`` at ``ep_size`` 1 over 16 experts. Each
 variant prints one ``E13 {json}`` line: time, peak memory, the bytes autograd saves, and its error against fp32.
 """
 
@@ -14,8 +15,13 @@ from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 import triton
+from torch import nn
+from transformers import NemotronHConfig
 from transformers.activations import ACT2FN
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE
 
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
+from halo.distributed.expert_parallel.moe_layer import layer as ep_layer_module
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.gateless_expert_ffn import (
     FfnTiles,
@@ -27,9 +33,12 @@ from halo.kernels.gateless_expert_ffn import (
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.relu_squared import FusedReLUSquared
+from tests.common.nemotron_h import nemotron_h_lightning_config
+from tests.common.parallelism import single_process_ep_config
 
 HIDDEN, WIDTH, SHARED_WIDTH, EXPERTS, TOP_K, PADDED_WIDTH = 2688, 1856, 3712, 16, 6, 1920
 TOKENS = (1024, 2048, 4096, 8192, 16384, 32768, 49152)
+SECTIONS = ("shared", "routed", "layer")
 fused_relu2 = FusedReLUSquared()
 # Forward and input-gradient tiles (rows, columns, contraction, warps, stages), each within an H100's shared memory.
 GEMM_TILES = (
@@ -301,17 +310,79 @@ def bench_shared(tokens: int, generator) -> None:
             )
 
 
+def build_layer() -> EPNemotronHMoELayer:
+    """Lightning's MoE layer with 16 experts, all local: the GEMM shapes of one ``ep8`` rank, with no dispatch."""
+    torch.manual_seed(0)
+    block = NemotronHMoE(NemotronHConfig(**{**nemotron_h_lightning_config(), "n_routed_experts": EXPERTS}), layer_idx=1)
+    for parameter in block.parameters():
+        nn.init.normal_(parameter, std=0.02)
+    layer = EPNemotronHMoELayer(block.to(torch.bfloat16), single_process_ep_config(EXPERTS, use_grouped_gemm=True))
+    return layer.cuda()
+
+
+def bench_layer(tokens: int, generator) -> None:
+    """``before`` puts transformers' ``relu2`` back on the routed and the shared expert. ``ckpt_ms`` is the row's
+    reentrant-checkpoint pattern, a no-grad forward then a forward and backward. ``overlap`` turns on
+    ``HALO_EP_SHARED_OVERLAP``, which here overlaps the shared expert with the routed compute alone."""
+    layer = build_layer()
+    shared = getattr(layer, layer._shared_expert_attr)
+    fused = (layer.act_fn, shared.act_fn)
+    assert all(isinstance(act, FusedReLUSquared) for act in fused), [type(act) for act in fused]
+    x = torch.randn(1, tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=generator).requires_grad_()
+    grad = torch.randn(1, tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=generator)
+    params = list(layer.parameters())
+    variants = {
+        "before": (ACT2FN["relu2"], ACT2FN["relu2"], False),
+        "after": (*fused, False),
+        "after_overlap": (*fused, True),
+    }
+    outputs = {}
+    for name, (routed_act, shared_act, overlap) in variants.items():
+        layer.act_fn, shared.act_fn = routed_act, shared_act
+        ep_layer_module._SHARED_OVERLAP_ENABLED = overlap
+
+        def fwd_bwd():
+            for p in (x, *params):
+                p.grad = None
+            layer(x).backward(grad)
+
+        def ckpt():
+            with torch.no_grad():
+                layer(x)
+            fwd_bwd()
+
+        with torch.no_grad():
+            fwd_ms = time_ms(lambda: layer(x))
+        fields = {
+            "fwd_ms": fwd_ms,
+            "fwd_bwd_ms": time_ms(fwd_bwd),
+            "ckpt_ms": time_ms(ckpt),
+            "peak_extra_mib": peak_extra_mib(fwd_bwd),
+            "saved_mib": saved_mib(lambda: layer(x), [x, *params]),
+        }
+        fwd_bwd()
+        outputs[name] = [layer(x).detach(), x.grad.clone(), layer.up_proj.grad.clone(), layer.down_proj.grad.clone()]
+        fields["rel_diff_vs_before"] = [rel_err(a, b) for a, b in zip(outputs[name], outputs["before"], strict=True)]
+        emit(kind="layer", tokens=tokens, variant=name, **fields)
+    ep_layer_module._SHARED_OVERLAP_ENABLED = False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tokens", type=int, nargs="+", default=list(TOKENS))
+    parser.add_argument("--sections", nargs="+", choices=SECTIONS, default=list(SECTIONS))
     args = parser.parse_args()
     emit(kind="meta", device=torch.cuda.get_device_name(), torch=torch.__version__, triton=triton.__version__)
     generator = torch.Generator(device="cuda").manual_seed(0)
     for tokens in args.tokens:
-        bench_shared(tokens, generator)
-        bench_routed(tokens, False, generator)
-        if tokens == 8192:
-            bench_routed(tokens, True, generator)
+        if "shared" in args.sections:
+            bench_shared(tokens, generator)
+        if "routed" in args.sections:
+            bench_routed(tokens, False, generator)
+            if tokens == 8192:
+                bench_routed(tokens, True, generator)
+        if "layer" in args.sections:
+            bench_layer(tokens, generator)
         torch.cuda.empty_cache()
 
 
