@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 import torch
 import triton
 import triton.language as tl
@@ -32,25 +35,45 @@ class _ReLUSquared(torch.autograd.Function):
         ctx.save_for_backward(x)
         ctx.cast_square = cast_square
         out = torch.empty_like(x, dtype=torch.float32 if cast_square else x.dtype)
-        _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)](
-            x, x, out, x.numel(), BACKWARD=False, CAST_SQUARE=cast_square, BLOCK=1024
-        )
+        launch = cast(Callable[..., None], _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)])
+        launch(x, x, out, x.numel(), BACKWARD=False, CAST_SQUARE=cast_square, BLOCK=1024)
         return out
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         (x,) = ctx.saved_tensors
         dx = torch.empty_like(x)
-        _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)](
-            x, dy.contiguous(), dx, x.numel(), BACKWARD=True, CAST_SQUARE=ctx.cast_square, BLOCK=1024
-        )
+        launch = cast(Callable[..., None], _relu_squared_kernel[(triton.cdiv(x.numel(), 1024),)])
+        launch(x, dy.contiguous(), dx, x.numel(), BACKWARD=True, CAST_SQUARE=ctx.cast_square, BLOCK=1024)
         return dx, None
 
 
 class FusedReLUSquared(ReLUSquaredActivation):
     """Use one launch per direction on contiguous CUDA tensors."""
 
+    def __init__(self, *, warm_backward: bool = False) -> None:
+        super().__init__()
+        self._warm_backward = warm_backward
+        self._warmed: set[tuple[torch.device, torch.dtype, bool]] = set()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.is_cuda and x.numel() and x.is_contiguous() and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
-            return _ReLUSquared.apply(x, x.dtype != torch.float32 and torch.is_autocast_enabled("cuda"))
+            cast_square = x.dtype != torch.float32 and torch.is_autocast_enabled("cuda")
+            if self._warm_backward:
+                self._warm(x, cast_square)
+            return _ReLUSquared.apply(x, cast_square)
         return super().forward(x)
+
+    def _warm(self, x: torch.Tensor, cast_square: bool) -> None:
+        key = (x.device, x.dtype, cast_square)
+        if key in self._warmed:
+            return
+        # A reentrant checkpoint can reach the shared expert first with gradients disabled.
+        with (
+            torch.inference_mode(False),
+            torch.enable_grad(),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+        ):
+            probe = torch.zeros(1024, device=x.device, dtype=x.dtype, requires_grad=True)
+            torch.autograd.grad(_ReLUSquared.apply(probe, cast_square).sum(), probe)
+        self._warmed.add(key)

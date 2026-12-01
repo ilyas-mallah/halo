@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
-from halo.kernels.relu_squared import FusedReLUSquared
+from halo.kernels.relu_squared import FusedReLUSquared, _relu_squared_kernel
 from tests.common.harness import gpu_test_main, record_check
 
 
@@ -24,6 +24,20 @@ def test_relu_squared(dtype, autocast):
     (actual_dx,) = torch.autograd.grad(actual, x, grad)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
     torch.testing.assert_close(actual_dx, expected_dx, atol=0, rtol=0, equal_nan=True)
+
+
+def test_shared_backward_warms_before_recompute():
+    activation = FusedReLUSquared(warm_backward=True)
+    x = torch.randn(259, 1856, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    _relu_squared_kernel.device_caches.clear()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad():
+            activation(x)
+        cache = _relu_squared_kernel.device_caches[torch.cuda.current_device()][0]
+        assert len(cache) == 2
+        output = activation(x)
+    torch.autograd.grad(output, x, torch.randn_like(output))
+    assert len(cache) == 2
 
 
 def test_gate_weights(experts, top_k, mode):
@@ -60,6 +74,7 @@ def run(ctx) -> dict:
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         for autocast in (False, True):
             record_check(checks, f"relu_squared[{dtype}-{autocast}]", lambda: test_relu_squared(dtype, autocast))
+    record_check(checks, "shared_backward_warms_before_recompute", test_shared_backward_warms_before_recompute)
     for experts, top_k in ((128, 6), (64, 4), (29, 3)):
         for mode in ("normalized", "unnormalized", "replay"):
             record_check(
