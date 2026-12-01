@@ -83,7 +83,7 @@ def _state_forward_kernel(
 
 @triton.jit
 def _scan_forward_kernel(
-    x_ptr, c_ptr, dt_ptr, a_ptr, scores_ptr, states_ptr, y_ptr, chunk_start, chunk_len,
+    x_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, y_ptr, chunk_start, chunk_len,
     stride_x_t, stride_x_h, stride_c_t, stride_c_g, stride_dt_t, heads, groups, heads_per_group,
     BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
 ):  # fmt: skip
@@ -106,7 +106,7 @@ def _scan_forward_kernel(
     state = tl.load(
         states_ptr + (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + tl.arange(0, N)[None, :]
     )
-    y += tl.exp(running)[:, None] * tl.dot(c, tl.trans(state.to(c.dtype)))
+    y += tl.exp(running)[:, None] * tl.dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
     tl.store(y_ptr + tokens[:, None] * heads * P + head * P + ps[None, :], y, mask=valid[:, None])
 
 
@@ -149,7 +149,7 @@ def _state_backward_kernel(
 
 @triton.jit
 def _head_backward_kernel(
-    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, dx_ptr, ddt_ptr, da_ptr,
+    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, dx_ptr, ddt_ptr, da_ptr, dd_ptr,
     chunk_start, chunk_len, stride_x_t, stride_x_h, stride_bc_t, stride_bc_g, stride_dt_t, heads, groups, heads_per_group,
     BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
 ):  # fmt: skip
@@ -196,11 +196,12 @@ def _head_backward_kernel(
     d_log = tl.cumsum(d_running, axis=0, reverse=True)
     tl.store(
         dx_ptr + tokens[:, None] * heads * P + head * P + ps[None, :],
-        (d_values * dt[:, None]).to(x.dtype),
+        (d_values * dt[:, None] + tl.load(d_ptr + head) * dy).to(x.dtype),
         mask=valid[:, None],
     )
     tl.store(ddt_ptr + tokens * heads + head, tl.sum(d_values * x32, axis=1) + d_log * a_head, mask=valid)
     tl.store(da_ptr + chunk * heads + head, tl.sum(d_log * dt, axis=0))
+    tl.store(dd_ptr + chunk * heads + head, tl.sum(tl.sum(dy * x32, axis=1), axis=0))
 
 
 @triton.jit
@@ -278,7 +279,7 @@ class _Scan(torch.autograd.Function):
     """``y[t] = C_t . h_t`` with ``h_t = exp(A dt_t) h_(t-1) + dt_t x_t B_t^T`` per head, the state ``h`` ``[P, N]``."""
 
     @staticmethod
-    def forward(ctx, x, dt, a, b, c, initial, layout):
+    def forward(ctx, x, dt, a, d, b, c, initial, layout):
         tokens, heads, head_dim = x.shape
         groups, state_size = b.shape[1:]
         chunks, documents = layout.chunks, layout.documents
@@ -306,19 +307,19 @@ class _Scan(torch.autograd.Function):
             **_LAUNCH['state_forward'],
         )  # fmt: skip
         _scan_forward_kernel[(chunks, heads)](
-            x, c, dt, a, scores, states, y, layout.chunk_start, layout.chunk_len,
+            x, c, dt, a, d, scores, states, y, layout.chunk_start, layout.chunk_len,
             x.stride(0), x.stride(1), c.stride(0), c.stride(1), dt.stride(0), heads, groups, heads // groups,
             BQ=_CHUNK, P=head_dim, N=state_size,
             **_LAUNCH['scan_forward'],
         )  # fmt: skip
-        ctx.save_for_backward(x, dt, a, b, c, scores, states)
+        ctx.save_for_backward(x, dt, a, d, b, c, scores, states)
         ctx.layout, ctx.has_initial = layout, initial is not None
         ctx.set_materialize_grads(False)
         return y, final
 
     @staticmethod
     def backward(ctx, dy, dfinal):
-        x, dt, a, b, c, scores, states = ctx.saved_tensors
+        x, dt, a, d, b, c, scores, states = ctx.saved_tensors
         layout = ctx.layout
         tokens, heads, head_dim = x.shape
         groups, state_size = b.shape[1:]
@@ -338,9 +339,9 @@ class _Scan(torch.autograd.Function):
         )  # fmt: skip
         dx, db, dc = torch.empty_like(x), torch.empty_like(b), torch.empty_like(c)
         ddt = torch.empty_like(dt)
-        da = torch.empty(chunks, heads, device=x.device)
+        da, dd = torch.empty(chunks, heads, device=x.device), torch.empty(chunks, heads, device=x.device)
         _head_backward_kernel[(chunks, heads)](
-            x, b, c, dt, a, dy, scores, states, grads, dx, ddt, da, layout.chunk_start, layout.chunk_len,
+            x, b, c, dt, a, d, dy, scores, states, grads, dx, ddt, da, dd, layout.chunk_start, layout.chunk_len,
             x.stride(0), x.stride(1), b.stride(0), b.stride(1), dt.stride(0), heads, groups, heads // groups,
             BQ=_CHUNK, P=head_dim, N=state_size,
             **_LAUNCH['head_backward'],
@@ -351,7 +352,7 @@ class _Scan(torch.autograd.Function):
             HEADS_PER_GROUP=heads // groups, BQ=_CHUNK, P=head_dim, N=state_size,
             **_LAUNCH['group_backward'],
         )  # fmt: skip
-        return dx, ddt, da.sum(0), db, dc, dinitial, None
+        return dx, ddt, da.sum(0), dd.sum(0), db, dc, dinitial, None
 
 
 def mamba2_scan(
@@ -392,8 +393,7 @@ def mamba2_scan(
     x = hidden_states.reshape(-1, heads, head_dim)
     b, c = (tensor.to(hidden_states.dtype).reshape(batch * length, *tensor.shape[2:]) for tensor in (B, C))
     output, final = _Scan.apply(
-        x.contiguous(), dt.reshape(-1, heads).contiguous(), A.float(), b.contiguous(), c.contiguous(),
+        x.contiguous(), dt.reshape(-1, heads).contiguous(), A.float(), D.float(), b.contiguous(), c.contiguous(),
         None if initial_states is None else initial_states.float().contiguous(), layout,
     )  # fmt: skip
-    output = output.reshape(hidden_states.shape) + D[..., None] * hidden_states.float()
-    return output, final if return_final_states else None
+    return output.reshape(hidden_states.shape), final if return_final_states else None
