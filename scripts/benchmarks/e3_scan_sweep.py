@@ -3,7 +3,6 @@
 import argparse
 import gc
 import json
-import os
 import statistics
 from typing import TypedDict
 
@@ -107,7 +106,6 @@ def sweep(length):
         total_mib=total / 2**20,
         length=length,
         cap=cap,
-        allocator=os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
         memory_fraction=_MEMORY_FRACTION,
     )
     if available < total * (_MEMORY_FRACTION + 0.01):
