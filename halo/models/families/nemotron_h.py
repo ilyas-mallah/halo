@@ -17,9 +17,8 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.integrations.accelerate import force_accelerate_hooks
 
-from halo.kernels.mamba2_conv import causal_conv1d_silu
-from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
-from halo.kernels.mamba2_scan import mamba2_scan
+from halo.kernels.mamba2_mixer import MixerShape, mamba2_mixer
+from halo.kernels.mamba2_scan import mamba2_scan, scan_layout
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -102,45 +101,47 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 
 @force_accelerate_hooks("conv1d")
 def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
-    """Upstream's forward with no cache, its silu gate and group RMSNorm one kernel pair in place of the eager ops. The
-    scan adds the ``D`` skip."""
-    batch, length, _ = hidden_states.shape
-    dtype = hidden_states.dtype
-    projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
-    gate, conv_input, dt = projected.split([self.intermediate_size, self.conv_dim, self.num_heads], dim=-1)
+    """Upstream's forward with no cache: the in projection, the fused mixer (conv, time step, scan and gated norm in one
+    autograd function) and the out projection. Each document of a packed row starts from a zero state."""
     if self.activation != "silu":
         raise ValueError(f"The fused conv computes silu, not {self.activation!r}")
-    conv_output = causal_conv1d_silu(
-        conv_input, self.conv1d.weight.squeeze(1), self.conv1d.bias, kwargs.get("seq_idx")
+    batch, length, _ = hidden_states.shape
+    projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
+    seq_idx = kwargs.get("seq_idx")
+    boundaries = None if seq_idx is None else _row_boundaries(seq_idx)
+    packed = boundaries if boundaries is not None and boundaries.documents > batch else None
+    layout = scan_layout(
+        batch,
+        length,
+        None if packed is None else packed.cu_seqlens,
+        None if packed is None else packed.cu_seqlens_cpu,
+        projected.device,
     )
-    conv_output = nemotron_modeling.apply_mask_to_padding_states(conv_output, attention_mask)
-    group_width = self.n_groups * self.ssm_state_size
-    x, B, C = torch.split(conv_output, [self.intermediate_size, group_width, group_width], dim=-1)
-    x = x.view(batch, length, self.num_heads, self.head_dim)
-    scan_output = nemotron_modeling.mamba2_chunk_scan(
-        x,
-        dt,
-        -torch.exp(self.A_log.float()),
-        B.view(batch, length, self.n_groups, self.ssm_state_size),
-        C.view(batch, length, self.n_groups, self.ssm_state_size),
-        chunk_size=self.chunk_size,
-        D=self.D,
-        z=None,
-        return_final_states=False,
-        dt_bias=self.dt_bias,
-        dt_softplus=True,
-        initial_states=None,
-        dt_limit=self.time_step_limit,
-        **kwargs,
-    )
-    normed = gated_group_rms_norm(
-        scan_output,
-        gate,
-        self.norm.weight,
-        self.norm.variance_epsilon,
+    shape = MixerShape(
+        self.num_heads,
+        self.head_dim,
+        self.n_groups,
+        self.ssm_state_size,
         self.norm.group_size,
-        dtype,
+        self.norm.variance_epsilon,
+        length,
     )
+    with torch.autocast(projected.device.type, enabled=False):
+        normed = mamba2_mixer(
+            projected,
+            self.conv1d.weight.squeeze(1),
+            self.conv1d.bias,
+            self.dt_bias,
+            -torch.exp(self.A_log.float()),
+            self.D,
+            self.norm.weight,
+            shape,
+            self.time_step_limit,
+            seq_idx,
+            layout,
+            attention_mask,
+            self.keep_scan_intermediates,
+        )
     return self.out_proj(normed)
 
 
@@ -153,6 +154,9 @@ def _patch_mamba_mixer() -> None:
         original_init(self, config, *args, **kwargs)
         # Upstream clamps at ``time_step_min``; both engines apply (0, inf) whether a release declares it or not.
         self.time_step_limit = tuple(config.time_step_limit)
+        # Off, the backward recomputes the conv and the scan's forward from the saved projection: an unchecked layer
+        # then holds a fraction of the activations. On suits a layer whose forward is recomputed by checkpointing.
+        self.keep_scan_intermediates = False
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):

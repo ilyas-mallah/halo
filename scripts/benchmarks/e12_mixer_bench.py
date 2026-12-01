@@ -63,9 +63,9 @@ def e2e8(mixer, hidden):
 
 
 def e12(mixer, hidden):
-    from halo.kernels.mamba2_mixer import fused_mixer
+    from halo.models.families.nemotron_h import _mixer_forward_without_cache
 
-    return fused_mixer(mixer, hidden, None)
+    return _mixer_forward_without_cache(mixer, hidden, None)
 
 
 ARMS = {"einsum": einsum, "e2e8": e2e8, "e12": e12}
@@ -76,6 +76,7 @@ def build_mixer():
     config = NemotronHConfig(**nemotron_h_lightning_config())
     mixer = nemotron_modeling.NemotronHMamba2Mixer(config, layer_idx=0)
     mixer.time_step_limit = (0.0, float("inf"))
+    mixer.keep_scan_intermediates = False
     return mixer.to(device="cuda", dtype=torch.bfloat16).train()
 
 

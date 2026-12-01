@@ -382,18 +382,20 @@ def scan_backward(saved, layout, dy, dfinal, has_initial, raw, steps, dx, db, dc
         BQ=_CHUNK, P=head_dim, N=state_size, BN=tile, TILES=state_size // tile, num_warps=4, num_stages=2,
     )  # fmt: skip
     partial = torch.empty(3, tokens, heads, device=x.device)
+    # fp32 tiles at a 128 wide state fit a 99 KB shared memory only unpipelined.
+    stages = 3 if x.element_size() == 2 else 1
     _head_backward_kernel[(chunks, heads)](
         x, b, c, step, a, d, dy, scores, states, grads, edges, dx, draw, partial, raw, steps.bias, steps.low, steps.high,
         tokens, layout.chunk_start, layout.chunk_len, x.stride(0), x.stride(1), b.stride(0), b.stride(1), c.stride(0),
         c.stride(1), step.stride(0), dx.stride(0), raw.stride(0), draw.stride(0), heads, groups, heads // groups,
         SOFTPLUS=steps.softplus, BQ=_CHUNK, P=head_dim, N=state_size, TILES=state_size // tile, num_warps=8,
-        num_stages=3,
+        num_stages=stages,
     )  # fmt: skip
     _group_backward_kernel[(chunks, groups)](
         x, b, c, step, a, dy, scores, states, grads, db, dc, layout.chunk_start, layout.chunk_len,
         x.stride(0), x.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1), step.stride(0), db.stride(0),
         dc.stride(0), heads, groups, HEADS_PER_GROUP=heads // groups, BQ=_CHUNK, P=head_dim, N=state_size,
-        num_warps=8, num_stages=2,
+        num_warps=8, num_stages=min(stages, 2),
     )  # fmt: skip
     da, dd, dbias = partial.sum(1)
     return da, dd, dbias, dinitial
