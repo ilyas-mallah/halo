@@ -85,7 +85,9 @@ def timed(forward, inputs, dy_stride=None, output_index=None):
         if dy_stride is None:
             dy = torch.randn_like(output)
         else:
-            dy = torch.randn((output.shape[0], dy_stride), device=output.device, dtype=output.dtype)[:, : output.shape[1]]
+            dy = torch.randn((output.shape[0], dy_stride), device=output.device, dtype=output.dtype)[
+                :, : output.shape[1]
+            ]
         row["bwd"] = graph_time(lambda: torch.autograd.grad(output, inputs, dy, retain_graph=True))
     return row
 
@@ -137,14 +139,19 @@ def case(tokens, cfg, old_sort, old_perm):
         parity[f"sort.{name} new vs torch argsort"] = diff(new[i], ref[i])
     g = torch.randn_like(new[1])
     parity["sort.weight grad new vs old"] = diff(*(torch.autograd.grad(r[1], w, g)[0] for r in (new, old)))
-    token_old, weights_old, inv_old = old[0], old[1], old[4]
+    token_old, inv_old = old[0], old[4]
     token_new, weights_new, inv_new = new[0], new[1], new[4]
 
     time["sort old"] = timed(lambda: old_sort.sort_routing_by_expert(ids, w, local, counts), (w,), output_index=1)
-    time["sort new"] = timed(lambda: moe_route_sort.sort_routing_by_expert(ids, w, local, counts), (w,), output_index=1)
+    time["sort new"] = timed(
+        lambda: moe_route_sort.sort_routing_by_expert(ids, w, local, counts), (w,), output_index=1
+    )
 
     # Permute: forward exact, gradient of the receive.
-    po, pn = old_perm.MoEGatherPermute.apply(recv, token_old, inv_old), moe_permute.MoEGatherPermute.apply(recv, token_new, inv_new)
+    po, pn = (
+        old_perm.MoEGatherPermute.apply(recv, token_old, inv_old),
+        moe_permute.MoEGatherPermute.apply(recv, token_new, inv_new),
+    )
     gp = torch.randn_like(po)
     parity["permute.out new vs old"] = diff(pn, po)
     parity["permute.grad new vs old"] = diff(*(torch.autograd.grad(r, recv, gp)[0] for r in (pn, po)))
@@ -162,7 +169,12 @@ def case(tokens, cfg, old_sort, old_perm):
     gu = torch.randn((uo.shape[0], wire), device="cuda", dtype=uo.dtype)[:, :hidden]
     parity["unpermute.out new vs old"] = diff(un, uo)
     parity["unpermute.out new vs fp32 reference"] = diff(un.float(), ref_out.to(un.dtype).float())
-    for label, a, b in zip(("expert grad", "weight grad"), torch.autograd.grad(un, (expert_out, wts), gu), torch.autograd.grad(uo, (expert_out, wts), gu)):
+    for label, a, b in zip(
+        ("expert grad", "weight grad"),
+        torch.autograd.grad(un, (expert_out, wts), gu),
+        torch.autograd.grad(uo, (expert_out, wts), gu),
+        strict=True,
+    ):
         parity[f"unpermute.{label} new vs old"] = diff(a, b)
     del ref_out, uo, un
     time["unpermute old"] = timed(
@@ -189,7 +201,7 @@ def case(tokens, cfg, old_sort, old_perm):
     parity["slice.weight grad new vs old"] = diff(rn[1], ro[1])
     time["slice old"] = timed(so, (recv, w), wire)
     time["slice new"] = timed(sn, (recv, w), wire)
-    del expert_out, po, pn
+    del po, pn
 
     # Gate weights: sigmoid, bias, top-k, then gather, normalize, scale. Tolerance, not exact.
     x = torch.randn(tokens, hidden, device="cuda")
@@ -264,7 +276,9 @@ def main():
     torch.manual_seed(7)
     torch.set_float32_matmul_precision("highest")
     old_sort, old_perm = load_old(args.base)
-    print(json.dumps({"device": torch.cuda.get_device_name(), "torch": torch.__version__, "base": args.base}), flush=True)
+    print(
+        json.dumps({"device": torch.cuda.get_device_name(), "torch": torch.__version__, "base": args.base}), flush=True
+    )
     failed = []
     stream = torch.cuda.Stream()
     for tokens in args.tokens:
