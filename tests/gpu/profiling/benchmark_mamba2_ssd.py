@@ -107,6 +107,8 @@ def _time_point(device, rows: int, length: int) -> dict[str, str]:
             )
         except torch.OutOfMemoryError:
             row[name] = "out of memory"
+        except Exception as error:
+            row[name] = f"failed: {type(error).__name__}: {error}"
         finally:
             values = weights = None
             torch.cuda.empty_cache()
