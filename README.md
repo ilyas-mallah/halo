@@ -48,7 +48,7 @@ It gives you:
 
 Then the script opens the install page of the `halo-competition` GitHub App. Keep "Only select repositories" and tick only your private copy and, if you created it, your public fork. The App is how your work is recorded, so leave it installed until the results are out.
 
-The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Each teammate clones it (`git clone https://github.com/<lead>/halo-private`) and adds Halo as a remote (`git remote add halo https://github.com/whitecircle/halo.git`) without running the script. Everyone who commits to the private copy after `base_commit` counts as a member of the team.
+The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Each teammate clones it (`git clone https://github.com/<lead>/`) and adds Halo as a remote (`git remote add halo https://github.com/whitecircle/halo.git`) without running the script. Everyone who commits to the private copy after `base_commit` counts as a member of the team.
 
 ## Run Halo
 
