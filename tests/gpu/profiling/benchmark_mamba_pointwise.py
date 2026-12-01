@@ -6,6 +6,7 @@ the fused pointwise kernels against the ops they replace: ms per call (median an
 """
 
 import argparse
+import contextlib
 import statistics
 from collections.abc import Callable, Sequence
 
@@ -18,6 +19,7 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 from halo.kernels.mamba2_fla_inputs import fla_scan_inputs
 from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from tests.common.nemotron_eager_mixer import eager_mixer
 from tests.common.nemotron_h import nemotron_h_lightning_config
 
 _SEED = 1234
@@ -191,9 +193,17 @@ def stage_table(block: nemotron_modeling.NemotronHBlock, tokens: int, device: to
         residual, out = leaf(1, tokens, m.hidden_size), leaf(1, tokens, m.hidden_size)
         return lambda: residual + out, [residual, out]
 
-    def whole_block():
-        hidden = leaf(1, tokens, m.hidden_size)
-        return lambda: block(hidden), [hidden, *block.parameters()]
+    def whole_block(fused):
+        def build():
+            hidden = leaf(1, tokens, m.hidden_size)
+
+            def run():
+                with contextlib.nullcontext() if fused else eager_mixer():
+                    return block(hidden)
+
+            return run, [hidden, *block.parameters()]
+
+        return build
 
     return [
         ("block norm (RMSNorm fp32)", "unfused", block_norm),
@@ -207,7 +217,8 @@ def stage_table(block: nemotron_modeling.NemotronHBlock, tokens: int, device: to
         ("D skip + gated group RMSNorm", "fused", epilogue_fused),
         ("out_proj GEMM", "unfused", out_proj),
         ("residual add", "unfused", residual_add),
-        ("WHOLE BLOCK", "unfused", whole_block),
+        ("WHOLE BLOCK", "unfused", whole_block(False)),
+        ("WHOLE BLOCK", "fused", whole_block(True)),
     ]
 
 
@@ -240,7 +251,9 @@ def main() -> None:
             return 2 * r["fwd"][0] + r["bwd"][0]
 
         total = sum(step(r) for r in unfused.values())
-        print(f"{'op group':34s} {'variant':8s} {'fwd ms':>14s} {'bwd ms':>14s} {'kernels f/b':>11s} {'dev f/b ms':>12s} {'2f+b ms':>8s} {'share':>6s}")
+        print(
+            f"{'op group':34s} {'variant':8s} {'fwd ms':>14s} {'bwd ms':>14s} {'kernels f/b':>11s} {'dev f/b ms':>12s} {'2f+b ms':>8s} {'share':>6s}"
+        )
         for (name, variant), r in results.items():
             share = f"{step(r) / total * 100:5.1f}%" if (name, variant) in unfused else ""
             print(

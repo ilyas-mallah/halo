@@ -14,7 +14,9 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.integrations.accelerate import force_accelerate_hooks
 
+from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
 from halo.kernels.mamba2_scan import mamba2_scan
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -96,6 +98,55 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+@force_accelerate_hooks("conv1d")
+def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
+    """Upstream's forward with no cache, its skip add, silu gate and group RMSNorm one kernel pair in place of the dozen
+    eager ops: the scan returns its output without the ``D`` skip, and the epilogue adds it."""
+    batch, length, _ = hidden_states.shape
+    dtype = hidden_states.dtype
+    projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
+    gate, conv_input, dt = projected.split([self.intermediate_size, self.conv_dim, self.num_heads], dim=-1)
+    conv_output = nemotron_modeling.causal_conv1d_fn(
+        conv_input.transpose(1, 2),
+        self.conv1d.weight.squeeze(1),
+        self.conv1d.bias,
+        activation=self.activation,
+        **kwargs,
+    )
+    conv_output = nemotron_modeling.apply_mask_to_padding_states(conv_output.transpose(1, 2), attention_mask)
+    group_width = self.n_groups * self.ssm_state_size
+    x, B, C = torch.split(conv_output, [self.intermediate_size, group_width, group_width], dim=-1)
+    x = x.view(batch, length, self.num_heads, self.head_dim)
+    scan_output = nemotron_modeling.mamba2_chunk_scan(
+        x,
+        dt,
+        -torch.exp(self.A_log.float()),
+        B.view(batch, length, self.n_groups, self.ssm_state_size),
+        C.view(batch, length, self.n_groups, self.ssm_state_size),
+        chunk_size=self.chunk_size,
+        D=None,
+        z=None,
+        return_final_states=False,
+        dt_bias=self.dt_bias,
+        dt_softplus=True,
+        initial_states=None,
+        dt_limit=self.time_step_limit,
+        **kwargs,
+    )
+    normed = gated_group_rms_norm(
+        scan_output,
+        gate,
+        self.norm.weight,
+        self.norm.variance_epsilon,
+        self.norm.group_size,
+        dtype,
+        skip_input=x,
+        skip_scale=self.D,
+        head_dim=self.head_dim,
+    )
+    return self.out_proj(normed)
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -107,13 +158,15 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if cache is not None:
+            return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        return _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)

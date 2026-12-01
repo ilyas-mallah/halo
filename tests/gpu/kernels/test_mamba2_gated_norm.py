@@ -116,12 +116,16 @@ def _compare(label, values, grad, bar=_BAR):
     for name, err in errors.items():
         assert torch.isfinite(torch.tensor(err)), f"{label}: {name} is not finite"
         assert err <= bar, f"{label}: {name} {err:.2e} over {bar}"
-        assert err <= _AS_GOOD * base[name] + 1e-6, f"{label}: {name} {err:.2e} worse than the unfused {base[name]:.2e}"
+        assert err <= _AS_GOOD * base[name] + 1e-6, (
+            f"{label}: {name} {err:.2e} worse than the unfused {base[name]:.2e}"
+        )
 
 
 def _check(device, tokens, strided=False, **kwargs):
     values, grad = _inputs(device, tokens, **kwargs)
-    _compare(f"{tokens} tokens {kwargs}", _strided(values, tokens) if strided and "skip_input" in values else values, grad)
+    _compare(
+        f"{tokens} tokens {kwargs}", _strided(values, tokens) if strided and "skip_input" in values else values, grad
+    )
 
 
 def _check_extremes(device):

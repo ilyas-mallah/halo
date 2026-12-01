@@ -3,8 +3,9 @@ with queries C, keys B, values x * dt and the scalar log decay A * dt per head, 
 replaces the chunked einsum pipeline and its per-layer intermediates."""
 
 import torch
-import torch.nn.functional as F
 from fla.ops.simple_gla import chunk_simple_gla
+
+from halo.kernels.mamba2_fla_inputs import fla_scan_inputs
 
 
 def mamba2_scan(
@@ -13,7 +14,7 @@ def mamba2_scan(
     A: torch.Tensor,
     B: torch.Tensor,
     C: torch.Tensor,
-    D: torch.Tensor,
+    D: torch.Tensor | None,
     dt_bias: torch.Tensor,
     dt_softplus: bool,
     dt_limit: tuple[float, float],
@@ -25,23 +26,13 @@ def mamba2_scan(
     """``hidden_states`` ``[batch, length, heads, head_dim]``, ``dt`` ``[batch, length, heads]``, ``A`` and ``D``
     ``[heads]``, ``B`` and ``C`` ``[batch, length, groups, state]``, ``initial_states`` ``[sequences, heads, head_dim,
     state]``. Returns the fp32 output with the ``D`` skip added and, under ``return_final_states``, the state past each
-    sequence's last token (else ``None``). The kernel runs in the dtype of ``hidden_states`` with fp32 decay and state
+    sequence's last token (else ``None``). ``D=None`` leaves the skip out and returns the kernel's output in its dtype,
+    for a caller that adds it in its own epilogue. The kernel runs in the dtype of ``hidden_states`` with fp32 decay and state
     accumulation.
 
     ``cu_seqlens`` (``[sequences + 1]`` offsets into the ``batch * length`` tokens in row-major order, ``cu_seqlens_cpu``
     its host copy) makes each span a sequence of its own from a zero state, however the rows cut it."""
-    heads = hidden_states.shape[2]
-    dt = dt + dt_bias.to(dt.dtype)
-    if dt_softplus:
-        dt = F.softplus(dt)
-    dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
-
-    x = hidden_states.float()
-    kernel_dtype = hidden_states.dtype
-    repeats = heads // B.shape[2]
-    q, k = (tensor.to(kernel_dtype).repeat_interleave(repeats, dim=2) for tensor in (C, B))
-    v = (x * dt[..., None]).to(kernel_dtype)
-    g = A.float() * dt
+    q, k, v, g = fla_scan_inputs(hidden_states, dt, A, dt_bias, B, C, dt_softplus, dt_limit)
     if cu_seqlens is not None:
         q, k, v, g = (tensor.reshape(1, -1, *tensor.shape[2:]) for tensor in (q, k, v, g))
     output, final_state = chunk_simple_gla(
@@ -56,4 +47,7 @@ def mamba2_scan(
         cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu,
     )
-    return output.reshape(x.shape).float() + D[..., None] * x, final_state
+    output = output.reshape(hidden_states.shape)
+    if D is None:
+        return output, final_state
+    return output.float() + D[..., None] * hidden_states.float(), final_state

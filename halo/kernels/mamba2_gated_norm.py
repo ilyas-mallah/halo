@@ -112,7 +112,19 @@ def _backward_kernel(
         rows = tile.to(tl.int64) * ROWS + tl.arange(0, ROWS)
         mask = (rows[:, None] < n_rows) & lane_mask[None, :]
         y, x, gate, sig, u = _gated_group(
-            s_ptr, x_ptr, d_ptr, gate_ptr, rows, cols, mask, lane_mask, stride_s, stride_x, stride_gate, HAS_SKIP, HEAD_DIM
+            s_ptr,
+            x_ptr,
+            d_ptr,
+            gate_ptr,
+            rows,
+            cols,
+            mask,
+            lane_mask,
+            stride_s,
+            stride_x,
+            stride_gate,
+            HAS_SKIP,
+            HEAD_DIM,
         )
         rstd = tl.rsqrt(tl.sum(u * u, axis=1) / GROUP + eps)
         normed = u * rstd[:, None]
@@ -128,9 +140,7 @@ def _backward_kernel(
             d_gate.to(d_gate_ptr.dtype.element_ty),
             mask=mask,
         )
-        tl.store(
-            d_s_ptr + rows[:, None] * stride_d_s + cols[None, :], d_y.to(d_s_ptr.dtype.element_ty), mask=mask
-        )
+        tl.store(d_s_ptr + rows[:, None] * stride_d_s + cols[None, :], d_y.to(d_s_ptr.dtype.element_ty), mask=mask)
         if HAS_SKIP:
             scale = tl.load(d_ptr + cols // HEAD_DIM, mask=lane_mask, other=0.0).to(tl.float32)
             tl.store(
@@ -144,7 +154,10 @@ def _backward_kernel(
         heads = tl.arange(0, BLOCK // HEAD_DIM)
         per_head = tl.sum(tl.reshape(d_skip, [BLOCK // HEAD_DIM, HEAD_DIM]), axis=1)
         tl.store(
-            d_skip_ptr + tl.program_id(0) * (tl.num_programs(1) * (GROUP // HEAD_DIM)) + tl.program_id(1) * (GROUP // HEAD_DIM) + heads,
+            d_skip_ptr
+            + tl.program_id(0) * (tl.num_programs(1) * (GROUP // HEAD_DIM))
+            + tl.program_id(1) * (GROUP // HEAD_DIM)
+            + heads,
             per_head,
             mask=heads < GROUP // HEAD_DIM,
         )
@@ -207,7 +220,9 @@ class _GatedNorm(torch.autograd.Function):
         d_gate = torch.empty(g.shape, device=s.device, dtype=ctx.gate_dtype)
         d_x = torch.empty(s.shape, device=s.device, dtype=ctx.skip_dtype) if has_skip else d_s
         d_weight = torch.empty(programs, width, device=s.device, dtype=torch.float32)
-        d_skip = torch.empty(programs, width // head_dim, device=s.device, dtype=torch.float32) if has_skip else d_weight
+        d_skip = (
+            torch.empty(programs, width // head_dim, device=s.device, dtype=torch.float32) if has_skip else d_weight
+        )
         _backward_kernel[(programs, groups)](
             grad,
             s,

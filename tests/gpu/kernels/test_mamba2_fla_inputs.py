@@ -27,7 +27,9 @@ _BAR = 6e-3
 _AS_GOOD = 1.25
 
 
-def _values(device, tokens, *, a_range=(1, 16), dt_range=(1e-3, 1e-1), dt_noise=0.1, dt_shift=0.0, dtype=torch.bfloat16):
+def _values(
+    device, tokens, *, a_range=(1, 16), dt_range=(1e-3, 1e-1), dt_noise=0.1, dt_shift=0.0, dtype=torch.bfloat16
+):
     generator = torch.Generator(device=device).manual_seed(_SEED)
 
     def normal(*shape):
@@ -90,12 +92,20 @@ def _errors(got, reference):
 def _check(device, tokens, limit=(0.0, float("inf")), **kwargs):
     values = _values(device, tokens, **kwargs)
     generator = torch.Generator(device=device).manual_seed(_SEED + 1)
-    shapes = ((1, tokens, _HEADS, _STATE), (1, tokens, _HEADS, _STATE), (1, tokens, _HEADS, _HEAD_DIM), (1, tokens, _HEADS))
+    shapes = (
+        (1, tokens, _HEADS, _STATE),
+        (1, tokens, _HEADS, _STATE),
+        (1, tokens, _HEADS, _HEAD_DIM),
+        (1, tokens, _HEADS),
+    )
     cotangents = [torch.randn(*shape, generator=generator, device=device) for shape in shapes]
     reference = _run(values, cotangents, limit, True, "wide")
     fused = _errors(_run(values, cotangents, limit, True, "fused"), reference)
     unfused = _errors(_run(values, cotangents, limit, True, "unfused"), reference)
-    log(f"  {tokens} tokens {kwargs} {limit}: " + ", ".join(f"{n} {e:.1e} ({unfused[n]:.1e})" for n, e in fused.items()))
+    log(
+        f"  {tokens} tokens {kwargs} {limit}: "
+        + ", ".join(f"{n} {e:.1e} ({unfused[n]:.1e})" for n, e in fused.items())
+    )
     for name, error in fused.items():
         assert math.isfinite(error), f"{name} is not finite"
         assert error <= _BAR, f"{name} {error:.2e} over {_BAR}"
@@ -114,10 +124,10 @@ def run(ctx):
     }
     for name, kwargs in cases.items():
         for tokens in (1, 33, 2048):
-            record_check(checks, f"matches_float64[{name},{tokens}]", functools.partial(_check, device, tokens, **kwargs))
-    record_check(
-        checks, "matches_float64[binding_clamp]", functools.partial(_check, device, 1001, limit=(0.05, 0.12))
-    )
+            record_check(
+                checks, f"matches_float64[{name},{tokens}]", functools.partial(_check, device, tokens, **kwargs)
+            )
+    record_check(checks, "matches_float64[binding_clamp]", functools.partial(_check, device, 1001, limit=(0.05, 0.12)))
     return {"checks": checks}
 
 

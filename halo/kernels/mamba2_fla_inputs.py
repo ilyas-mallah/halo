@@ -60,7 +60,9 @@ def _forward_kernel(
     state = tl.arange(0, STATE)
     channel = tl.arange(0, HEAD_DIM)
     keys = tl.load(b_ptr + tokens[:, None] * stride_b + group * STATE + state[None, :], mask=tmask[:, None], other=0.0)
-    queries = tl.load(c_ptr + tokens[:, None] * stride_c + group * STATE + state[None, :], mask=tmask[:, None], other=0.0)
+    queries = tl.load(
+        c_ptr + tokens[:, None] * stride_c + group * STATE + state[None, :], mask=tmask[:, None], other=0.0
+    )
     for offset in tl.static_range(HEADS // GROUPS):
         head = group * (HEADS // GROUPS) + offset
         spot = tokens[:, None] * (HEADS * STATE) + head * STATE + state[None, :]
@@ -172,7 +174,12 @@ class _FlaInputs(torch.autograd.Function):
         batch, length, heads, head_dim = x.shape
         groups, state = B.shape[2], B.shape[3]
         tokens = batch * length
-        x2, b2, c2, dt2 = _rows(x, heads * head_dim), _rows(B, groups * state), _rows(C, groups * state), _rows(dt, heads)
+        x2, b2, c2, dt2 = (
+            _rows(x, heads * head_dim),
+            _rows(B, groups * state),
+            _rows(C, groups * state),
+            _rows(dt, heads),
+        )
         q = torch.empty(batch, length, heads, state, device=x.device, dtype=x.dtype)
         k = torch.empty(batch, length, heads, state, device=x.device, dtype=x.dtype)
         v = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
