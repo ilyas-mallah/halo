@@ -17,7 +17,7 @@ _STATE_TILE = 64
 _LAUNCH = {
     'scores': {'num_warps': 4, 'num_stages': 2}, 'state_forward': {'num_warps': 4, 'num_stages': 2},
     'scan_forward': {'num_warps': 4, 'num_stages': 2}, 'state_backward': {'num_warps': 4, 'num_stages': 2},
-    'head_backward': {'num_warps': 8, 'num_stages': 3}, 'group_backward': {'num_warps': 8, 'num_stages': 3},
+    'head_backward': {'num_warps': 8, 'num_stages': 3}, 'group_backward': {'num_warps': 8, 'num_stages': 2},
 }  # fmt: skip
 
 
