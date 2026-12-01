@@ -1,5 +1,5 @@
 """Mamba-2's state space scan as six Triton kernels and one autograd function, after the paper's chunked SSD form.
-Tokens are cut into chunks of ``_CHUNK`` that never cross a document. A forward sweep carries the state across a
+Tokens are cut into chunks of ``CHUNK`` that never cross a document. A forward sweep carries the state across a
 document's chunks, and each chunk's output is its causal mixing plus the carried state read through C. The backward
 sweeps the same chunks in reverse. A head group shares B and C, so each group's backward kernel loops its heads and
 sums their B and C gradients on chip. The time step's bias, softplus and clamp run in a kernel from the raw input, and
@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-_CHUNK = 64
+CHUNK = 64
 _STATE_TILE = 64
 
 
@@ -113,6 +113,37 @@ def _state_forward_kernel(
 
 
 @triton.jit
+def chunk_output(
+    x_ptr, dt_ptr, a_ptr, d_ptr, states_ptr, scores, c, chunk, head, tokens, valid, stride_x_t, stride_x_h,
+    stride_dt_t, heads, BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
+):  # fmt: skip
+    """One head's ``[BQ, P]`` output of a chunk: the causal mixing of its tokens through the group's ``scores``, the
+    entering state read through the group's ``c``, and the ``D`` skip."""
+    rows, ps, ns = tl.arange(0, BQ), tl.arange(0, P), tl.arange(0, N)
+    dt, running, _ = _decay(dt_ptr, tl.load(a_ptr + head), tokens, valid, head, stride_dt_t)
+    reach = tl.where(rows[:, None] >= rows[None, :], running[:, None] - running[None, :], -float("inf"))
+    x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
+    y = _dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
+    state = tl.load(states_ptr + (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + ns[None, :])
+    return y + tl.exp(running)[:, None] * _dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
+
+
+@triton.jit
+def chunk_group(scores_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_c_t, stride_c_g,
+                BQ: tl.constexpr, N: tl.constexpr):  # fmt: skip
+    """A chunk's tokens, their mask, and the group's scores and C, which its heads share."""
+    rows = tl.arange(0, BQ)
+    tokens = tl.load(chunk_start + chunk) + rows
+    valid = rows < tl.load(chunk_len + chunk)
+    scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + rows[None, :])
+    c = tl.load(
+        c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + tl.arange(0, N)[None, :], mask=valid[:, None],
+        other=0.0,
+    )  # fmt: skip
+    return tokens, valid, scores, c
+
+
+@triton.jit
 def _scan_forward_kernel(
     x_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, y_ptr, chunk_start, chunk_len,
     stride_x_t, stride_x_h, stride_c_t, stride_c_g, stride_dt_t, heads, groups, heads_per_group,
@@ -120,24 +151,12 @@ def _scan_forward_kernel(
 ):  # fmt: skip
     """One chunk of one head: the causal mixing of the chunk's tokens plus the entering state read through C."""
     chunk, head = tl.program_id(0), tl.program_id(1)
-    group = head // heads_per_group
-    rows, cols, ps = tl.arange(0, BQ), tl.arange(0, BQ)[None, :], tl.arange(0, P)
-    tokens = tl.load(chunk_start + chunk) + rows
-    valid = rows < tl.load(chunk_len + chunk)
-    dt, running, _ = _decay(dt_ptr, tl.load(a_ptr + head), tokens, valid, head, stride_dt_t)
-    scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + cols)
-    reach = tl.where(rows[:, None] >= cols, running[:, None] - running[None, :], -float("inf"))
-    x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
-    y = _dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
-    c = tl.load(
-        c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + tl.arange(0, N)[None, :],
-        mask=valid[:, None],
-        other=0.0,
+    tokens, valid, scores, c = chunk_group(
+        scores_ptr, c_ptr, chunk_start, chunk_len, chunk, head // heads_per_group, groups, stride_c_t, stride_c_g, BQ, N
     )
-    state = tl.load(
-        states_ptr + (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + tl.arange(0, N)[None, :]
-    )
-    y += tl.exp(running)[:, None] * _dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
+    y = chunk_output(x_ptr, dt_ptr, a_ptr, d_ptr, states_ptr, scores, c, chunk, head, tokens, valid, stride_x_t,
+                     stride_x_h, stride_dt_t, heads, BQ, P, N)  # fmt: skip
+    ps = tl.arange(0, P)
     tl.store(y_ptr + tokens[:, None] * heads * P + head * P + ps[None, :], y, mask=valid[:, None])
 
 
@@ -279,7 +298,7 @@ def _group_backward_kernel(
 
 
 class _Layout(NamedTuple):
-    """Chunks in token order, each at most ``_CHUNK`` tokens of one document, and where each document's chunks are."""
+    """Chunks in token order, each at most ``CHUNK`` tokens of one document, and where each document's chunks are."""
 
     chunk_start: torch.Tensor
     chunk_len: torch.Tensor
@@ -297,11 +316,11 @@ class _Layout(NamedTuple):
 
 def _build_layout(cu_seqlens: torch.Tensor, device: torch.device) -> _Layout:
     lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-    per_doc = -(-lengths // _CHUNK)
+    per_doc = -(-lengths // CHUNK)
     first = torch.cumsum(per_doc, 0) - per_doc
     doc = torch.repeat_interleave(torch.arange(lengths.numel()), per_doc)
-    start = cu_seqlens[:-1][doc] + (torch.arange(doc.numel()) - first[doc]) * _CHUNK
-    chunk_len = torch.minimum(cu_seqlens[1:][doc] - start, torch.tensor(_CHUNK))
+    start = cu_seqlens[:-1][doc] + (torch.arange(doc.numel()) - first[doc]) * CHUNK
+    chunk_len = torch.minimum(cu_seqlens[1:][doc] - start, torch.tensor(CHUNK))
     return _Layout(*(tensor.to(device=device, dtype=torch.int32) for tensor in (start, chunk_len, first, per_doc)))
 
 
@@ -336,30 +355,38 @@ def time_steps(raw: torch.Tensor, steps: Steps) -> torch.Tensor:
     return step
 
 
-def scan_forward(x, step, a, d, b, c, initial, layout):
+def scan_states(x, step, a, b, c, initial, layout):
     """x ``[tokens, heads, P]``, ``step`` ``[tokens, heads]`` fp32, B and C ``[tokens, groups, N]``, unit last stride.
-    Returns the fp32 output, the final states, and the chunk scores and entering states the backward reads."""
-    tokens, heads, head_dim = x.shape
+    Returns the final states, and the chunk scores and entering states the output and the backward read."""
+    _, heads, head_dim = x.shape
     groups, state_size = b.shape[1:]
     chunks, documents = layout.chunks, layout.documents
     tile = min(state_size, _STATE_TILE)
-    scores = torch.empty(chunks, groups, _CHUNK, _CHUNK, device=x.device)
+    scores = torch.empty(chunks, groups, CHUNK, CHUNK, device=x.device)
     states = torch.empty(chunks, heads, head_dim, state_size, device=x.device, dtype=x.dtype)
     final = torch.empty(documents, heads, head_dim, state_size, device=x.device)
-    y = torch.empty(tokens, heads, head_dim, device=x.device)
     _group_scores_kernel[(chunks, groups)](
-        c, b, scores, layout.chunk_start, layout.chunk_len, c.stride(0), c.stride(1), groups, BQ=_CHUNK, N=state_size,
+        c, b, scores, layout.chunk_start, layout.chunk_len, c.stride(0), c.stride(1), groups, BQ=CHUNK, N=state_size,
         num_warps=4, num_stages=2,
     )  # fmt: skip
     _state_forward_kernel[(documents, heads, state_size // tile)](
         x, step, a, b, initial, states, final, layout.chunk_start, layout.chunk_len, layout.doc_first, layout.doc_chunks,
         x.stride(0), x.stride(1), step.stride(0), b.stride(0), b.stride(1), heads, heads // groups,
-        HAS_INITIAL=initial is not None, BQ=_CHUNK, P=head_dim, N=state_size, BN=tile, num_warps=4, num_stages=2,
+        HAS_INITIAL=initial is not None, BQ=CHUNK, P=head_dim, N=state_size, BN=tile, num_warps=4, num_stages=2,
     )  # fmt: skip
-    _scan_forward_kernel[(chunks, heads)](
+    return final, scores, states
+
+
+def scan_forward(x, step, a, d, b, c, initial, layout):
+    """``scan_states`` and the fp32 output ``[tokens, heads, P]``."""
+    final, scores, states = scan_states(x, step, a, b, c, initial, layout)
+    tokens, heads, head_dim = x.shape
+    groups, state_size = b.shape[1:]
+    y = torch.empty(tokens, heads, head_dim, device=x.device)
+    _scan_forward_kernel[(layout.chunks, heads)](
         x, c, step, a, d, scores, states, y, layout.chunk_start, layout.chunk_len,
         x.stride(0), x.stride(1), c.stride(0), c.stride(1), step.stride(0), heads, groups, heads // groups,
-        BQ=_CHUNK, P=head_dim, N=state_size, num_warps=4, num_stages=2,
+        BQ=CHUNK, P=head_dim, N=state_size, num_warps=4, num_stages=2,
     )  # fmt: skip
     return y, final, scores, states
 
@@ -379,7 +406,7 @@ def scan_backward(saved, layout, dy, dfinal, has_initial, raw, steps, dx, db, dc
         dy, c, step, a, dfinal, states, grads, edges, dinitial, layout.chunk_start, layout.chunk_len, layout.doc_first,
         layout.doc_chunks, c.stride(0), c.stride(1), step.stride(0), heads, heads // groups,
         HAS_DFINAL=dfinal is not None, HAS_DINITIAL=dinitial is not None,
-        BQ=_CHUNK, P=head_dim, N=state_size, BN=tile, TILES=state_size // tile, num_warps=4, num_stages=2,
+        BQ=CHUNK, P=head_dim, N=state_size, BN=tile, TILES=state_size // tile, num_warps=4, num_stages=2,
     )  # fmt: skip
     partial = torch.empty(3, tokens, heads, device=x.device)
     # fp32 tiles at a 128 wide state fit a 99 KB shared memory only unpipelined.
@@ -388,13 +415,13 @@ def scan_backward(saved, layout, dy, dfinal, has_initial, raw, steps, dx, db, dc
         x, b, c, step, a, d, dy, scores, states, grads, edges, dx, draw, partial, raw, steps.bias, steps.low, steps.high,
         tokens, layout.chunk_start, layout.chunk_len, x.stride(0), x.stride(1), b.stride(0), b.stride(1), c.stride(0),
         c.stride(1), step.stride(0), dx.stride(0), raw.stride(0), draw.stride(0), heads, groups, heads // groups,
-        SOFTPLUS=steps.softplus, BQ=_CHUNK, P=head_dim, N=state_size, TILES=state_size // tile, num_warps=8,
+        SOFTPLUS=steps.softplus, BQ=CHUNK, P=head_dim, N=state_size, TILES=state_size // tile, num_warps=8,
         num_stages=stages,
     )  # fmt: skip
     _group_backward_kernel[(chunks, groups)](
         x, b, c, step, a, dy, scores, states, grads, db, dc, layout.chunk_start, layout.chunk_len,
         x.stride(0), x.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1), step.stride(0), db.stride(0),
-        dc.stride(0), heads, groups, HEADS_PER_GROUP=heads // groups, BQ=_CHUNK, P=head_dim, N=state_size,
+        dc.stride(0), heads, groups, HEADS_PER_GROUP=heads // groups, BQ=CHUNK, P=head_dim, N=state_size,
         num_warps=8, num_stages=min(stages, 2),
     )  # fmt: skip
     da, dd, dbias = partial.sum(1)

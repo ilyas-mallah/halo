@@ -105,6 +105,8 @@ def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
     autograd function) and the out projection. Each document of a packed row starts from a zero state."""
     if self.activation != "silu":
         raise ValueError(f"The fused conv computes silu, not {self.activation!r}")
+    if self.norm.group_size != self.intermediate_size // self.n_groups:
+        raise ValueError("The fused norm takes one scan group's heads as a norm group")
     batch, length, _ = hidden_states.shape
     projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
     seq_idx = kwargs.get("seq_idx")
@@ -122,7 +124,6 @@ def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
         self.head_dim,
         self.n_groups,
         self.ssm_state_size,
-        self.norm.group_size,
         self.norm.variance_epsilon,
         length,
     )

@@ -1,23 +1,25 @@
 """Mamba-2's mixer between its two projections as one autograd function: the causal conv, the time step, the scan with
 its ``D`` skip and the gated group RMSNorm read the in projection's row in place, and the backward writes every
 gradient into one buffer of that row's layout, so no split, cat or copy stands between the kernels. It saves only the
-bf16 projection and recomputes the conv and the scan's forward in its backward; ``keep`` saves those instead."""
+bf16 projection and recomputes the conv and the scan's chunk states in its backward; ``keep`` saves those instead. The
+scan's output goes through the norm on chip (``mamba2_epilogue``), so it never goes to memory."""
 
 from typing import NamedTuple
 
 import torch
 
 from halo.kernels.mamba2_conv import conv_backward, conv_forward
-from halo.kernels.mamba2_gated_norm import norm_backward, norm_forward
-from halo.kernels.mamba2_scan import Steps, scan_backward, scan_forward, time_steps
+from halo.kernels.mamba2_epilogue import scan_norm_backward, scan_norm_forward
+from halo.kernels.mamba2_scan import Steps, scan_backward, scan_states, time_steps
 
 
 class MixerShape(NamedTuple):
+    """The norm groups are the scan groups' heads, ``heads / groups * head_dim`` channels each."""
+
     heads: int
     head_dim: int
     groups: int
     state: int
-    group_size: int
     eps: float
     length: int
 
@@ -41,16 +43,16 @@ class MixerShape(NamedTuple):
 
 
 def _core(s: MixerShape, rows, conv_weight, conv_bias, A, D, steps, seq, mask, layout):
-    """The forward up to the norm: the conv output, the scan's saved operands and its fp32 output. A padding ``mask``
-    zeroes the conv output of its padded tokens, as upstream's mixer does."""
+    """The conv output and the scan's operands up to its chunk states. A padding ``mask`` zeroes the conv output of its
+    padded tokens, as upstream's mixer does."""
     _, conv_in, raw = s.columns(rows)
     xbc = conv_forward(conv_in, conv_weight, conv_bias, seq, s.length, rows.new_empty(conv_in.shape))
     if mask is not None:
         xbc.mul_(mask)
     x, b, c = s.operands(xbc)
     step = time_steps(raw, steps)
-    y, _, scores, states = scan_forward(x, step, A, D, b, c, None, layout)
-    return xbc, (x, step, A, D, b, c, scores, states), y.view(-1, s.inner)
+    _, scores, states = scan_states(x, step, A, b, c, None, layout)
+    return xbc, (x, step, A, D, b, c, scores, states)
 
 
 class _Mixer(torch.autograd.Function):
@@ -59,10 +61,10 @@ class _Mixer(torch.autograd.Function):
         s: MixerShape = shape
         rows = projected.reshape(-1, projected.shape[-1])
         steps = steps._replace(bias=dt_bias)
-        xbc, saved, y = _core(s, rows, conv_weight, conv_bias, A, D, steps, seq, mask, layout)
+        xbc, (x, step, _, _, _, c, scores, states) = _core(s, rows, conv_weight, conv_bias, A, D, steps, seq, mask, layout)
         gate = s.columns(rows)[0]
-        out = norm_forward(y, None, None, gate, norm_weight, s.eps, s.group_size, s.head_dim, gate.new_empty(y.shape))
-        kept = (xbc, y, *saved[1:2], *saved[6:]) if keep else ()
+        out = scan_norm_forward(x, step, A, D, c, scores, states, layout, gate, norm_weight, s.eps, gate.new_empty(gate.shape))
+        kept = (xbc, step, scores, states) if keep else ()
         ctx.save_for_backward(rows, conv_weight, conv_bias, dt_bias, A, D, norm_weight, seq, mask, *kept)
         ctx.layout, ctx.shape, ctx.steps, ctx.projected_shape = layout, s, steps, projected.shape
         return out.view(*projected.shape[:-1], s.inner)
@@ -73,24 +75,25 @@ class _Mixer(torch.autograd.Function):
         s: MixerShape = ctx.shape
         steps = ctx.steps._replace(bias=dt_bias)
         if kept:
-            xbc, y, step, scores, states = kept
+            xbc, step, scores, states = kept
             x, b, c = s.operands(xbc)
             saved = (x, step, A, D, b, c, scores, states)
         else:
-            xbc, saved, y = _core(s, rows, conv_weight, conv_bias, A, D, steps, seq, mask, ctx.layout)
+            xbc, saved = _core(s, rows, conv_weight, conv_bias, A, D, steps, seq, mask, ctx.layout)
+        del kept
+        x, step, _, _, b, c, scores, states = saved
         gate, conv_in, raw = s.columns(rows)
         d_rows = torch.empty_like(rows)
         d_gate, d_conv_in, d_raw = s.columns(d_rows)
-        d_y = torch.empty_like(y)
+        d_y = x.new_empty(x.shape, dtype=torch.float32)
         grad = grad.reshape(-1, s.inner)
-        d_norm, _ = norm_backward(grad, y, None, None, gate, norm_weight, s.eps, s.group_size, s.head_dim, d_y, None,
-                                  d_gate)  # fmt: skip
-        del y, kept, grad
+        d_norm = scan_norm_backward(grad, x, step, A, D, c, scores, states, ctx.layout, gate, norm_weight, s.eps, d_y,
+                                    d_gate)  # fmt: skip
+        del grad
         d_xbc = torch.empty_like(xbc)
         dx, db, dc = s.operands(d_xbc)
-        d_y = d_y.view(-1, s.heads, s.head_dim)
         dA, dD, d_bias, _ = scan_backward(saved, ctx.layout, d_y, None, False, raw, steps, dx, db, dc, d_raw)
-        del saved, xbc, d_y, dx, db, dc
+        del saved, xbc, x, b, c, scores, states, d_y, dx, db, dc
         if mask is not None:
             d_xbc.mul_(mask)
         d_weight, d_bias_conv = conv_backward(d_xbc, conv_in, conv_weight, conv_bias, seq, s.length, d_conv_in)
