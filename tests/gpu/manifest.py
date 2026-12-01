@@ -3081,6 +3081,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_hyper_connection.py",
     "profiling/benchmark_loss_head.py",
     "profiling/benchmark_lowp_kernels.py",
+    "profiling/benchmark_mamba_pointwise.py",
     "profiling/benchmark_matmul_precision.py",
     "profiling/benchmark_memory_hierarchy.py",
     "profiling/benchmark_moe_block.py",
@@ -3091,6 +3092,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_torch_compile.py",
     "profiling/benchmark_training_step.py",
     "profiling/benchmark_trl_baseline.py",
+    "profiling/tune_mamba_gated_norm.py",
 }
 
 

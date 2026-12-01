@@ -163,7 +163,7 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        if cache is not None:
+        if cache is not None or not hidden_states.is_cuda:
             return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
         return _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs)
 
