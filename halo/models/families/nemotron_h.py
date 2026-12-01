@@ -1,4 +1,4 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on a Triton kernel, split per
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on a fused Triton kernel, split per
 document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
 signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
@@ -19,10 +19,9 @@ from transformers.integrations.accelerate import force_accelerate_hooks
 
 from halo.kernels.mamba2_conv import causal_conv1d_silu
 from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
-from halo.kernels.mamba2_triton import mamba2_scan, warm_mamba2_scan
+from halo.kernels.mamba2_scan import mamba2_scan
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -33,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 class _RowBoundaries(NamedTuple):
     """Where the documents of a batch of rows start, as the scan's offsets into the ``batch * length`` tokens, on the
-    device and as the host copy the scan reads its chunk grid from."""
+    device and as the host copy the scan builds its chunk table from."""
 
     documents: int
     cu_seqlens: torch.Tensor
@@ -103,8 +102,8 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 
 @force_accelerate_hooks("conv1d")
 def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
-    """Upstream's forward with no cache, its skip add, silu gate and group RMSNorm one kernel pair in place of the dozen
-    eager ops: the scan returns its output without the ``D`` skip, and the epilogue adds it."""
+    """Upstream's forward with no cache, its silu gate and group RMSNorm one kernel pair in place of the eager ops. The
+    scan adds the ``D`` skip."""
     batch, length, _ = hidden_states.shape
     dtype = hidden_states.dtype
     projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
@@ -125,7 +124,7 @@ def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
         B.view(batch, length, self.n_groups, self.ssm_state_size),
         C.view(batch, length, self.n_groups, self.ssm_state_size),
         chunk_size=self.chunk_size,
-        D=None,
+        D=self.D,
         z=None,
         return_final_states=False,
         dt_bias=self.dt_bias,
@@ -141,9 +140,6 @@ def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
         self.norm.variance_epsilon,
         self.norm.group_size,
         dtype,
-        skip_input=x,
-        skip_scale=self.D,
-        head_dim=self.head_dim,
     )
     return self.out_proj(normed)
 
@@ -171,20 +167,6 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
-
-
-def _warm_mamba_mixers(model: nn.Module) -> None:
-    layouts = set()
-    for module in model.modules():
-        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
-            weight = module.in_proj.weight
-            if weight.is_cuda:
-                shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size)
-                layouts.add((weight.device, torch.bfloat16, *shape))
-                if weight.dtype in (torch.float16, torch.float32):
-                    layouts.add((weight.device, weight.dtype, *shape))
-    for layout in sorted(layouts, key=str):
-        warm_mamba2_scan(*layout)
 
 
 def _require_peft_mamba_target_check():
@@ -281,11 +263,10 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
-    register_kernel_warmup(_warm_mamba_mixers)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan onto Triton, its time-step limit, Radio's lambda1, and PEFT's "
+            "Patched Nemotron-H's Mamba scan onto the Triton scan, its time-step limit, Radio's lambda1, and PEFT's "
             "Mamba target check to admit out_proj"
         )
