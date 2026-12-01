@@ -10,7 +10,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 _CHUNK = 64
-_STATE_TILE = 32
+_STATE_TILE = 64
 _jit = cast(Callable[..., Any], tr.jit)
 
 
@@ -247,7 +247,6 @@ def _gradients(
     NS: tl.constexpr,
     BE: tl.constexpr,
     PACKED: tl.constexpr,
-    QUERY: tl.constexpr,
 ):
     chunk, head = tl.program_id(0), tl.program_id(1)
     index = chunk * H + head
@@ -262,38 +261,35 @@ def _gradients(
     n = tl.arange(0, BN)
     key_offset = (token[:, None] * H + head) * N + n[None, :]
     key_mask = (token[:, None] < stop) & (n[None, :] < N)
-    ds = _dot(dy, v.T, Q.dtype.element_ty) * decay
-    if QUERY:
-        q = _sequence_tile(Q, token, stop, group, N, G, BN)
-        k = _sequence_tile(K, token, stop, group, N, G, BN)
-        before = _state_tile(Before, index, P, N, BP, BN)
-        incoming = tl.exp(prefix)[:, None] * _dot(dy, before, Q.dtype.element_ty)
-        dq = _dot(ds, k, Q.dtype.element_ty) + incoming
-        tl.store(DQ + key_offset, dq, key_mask)
-        tl.store(DLog + token * H + head, tl.sum(q.to(tl.float32) * incoming, axis=1), token < stop)
-    else:
-        q = _sequence_tile(Q, token, stop, group, N, G, BN)
-        k = _sequence_tile(K, token, stop, group, N, G, BN)
-        after = _state_tile(After, index, P, N, BP, BN)
-        tail = tl.exp(tl.load(Prefix + index * T + T - 1) - prefix)[:, None]
-        dk = _dot(ds.T, q, Q.dtype.element_ty) + tail * _dot(v, after, Q.dtype.element_ty)
-        tl.store(DK + key_offset, dk, key_mask)
-        gram = tl.load(Gram + (chunk * G + group) * T * T + time[:, None] * T + time[None, :])
-        outgoing = tail * _dot(k, after.T, Q.dtype.element_ty)
-        dv = _dot((gram * decay).T, dy, Q.dtype.element_ty) + outgoing
-        p = tl.arange(0, BP)
-        tl.store(DV + (token[:, None] * H + head) * P + p[None, :], dv, (token[:, None] < stop) & (p[None, :] < P))
-        # A token's own write carries no decay, so the diagonal contributes zero.
-        mix = tl.where(time[:, None] > time[None, :], gram * ds, 0)
-        incoming = tl.load(DLog + token * H + head, token < stop, 0)
-        token_inner = tl.sum(mix, axis=1) - tl.sum(mix, axis=0) + incoming
-        outgoing_inner = tl.sum(v * outgoing, axis=1)
-        # A state's write decays only at the later steps on its path out of the chunk.
-        outgoing_prefix = tl.cumsum(outgoing_inner) - outgoing_inner
-        edge = tl.arange(0, BE)
-        boundary = tl.sum(tl.load(Edge + index * NS + edge, edge < NS, 0), axis=0)
-        dlog = tl.cumsum(token_inner, reverse=True) + outgoing_prefix + boundary
-        tl.store(DLog + token * H + head, dlog, token < stop)
+    dtype: tl.constexpr = Q.dtype.element_ty
+    ds = _dot(dy, v.T, dtype) * decay
+    q = _sequence_tile(Q, token, stop, group, N, G, BN)
+    k = _sequence_tile(K, token, stop, group, N, G, BN)
+    before = _state_tile(Before, index, P, N, BP, BN)
+    incoming = tl.exp(prefix)[:, None] * _dot(dy, before, dtype)
+    dq = _dot(ds, k, dtype) + incoming
+    tl.store(DQ + key_offset, dq, key_mask)
+    incoming_inner = tl.sum(q.to(tl.float32) * incoming, axis=1)
+
+    after = _state_tile(After, index, P, N, BP, BN)
+    tail = tl.exp(tl.load(Prefix + index * T + T - 1) - prefix)[:, None]
+    dk = _dot(ds.T, q, dtype) + tail * _dot(v, after, dtype)
+    tl.store(DK + key_offset, dk, key_mask)
+    gram = tl.load(Gram + (chunk * G + group) * T * T + time[:, None] * T + time[None, :])
+    outgoing = tail * _dot(k, after.T, dtype)
+    dv = _dot((gram * decay).T, dy, dtype) + outgoing
+    p = tl.arange(0, BP)
+    tl.store(DV + (token[:, None] * H + head) * P + p[None, :], dv, (token[:, None] < stop) & (p[None, :] < P))
+    # A token's own write carries no decay, so the diagonal contributes zero.
+    mix = tl.where(time[:, None] > time[None, :], gram * ds, 0)
+    token_inner = tl.sum(mix, axis=1) - tl.sum(mix, axis=0) + incoming_inner
+    outgoing_inner = tl.sum(v * outgoing, axis=1)
+    # A state's write decays only at the later steps on its path out of the chunk.
+    outgoing_prefix = tl.cumsum(outgoing_inner) - outgoing_inner
+    edge = tl.arange(0, BE)
+    boundary = tl.sum(tl.load(Edge + index * NS + edge, edge < NS, 0), axis=0)
+    dlog = tl.cumsum(token_inner, reverse=True) + outgoing_prefix + boundary
+    tl.store(DLog + token * H + head, dlog, token < stop)
 
 
 def _layout(batch, length, cu_seqlens, cu_seqlens_cpu, device):
@@ -413,31 +409,29 @@ class _SSD(torch.autograd.Function):
             dfinal is not None,
             dinitial is not None,
         )
-        for query in (True, False):
-            _gradients[grid](
-                v,
-                k,
-                q,
-                gram,
-                prefix,
-                before,
-                after,
-                edge,
-                dy,
-                dv,
-                dk,
-                dq,
-                dlog,
-                *bounds,
-                *dims,
-                bp,
-                bn,
-                tiles,
-                tr.next_power_of_2(tiles),
-                packed,
-                query,
-                num_warps=8,
-            )
+        _gradients[grid](
+            v,
+            k,
+            q,
+            gram,
+            prefix,
+            before,
+            after,
+            edge,
+            dy,
+            dv,
+            dk,
+            dq,
+            dlog,
+            *bounds,
+            *dims,
+            bp,
+            bn,
+            tiles,
+            tr.next_power_of_2(tiles),
+            packed,
+            num_warps=8,
+        )
         group_shape = (batch, length, groups, heads // groups, state)
         dk = dk.reshape(group_shape).sum(dim=3, dtype=torch.float32).to(k.dtype)
         dq = dq.reshape(group_shape).sum(dim=3, dtype=torch.float32).to(q.dtype)
