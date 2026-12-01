@@ -16,6 +16,7 @@ from fla.ops.simple_gla import chunk_simple_gla
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.mamba2_conv import causal_conv1d_silu
 from halo.kernels.mamba2_fla_inputs import fla_scan_inputs
 from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -124,6 +125,17 @@ def stage_table(block: nemotron_modeling.NemotronHBlock, tokens: int, device: to
 
         return run, [projected, m.conv1d.weight, m.conv1d.bias]
 
+    def conv_fused():
+        projected = leaf(1, tokens, inner + conv_dim + heads)
+
+        def run():
+            out = causal_conv1d_silu(
+                projected[..., inner : inner + conv_dim], m.conv1d.weight.squeeze(1), m.conv1d.bias
+            )
+            return torch.split(out, [inner, groups * state, groups * state], dim=-1)
+
+        return run, [projected, m.conv1d.weight, m.conv1d.bias]
+
     def prep_inputs():
         return (
             leaf(1, tokens, heads, head_dim),
@@ -209,6 +221,7 @@ def stage_table(block: nemotron_modeling.NemotronHBlock, tokens: int, device: to
         ("block norm (RMSNorm fp32)", "unfused", block_norm),
         ("in_proj GEMM", "unfused", in_proj),
         ("conv + silu + split", "unfused", conv),
+        ("conv + silu + split", "fused", conv_fused),
         ("scan prep (dt, v, g, repeat B/C)", "unfused", scan_prep_unfused),
         ("scan prep (dt, v, g, repeat B/C)", "fused", scan_prep_fused),
         ("FLA scan kernel", "unfused", fla_scan),

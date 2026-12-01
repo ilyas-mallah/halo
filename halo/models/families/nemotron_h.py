@@ -16,6 +16,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.integrations.accelerate import force_accelerate_hooks
 
+from halo.kernels.mamba2_conv import causal_conv1d_silu
 from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
 from halo.kernels.mamba2_scan import mamba2_scan
 from halo.models.attention.tensor_memo import TensorMemo
@@ -106,14 +107,12 @@ def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
     dtype = hidden_states.dtype
     projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
     gate, conv_input, dt = projected.split([self.intermediate_size, self.conv_dim, self.num_heads], dim=-1)
-    conv_output = nemotron_modeling.causal_conv1d_fn(
-        conv_input.transpose(1, 2),
-        self.conv1d.weight.squeeze(1),
-        self.conv1d.bias,
-        activation=self.activation,
-        **kwargs,
+    if self.activation != "silu":
+        raise ValueError(f"The fused conv computes silu, not {self.activation!r}")
+    conv_output = causal_conv1d_silu(
+        conv_input, self.conv1d.weight.squeeze(1), self.conv1d.bias, kwargs.get("seq_idx")
     )
-    conv_output = nemotron_modeling.apply_mask_to_padding_states(conv_output.transpose(1, 2), attention_mask)
+    conv_output = nemotron_modeling.apply_mask_to_padding_states(conv_output, attention_mask)
     group_width = self.n_groups * self.ssm_state_size
     x, B, C = torch.split(conv_output, [self.intermediate_size, group_width, group_width], dim=-1)
     x = x.view(batch, length, self.num_heads, self.head_dim)

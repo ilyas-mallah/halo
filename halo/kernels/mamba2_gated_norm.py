@@ -9,6 +9,8 @@ import triton.language as tl
 
 _ROWS = 2
 _WARPS = 4
+# Resident programs per SM that share the backward's rows; each holds one weight partial for its group.
+_PROGRAMS_PER_SM = 8
 
 
 @triton.jit
@@ -215,7 +217,7 @@ class _GatedNorm(torch.autograd.Function):
         n_rows = s.shape[0]
         groups = width // group_size
         sms = torch.cuda.get_device_properties(s.device).multi_processor_count
-        programs = max(1, min(triton.cdiv(n_rows, _ROWS), 2 * sms // groups + 1))
+        programs = max(1, min(triton.cdiv(n_rows, _ROWS), _PROGRAMS_PER_SM * sms // groups))
         d_s = torch.empty(s.shape, device=s.device, dtype=s_dtype)
         d_gate = torch.empty(g.shape, device=s.device, dtype=ctx.gate_dtype)
         d_x = torch.empty(s.shape, device=s.device, dtype=ctx.skip_dtype) if has_skip else d_s

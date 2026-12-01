@@ -97,13 +97,13 @@ def _forward_kernel(
 
 
 @triton.jit
-def _backward_kernel(
+def _pre_gradient_kernel(
     dy_ptr,
     x_ptr,
     seq_ptr,
     w_ptr,
     bias_ptr,
-    dx_ptr,
+    d_pre_ptr,
     dw_ptr,
     db_ptr,
     n_rows,
@@ -111,48 +111,67 @@ def _backward_kernel(
     tokens_per_row,
     stride_dy,
     stride_x,
+    K: tl.constexpr,
+    HAS_SEQ: tl.constexpr,
+    TOKENS: tl.constexpr,
+    CHANNELS: tl.constexpr,
+):
+    """The gradient at the pre-activation, once per element, and the weight and bias gradients' partial sums over the
+    tile's tokens."""
+    block = tl.program_id(0)
+    rows = block.to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
+    row_mask = rows < n_rows
+    channels = tl.program_id(1) * CHANNELS + tl.arange(0, CHANNELS)
+    cmask = channels < n_channels
+    mask = row_mask[:, None] & cmask[None, :]
+    bias = tl.load(bias_ptr + channels, mask=cmask, other=0.0).to(tl.float32)
+    pre = _pre_activation(
+        x_ptr, seq_ptr, w_ptr, bias, rows, row_mask, channels, cmask, stride_x, tokens_per_row, K, HAS_SEQ
+    )
+    signal = tl.sigmoid(pre)
+    upstream = tl.load(dy_ptr + rows[:, None] * stride_dy + channels[None, :], mask=mask, other=0.0).to(tl.float32)
+    d_pre = upstream * signal * (1.0 + pre * (1.0 - signal))
+    tl.store(d_pre_ptr + rows[:, None] * n_channels + channels[None, :], d_pre, mask=mask)
+    for tap in tl.static_range(K):
+        taps = _shifted(x_ptr, seq_ptr, rows, row_mask, channels, cmask, stride_x, tokens_per_row, K - 1 - tap, HAS_SEQ)
+        tl.store(dw_ptr + block * (n_channels * K) + channels * K + tap, tl.sum(d_pre * taps, axis=0), mask=cmask)
+    tl.store(db_ptr + block * n_channels + channels, tl.sum(d_pre, axis=0), mask=cmask)
+
+
+@triton.jit
+def _input_gradient_kernel(
+    d_pre_ptr,
+    seq_ptr,
+    w_ptr,
+    dx_ptr,
+    n_rows,
+    n_channels,
+    tokens_per_row,
     stride_dx,
     K: tl.constexpr,
     HAS_SEQ: tl.constexpr,
     TOKENS: tl.constexpr,
     CHANNELS: tl.constexpr,
 ):
-    block = tl.program_id(0)
-    rows = block.to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
+    """Each input's gradient is the sum over the taps that read it, ``ahead`` tokens later, in the same document."""
+    rows = tl.program_id(0).to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
     row_mask = rows < n_rows
     channels = tl.program_id(1) * CHANNELS + tl.arange(0, CHANNELS)
     cmask = channels < n_channels
-    bias = tl.load(bias_ptr + channels, mask=cmask, other=0.0).to(tl.float32)
     d_input = tl.zeros([TOKENS, CHANNELS], dtype=tl.float32)
     for ahead in tl.static_range(K):
-        # The gradient reaching this input through the token ``ahead`` rows later, whose tap ``K - 1 - ahead`` reads it.
         consumers = rows + ahead
         reachable = row_mask & ((rows % tokens_per_row) + ahead < tokens_per_row)
         if HAS_SEQ:
-            reachable = reachable & (
-                tl.load(seq_ptr + consumers, mask=reachable, other=-1)
-                == tl.load(seq_ptr + rows, mask=row_mask, other=-2)
-            )
-        pre = _pre_activation(
-            x_ptr, seq_ptr, w_ptr, bias, consumers, reachable, channels, cmask, stride_x, tokens_per_row, K, HAS_SEQ
-        )
-        signal = tl.sigmoid(pre)
-        upstream = tl.load(
-            dy_ptr + consumers[:, None] * stride_dy + channels[None, :],
+            same = tl.load(seq_ptr + consumers, mask=reachable, other=-1) == tl.load(seq_ptr + rows, mask=row_mask, other=-2)
+            reachable = reachable & same
+        weight = tl.load(w_ptr + channels * K + (K - 1 - ahead), mask=cmask, other=0.0).to(tl.float32)
+        d_pre = tl.load(
+            d_pre_ptr + consumers[:, None] * n_channels + channels[None, :],
             mask=reachable[:, None] & cmask[None, :],
             other=0.0,
-        ).to(tl.float32)
-        d_pre = upstream * signal * (1.0 + pre * (1.0 - signal))
-        weight = tl.load(w_ptr + channels * K + (K - 1 - ahead), mask=cmask, other=0.0).to(tl.float32)
+        )
         d_input += weight[None, :] * d_pre
-        if ahead == 0:
-            partial = block * (n_channels * K)
-            for tap in tl.static_range(K):
-                taps = _shifted(
-                    x_ptr, seq_ptr, rows, row_mask, channels, cmask, stride_x, tokens_per_row, K - 1 - tap, HAS_SEQ
-                )
-                tl.store(dw_ptr + partial + channels * K + tap, tl.sum(d_pre * taps, axis=0), mask=cmask)
-            tl.store(db_ptr + block * n_channels + channels, tl.sum(d_pre, axis=0), mask=cmask)
     tl.store(
         dx_ptr + rows[:, None] * stride_dx + channels[None, :],
         d_input.to(dx_ptr.dtype.element_ty),
@@ -202,29 +221,19 @@ class _CausalConv(torch.autograd.Function):
         if dy.stride(1) != 1:
             dy = dy.contiguous()
         blocks = triton.cdiv(rows, _TOKENS)
-        dx = torch.empty(rows, channels, device=x2.device, dtype=x2.dtype)
+        grid = (blocks, triton.cdiv(channels, _CHANNELS))
+        seq_arg = x2 if seq is None else seq
+        d_pre = torch.empty(rows, channels, device=x2.device, dtype=torch.float32)
         dw = torch.empty(blocks, channels * taps, device=x2.device, dtype=torch.float32)
         db = torch.empty(blocks, channels, device=x2.device, dtype=torch.float32)
-        _backward_kernel[(blocks, triton.cdiv(channels, _CHANNELS))](
-            dy,
-            x2,
-            x2 if seq is None else seq,
-            weight,
-            bias,
-            dx,
-            dw,
-            db,
-            rows,
-            channels,
-            length,
-            dy.stride(0),
-            x2.stride(0),
-            dx.stride(0),
-            K=taps,
-            HAS_SEQ=seq is not None,
-            TOKENS=_TOKENS,
-            CHANNELS=_CHANNELS,
-            num_warps=_WARPS,
+        dx = torch.empty(rows, channels, device=x2.device, dtype=x2.dtype)
+        _pre_gradient_kernel[grid](
+            dy, x2, seq_arg, weight, bias, d_pre, dw, db, rows, channels, length, dy.stride(0), x2.stride(0),
+            K=taps, HAS_SEQ=seq is not None, TOKENS=_TOKENS, CHANNELS=_CHANNELS, num_warps=_WARPS,
+        )
+        _input_gradient_kernel[grid](
+            d_pre, seq_arg, weight, dx, rows, channels, length, dx.stride(0),
+            K=taps, HAS_SEQ=seq is not None, TOKENS=_TOKENS, CHANNELS=_CHANNELS, num_warps=_WARPS,
         )
         return (
             dx.reshape(batch, length, channels),
