@@ -122,6 +122,12 @@ def run_case(scan, length, dtype, packed, noncontiguous, stress, carry, dims=(8,
     print("  " + " ".join(f"{name}={error:.3g}" for name, error in errors.items()), flush=True)
     failures = {name: error for name, error in errors.items() if not math.isfinite(error) or error > threshold}
     if failures:
+        names = list(errors)
+        for name in failures:
+            index = names.index(name)
+            delta = (got[index] - expected[index]).abs().max().item()
+            norm = torch.linalg.vector_norm(expected[index]).item()
+            print(f"  {name} max_abs={delta:.6g} reference_l2={norm:.6g}", flush=True)
         raise AssertionError(f"relative L2 errors exceed {threshold}: {failures}")
     repeat = evaluate(scan, values, start, offsets, softplus, limits, weights)
     if any(not torch.equal(a, b) for a, b in zip(got, repeat, strict=True)):
@@ -174,6 +180,7 @@ def main():
     parser.add_argument("--module", default="halo.kernels.mamba2_scan")
     parser.add_argument("--case", type=int, choices=range(11))
     args = parser.parse_args()
+    torch.cuda.set_per_process_memory_fraction(0.2)
     scan = importlib.import_module(args.module).mamba2_scan
     cases = [
         (1, torch.float32, None, False, False, True),
