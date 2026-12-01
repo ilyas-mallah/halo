@@ -7,6 +7,7 @@ import gc
 import importlib
 import math
 import traceback
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
@@ -181,7 +182,9 @@ def main():
         (65, torch.float32, None, True, False, False),
         (65, torch.float32, None, False, True, True),
     ]
-    checks = [(str(case), functools.partial(run_case, scan, *case)) for case in cases]
+    checks: list[tuple[str, Callable[[], None]]] = [
+        (str(case), functools.partial(run_case, scan, *case)) for case in cases
+    ]
     checks.extend(
         [("invalid_groups", lambda: invalid_groups(scan)), ("allocation_scaling", lambda: allocation_scaling(scan))]
     )
