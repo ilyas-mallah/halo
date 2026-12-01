@@ -42,9 +42,10 @@ def reference(values, initial, offsets, softplus, limits):
     return torch.stack(outputs).reshape(batch, length, heads, width), torch.stack(finals)
 
 
-def make_values(length, dtype, noncontiguous, stress):
+def make_values(length, dtype, noncontiguous, stress, dims=(8, 16, 2, 16)):
     torch.manual_seed(20261201 + length)
     device = "cuda"
+    heads, width, groups, state = dims
 
     def rand(shape, activation=True):
         shape = tuple(shape)
@@ -53,15 +54,15 @@ def make_values(length, dtype, noncontiguous, stress):
             value = value[..., ::2]
         return value.to(dtype if activation else torch.float32).detach().requires_grad_()
 
-    x = rand((2, length, 8, 16))
-    dt = rand((2, length, 8))
-    b = rand((2, length, 2, 16))
-    c = rand((2, length, 2, 16))
-    a = (-torch.linspace(0.01 if stress else 1, 80 if stress else 16, 8, device=device)).requires_grad_()
-    d = torch.linspace(-1, 1, 8, device=device).requires_grad_()
+    x = rand((2, length, heads, width))
+    dt = rand((2, length, heads))
+    b = rand((2, length, groups, state))
+    c = rand((2, length, groups, state))
+    a = (-torch.linspace(0.01 if stress else 1, 80 if stress else 16, heads, device=device)).requires_grad_()
+    d = torch.linspace(-1, 1, heads, device=device).requires_grad_()
     with torch.no_grad():
         d[3] = 0
-    bias = torch.linspace(-8 if stress else -4, 3 if stress else -2, 8, device=device).requires_grad_()
+    bias = torch.linspace(-8 if stress else -4, 3 if stress else -2, heads, device=device).requires_grad_()
     return x, dt, a, b, c, d, bias
 
 
@@ -97,8 +98,8 @@ def compare(got, expected):
     return result
 
 
-def run_case(scan, length, dtype, packed, noncontiguous, stress, carry):
-    values = make_values(length, dtype, noncontiguous, stress)
+def run_case(scan, length, dtype, packed, noncontiguous, stress, carry, dims=(8, 16, 2, 16)):
+    values = make_values(length, dtype, noncontiguous, stress, dims)
     if packed == "tiny":
         offsets = list(range(2 * length + 1))
     elif packed == "boundary":
@@ -107,10 +108,11 @@ def run_case(scan, length, dtype, packed, noncontiguous, stress, carry):
         offsets = None
     spans = len(offsets) - 1 if offsets else 2
     torch.manual_seed(710 + length)
-    start = torch.randn(spans, 8, 16, 16, device="cuda") * 0.1 if carry else None
+    heads, width, _, state = dims
+    start = torch.randn(spans, heads, width, state, device="cuda") * 0.1 if carry else None
     weights = (
         torch.randn_like(values[0], dtype=torch.float64),
-        torch.randn(spans, 8, 16, 16, device="cuda", dtype=torch.float64),
+        torch.randn(spans, heads, width, state, device="cuda", dtype=torch.float64),
     )
     softplus, limits = (False, (0.0, 0.2)) if stress else (True, (0.001, 0.1))
     expected = evaluate(None, values, start, offsets, softplus, limits, weights)
@@ -170,7 +172,7 @@ def allocation_scaling(scan):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--module", default="halo.kernels.mamba2_scan")
-    parser.add_argument("--case", type=int, choices=range(9))
+    parser.add_argument("--case", type=int, choices=range(11))
     args = parser.parse_args()
     scan = importlib.import_module(args.module).mamba2_scan
     cases = [
@@ -181,6 +183,8 @@ def main():
         (129, torch.float32, "boundary", False, False, True),
         (65, torch.float32, None, True, False, False),
         (65, torch.float32, None, False, True, True),
+        (65, torch.bfloat16, None, False, False, True, (8, 16, 2, 32)),
+        (1, torch.bfloat16, None, False, False, True, (64, 64, 8, 128)),
     ]
     checks: list[tuple[str, Callable[[], None]]] = [
         (str(case), functools.partial(run_case, scan, *case)) for case in cases
