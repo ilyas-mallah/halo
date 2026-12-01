@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 import torch
 import triton
 import triton.language as tl
@@ -29,14 +32,14 @@ def _gate_weights_kernel(
     slot = row[:, None] * TOP_K + k[None, :]
     valid_slot = (row[:, None] < rows) & (k[None, :] < TOP_K)
     idx = tl.load(indices_ptr + slot, valid_slot, other=0).to(tl.int32)
-    picked_ptrs = scores_ptr + row[:, None] * EXPERTS + idx
+    picked = tl.load(scores_ptr + row[:, None] * EXPERTS + idx, valid_slot, other=0.0)
     if NORMALIZE:
-        picked = tl.load(picked_ptrs, valid_slot, other=0.0)
         denom = tl.sum(picked, axis=1) + epsilon
         normalized = tl.div_rn(picked, denom[:, None])
+    else:
+        denom = tl.full((BLOCK_ROWS,), 1.0, tl.float32)
+        normalized = picked
     if not BACKWARD:
-        if not NORMALIZE:
-            normalized = tl.load(picked_ptrs, valid_slot, other=0.0)
         tl.store(out_ptr + slot, normalized * scale, valid_slot)
     else:
         grad = tl.load(grad_ptr + slot, valid_slot, other=0.0) * scale
@@ -72,9 +75,8 @@ class _NemotronGateWeights(torch.autograd.Function):
         }
         ctx.scale, ctx.epsilon = scale, epsilon
         block_rows = 16
-        _gate_weights_kernel[(triton.cdiv(rows, block_rows),)](
-            scores, indices, out, out, rows, scale, epsilon, BACKWARD=False, BLOCK_ROWS=block_rows, **ctx.launch
-        )
+        launch = cast(Callable[..., None], _gate_weights_kernel[(triton.cdiv(rows, block_rows),)])
+        launch(scores, indices, out, out, rows, scale, epsilon, BACKWARD=False, BLOCK_ROWS=block_rows, **ctx.launch)
         return out
 
     @staticmethod
@@ -83,7 +85,8 @@ class _NemotronGateWeights(torch.autograd.Function):
         dx = torch.empty_like(scores)
         rows = scores.shape[0]
         block_rows = 4
-        _gate_weights_kernel[(triton.cdiv(rows, block_rows),)](
+        launch = cast(Callable[..., None], _gate_weights_kernel[(triton.cdiv(rows, block_rows),)])
+        launch(
             scores,
             indices,
             dy.contiguous(),
@@ -108,3 +111,14 @@ def nemotron_gate_weights(
 ) -> torch.Tensor:
     """Gather from sigmoid scores computed on detached logits and return the gradient to the live logits."""
     return _NemotronGateWeights.apply(logits, scores, indices, scale, epsilon, normalize)
+
+
+def warm_nemotron_gate_weights(logits: torch.Tensor, top_k: int, scale: float, epsilon: float, normalize: bool) -> None:
+    """Load both gate kernels before the first dispatch, including under reentrant checkpointing."""
+    with torch.inference_mode(False), torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(
+        lambda t: t, lambda t: t
+    ):
+        probe = torch.zeros((1, logits.shape[1]), device=logits.device, dtype=logits.dtype, requires_grad=True)
+        indices = torch.arange(top_k, device=logits.device).view(1, -1)
+        weights = nemotron_gate_weights(probe, probe.detach().sigmoid(), indices, scale, epsilon, normalize)
+        torch.autograd.grad(weights.sum(), probe)
