@@ -53,6 +53,7 @@ def _evaluate(inputs, start, weights, edges, reference):
         output, final = mamba2_reference(x, step, A, B, C, D, initial, edges)
     else:
         output, final = mamba2_scan(x, dt, A, B, C, D, bias, True, _LIMIT, initial, True, edges, edges)
+    assert final is not None
     loss = (output.double() * weights[0]).sum() + (final.double() * weights[1]).sum()
     if initial is not None:
         leaves["initial"] = initial

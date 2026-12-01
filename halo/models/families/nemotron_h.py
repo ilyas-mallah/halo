@@ -5,8 +5,9 @@ signature fails loud. The composite's head accessors, which change no forward, a
 import functools
 import itertools
 import logging
+from collections.abc import Callable
 from types import ModuleType
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
@@ -44,7 +45,7 @@ def _resolve_row_boundaries(seq_idx: torch.Tensor) -> _RowBoundaries:
 
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
-_row_boundaries = TensorMemo(_resolve_row_boundaries)
+_row_boundaries = cast(Callable[[torch.Tensor], _RowBoundaries], TensorMemo(_resolve_row_boundaries))
 
 
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)
@@ -67,8 +68,8 @@ def _document_chunk_scan(
     """Autocast off, as it would run the scan's fp32 decay and state in bf16. A row of one document takes no offsets."""
     with torch.autocast(hidden_states.device.type, enabled=False):
         boundaries = None if seq_idx is None else _row_boundaries(seq_idx)
-        packed = boundaries is not None and boundaries.documents > hidden_states.shape[0]
-        if packed and (initial_states is not None or return_final_states):
+        packed = boundaries if boundaries is not None and boundaries.documents > hidden_states.shape[0] else None
+        if packed is not None and (initial_states is not None or return_final_states):
             raise ValueError(
                 "A row holding several documents has no one state to carry through a cache; seq_idx marks "
                 "training rows, which take none."
@@ -85,8 +86,8 @@ def _document_chunk_scan(
             dt_limit=dt_limit,
             initial_states=initial_states,
             return_final_states=return_final_states,
-            cu_seqlens=boundaries.cu_seqlens if packed else None,
-            cu_seqlens_cpu=boundaries.cu_seqlens_cpu if packed else None,
+            cu_seqlens=packed.cu_seqlens if packed is not None else None,
+            cu_seqlens_cpu=packed.cu_seqlens_cpu if packed is not None else None,
         )
     return (output, final_state) if return_final_states else output
 

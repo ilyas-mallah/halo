@@ -1,5 +1,8 @@
 """Chunked Mamba-2 SSD with grouped keys and a differentiable state carry."""
 
+from collections.abc import Callable
+from typing import Any, cast
+
 import torch
 import torch.nn.functional as F
 import triton as tr
@@ -8,9 +11,10 @@ from torch.autograd.function import once_differentiable
 
 _CHUNK = 64
 _STATE_TILE = 32
+_jit = cast(Callable[..., Any], tr.jit)
 
 
-@tr.jit
+@_jit
 def _chunk_bounds(Layout, chunk, length, chunks_per_row, chunks, documents, T: tl.constexpr, PACKED: tl.constexpr):
     if PACKED:
         start = tl.load(Layout + documents + 1 + chunk)
@@ -22,34 +26,49 @@ def _chunk_bounds(Layout, chunk, length, chunks_per_row, chunks, documents, T: t
     return start, stop
 
 
-@tr.jit
-def _dot(left, right):
-    if left.dtype == right.dtype and (left.dtype == tl.bfloat16 or left.dtype == tl.float16):
-        return tl.dot(left, right)
+@_jit
+def _dot(left, right, dtype: tl.constexpr):
+    if dtype == tl.bfloat16:
+        return tl.dot(left.to(tl.bfloat16), right.to(tl.bfloat16))
     return tl.dot(left.to(tl.float32), right.to(tl.float32), input_precision="tf32x3")
 
 
-@tr.jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
-def _prefix(
+@_jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
+def _prepare(
     Log,
     Prefix,
+    K,
+    Q,
+    Gram,
     Layout,
     length,
     chunks_per_row,
     chunks,
     documents,
     H: tl.constexpr,
+    G: tl.constexpr,
+    N: tl.constexpr,
     T: tl.constexpr,
+    BN: tl.constexpr,
+    R: tl.constexpr,
     PACKED: tl.constexpr,
 ):
-    chunk, head = tl.program_id(0), tl.program_id(1)
+    chunk, group = tl.program_id(0), tl.program_id(1)
     start, stop = _chunk_bounds(Layout, chunk, length, chunks_per_row, chunks, documents, T, PACKED)
     time = tl.arange(0, T)
-    decay = tl.load(Log + (start + time) * H + head, start + time < stop, 0)
-    tl.store(Prefix + (chunk * H + head) * T + time, tl.cumsum(decay))
+    token = start + time
+    member = tl.arange(0, R)
+    head = group * (H // G) + member
+    decay = tl.load(Log + token[:, None] * H + head[None, :], (token[:, None] < stop) & (member[None, :] < H // G), 0)
+    tl.store(
+        Prefix + (chunk * H + head[None, :]) * T + time[:, None], tl.cumsum(decay, axis=0), member[None, :] < H // G
+    )
+    q = _sequence_tile(Q, token, stop, group, N, G, BN)
+    k = _sequence_tile(K, token, stop, group, N, G, BN)
+    tl.store(Gram + (chunk * G + group) * T * T + time[:, None] * T + time[None, :], _dot(q, k.T, Q.dtype.element_ty))
 
 
-@tr.jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
+@_jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
 def _summaries(
     V,
     Key,
@@ -83,12 +102,12 @@ def _summaries(
     value = tl.load(V + (token[None, :] * H + head) * P + p[:, None], (token[None, :] < stop) & (p[:, None] < P), 0)
     group = head // (H // G)
     key = tl.load(Key + (token[:, None] * G + group) * N + n[None, :], (token[:, None] < stop) & (n[None, :] < N), 0)
-    summary = _dot(value * tl.exp(decay)[None, :], key)
-    state = Carry + (chunk * H + head) * P * N + p[:, None] * N + n[None, :]
+    summary = _dot(value * tl.exp(decay)[None, :], key, Key.dtype.element_ty)
+    state = Carry + (chunk * H + head).to(tl.int64) * P * N + p[:, None] * N + n[None, :]
     tl.store(state, summary, (p[:, None] < P) & (n[None, :] < N))
 
 
-@tr.jit(do_not_specialize=["chunks_per_row"])
+@_jit(do_not_specialize=["chunks_per_row"])
 def _carry(
     Prefix,
     Layout,
@@ -115,7 +134,7 @@ def _carry(
     n = tile % pn * B + tl.arange(0, B)
     cell = p[:, None] * N + n[None, :]
     mask = (p[:, None] < P) & (n[None, :] < N)
-    doc_offset = (doc * H + head) * P * N + cell
+    doc_offset = (doc * H + head).to(tl.int64) * P * N + cell
     if PACKED:
         first = tl.load(Layout + doc)
         last = tl.load(Layout + doc + 1)
@@ -130,7 +149,7 @@ def _carry(
     for step in range(last - first):
         chunk = last - step - 1 if REVERSE else first + step
         index = chunk * H + head
-        offset = index * P * N + cell
+        offset = index.to(tl.int64) * P * N + cell
         summary = tl.load(Carry + offset, mask, 0)
         tl.store(Carry + offset, state, mask)
         if REVERSE:
@@ -143,27 +162,29 @@ def _carry(
         tl.store(End + doc_offset, state, mask)
 
 
-@tr.jit
+@_jit
 def _sequence_tile(Input, token, stop, lane, width, n_lanes, lanes: tl.constexpr):
     column = tl.arange(0, lanes)
     return tl.load(
-        Input + (token[:, None] * n_lanes + lane) * width + column[None, :],
+        Input + (token[:, None].to(tl.int64) * n_lanes + lane) * width + column[None, :],
         (token[:, None] < stop) & (column[None, :] < width),
         0,
     )
 
 
-@tr.jit
+@_jit
 def _state_tile(States, index, P: tl.constexpr, N: tl.constexpr, BP: tl.constexpr, BN: tl.constexpr):
     p, n = tl.arange(0, BP), tl.arange(0, BN)
-    return tl.load(States + index * P * N + p[:, None] * N + n[None, :], (p[:, None] < P) & (n[None, :] < N), 0)
+    return tl.load(
+        States + index.to(tl.int64) * P * N + p[:, None] * N + n[None, :], (p[:, None] < P) & (n[None, :] < N), 0
+    )
 
 
-@tr.jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
+@_jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
 def _output(
     V,
-    K,
     Q,
+    Gram,
     Prefix,
     Before,
     Y,
@@ -188,27 +209,27 @@ def _output(
     token = start + time
     group = head // (H // G)
     q = _sequence_tile(Q, token, stop, group, N, G, BN)
-    k = _sequence_tile(K, token, stop, group, N, G, BN)
     v = _sequence_tile(V, token, stop, head, P, H, BP)
     prefix = tl.load(Prefix + index * T + time)
+    gram = tl.load(Gram + (chunk * G + group) * T * T + time[:, None] * T + time[None, :])
     decay = tl.exp(tl.where(time[:, None] >= time[None, :], prefix[:, None] - prefix[None, :], -float("inf")))
-    local = _dot(_dot(q, k.T) * decay, v)
+    local = _dot(gram * decay, v, Q.dtype.element_ty)
     state = _state_tile(Before, index, P, N, BP, BN)
-    output = local + tl.exp(prefix)[:, None] * _dot(q, state.T)
+    output = local + tl.exp(prefix)[:, None] * _dot(q, state.T, Q.dtype.element_ty)
     p = tl.arange(0, BP)
     tl.store(Y + (token[:, None] * H + head) * P + p[None, :], output, (token[:, None] < stop) & (p[None, :] < P))
 
 
-@tr.jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
+@_jit(do_not_specialize=["length", "chunks_per_row", "chunks", "documents"])
 def _gradients(
     V,
     K,
     Q,
+    Gram,
     Prefix,
     Before,
     After,
     Edge,
-    Y,
     DY,
     DV,
     DK,
@@ -244,25 +265,31 @@ def _gradients(
     n = tl.arange(0, BN)
     key_offset = (token[:, None] * H + head) * N + n[None, :]
     key_mask = (token[:, None] < stop) & (n[None, :] < N)
-    ds = _dot(dy, v.T) * decay
+    ds = _dot(dy, v.T, Q.dtype.element_ty) * decay
     if QUERY:
+        q = _sequence_tile(Q, token, stop, group, N, G, BN)
         k = _sequence_tile(K, token, stop, group, N, G, BN)
         before = _state_tile(Before, index, P, N, BP, BN)
-        dq = _dot(ds, k) + tl.exp(prefix)[:, None] * _dot(dy, before)
+        incoming = tl.exp(prefix)[:, None] * _dot(dy, before, Q.dtype.element_ty)
+        dq = _dot(ds, k, Q.dtype.element_ty) + incoming
         tl.store(DQ + key_offset, dq, key_mask)
+        tl.store(DLog + token * H + head, tl.sum(q.to(tl.float32) * incoming, axis=1), token < stop)
     else:
         q = _sequence_tile(Q, token, stop, group, N, G, BN)
         k = _sequence_tile(K, token, stop, group, N, G, BN)
         after = _state_tile(After, index, P, N, BP, BN)
         tail = tl.exp(tl.load(Prefix + index * T + T - 1) - prefix)[:, None]
-        dk = _dot(ds.T, q) + tail * _dot(v, after)
+        dk = _dot(ds.T, q, Q.dtype.element_ty) + tail * _dot(v, after, Q.dtype.element_ty)
         tl.store(DK + key_offset, dk, key_mask)
-        dv = _dot(_dot(k, q.T) * decay.T, dy) + tail * _dot(k, after.T)
+        gram = tl.load(Gram + (chunk * G + group) * T * T + time[:, None] * T + time[None, :])
+        outgoing = tail * _dot(k, after.T, Q.dtype.element_ty)
+        dv = _dot((gram * decay).T, dy, Q.dtype.element_ty) + outgoing
         p = tl.arange(0, BP)
         tl.store(DV + (token[:, None] * H + head) * P + p[None, :], dv, (token[:, None] < stop) & (p[None, :] < P))
-        y = _sequence_tile(Y, token, stop, head, P, H, BP)
-        # Adjoints telescope to the outgoing state's inner product plus the local token suffix.
-        token_inner = tl.sum(y * dy - v * dv, axis=1)
+        # A token's own write carries no decay, so the diagonal contributes zero.
+        mix = tl.where(time[:, None] > time[None, :], gram * ds, 0)
+        incoming = tl.load(DLog + token * H + head, token < stop, 0)
+        token_inner = tl.sum(mix, axis=1) - tl.sum(mix, axis=0) + incoming - tl.sum(v * outgoing, axis=1)
         edge = tl.arange(0, BE)
         boundary = tl.sum(tl.load(Edge + index * NS + edge, edge < NS, 0), axis=0)
         dlog = tl.cumsum(token_inner, reverse=True) + boundary
@@ -299,10 +326,25 @@ class _SSD(torch.autograd.Function):
         bounds = (layout, length, chunks_per_row, chunks, docs)
         grid = (chunks, heads)
         prefix = v.new_empty((chunks, heads, _CHUNK))
+        gram = v.new_empty((chunks, groups, _CHUNK, _CHUNK))
         before = v.new_empty((chunks, heads, width, state))
         final = v.new_empty((docs, heads, width, state))
         y = torch.empty_like(v)
-        _prefix[grid](log, prefix, *bounds, heads, _CHUNK, packed, num_warps=1)
+        _prepare[(chunks, groups)](
+            log,
+            prefix,
+            k,
+            q,
+            gram,
+            *bounds,
+            heads,
+            groups,
+            state,
+            _CHUNK,
+            bn,
+            tr.next_power_of_2(heads // groups),
+            packed,
+        )
         _summaries[(*grid, tiles)](v, k, prefix, before, *bounds, *dims, _STATE_TILE, packed, False)
         _carry[(docs, heads, tiles)](
             prefix,
@@ -324,8 +366,8 @@ class _SSD(torch.autograd.Function):
             initial is not None,
             True,
         )
-        _output[grid](v, k, q, prefix, before, y, *bounds, *dims, bp, bn, packed, num_warps=8)
-        ctx.save_for_backward(v, k, q, prefix, before, final, y, layout)
+        _output[grid](v, q, gram, prefix, before, y, *bounds, *dims, bp, bn, packed, num_warps=8)
+        ctx.save_for_backward(v, k, q, gram, prefix, before, final, layout)
         ctx.shape = chunks, docs, chunks_per_row
         ctx.set_materialize_grads(False)
         return y, final if output_final else None
@@ -333,7 +375,7 @@ class _SSD(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, dfinal):
-        v, k, q, prefix, before, final, y, layout = ctx.saved_tensors
+        v, k, q, gram, prefix, before, final, layout = ctx.saved_tensors
         batch, length, heads, width = v.shape
         groups, state = k.shape[-2:]
         chunks, docs, chunks_per_row = ctx.shape
@@ -343,7 +385,7 @@ class _SSD(torch.autograd.Function):
         packed = layout is not None
         bounds = (layout, length, chunks_per_row, chunks, docs)
         grid = (chunks, heads)
-        dy = torch.zeros_like(y) if dy is None else dy.contiguous()
+        dy = torch.zeros_like(v) if dy is None else dy.contiguous()
         dfinal = None if dfinal is None else dfinal.contiguous()
         dinitial = torch.empty_like(final) if ctx.needs_input_grad[4] else None
         after = torch.empty_like(before)
@@ -373,16 +415,16 @@ class _SSD(torch.autograd.Function):
             dfinal is not None,
             dinitial is not None,
         )
-        for query in (False, True):
+        for query in (True, False):
             _gradients[grid](
                 v,
                 k,
                 q,
+                gram,
                 prefix,
                 before,
                 after,
                 edge,
-                y,
                 dy,
                 dv,
                 dk,
@@ -420,13 +462,15 @@ def mamba2_scan(
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Scan grouped B and C for each row or each span in cu_seqlens, with fp32 output and optional final states."""
-    batch, length, heads, _ = hidden_states.shape
+    batch, length, heads, width = hidden_states.shape
     if not hidden_states.is_cuda:
         raise ValueError("The Triton Mamba-2 scan requires CUDA inputs")
-    if heads % B.shape[-2] or B.shape != C.shape:
-        raise ValueError("B and C must share a shape and their group count must divide the number of heads")
-    if length == 0:
+    if not length or not batch:
         raise ValueError("The Triton Mamba-2 scan requires nonempty rows")
+    if B.ndim != 4 or B.shape[:2] != (batch, length) or B.shape != C.shape or not B.shape[2] or heads % B.shape[2]:
+        raise ValueError("B and C must share the input's rows and length, with a group count that divides the heads")
+    if dt.shape != (batch, length, heads) or any(tensor.shape != (heads,) for tensor in (A, D, dt_bias)):
+        raise ValueError("dt needs a value per token and head, and A, D and dt_bias need one value per head")
     dt = dt + dt_bias.to(dt.dtype)
     if dt_softplus:
         dt = F.softplus(dt)
@@ -435,6 +479,8 @@ def mamba2_scan(
     v = (x * dt[..., None]).contiguous()
     log = (A.float() * dt).contiguous()
     layout = _layout(batch, length, cu_seqlens, cu_seqlens_cpu, hidden_states.device)
+    if initial_states is not None and initial_states.shape != (layout[2], heads, width, B.shape[-1]):
+        raise ValueError("initial_states must provide one state per sequence and head")
     initial = None if initial_states is None else initial_states.float().contiguous()
     y, final = _SSD.apply(v, B.contiguous(), C.contiguous(), log, initial, *layout, return_final_states)
     return y + D[..., None] * x, final
@@ -446,9 +492,9 @@ def warm_mamba2_scan(
     """Compile forward and backward for dense and packed training rows."""
     length = _CHUNK * 2
     with torch.cuda.device(device):
-        value = torch.zeros(1, length, heads, width, device=device, requires_grad=True)
+        value = torch.zeros(1, length, heads, width, device=device, dtype=torch.float32, requires_grad=True)
         key = torch.zeros(1, length, groups, state, device=device, dtype=dtype, requires_grad=True)
-        decay = torch.zeros(1, length, heads, device=device, requires_grad=True)
+        decay = torch.zeros(1, length, heads, device=device, dtype=torch.float32, requires_grad=True)
         edges = torch.tensor([0, _CHUNK - 1, length])
         for offsets in (None, edges):
             layout = _layout(1, length, offsets, offsets, device)
