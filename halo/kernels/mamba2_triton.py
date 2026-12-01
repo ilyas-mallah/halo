@@ -444,7 +444,7 @@ def mamba2_scan(
     A: torch.Tensor,
     B: torch.Tensor,
     C: torch.Tensor,
-    D: torch.Tensor,
+    D: torch.Tensor | None,
     dt_bias: torch.Tensor,
     dt_softplus: bool,
     dt_limit: tuple[float, float],
@@ -456,7 +456,7 @@ def mamba2_scan(
     """Scan x [batch, length, heads, width] and grouped B and C [batch, length, groups, state].
 
     Each row or span in cu_seqlens starts independently. Optional states are [sequences, heads, width, state].
-    The output and final state are fp32.
+    The output and final state are fp32. ``D=None`` leaves the skip to the caller.
     """
     batch, length, heads, width = hidden_states.shape
     if not hidden_states.is_cuda:
@@ -465,7 +465,7 @@ def mamba2_scan(
         raise ValueError("The Triton Mamba-2 scan requires nonempty rows")
     if B.ndim != 4 or B.shape[:2] != (batch, length) or B.shape != C.shape or not B.shape[2] or heads % B.shape[2]:
         raise ValueError("B and C must share the input's rows and length, with a group count that divides the heads")
-    if dt.shape != (batch, length, heads) or any(tensor.shape != (heads,) for tensor in (A, D, dt_bias)):
+    if dt.shape != (batch, length, heads) or any(t is not None and t.shape != (heads,) for t in (A, D, dt_bias)):
         raise ValueError("dt needs a value per token and head, and A, D and dt_bias need one value per head")
     dt = dt + dt_bias.to(dt.dtype)
     if dt_softplus:
@@ -479,7 +479,7 @@ def mamba2_scan(
         raise ValueError("initial_states must provide one state per sequence and head")
     initial = None if initial_states is None else initial_states.float().contiguous()
     y, final = _SSD.apply(v, B.contiguous(), C.contiguous(), log, initial, *layout, return_final_states)
-    return y + D[..., None] * x, final
+    return (y if D is None else y + D[..., None] * x), final
 
 
 def warm_mamba2_scan(
