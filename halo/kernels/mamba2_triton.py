@@ -459,7 +459,11 @@ def mamba2_scan(
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Scan grouped B and C for each row or each span in cu_seqlens, with fp32 output and optional final states."""
+    """Scan x [batch, length, heads, width] and grouped B and C [batch, length, groups, state].
+
+    Each row or span in cu_seqlens starts independently. Optional states are [sequences, heads, width, state].
+    The output and final state are fp32.
+    """
     batch, length, heads, width = hidden_states.shape
     if not hidden_states.is_cuda:
         raise ValueError("The Triton Mamba-2 scan requires CUDA inputs")
@@ -487,7 +491,7 @@ def mamba2_scan(
 def warm_mamba2_scan(
     device: torch.device, dtype: torch.dtype, heads: int, width: int, groups: int, state: int
 ) -> None:
-    """Compile forward and backward for dense and packed training rows."""
+    """Compile dense and packed training launches and the dense cache-state variant."""
     length = _CHUNK * 2
     with torch.cuda.device(device):
         value = torch.zeros(1, length, heads, width, device=device, dtype=torch.float32, requires_grad=True)
@@ -498,3 +502,7 @@ def warm_mamba2_scan(
             layout = _layout(1, length, offsets, offsets, device)
             output, _ = _SSD.apply(value, key, key, decay, None, *layout, False)
             torch.autograd.grad(output.sum(), (value, key, decay))
+        layout = _layout(1, length, None, None, device)
+        initial = value.new_zeros((1, heads, width, state), requires_grad=True)
+        output, final = _SSD.apply(value, key, key, decay, initial, *layout, True)
+        torch.autograd.grad(output.sum() + final.sum(), (value, key, decay, initial))

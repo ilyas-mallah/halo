@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from halo.kernels.mamba2_triton import mamba2_scan
+from halo.kernels.mamba2_triton import mamba2_scan, warm_mamba2_scan
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.mamba2_reference import discretized_dt, mamba2_reference
 from tests.common.numerics import fro_rel_err
@@ -62,10 +62,13 @@ def _evaluate(inputs, start, weights, edges, reference):
     return {"output": output.detach(), "final": final.detach(), **gradients}
 
 
-def _check(device, batch, length, *, stress=False, packed=False):
+def _check(device, batch, length, *, stress=False, packed=False, mixer_init=False):
     edges = torch.tensor(_PACKED) if packed else None
     docs = batch if edges is None else len(edges) - 1
     inputs, rng = _inputs(device, batch, length, stress)
+    if mixer_init:
+        inputs["A"] = -torch.arange(1, _HEADS + 1, device=device, dtype=torch.float32)
+        inputs["dt_bias"].fill_(1)
     state_shape = (docs, _HEADS, _WIDTH, _STATE)
     start = 0.25 * torch.randn(state_shape, device=device, generator=rng) if packed else None
     weights = (
@@ -84,7 +87,13 @@ def _check(device, batch, length, *, stress=False, packed=False):
 @gpu_test_main(exact_world_size=1, prefix="mamba2_triton")
 def run(ctx):
     checks: dict[str, bool] = {}
+    record_check(
+        checks,
+        "warm_layouts",
+        functools.partial(warm_mamba2_scan, ctx.device, torch.bfloat16, _HEADS, _WIDTH, _GROUPS, _STATE),
+    )
     record_check(checks, "init_ranges", functools.partial(_check, ctx.device, 1, 2048))
+    record_check(checks, "mixer_init", functools.partial(_check, ctx.device, 1, 512, mixer_init=True))
     record_check(checks, "fast_decay", functools.partial(_check, ctx.device, 1, 1024, stress=True))
     record_check(checks, "packed_with_initial_state", functools.partial(_check, ctx.device, 2, 257, packed=True))
     return {"checks": checks}

@@ -128,7 +128,9 @@ def _warm_mamba_mixers(model: nn.Module) -> None:
             weight = module.in_proj.weight
             if weight.is_cuda:
                 shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size)
-                layouts.update((weight.device, dtype, *shape) for dtype in (weight.dtype, torch.bfloat16))
+                layouts.add((weight.device, torch.bfloat16, *shape))
+                if weight.dtype in (torch.float16, torch.float32):
+                    layouts.add((weight.device, weight.dtype, *shape))
     for layout in sorted(layouts, key=str):
         warm_mamba2_scan(*layout)
 
