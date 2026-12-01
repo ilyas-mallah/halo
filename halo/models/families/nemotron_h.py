@@ -1,4 +1,4 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on FLA's fused kernel, split per
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on a fused Triton kernel, split per
 document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
 signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 class _RowBoundaries(NamedTuple):
     """Where the documents of a batch of rows start, as the scan's offsets into the ``batch * length`` tokens, on the
-    device and as the host copy FLA reads its chunk grid from."""
+    device and as the host copy the scan builds its chunk table from."""
 
     documents: int
     cu_seqlens: torch.Tensor
@@ -217,6 +217,6 @@ def apply_nemotron_h_patches() -> None:
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan onto FLA's kernel, its time-step limit, Radio's lambda1, and PEFT's "
+            "Patched Nemotron-H's Mamba scan onto the Triton scan, its time-step limit, Radio's lambda1, and PEFT's "
             "Mamba target check to admit out_proj"
         )

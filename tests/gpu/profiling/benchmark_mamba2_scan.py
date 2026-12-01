@@ -1,18 +1,15 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba scan at Lightning's per layer shapes: the float64 checks of the Triton scan, then forward and
-forward plus backward time of the einsum oracle, the FLA scan and the Triton scan over the 12 sweep points.
+forward plus backward time of the einsum oracle and the Triton scan over the 12 sweep points.
 Takes no arguments, prints its table."""
 
 import functools
-import itertools
 import statistics
 import traceback
 
 import torch
-from torch.profiler import ProfilerActivity, profile
 
-import halo.kernels.mamba2_scan as fla_scan
-import halo.kernels.mamba2_ssd as triton_scan
+import halo.kernels.mamba2_scan as triton_scan
 from tests.common.nemotron_scan_oracle import grouped_chunk_scan
 from tests.gpu.kernels import test_mamba2_scan as float64_checks
 
@@ -21,14 +18,6 @@ _LIMIT = (0.0, float("inf"))
 _SEQUENCE_LENGTHS = (1024, 2048, 4096, 8192, 16384, 32768)
 _BATCH_TOKEN_CAP = 49152
 _REPEATS = 9
-_KERNELS = {
-    "scores": "_group_scores_kernel",
-    "state_forward": "_state_forward_kernel",
-    "scan_forward": "_scan_forward_kernel",
-    "state_backward": "_state_backward_kernel",
-    "head_backward": "_head_backward_kernel",
-    "group_backward": "_group_backward_kernel",
-}
 
 
 def _inputs(device, rows: int, length: int) -> dict[str, torch.Tensor]:
@@ -63,7 +52,6 @@ def _fused(module, v):
 
 _IMPLEMENTATIONS = {
     "einsum": _einsum,
-    "fla": functools.partial(_fused, fla_scan),
     "triton": functools.partial(_fused, triton_scan),
 }
 
@@ -137,47 +125,10 @@ def _run_checks(device) -> None:
             print(f"CHECK FAIL {name}", flush=True)
 
 
-def _microseconds(step, kernel: str) -> float:
-    for _ in range(2):
-        step()
-    torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as profiled:
-        for _ in range(3):
-            step()
-        torch.cuda.synchronize()
-    return next(e.device_time_total / e.count for e in profiled.key_averages() if e.key == kernel)
-
-
-def _tune(device) -> None:
-    """Each kernel's launch configuration, one kernel at a time, at the 8,192 token point."""
-    values = _inputs(device, 1, 8192)
-    weights = torch.randn_like(_IMPLEMENTATIONS["triton"](values))
-
-    def step():
-        for tensor in values.values():
-            tensor.grad = None
-        _IMPLEMENTATIONS["triton"](values).backward(weights)
-
-    for name, kernel in _KERNELS.items():
-        timings = {}
-        for warps, stages in itertools.product((4, 8), (1, 2, 3, 4)):
-            triton_scan._LAUNCH[name] = {"num_warps": warps, "num_stages": stages}
-            try:
-                timings[warps, stages] = _microseconds(step, kernel)
-            except Exception as error:
-                timings[warps, stages] = float("inf")
-                print(f"TUNE {name} warps {warps} stages {stages}: {type(error).__name__}", flush=True)
-        for (warps, stages), micro in sorted(timings.items(), key=lambda item: item[1])[:4]:
-            print(f"TUNE {name:15s} warps {warps} stages {stages}: {micro:9.1f} us", flush=True)
-        warps, stages = min(timings, key=timings.get)
-        triton_scan._LAUNCH[name] = {"num_warps": warps, "num_stages": stages}
-
-
 def main() -> None:
     device = torch.device("cuda")
     print(torch.cuda.get_device_name(), flush=True)
     _run_checks(device)
-    _tune(device)
     for length in _SEQUENCE_LENGTHS:
         for rows in dict.fromkeys((1, _BATCH_TOKEN_CAP // length)):
             for name, line in _time_point(device, rows, length).items():
