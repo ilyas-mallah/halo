@@ -2,6 +2,7 @@
 """Independent recurrence checks for the public mamba2_scan function."""
 
 import argparse
+import gc
 import importlib
 import math
 import traceback
@@ -123,9 +124,51 @@ def run_case(scan, length, dtype, packed, noncontiguous, stress, carry):
         raise AssertionError("repeat produced different outputs or gradients")
 
 
+def invalid_groups(scan):
+    values = list(make_values(2, torch.float32, False, False))
+    values[0] = values[0][:, :, :7, :]
+    values[1] = values[1][:, :, :7]
+    for index in (2, 5, 6):
+        values[index] = values[index][:7]
+    try:
+        scan(*values, True, (0.0, 0.1))
+        torch.cuda.synchronize()
+    except (ValueError, RuntimeError, AssertionError, IndexError) as error:
+        print(f"  rejected: {type(error).__name__}: {error}", flush=True)
+        return
+    raise AssertionError("seven heads with two groups were accepted")
+
+
+def allocation_scaling(scan):
+    peaks = []
+    for length in (512, 1024, 2048):
+        values = make_values(length, torch.bfloat16, False, False)
+        scan(*values, True, (0.001, 0.1))[0].sum().backward()
+        torch.cuda.synchronize()
+        del values
+        gc.collect()
+        torch.cuda.empty_cache()
+        values = make_values(length, torch.bfloat16, False, False)
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        output, _ = scan(*values, True, (0.001, 0.1))
+        output.sum().backward()
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated() - baseline
+        peaks.append(peak)
+        print(f"  length={length} peak_extra_bytes={peak}", flush=True)
+        del output, values
+        gc.collect()
+    ratio = peaks[-1] / max(peaks[-2], 1)
+    print(f"  doubling_ratio={ratio:.3f}", flush=True)
+    if ratio > 3.5:
+        raise AssertionError(f"peak allocated memory grew {ratio:.3f}x when length doubled")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--module", default="halo.kernels.mamba2_scan")
+    parser.add_argument("--case", type=int, choices=range(9))
     args = parser.parse_args()
     scan = importlib.import_module(args.module).mamba2_scan
     cases = [
@@ -137,17 +180,22 @@ def main():
         (65, torch.float32, None, True, False, False),
         (65, torch.float32, None, False, True, True),
     ]
+    checks = [(str(case), lambda case=case: run_case(scan, *case)) for case in cases]
+    checks.extend(
+        [("invalid_groups", lambda: invalid_groups(scan)), ("allocation_scaling", lambda: allocation_scaling(scan))]
+    )
+    selected = list(enumerate(checks)) if args.case is None else [(args.case, checks[args.case])]
     failed = 0
-    for case in cases:
-        print(f"CASE {case}", flush=True)
+    for index, (name, check) in selected:
+        print(f"CASE {index} {name}", flush=True)
         try:
-            run_case(scan, *case)
+            check()
             print("PASS", flush=True)
         except Exception:
             failed += 1
             traceback.print_exc()
             print("FAIL", flush=True)
-    print(f"RESULT {len(cases) - failed}/{len(cases)} passed", flush=True)
+    print(f"RESULT {len(selected) - failed}/{len(selected)} passed", flush=True)
     return int(bool(failed))
 
 
