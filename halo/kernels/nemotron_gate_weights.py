@@ -113,10 +113,14 @@ def nemotron_gate_weights(
     return _NemotronGateWeights.apply(logits, scores, indices, scale, epsilon, normalize)
 
 
-def warm_nemotron_gate_weights(logits: torch.Tensor, top_k: int, scale: float, epsilon: float, normalize: bool) -> None:
+def warm_nemotron_gate_weights(
+    logits: torch.Tensor, top_k: int, scale: float, epsilon: float, normalize: bool
+) -> None:
     """Load both gate kernels before the first dispatch, including under reentrant checkpointing."""
-    with torch.inference_mode(False), torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(
-        lambda t: t, lambda t: t
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
     ):
         probe = torch.zeros((1, logits.shape[1]), device=logits.device, dtype=logits.dtype, requires_grad=True)
         indices = torch.arange(top_k, device=logits.device).view(1, -1)
