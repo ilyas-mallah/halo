@@ -119,9 +119,10 @@ def _scan_forward_kernel(
 
 @triton.jit
 def _state_backward_kernel(
-    dy_ptr, c_ptr, dt_ptr, a_ptr, dfinal_ptr, grads_ptr, dinitial_ptr, chunk_start, chunk_len, doc_first, doc_chunks,
+    dy_ptr, c_ptr, dt_ptr, a_ptr, dfinal_ptr, states_ptr, grads_ptr, edges_ptr, dinitial_ptr, chunk_start, chunk_len, doc_first, doc_chunks,
     stride_c_t, stride_c_g, stride_dt_t, heads, heads_per_group,
     HAS_DFINAL: tl.constexpr, HAS_DINITIAL: tl.constexpr, BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BN: tl.constexpr,
+    TILES: tl.constexpr,
 ):  # fmt: skip
     """The gradient of the state leaving each chunk, ``grads[chunk, head]``, swept from a document's last chunk back."""
     doc, head, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -137,13 +138,13 @@ def _state_backward_kernel(
         grad = tl.zeros((P, BN), dtype=tl.float32)
     for index in range(count):
         chunk = first + count - 1 - index
-        tl.store(
-            grads_ptr + (chunk * heads + head).to(tl.int64) * P * N + state_offsets,
-            grad.to(grads_ptr.dtype.element_ty),
-        )
+        slot = (chunk * heads + head).to(tl.int64)
+        tl.store(grads_ptr + slot * P * N + state_offsets, grad.to(grads_ptr.dtype.element_ty))
         tokens = tl.load(chunk_start + chunk) + rows
         valid = rows < tl.load(chunk_len + chunk)
         _, running, total = _decay(dt_ptr, a_head, tokens, valid, head, stride_dt_t)
+        entering = tl.load(states_ptr + slot * P * N + state_offsets).to(tl.float32)
+        tl.store(edges_ptr + slot * TILES + tile, tl.exp(total) * tl.sum(tl.sum(grad * entering, axis=1), axis=0))
         dy = tl.load(dy_ptr + tokens[:, None] * heads * P + head * P + ps[None, :], mask=valid[:, None], other=0.0)
         c = tl.load(
             c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + ns[None, :], mask=valid[:, None], other=0.0
@@ -156,9 +157,9 @@ def _state_backward_kernel(
 
 @triton.jit
 def _head_backward_kernel(
-    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, dx_ptr, ddt_ptr, da_ptr, dd_ptr,
+    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, edges_ptr, dx_ptr, ddt_ptr, da_ptr, dd_ptr,
     chunk_start, chunk_len, stride_x_t, stride_x_h, stride_bc_t, stride_bc_g, stride_dt_t, heads, groups, heads_per_group,
-    BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
+    BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr, TILES: tl.constexpr,
 ):  # fmt: skip
     """One chunk of one head: the gradients of x, dt and A."""
     chunk, head = tl.program_id(0), tl.program_id(1)
@@ -194,8 +195,8 @@ def _head_backward_kernel(
     d_into = _dot(b, tl.trans(grad.to(b.dtype))) * into[:, None]
     d_state = tl.sum(d_into * x32, axis=1) * dt
     d_running -= d_state
-    edge = tl.sum(d_state, axis=0) + tl.exp(total) * tl.sum(
-        tl.sum(grad.to(tl.float32) * state.to(tl.float32), axis=1), axis=0
+    edge = tl.sum(d_state, axis=0) + tl.sum(
+        tl.load(edges_ptr + (chunk * heads + head) * TILES + tl.arange(0, TILES)), axis=0
     )
     d_running += tl.where(rows == BQ - 1, edge, 0.0)
 
@@ -207,8 +208,8 @@ def _head_backward_kernel(
         mask=valid[:, None],
     )
     tl.store(ddt_ptr + tokens * heads + head, tl.sum(d_values * x32, axis=1) + d_log * a_head, mask=valid)
-    tl.store(da_ptr + chunk * heads + head, tl.sum(d_log * dt, axis=0))
-    tl.store(dd_ptr + chunk * heads + head, tl.sum(tl.sum(dy * x32, axis=1), axis=0))
+    tl.store(da_ptr + tokens * heads + head, d_log * dt, mask=valid)
+    tl.store(dd_ptr + tokens * heads + head, tl.sum(dy * x32, axis=1), mask=valid)
 
 
 @triton.jit
@@ -339,21 +340,22 @@ class _Scan(torch.autograd.Function):
         dy = dy.contiguous()
         dfinal = None if dfinal is None else dfinal.contiguous()
         grads = torch.empty_like(states)
+        edges = torch.empty(chunks, heads, state_size // tile, device=x.device)
         dinitial = torch.empty(documents, heads, head_dim, state_size, device=x.device) if ctx.has_initial else None
         _state_backward_kernel[(documents, heads, state_size // tile)](
-            dy, c, dt, a, dfinal, grads, dinitial, layout.chunk_start, layout.chunk_len, layout.doc_first, layout.doc_chunks,
+            dy, c, dt, a, dfinal, states, grads, edges, dinitial, layout.chunk_start, layout.chunk_len, layout.doc_first, layout.doc_chunks,
             c.stride(0), c.stride(1), dt.stride(0), heads, heads // groups,
             HAS_DFINAL=dfinal is not None, HAS_DINITIAL=dinitial is not None,
-            BQ=_CHUNK, P=head_dim, N=state_size, BN=tile,
+            BQ=_CHUNK, P=head_dim, N=state_size, BN=tile, TILES=state_size // tile,
             **_LAUNCH['state_backward'],
         )  # fmt: skip
         dx, db, dc = (torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in (x, b, c))
         ddt = torch.empty_like(dt)
-        da, dd = torch.empty(chunks, heads, device=x.device), torch.empty(chunks, heads, device=x.device)
+        da, dd = torch.empty(tokens, heads, device=x.device), torch.empty(tokens, heads, device=x.device)
         _head_backward_kernel[(chunks, heads)](
-            x, b, c, dt, a, d, dy, scores, states, grads, dx, ddt, da, dd, layout.chunk_start, layout.chunk_len,
+            x, b, c, dt, a, d, dy, scores, states, grads, edges, dx, ddt, da, dd, layout.chunk_start, layout.chunk_len,
             x.stride(0), x.stride(1), b.stride(0), b.stride(1), dt.stride(0), heads, groups, heads // groups,
-            BQ=_CHUNK, P=head_dim, N=state_size,
+            BQ=_CHUNK, P=head_dim, N=state_size, TILES=state_size // tile,
             **_LAUNCH['head_backward'],
         )  # fmt: skip
         _group_backward_kernel[(chunks, groups)](
