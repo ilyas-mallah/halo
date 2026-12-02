@@ -27,6 +27,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
     _gate_weights_warmed = False
+    _fused_act_fn = None
     # Rows per local expert from which the Triton FFN beats torch's GEMMs around the fused relu2 on an H100.
     FUSED_FFN_MIN_ROWS = 6144
 
@@ -39,8 +40,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
-        if type(self.act_fn) is ReLUSquaredActivation:
-            self.act_fn = FusedReLUSquared()
+        # The container's own activation stays on the layer, as the checkpoint declared it: the fused relu2
+        # is a compute path for exactly that activation, not a replacement.
+        self._fused_act_fn = FusedReLUSquared() if type(self.act_fn) is ReLUSquaredActivation else None
         shared = getattr(self, self._shared_expert_attr)
         if type(getattr(shared, "act_fn", None)) is ReLUSquaredActivation:
             shared.act_fn = FusedReLUSquared(warm_backward=True)
@@ -55,7 +57,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """The container's own activation, autocast off: its relu2 squares, which autocast returns in fp32, and
+        ``grouped_mm`` casts nothing back. Where that activation is exactly the stock relu2 on CUDA, the fused
+        kernel computes it without replacing the object the checkpoint declared."""
+        if tokens.is_cuda and self._fused_act_fn is not None:
+            return self._fused_act_fn(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
