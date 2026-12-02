@@ -1,6 +1,7 @@
 """The in process arm schedule: blocks of steps under one arm each, the switches set at the block's first step, and
 the medians that leave out a block's first step and the profiled ones."""
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from halo.callbacks.arm_schedule import (
 def restore_switches(monkeypatch):
     monkeypatch.setattr(wire_module, "WIRE_CHUNKS", 1)
     monkeypatch.setattr(layer_module, "_SHARED_OVERLAP_ENABLED", False)
+    monkeypatch.delenv("HALO_FUSED_EXPERT_DIVIDE", raising=False)
 
 
 class FakeOptimizer:
@@ -36,8 +38,9 @@ class FakeOptimizer:
 
 def test_the_spec_parses_into_arms():
     assert parse_schedule("5:4:off,o4,wire2+shared") == (5, 4, ["off", "o4", "wire2+shared"])
-    assert parse_arm("off") == {"o4": False, "shared": False, "wire": 1}
-    assert parse_arm("wire2+shared") == {"o4": False, "shared": True, "wire": 2}
+    assert parse_arm("off") == {"o4": False, "o7": False, "shared": False, "wire": 1}
+    assert parse_arm("wire2+shared") == {"o4": False, "o7": False, "shared": True, "wire": 2}
+    assert parse_arm("o7") == {"o4": False, "o7": True, "shared": False, "wire": 1}
     with pytest.raises(ValueError, match="unknown arm switch"):
         parse_arm("wire")
 
@@ -87,6 +90,19 @@ def test_nothing_is_added_without_the_schedule_env(monkeypatch):
     assert arm_callbacks() == []
     monkeypatch.setenv("HALO_ARM_SCHEDULE", "1:2:off,o4")
     assert [type(cb) for cb in arm_callbacks()] == [ArmSchedule]
+
+
+def test_the_o7_arm_sets_the_fused_divide_env_and_the_next_arm_clears_it(tmp_path):
+    schedule = ArmSchedule("1:2:o7,off", str(tmp_path))
+    state = SimpleNamespace(global_step=0)
+    seen = []
+    for step in range(5):
+        state.global_step = step
+        schedule.on_step_begin(None, state, None)
+        seen.append(os.environ.get("HALO_FUSED_EXPERT_DIVIDE"))
+        state.global_step = step + 1
+        schedule.on_step_end(None, state, None)
+    assert seen == [None, "1", "1", None, None]
 
 
 if __name__ == "__main__":

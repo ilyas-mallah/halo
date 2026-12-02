@@ -1,6 +1,6 @@
 """An in process arm schedule: one launch walks blocks of steps, each under one arm, and times every step per arm.
-``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,...`` (off unless set); an arm is ``off`` or ``+`` joined ``o4``, ``shared``,
-``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip.
+``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,...`` (off unless set); an arm is ``off`` or ``+`` joined ``o4``, ``o7``,
+``shared``, ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip.
 Each rank writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.expert_parallel.moe_layer import layer as moe_layer
 from halo.distributed.expert_parallel.moe_layer import wire_pipeline
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.trainers.parallelism.grad_clipping import FUSED_EXPERT_DIVIDE_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +36,9 @@ def parse_schedule(text: str) -> tuple[int, int, list[str]]:
 
 def parse_arm(name: str) -> dict:
     """The switch state of one arm; a switch the arm does not name is off."""
-    state = {"o4": False, "shared": False, "wire": 1}
+    state = {"o4": False, "o7": False, "shared": False, "wire": 1}
     for part in [] if name == "off" else name.split("+"):
-        if part in ("o4", "shared"):
+        if part in ("o4", "o7", "shared"):
             state[part] = True
         elif part.startswith("wire") and part[4:].isdigit():
             state["wire"] = int(part[4:])
@@ -69,6 +70,11 @@ def apply_arm(state: dict, model=None, optimizer=None) -> dict:
     """Set the arm's switches in this process; the returned dict says which took effect."""
     wire_pipeline.WIRE_CHUNKS = state["wire"]
     moe_layer._SHARED_OVERLAP_ENABLED = state["shared"]
+    # O7 is read from the environment at every step's expert divide.
+    if state["o7"]:
+        os.environ[FUSED_EXPERT_DIVIDE_ENV] = "1"
+    else:
+        os.environ.pop(FUSED_EXPERT_DIVIDE_ENV, None)
     return {"o4": set_bank_overlap(model, optimizer, state["o4"]) if model is not None else False}
 
 
