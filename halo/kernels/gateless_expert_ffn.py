@@ -54,6 +54,8 @@ def _expert_row_tile(pid_m, offs_ptr, num_experts, BLOCK_M: tl.constexpr):
 def _store_epilogue(acc, c_ptr, aux_ptr, rm, rn, row_end, N, stride_cm, EPILOGUE: tl.constexpr):
     c_offs = rm[:, None].to(tl.int64) * stride_cm + rn[None, :]
     c_mask = (rm < row_end)[:, None] & (rn < N)[None, :]
+    # Match the grouped GEMM's rounding before either activation epilogue.
+    acc = acc.to(c_ptr.dtype.element_ty).to(tl.float32)
     if EPILOGUE == 1:
         acc = tl.maximum(acc, 0.0)
         acc = acc * acc

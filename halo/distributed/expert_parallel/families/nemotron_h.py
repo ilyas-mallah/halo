@@ -60,7 +60,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         """The container's own activation, autocast off: its relu2 squares, which autocast returns in fp32, and
         ``grouped_mm`` casts nothing back. Where that activation is exactly the stock relu2 on CUDA, the fused
         kernel computes it without replacing the object the checkpoint declared."""
-        if tokens.is_cuda and self._fused_act_fn is not None:
+        if tokens.is_cuda and type(self.act_fn) is ReLUSquaredActivation and self._fused_act_fn is not None:
             return self._fused_act_fn(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
@@ -72,7 +72,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         sizes where it wins; the host-side row count decides, so nothing is read back."""
         up, down = self.up_proj, self.down_proj
         if (
-            sorted_tokens.shape[0] >= self.FUSED_FFN_MIN_ROWS * self.experts_per_rank
+            sorted_tokens.is_cuda
+            and sorted_tokens.shape[0] >= self.FUSED_FFN_MIN_ROWS * self.experts_per_rank
+            and type(self.act_fn) is ReLUSquaredActivation
+            and sorted_tokens.shape[1] % HOPPER_TILES.up.block_k == 0
+            and up.shape[2] % 8 == 0
+            and up.is_contiguous()
+            and down.is_contiguous()
             and not (self._expert_adapters_enabled and self._expert_lora_attrs)
             and self._lowp is None
             and sorted_tokens.dtype == up.dtype == down.dtype == out_dtype == torch.bfloat16

@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.families import nemotron_h as nemotron_family
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
-from halo.kernels.relu_squared import FusedReLUSquared, _ReLUSquared, _relu_squared_kernel
+from halo.kernels.relu_squared import FusedReLUSquared, _relu_squared_kernel, _ReLUSquared
 from tests.common.harness import gpu_test_main, record_check
 
 
@@ -43,12 +43,15 @@ def test_relu_squared(dtype, autocast):
 
 def test_hopper_ffn_gate():
     """The Triton FFN takes over only past 6,144 received rows per local expert, on plain bf16 weights, with no
-    adapters and no low precision, on SM90; every other call keeps the grouped GEMM base path, this card included."""
+    adapters and no low precision, on SM90; every other call keeps the grouped GEMM base path."""
+
     def layer(adapters, lowp):
         instance = nemotron_family.EPNemotronHMoELayer.__new__(nemotron_family.EPNemotronHMoELayer)
+        torch.nn.Module.__init__(instance)
         instance.experts_per_rank = 16
-        instance.up_proj = torch.zeros(4, 8, device="cuda", dtype=torch.bfloat16)
-        instance.down_proj = torch.zeros(4, 8, device="cuda", dtype=torch.bfloat16)
+        instance.act_fn = nemotron_family.ReLUSquaredActivation()
+        instance.up_proj = torch.zeros(16, 64, 8, device="cuda", dtype=torch.bfloat16)
+        instance.down_proj = torch.zeros(16, 8, 64, device="cuda", dtype=torch.bfloat16)
         instance._expert_adapters_enabled = adapters
         instance._expert_lora_attrs = ("up_proj",) if adapters else ()
         instance._lowp = lowp
@@ -57,7 +60,7 @@ def test_hopper_ffn_gate():
     rows = nemotron_family.EPNemotronHMoELayer.FUSED_FFN_MIN_ROWS * 16
 
     def call(count, *, dtype=torch.bfloat16, cap=(9, 0), adapters=False, lowp=None, real_cap=False):
-        tokens = torch.zeros(count, 8, device="cuda", dtype=dtype)
+        tokens = torch.zeros(count, 64, device="cuda", dtype=dtype)
         offs = torch.zeros(16, device="cuda", dtype=torch.int32)
         ids = torch.zeros(count, device="cuda", dtype=torch.int32)
         with (
@@ -75,7 +78,8 @@ def test_hopper_ffn_gate():
     assert call(rows, adapters=True) == "eager", "expert adapters keep the base path"
     assert call(rows, lowp=torch.float8_e4m3fn) == "eager", "low precision weights keep the base path"
     assert call(rows, dtype=torch.float16) == "eager", "fp16 tokens keep the base path"
-    assert call(rows, real_cap=True) == "eager", "this card is not SM90"
+    expected = "triton" if torch.cuda.get_device_capability()[0] == 9 else "eager"
+    assert call(rows, real_cap=True) == expected
 
 
 def test_relu_squared_keeps_other_dtypes_eager():
@@ -146,9 +150,7 @@ def run(ctx) -> dict:
         for autocast in (False, True):
             record_check(checks, f"relu_squared[{dtype}-{autocast}]", lambda: test_relu_squared(dtype, autocast))
     record_check(checks, "relu_squared_saves_only_its_output", test_relu_squared_saves_only_its_output)
-    record_check(
-        checks, "relu_squared_keeps_other_dtypes_eager", test_relu_squared_keeps_other_dtypes_eager
-    )
+    record_check(checks, "relu_squared_keeps_other_dtypes_eager", test_relu_squared_keeps_other_dtypes_eager)
     record_check(checks, "hopper_ffn_gate", test_hopper_ffn_gate)
     record_check(checks, "shared_backward_warms_before_recompute", test_shared_backward_warms_before_recompute)
     for experts, top_k in ((128, 6), (64, 4), (29, 3)):
