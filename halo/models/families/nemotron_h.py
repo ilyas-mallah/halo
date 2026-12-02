@@ -5,8 +5,9 @@ signature fails loud. The composite's head accessors, which change no forward, a
 import functools
 import itertools
 import logging
+from collections.abc import Callable
 from types import ModuleType
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
@@ -14,7 +15,10 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.integrations.accelerate import force_accelerate_hooks
 
+from halo.kernels.mamba2_conv import causal_conv1d_silu
+from halo.kernels.mamba2_gated_norm import gated_group_rms_norm
 from halo.kernels.mamba2_scan import mamba2_scan
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -43,7 +47,7 @@ def _resolve_row_boundaries(seq_idx: torch.Tensor) -> _RowBoundaries:
 
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
-_row_boundaries = TensorMemo(_resolve_row_boundaries)
+_row_boundaries = cast(Callable[[torch.Tensor], _RowBoundaries], TensorMemo(_resolve_row_boundaries))
 
 
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)
@@ -66,8 +70,8 @@ def _document_chunk_scan(
     """Autocast off, as it would run the scan's fp32 decay and state in bf16. A row of one document takes no offsets."""
     with torch.autocast(hidden_states.device.type, enabled=False):
         boundaries = None if seq_idx is None else _row_boundaries(seq_idx)
-        packed = boundaries is not None and boundaries.documents > hidden_states.shape[0]
-        if packed and (initial_states is not None or return_final_states):
+        packed = boundaries if boundaries is not None and boundaries.documents > hidden_states.shape[0] else None
+        if packed is not None and (initial_states is not None or return_final_states):
             raise ValueError(
                 "A row holding several documents has no one state to carry through a cache; seq_idx marks "
                 "training rows, which take none."
@@ -84,8 +88,8 @@ def _document_chunk_scan(
             dt_limit=dt_limit,
             initial_states=initial_states,
             return_final_states=return_final_states,
-            cu_seqlens=boundaries.cu_seqlens if packed else None,
-            cu_seqlens_cpu=boundaries.cu_seqlens_cpu if packed else None,
+            cu_seqlens=packed.cu_seqlens if packed is not None else None,
+            cu_seqlens_cpu=packed.cu_seqlens_cpu if packed is not None else None,
         )
     return (output, final_state) if return_final_states else output
 
@@ -94,6 +98,50 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     """The mixer's own path, so the fused kernel a later ``mamba-ssm`` install would select cannot read ``in_proj`` and
     ``out_proj`` past their adapters, or refuse ``seq_idx``."""
     return None
+
+
+@force_accelerate_hooks("conv1d")
+def _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs):
+    """Upstream's forward with no cache, its silu gate and group RMSNorm one kernel pair in place of the eager ops. The
+    scan adds the ``D`` skip."""
+    batch, length, _ = hidden_states.shape
+    dtype = hidden_states.dtype
+    projected = self.in_proj(nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask))
+    gate, conv_input, dt = projected.split([self.intermediate_size, self.conv_dim, self.num_heads], dim=-1)
+    if self.activation != "silu":
+        raise ValueError(f"The fused conv computes silu, not {self.activation!r}")
+    conv_output = causal_conv1d_silu(
+        conv_input, self.conv1d.weight.squeeze(1), self.conv1d.bias, kwargs.get("seq_idx")
+    )
+    conv_output = nemotron_modeling.apply_mask_to_padding_states(conv_output, attention_mask)
+    group_width = self.n_groups * self.ssm_state_size
+    x, B, C = torch.split(conv_output, [self.intermediate_size, group_width, group_width], dim=-1)
+    x = x.view(batch, length, self.num_heads, self.head_dim)
+    scan_output = nemotron_modeling.mamba2_chunk_scan(
+        x,
+        dt,
+        -torch.exp(self.A_log.float()),
+        B.view(batch, length, self.n_groups, self.ssm_state_size),
+        C.view(batch, length, self.n_groups, self.ssm_state_size),
+        chunk_size=self.chunk_size,
+        D=self.D,
+        z=None,
+        return_final_states=False,
+        dt_bias=self.dt_bias,
+        dt_softplus=True,
+        initial_states=None,
+        dt_limit=self.time_step_limit,
+        **kwargs,
+    )
+    normed = gated_group_rms_norm(
+        scan_output,
+        gate,
+        self.norm.weight,
+        self.norm.variance_epsilon,
+        self.norm.group_size,
+        dtype,
+    )
+    return self.out_proj(normed)
 
 
 def _patch_mamba_mixer() -> None:
@@ -107,13 +155,15 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if cache is not None or not hidden_states.is_cuda:
+            return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        return _mixer_forward_without_cache(self, hidden_states, attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
