@@ -39,10 +39,11 @@ def test_random_draws_are_read_from_modules_and_config(model, draws):
     assert draws_random_numbers(model) is draws
 
 
-@pytest.mark.parametrize("stock, expected", [(None, False), ("1", None)])
-def test_the_roundtrip_is_dropped_only_for_a_model_without_draws(monkeypatch, stock, expected):
-    if stock:
-        monkeypatch.setenv("HALO_CHECKPOINT_RNG", stock)
+@pytest.mark.parametrize("env, expected", [(None, None), ("1", None), ("0", False)])
+def test_the_roundtrip_is_dropped_only_on_request_for_a_model_without_draws(monkeypatch, env, expected):
+    monkeypatch.delenv("HALO_CHECKPOINT_RNG", raising=False)
+    if env:
+        monkeypatch.setenv("HALO_CHECKPOINT_RNG", env)
     model = _Model()
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     kwargs = model.seen[0]
