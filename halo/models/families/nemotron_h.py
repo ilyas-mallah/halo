@@ -1,20 +1,21 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on a fused Triton kernel, split per
 document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
 signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
 import functools
+import itertools
 import logging
 from types import ModuleType
 from typing import NamedTuple
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
-import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.mamba2_scan import mamba2_scan
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -24,136 +25,25 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
-# is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
-_MAX_PADDED_AREA = 1.25
+
+class _RowBoundaries(NamedTuple):
+    """Where the documents of a batch of rows start, as the scan's offsets into the ``batch * length`` tokens, on the
+    device and as the host copy the scan builds its chunk table from."""
+
+    documents: int
+    cu_seqlens: torch.Tensor
+    cu_seqlens_cpu: torch.Tensor
 
 
-class _RowLayout(NamedTuple):
-    """Every document in row-major order: each row's lengths, and the documents sharing a padded batch, longest
-    first."""
-
-    lengths_per_row: tuple[tuple[int, ...], ...]
-    batches: tuple[tuple[int, ...], ...]
-
-
-def _padded_batches(lengths: list[int]) -> tuple[tuple[int, ...], ...]:
-    batches: list[list[int]] = []
-    tokens = 0
-    for index in sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True):
-        if batches and lengths[batches[-1][0]] * (len(batches[-1]) + 1) <= _MAX_PADDED_AREA * (
-            tokens + lengths[index]
-        ):
-            batches[-1].append(index)
-            tokens += lengths[index]
-        else:
-            batches.append([index])
-            tokens = lengths[index]
-    return tuple(tuple(batch) for batch in batches)
-
-
-def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
+def _resolve_row_boundaries(seq_idx: torch.Tensor) -> _RowBoundaries:
     batch, length = seq_idx.shape
-    per_row: list[list[int]] = [[] for _ in range(batch)]
-    for document in row_documents(seq_idx, None, batch, length, seq_idx.device):
-        per_row[document.row].append(document.stop - document.start)
-    return _RowLayout(
-        tuple(tuple(lengths) for lengths in per_row),
-        _padded_batches([length for lengths in per_row for length in lengths]),
-    )
+    documents = row_documents(seq_idx, None, batch, length, seq_idx.device)
+    cu_seqlens_cpu = torch.tensor([0, *itertools.accumulate(d.stop - d.start for d in documents)])
+    return _RowBoundaries(len(documents), cu_seqlens_cpu.to(seq_idx.device), cu_seqlens_cpu)
 
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
-_row_layout = TensorMemo(_resolve_row_layout)
-
-
-def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
-    """Upstream's chunk scan, with the state contractions per group, as a group's heads share B and C and upstream
-    copies them per head. Letters as upstream's: batch, chunk, l and s positions in a chunk, head, p head_dim, n state;
-    g a group and q a head within it. Returns the output and the state past the last chunk."""
-    batch, length, heads, head_dim = hidden_states.shape
-    groups, state_size = B.shape[2:]
-    heads_per_group = heads // groups
-
-    dt = dt + dt_bias.to(dt.dtype)
-    if dt_softplus:
-        dt = F.softplus(dt)
-    dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
-
-    hidden_states = hidden_states.float()
-    pad_size = (chunk_size - length % chunk_size) % chunk_size
-    residual = D[..., None] * nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size)
-
-    x, A, B, C = (
-        nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
-        for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
-    )
-    chunks = x.shape[1]
-    A = A.permute(0, 3, 1, 2)
-    A_cumsum = torch.cumsum(A, dim=-1)
-
-    L = torch.exp(nemotron_modeling.segment_sum(A))
-    G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
-    del G, L
-    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
-    del M
-
-    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
-    x_decay = (x * decay).reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
-    states = torch.einsum("bclgn,bclgqp->bcgqpn", B, x_decay).reshape(batch, chunks, heads, head_dim, state_size)
-    del x_decay
-
-    previous = (
-        torch.zeros_like(states[:, :1])
-        if initial_states is None
-        else initial_states[:, None].to(dtype=states.dtype, device=states.device)
-    )
-    decay_chunk = nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
-    joined = torch.cat([previous, states], dim=1)
-    new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
-    states, final_state = new_states[:, :-1], new_states[:, -1]
-
-    grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
-    y_off = (
-        torch.einsum("bclgn,bcgqpn->bclgqp", C, grouped_states).reshape(batch, chunks, chunk_size, heads, head_dim)
-        * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
-    )
-
-    output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
-    return (output[:, :length] if pad_size > 0 else output), final_state
-
-
-def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:
-    """One split per row, as one slice per document would zero-fill the whole row per document in the backward."""
-    return [
-        piece for row, lengths in zip(tensor.unbind(0), lengths_per_row, strict=True) for piece in row.split(lengths)
-    ]
-
-
-def _padded_stack(pieces: list[torch.Tensor]) -> torch.Tensor:
-    longest = pieces[0].shape[0]
-    return torch.stack(
-        [
-            piece
-            if piece.shape[0] == longest
-            else F.pad(piece, (0, 0) * (piece.dim() - 1) + (0, longest - piece.shape[0]))
-            for piece in pieces
-        ]
-    )
-
-
-def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_arguments) -> torch.Tensor:
-    """Each document alone from a zero state, chunks counted from its first token, whichever row and batch it takes."""
-    pieces = [_split_documents(tensor, layout.lengths_per_row) for tensor in (hidden_states, dt, B, C)]
-    lengths = [length for row in layout.lengths_per_row for length in row]
-    outputs: list[torch.Tensor | None] = [None] * len(lengths)
-    for batch in layout.batches:
-        hidden_batch, dt_batch, b_batch, c_batch = (_padded_stack([part[i] for i in batch]) for part in pieces)
-        scanned, _ = _grouped_chunk_scan(hidden_batch, dt_batch, A, b_batch, c_batch, **scan_arguments)
-        for index, row in zip(batch, scanned.unbind(0), strict=True):
-            outputs[index] = row[: lengths[index]]
-    return torch.cat(outputs).reshape(hidden_states.shape)
+_row_boundaries = TensorMemo(_resolve_row_boundaries)
 
 
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)
@@ -173,25 +63,29 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
-    scan_arguments = {
-        "chunk_size": chunk_size,
-        "D": D,
-        "dt_bias": dt_bias,
-        "dt_softplus": dt_softplus,
-        "dt_limit": dt_limit,
-    }
+    """Autocast off, as it would run the scan's fp32 decay and state in bf16. A row of one document takes no offsets."""
     with torch.autocast(hidden_states.device.type, enabled=False):
-        layout = None if seq_idx is None else _row_layout(seq_idx)
-        if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
-            if initial_states is not None or return_final_states:
-                raise ValueError(
-                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
-                    "training rows, which take none."
-                )
-            return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
-        output, final_state = _grouped_chunk_scan(
-            hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
+        boundaries = None if seq_idx is None else _row_boundaries(seq_idx)
+        packed = boundaries is not None and boundaries.documents > hidden_states.shape[0]
+        if packed and (initial_states is not None or return_final_states):
+            raise ValueError(
+                "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                "training rows, which take none."
+            )
+        output, final_state = mamba2_scan(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            initial_states=initial_states,
+            return_final_states=return_final_states,
+            cu_seqlens=boundaries.cu_seqlens if packed else None,
+            cu_seqlens_cpu=boundaries.cu_seqlens_cpu if packed else None,
         )
     return (output, final_state) if return_final_states else output
 
@@ -323,6 +217,6 @@ def apply_nemotron_h_patches() -> None:
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
+            "Patched Nemotron-H's Mamba scan onto the Triton scan, its time-step limit, Radio's lambda1, and PEFT's "
             "Mamba target check to admit out_proj"
         )

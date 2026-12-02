@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
+here: documents equal themselves alone, each GC mode equals no GC, the fused scan equals upstream's, and the recompute
 stays under its per-token memory bar."""
 
 import functools
@@ -33,7 +33,8 @@ _IN_PROJ_SCALE = 50.0
 # bf16 at the block's output, a document against itself alone.
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
-_FP32_SCAN = 1e-5
+# The fused scan on fp32 activations against upstream's fp32 body; ``test_mamba2_scan.py`` holds its bf16 error to float64.
+_FUSED_SCAN = 5e-3
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
 _RECOMPUTE_MB_PER_TOKEN = 0.85
@@ -125,8 +126,8 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
         nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
 
 
-def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+def test_the_fused_scan_equals_upstreams(device: torch.device, stock_scan) -> None:
+    """On the kernel's fp32 path, where the CPU suite cannot reach the kernel: output and gradients."""
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -151,9 +152,9 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         output.float().pow(2).sum().backward()
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
     (upstream, upstream_grads), (ours, grads) = results
-    assert max_abs_rel_err(ours, upstream) <= _FP32_SCAN
+    assert fro_rel_err(ours, upstream) <= _FUSED_SCAN
     for key, upstream_grad in upstream_grads.items():
-        assert fro_rel_err(grads[key], upstream_grad) <= _FP32_SCAN, key
+        assert fro_rel_err(grads[key], upstream_grad) <= _FUSED_SCAN, key
 
 
 def _checkpointed(block, use_reentrant: bool | None):
@@ -238,7 +239,7 @@ def run(ctx):
         lambda: test_upstreams_scan_refuses_the_marker(device, stock_scan, stock_fused),
     )
     record_check(
-        checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
+        checks, "the_fused_scan_equals_upstreams", lambda: test_the_fused_scan_equals_upstreams(device, stock_scan)
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):

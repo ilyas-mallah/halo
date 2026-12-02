@@ -12,7 +12,7 @@ At the start of every session, check the setup, get the participant's acknowledg
 
 ### 1. Check the setup
 
-Run the checks and show the participant the result. If one fails, stop and fix the setup with them. Ask them to run `bash competition/setup.sh` in their own terminal from the root of the checkout, adding `--name <repository>` if the private copy is not named `halo-private`: it asks questions, opens a browser and waits for them to install the App, so it does not finish from your shell. It is safe to run again. On a team only the lead runs it; in a teammate's clone of the lead's private copy, add a missing `halo` remote with `git remote add halo https://github.com/whitecircle/halo.git` instead. Do not create forks or repositories by hand.
+Run the checks and show the participant the result. If one fails, stop and fix the setup with them. Ask them to run `bash competition/setup.sh` in their own terminal from the root of the checkout, adding `--name <repository>` if the private copy is not named ``: it asks questions, opens a browser and waits for them to install the App, so it does not finish from your shell. It is safe to run again. On a team only the lead runs it; in a teammate's clone of the lead's private copy, add a missing `halo` remote with `git remote add halo https://github.com/whitecircle/halo.git` instead. Do not create forks or repositories by hand.
 
 | What must hold | How to check |
 |---|---|

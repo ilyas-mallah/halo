@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Nemotron-H's Mamba scan against upstream's and against each document run alone, and the values upstream's trainer
-reads differently from the release and both engines. ``in_proj`` is scaled up where a row must cross: at stock init a
-crossed boundary moves the logits by rounding alone."""
+"""Nemotron-H's Mamba scan wiring against upstream's scan and against each document run alone, with the fused kernel
+(CUDA only, held to its reference in ``tests/gpu/kernels/test_mamba2_scan.py``) replaced by its float64 reference, and
+the values upstream's trainer reads differently from the release and both engines. ``in_proj`` is scaled up where a row
+must cross: at stock init a crossed boundary moves the logits by rounding alone."""
 
 from types import ModuleType, SimpleNamespace
 
@@ -28,8 +29,10 @@ from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
+from tests.common.mamba2_reference import discretized_dt, mamba2_reference
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
+from tests.common.nemotron_scan_oracle import grouped_chunk_scan
 from tests.common.packed_flash_varlen import padding_tokenizer
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, word_level_tokenizer
 
@@ -67,8 +70,45 @@ def stock(monkeypatch):
     _restore_stock_attributes(monkeypatch)
 
 
+class _ReferenceScan:
+    """The fused kernel's signature over its float64 reference, which runs on CPU, recording what each call was given."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(
+        self,
+        hidden_states,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        dt_softplus,
+        dt_limit,
+        initial_states=None,
+        return_final_states=False,
+        cu_seqlens=None,
+        cu_seqlens_cpu=None,
+    ):
+        self.calls.append(
+            {"cu_seqlens": cu_seqlens, "cu_seqlens_cpu": cu_seqlens_cpu, "autocast": torch.is_autocast_enabled("cpu")}
+        )
+        step = discretized_dt(dt, dt_bias, dt_softplus, dt_limit)
+        output, states = mamba2_reference(hidden_states, step, A, B, C, D, initial_states, cu_seqlens)
+        return output.float(), (states.float() if return_final_states else None)
+
+
 @pytest.fixture
-def patched(stock):
+def scan(monkeypatch):
+    reference = _ReferenceScan()
+    monkeypatch.setattr(nemotron_h, "mamba2_scan", reference)
+    return reference
+
+
+@pytest.fixture
+def patched(stock, scan):
     apply_nemotron_h_patches()
 
 
@@ -169,7 +209,7 @@ def _row_vs_alone(model, row: dict, lengths: tuple[int, ...], **kwargs) -> float
     [(1, 1), (1, 7), (1, 8), (1, 9), (2, 24), (3, 37)],
     ids=["one_token", "under_a_chunk", "one_chunk", "over_a_chunk", "two_rows_whole_chunks", "three_rows_padded"],
 )
-def test_the_grouped_body_equals_upstreams(batch, length):
+def test_the_scan_equals_upstreams(scan, batch, length):
     """Output and every input's gradient, at each way a row meets the chunk grid."""
     inputs = _scan_inputs(batch, length, requires_grad=True)
     upstream = _STOCK_SCAN(**inputs, **_scan_arguments())
@@ -182,7 +222,40 @@ def test_the_grouped_body_equals_upstreams(batch, length):
         assert _rel(grad, upstream_grad) < _EXACT
 
 
-def test_the_grouped_body_carries_a_cached_state_as_upstreams():
+@pytest.mark.parametrize("method", ["recurrence", "quadratic"])
+def test_the_reference_equals_upstreams(method):
+    """The reference both ways, as the kernel's stand-in, with a cached state and each head's own decay."""
+    inputs = _scan_inputs(2, 24)
+    arguments = _scan_arguments()
+    start = torch.randn(2, _HEADS, _HEAD_DIM, _STATE, generator=torch.Generator().manual_seed(_SEED))
+    upstream, upstream_final = _STOCK_SCAN(
+        **inputs, **{**arguments, "initial_states": start, "return_final_states": True}
+    )
+    step = discretized_dt(inputs["dt"], arguments["dt_bias"], True, arguments["dt_limit"])
+    output, final = mamba2_reference(
+        inputs["hidden_states"], step, arguments["A"], inputs["B"], inputs["C"], arguments["D"], start, method=method
+    )
+    assert _rel(output.float(), upstream) < _EXACT and _rel(final.float(), upstream_final) < _EXACT
+
+
+def test_the_oracle_equals_upstreams():
+    """The grouped einsum body the fused scan is held to on a GPU, output, state and gradients."""
+    inputs = _scan_inputs(2, 37, requires_grad=True)
+    arguments = _scan_arguments()
+    start = torch.randn(2, _HEADS, _HEAD_DIM, _STATE, generator=torch.Generator().manual_seed(_SEED))
+    upstream, upstream_final = _STOCK_SCAN(
+        **inputs, **{**arguments, "initial_states": start, "return_final_states": True}
+    )
+    oracle_arguments = {key: value for key, value in arguments.items() if key != "return_final_states"}
+    ours, final = grouped_chunk_scan(**inputs, **{**oracle_arguments, "initial_states": start})
+    upstream_grads = torch.autograd.grad(upstream.pow(2).sum(), list(inputs.values()))
+    grads = torch.autograd.grad(ours.pow(2).sum(), list(inputs.values()))
+    assert _rel(ours, upstream) < _EXACT and _rel(final, upstream_final) < _EXACT
+    for grad, upstream_grad in zip(grads, upstream_grads, strict=True):
+        assert _rel(grad, upstream_grad) < _EXACT
+
+
+def test_the_scan_carries_a_cached_state_as_upstreams(scan):
     inputs = _scan_inputs(1, 24)
     upstream, upstream_final = _STOCK_SCAN(**inputs, **_scan_arguments(return_final_states=True))
     ours, final = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(return_final_states=True))
@@ -193,7 +266,7 @@ def test_the_grouped_body_carries_a_cached_state_as_upstreams():
     assert _rel(ours, upstream) < _EXACT
 
 
-def test_a_document_equals_itself_alone_and_the_whole_row_does_not():
+def test_a_document_equals_itself_alone_and_the_whole_row_does_not(scan):
     lengths = _LENGTHS
     inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
     spans = _spans_of(lengths)
@@ -209,7 +282,7 @@ def test_a_document_equals_itself_alone_and_the_whole_row_does_not():
         assert _rel(grad, reference) < _EXACT
 
 
-def test_documents_of_several_rows_stay_on_their_rows():
+def test_documents_of_several_rows_stay_on_their_rows(scan):
     rows = ((9, 15), (24,), (3, 3, 18))
     seq_idx = torch.cat([_seq_idx(row) for row in rows])
     inputs = _scan_inputs(len(rows), 24)
@@ -218,54 +291,23 @@ def test_documents_of_several_rows_stay_on_their_rows():
         spans = _spans_of(lengths, row)
         alone = torch.cat(_alone(_STOCK_SCAN, inputs, spans), dim=1)
         assert _rel(documents[row : row + 1], alone) < _EXACT
+    (call,) = scan.calls
+    assert call["cu_seqlens"].tolist() == [0, 9, 24, 48, 51, 54, 72], (
+        "one offset list over the rows' tokens, row-major"
+    )
+    assert torch.equal(call["cu_seqlens"], call["cu_seqlens_cpu"])
 
 
-def test_a_row_of_one_document_takes_no_layout(monkeypatch):
-    """The markers a one-document row carries change nothing, and cost it no split and stack."""
-    monkeypatch.setattr(nemotron_h, "_scan_documents", lambda *_a, **_k: pytest.fail("re-laid one document"))
+def test_a_row_of_one_document_takes_no_offsets(scan):
+    """The markers a one-document row carries change nothing, and cost it no document boundaries."""
     inputs = _scan_inputs(2, 24)
     seq_idx = torch.zeros(2, 24, dtype=torch.int32)
     out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=seq_idx)
     assert _rel(out, _STOCK_SCAN(**inputs, **_scan_arguments())) < _EXACT
+    assert [call["cu_seqlens"] for call in scan.calls] == [None]
 
 
-@pytest.mark.parametrize(
-    ("lengths", "batches"),
-    [
-        ([128] * 64, 1),
-        ([4096, 2048, 1024, 512, 256, 128, 64, 64], 7),
-        ([1], 1),
-    ],
-    ids=["many_short", "skewed", "one"],
-)
-def test_documents_share_a_scan_only_within_the_padded_area(lengths, batches):
-    planned = nemotron_h._padded_batches(lengths)
-    assert len(planned) == batches
-    assert sorted(index for batch in planned for index in batch) == list(range(len(lengths)))
-    for batch in planned:
-        members = [lengths[index] for index in batch]
-        assert members[0] == max(members), "the padded width is its first member's"
-        assert members[0] * len(members) <= nemotron_h._MAX_PADDED_AREA * sum(members)
-
-
-def test_every_input_reaches_its_documents_through_one_split():
-    """One slice per document would zero-fill the whole row per document in the backward, quadratic on a short-document
-    row; a split's backward joins them at once."""
-    lengths = (4,) * 16
-    inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
-    out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
-    seen, stack, names = set(), [out.grad_fn], []
-    while stack:
-        node = stack.pop()
-        if node is None or node in seen:
-            continue
-        seen.add(node)
-        names.append(type(node).__name__)
-        stack.extend(next_node for next_node, _ in node.next_functions)
-    assert names.count("SplitWithSizesBackward0") == len(inputs)
-
-
-def test_a_cached_row_of_documents_is_refused():
+def test_a_cached_row_of_documents_is_refused(scan):
     inputs = _scan_inputs(1, sum(_LENGTHS))
     with pytest.raises(ValueError, match="no one state"):
         nemotron_h._document_chunk_scan(
@@ -341,11 +383,13 @@ def test_padding_leaves_a_shorter_row_as_it_runs_alone(patched, padding_side):
     assert _rel(real, alone) < _EXACT * 10
 
 
-def test_autocast_leaves_the_scan_as_it_runs_outside(patched):
+def test_autocast_is_off_inside_the_scan(patched, scan):
     inputs = _scan_inputs(1, 24)
     plain = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments())
     with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert torch.is_autocast_enabled("cpu")
         cast = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments())
+    assert [call["autocast"] for call in scan.calls] == [False, False]
     assert torch.equal(cast, plain) and cast.dtype == torch.float32
 
 
@@ -454,7 +498,7 @@ def test_the_patched_check_admits_out_proj_on_nemotron_h_only(patched, model_typ
             check(LoraConfig(target_modules=[target]), model, target)
 
 
-def test_the_in_memory_merge_takes_an_adapter_on_out_proj(stock, monkeypatch, tmp_path):
+def test_the_in_memory_merge_takes_an_adapter_on_out_proj(stock, scan, monkeypatch, tmp_path):
     """The merge runs where no loader applied the family patches, so it applies them before PEFT loads the adapter."""
     PartialState()
     base, adapter, merged = tmp_path / "base", tmp_path / "adapter", tmp_path / "merged"
@@ -484,7 +528,7 @@ def test_the_in_memory_merge_takes_an_adapter_on_out_proj(stock, monkeypatch, tm
     torch.testing.assert_close(merged_logits, reference, rtol=1e-5, atol=1e-5)
 
 
-def test_a_fused_kernel_installed_later_cannot_take_the_row(stock, monkeypatch):
+def test_a_fused_kernel_installed_later_cannot_take_the_row(stock, scan, monkeypatch):
     """Upstream's mixer returns whatever the fused kernel gives, past the projections' adapters."""
     ids = _row_ids(24)
     sentinel = torch.full((1, 24, TINY_NEMOTRON_H_CONFIG["hidden_size"]), 7.0)
