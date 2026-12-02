@@ -143,9 +143,9 @@ def profile(tokens, cfg, candidates, route_sort, permute):
             return picked / (picked.sum(-1, keepdim=True) + 1e-20) * cfg["routed_scaling_factor"]
 
         def fused_gate():
-            scores = logits.detach().sigmoid()
-            indices = (scores + bias).topk(top_k, sorted=False).indices.contiguous()
-            return nemotron_gate_weights(logits, scores, indices, cfg["routed_scaling_factor"], 1e-20, True)
+            scores = logits.sigmoid()
+            indices = (scores.detach() + bias).topk(top_k, sorted=False).indices.contiguous()
+            return nemotron_gate_weights(scores, indices, cfg["routed_scaling_factor"], 1e-20, True)
 
         result["candidates"] = {
             "receive local sort": local_sort(moe_route_sort),

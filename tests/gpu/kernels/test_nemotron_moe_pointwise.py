@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.families import nemotron_h as nemotron_family
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
+from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
 from halo.kernels.relu_squared import FusedReLUSquared, _ReLUSquared, _relu_squared_kernel
 from tests.common.harness import gpu_test_main, record_check
@@ -127,7 +128,7 @@ def test_gate_weights(experts, top_k, mode):
         forced[3, 1:] = forced[3, 0]
     picked = scores.gather(1, forced)
     expected = (picked / (picked.sum(1, keepdim=True) + epsilon) if normalize else picked) * scale
-    actual = nemotron_gate_weights(logits, logits.detach().sigmoid(), forced, scale, epsilon, normalize)
+    actual = nemotron_gate_weights(scores, forced, scale, epsilon, normalize)
     grad = torch.randn_like(expected)
     (expected_dx,) = torch.autograd.grad(expected, logits, grad)
     (actual_dx,) = torch.autograd.grad(actual, logits, grad)
@@ -136,6 +137,75 @@ def test_gate_weights(experts, top_k, mode):
     print(
         f"{experts=} {top_k=} {mode=} weight {(actual - expected).abs().max().item():.3g}, "
         f"gradient {(actual_dx - expected_dx).abs().max().item():.3g}"
+    )
+
+
+@pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "unnormalized"])
+def test_gate_weights_backward_matches_finite_differences(normalize):
+    """The kernel's own derivative against central differences of that same kernel, so a slip in its analytic form
+    cannot hide behind autograd agreeing with itself."""
+    experts, top_k, rows = 6, 3, 12
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    base = torch.rand(rows, experts, device="cuda", generator=generator).mul_(0.6).add_(0.2)
+    indices = torch.tensor([0, 0, experts - 1], device="cuda").expand(rows, -1).contiguous()
+    upstream = torch.randn(rows, top_k, device="cuda", generator=generator)
+    scale, epsilon, step = 2.5, 1e-20, 1e-2
+
+    def weights(scores):
+        return nemotron_gate_weights(scores, indices, scale, epsilon, normalize)
+
+    scores = base.clone().requires_grad_(True)
+    (analytic,) = torch.autograd.grad((weights(scores) * upstream).sum(), scores)
+
+    upstream64 = upstream.double()
+    numeric = torch.empty_like(base)
+    for i in range(base.numel()):
+        high = base.clone().flatten()
+        high[i] += step
+        low = high.clone()
+        low[i] -= 2 * step
+        rise = (weights(high.view(rows, experts)).double() * upstream64).sum()
+        fall = (weights(low.view(rows, experts)).double() * upstream64).sum()
+        numeric.flatten()[i] = (rise - fall) / (2 * step)
+
+    torch.testing.assert_close(analytic.double(), numeric, rtol=2e-3, atol=2e-4)
+    print(f"{normalize=} gradient {(analytic.double() - numeric).abs().max().item():.3g}")
+
+
+def _routing_layer(cls):
+    """A layer of ``cls`` carrying the Nemotron group-limited knobs, without the block an adoption would read."""
+    layer = cls.__new__(cls)
+    layer.top_k, layer.num_experts = 6, 128
+    layer.n_group, layer.topk_group = 8, 4
+    layer.norm_topk_prob, layer.routed_scaling_factor = True, 2.5
+    layer._forced_topk_indices, layer._forced_cursor, layer._forced_consumed_total = None, 0, 0
+    layer._replay_flip_counts = None
+    return layer
+
+
+def test_family_gate_weights_hook_matches_the_shared_body():
+    """The family overrides one seam, not the routing body, so its fused weights and the router gradient they carry
+    have to equal the shared body's on identical inputs: lost here, the gate stops training through the combine and
+    the model changes instead of running faster."""
+    torch.manual_seed(3)
+    logits = torch.randn(4096, 128, device="cuda").mul_(1.5)
+    results = {}
+    for name, cls in (("shared", EPGroupLimitedMoELayerBase), ("fused", nemotron_family.EPNemotronHMoELayer)):
+        layer = _routing_layer(cls)
+        live = logits.clone().requires_grad_(True)
+        indices, weights = EPGroupLimitedMoELayerBase.route_tokens_to_experts(layer, live)
+        upstream = torch.randn_like(weights)
+        (grad,) = torch.autograd.grad((weights * upstream).sum(), [live])
+        results[name] = (indices, weights.detach(), grad)
+
+    (shared_idx, shared_w, shared_g), (fused_idx, fused_w, fused_g) = results["shared"], results["fused"]
+    assert torch.equal(shared_idx, fused_idx), "the two paths select different experts"
+    torch.testing.assert_close(fused_w, shared_w, atol=1e-6, rtol=1e-6)
+    assert fused_g.abs().max() > 0, "the fused path lost the router gradient through the gate weights"
+    torch.testing.assert_close(fused_g, shared_g, atol=1e-5, rtol=1e-5)
+    print(
+        f"weights {(fused_w - shared_w).abs().max().item():.3g}, "
+        f"router gradient {(fused_g - shared_g).abs().max().item():.3g} of {shared_g.abs().max().item():.3g}"
     )
 
 
@@ -150,6 +220,15 @@ def run(ctx) -> dict:
         checks, "relu_squared_keeps_other_dtypes_eager", test_relu_squared_keeps_other_dtypes_eager
     )
     record_check(checks, "hopper_ffn_gate", test_hopper_ffn_gate)
+    record_check(
+        checks, "gate_weights_keep_the_router_gradient", test_family_gate_weights_hook_matches_the_shared_body
+    )
+    for normalize in (True, False):
+        record_check(
+            checks,
+            f"gate_weights_gradcheck[{normalize}]",
+            lambda: test_gate_weights_backward_matches_finite_differences(normalize),
+        )
     record_check(checks, "shared_backward_warms_before_recompute", test_shared_backward_warms_before_recompute)
     for experts, top_k in ((128, 6), (64, 4), (29, 3)):
         for mode in ("normalized", "unnormalized", "replay"):

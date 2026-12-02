@@ -134,11 +134,16 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         self, scores_for_select: torch.Tensor, gate_scores: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         topk_indices = self._group_limited_indices(scores_for_select)
+        return topk_indices, self._group_limited_topk_weights(gate_scores, topk_indices)
+
+    def _group_limited_topk_weights(self, gate_scores: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+        """The selected scores, renormalized when ``norm_topk_prob`` and scaled. A family may replace the compute
+        path; the values and the router gradient they carry are the contract, so ``gate_scores`` arrives unmodified
+        and the gradient that reaches it comes back as autograd would return it."""
         topk_weights = gate_scores.gather(1, topk_indices)
         if self.norm_topk_prob:
             topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
-        return topk_indices, topk_weights
+        return topk_weights * self.routed_scaling_factor
 
     def _group_limited_indices(self, scores_for_select: torch.Tensor) -> torch.Tensor:
         if self.n_group > 1:

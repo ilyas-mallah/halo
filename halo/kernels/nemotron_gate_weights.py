@@ -1,4 +1,4 @@
-"""Selected Nemotron sigmoid gate weights with one gather and normalization kernel per direction."""
+"""Selected gate scores with one gather and normalization kernel per direction."""
 
 from __future__ import annotations
 
@@ -53,14 +53,13 @@ def _gate_weights_kernel(
         grad_score = tl.sum(tl.where(selected, grad[:, None, :], 0.0), axis=2)
         offset = row[:, None] * EXPERTS + e[None, :]
         valid_expert = (row[:, None] < rows) & (e[None, :] < EXPERTS)
-        scores = tl.load(scores_ptr + offset, valid_expert, other=0.0)
-        tl.store(out_ptr + offset, (grad_score * (1.0 - scores)) * scores, valid_expert)
+        tl.store(out_ptr + offset, grad_score, valid_expert)
 
 
 class _NemotronGateWeights(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, logits, scores, indices, scale, epsilon, normalize):
-        rows, experts = logits.shape
+    def forward(ctx, scores, indices, scale, epsilon, normalize):
+        rows, experts = scores.shape
         _, top_k = indices.shape
         scores, indices = scores.contiguous(), indices.contiguous()
         out = torch.empty_like(indices, dtype=scores.dtype)
@@ -98,23 +97,23 @@ class _NemotronGateWeights(torch.autograd.Function):
             BLOCK_ROWS=block_rows,
             **ctx.launch,
         )
-        return dx, None, None, None, None, None
+        return dx, None, None, None, None
 
 
 def nemotron_gate_weights(
-    logits: torch.Tensor,
     scores: torch.Tensor,
     indices: torch.Tensor,
     scale: float,
     epsilon: float,
     normalize: bool,
 ) -> torch.Tensor:
-    """Gather from sigmoid scores computed on detached logits and return the gradient to the live logits."""
-    return _NemotronGateWeights.apply(logits, scores, indices, scale, epsilon, normalize)
+    """Gather the selected ``scores``, renormalize and scale them, returning the gradient to ``scores`` alone: the
+    score function's own derivative stays autograd's, so a family routing on softmax keeps a correct one."""
+    return _NemotronGateWeights.apply(scores, indices, scale, epsilon, normalize)
 
 
 def warm_nemotron_gate_weights(
-    logits: torch.Tensor, top_k: int, scale: float, epsilon: float, normalize: bool
+    scores: torch.Tensor, top_k: int, scale: float, epsilon: float, normalize: bool
 ) -> None:
     """Load both gate kernels before the first dispatch, including under reentrant checkpointing."""
     with (
@@ -122,7 +121,6 @@ def warm_nemotron_gate_weights(
         torch.enable_grad(),
         torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
     ):
-        probe = torch.zeros((1, logits.shape[1]), device=logits.device, dtype=logits.dtype, requires_grad=True)
-        indices = torch.arange(top_k, device=logits.device).view(1, -1)
-        weights = nemotron_gate_weights(probe, probe.detach().sigmoid(), indices, scale, epsilon, normalize)
-        torch.autograd.grad(weights.sum(), probe)
+        probe = torch.zeros((1, scores.shape[1]), device=scores.device, dtype=scores.dtype, requires_grad=True)
+        indices = torch.arange(top_k, device=scores.device).view(1, -1)
+        torch.autograd.grad(nemotron_gate_weights(probe, indices, scale, epsilon, normalize).sum(), probe)
