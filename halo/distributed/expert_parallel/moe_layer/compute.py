@@ -83,9 +83,9 @@ class EPExpertComputeMixin:
         """Store this rank's fused-GLU experts in matmul convention ``[E, K, N]``: ``gate_up_proj`` + ``down_proj``, or
         gate and up apart under ETP, where sharding fused halves misaligns them, or on a ``SEPARATE_GLU`` family."""
         self._require_fused_experts(experts)
-        start, end = self._local_expert_range(weights_already_sharded)
-        gate_up = experts.gate_up_proj.data[start:end]  # [E, 2M, H], dim 1 = [gate(M) | up(M)]
-        down = experts.down_proj.data[start:end]  # [E, H, M]
+        rows = self._expert_container_rows(weights_already_sharded)
+        gate_up = experts.gate_up_proj.data[rows]  # [E, 2M, H], dim 1 = [gate(M) | up(M)]
+        down = experts.down_proj.data[rows]  # [E, H, M]
         if self.expert_tp_size > 1 or self.FAMILY.expert_layout.kind is ExpertLayoutKind.SEPARATE_GLU:
             self._store_separate_glu_params(*gate_up.chunk(2, dim=1), down)
         else:
@@ -95,6 +95,19 @@ class EPExpertComputeMixin:
     def _local_expert_range(self, weights_already_sharded: bool) -> tuple[int, int]:
         """This rank's ``[start, end)`` in the HF expert container: all of it once the lazy loader sliced it."""
         return (0, self.experts_per_rank) if weights_already_sharded else (self.expert_start, self.expert_end)
+
+    def _expert_container_rows(self, weights_already_sharded: bool):
+        """The container rows this rank's own slots take: its contiguous range, or the placement table's experts.
+        The lazy loader already wrote the placed rows in slot order, so a sliced container needs no reorder."""
+        start, end = self._local_expert_range(weights_already_sharded)
+        if self._placement is None or weights_already_sharded:
+            return slice(start, end)
+        if self.frozen_expert_banks():
+            raise NotImplementedError(
+                f"{type(self).__name__}: a frozen quantized expert bank keeps its contiguous range, so expert "
+                f"placement cannot move its experts between ranks."
+            )
+        return torch.tensor(self._placement.local_rows(start))
 
     @staticmethod
     def _require_fused_experts(experts: nn.Module) -> nn.Module:
