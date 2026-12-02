@@ -131,9 +131,26 @@ def chunk_output(
 
 
 @triton.jit
-def chunk_group(scores_ptr, b_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_b_t, stride_b_g,
-                stride_c_t, stride_c_g, RECOMPUTE: tl.constexpr, BQ: tl.constexpr, N: tl.constexpr):  # fmt: skip
-    """A chunk's tokens, their mask, and the group's scores and C, which its heads share."""
+def chunk_group(scores_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_c_t, stride_c_g,
+                BQ: tl.constexpr, N: tl.constexpr):  # fmt: skip
+    """A chunk's tokens, their mask, and the group's saved scores and C, which its heads share."""
+    rows = tl.arange(0, BQ)
+    tokens = tl.load(chunk_start + chunk).to(tl.int64) + rows
+    valid = rows < tl.load(chunk_len + chunk)
+    scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + rows[None, :])
+    c = tl.load(
+        c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + tl.arange(0, N)[None, :], mask=valid[:, None],
+        other=0.0,
+    )  # fmt: skip
+    return tokens, valid, scores, c
+
+
+@triton.jit
+def chunk_group_rebuilt(
+    b_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_b_t, stride_b_g, stride_c_t, stride_c_g,
+    BQ: tl.constexpr, N: tl.constexpr,
+):  # fmt: skip
+    """``chunk_group`` with the plane rebuilt from the B and C tiles, for the path that saves no plane."""
     rows = tl.arange(0, BQ)
     tokens = tl.load(chunk_start + chunk).to(tl.int64) + rows
     valid = rows < tl.load(chunk_len + chunk)
@@ -141,16 +158,11 @@ def chunk_group(scores_ptr, b_ptr, c_ptr, chunk_start, chunk_len, chunk, group, 
         c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + tl.arange(0, N)[None, :], mask=valid[:, None],
         other=0.0,
     )  # fmt: skip
-    if RECOMPUTE:  # the plane is not saved, so build it here from the same two tiles ``_group_scores_kernel`` reads
-        b = tl.load(
-            b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + tl.arange(0, N)[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )  # fmt: skip
-        scores = _dot(c, tl.trans(b))
-    else:
-        scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + rows[None, :])
-    return tokens, valid, scores, c
+    b = tl.load(
+        b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + tl.arange(0, N)[None, :], mask=valid[:, None],
+        other=0.0,
+    )  # fmt: skip
+    return tokens, valid, _dot(c, tl.trans(b)), c
 
 
 @triton.jit
@@ -161,10 +173,16 @@ def _scan_forward_kernel(
 ):  # fmt: skip
     """One chunk of one head: the causal mixing of the chunk's tokens plus the entering state read through C."""
     chunk, head = tl.program_id(0), tl.program_id(1)
-    tokens, valid, scores, c = chunk_group(
-        scores_ptr, b_ptr, c_ptr, chunk_start, chunk_len, chunk, head // heads_per_group, groups, stride_b_t,
-        stride_b_g, stride_c_t, stride_c_g, RECOMPUTE, BQ, N
-    )
+    group = head // heads_per_group
+    if RECOMPUTE:  # the plane is not saved, so the helper rebuilds it from B and C
+        tokens, valid, scores, c = chunk_group_rebuilt(
+            b_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_b_t, stride_b_g, stride_c_t,
+            stride_c_g, BQ, N
+        )
+    else:
+        tokens, valid, scores, c = chunk_group(
+            scores_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_c_t, stride_c_g, BQ, N
+        )
     y = chunk_output(x_ptr, dt_ptr, a_ptr, d_ptr, states_ptr, scores, c, chunk, head, tokens, valid, stride_x_t,
                      stride_x_h, stride_dt_t, heads, BQ, P, N)  # fmt: skip
     ps = tl.arange(0, P)
