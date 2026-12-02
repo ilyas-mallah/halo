@@ -18,6 +18,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.moe_layer.wire_pipeline import MIN_CHUNK_ROWS, chunk_bounds, wire_chunks
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from tests.common.ep_stubs import LoopbackBackend
+from tests.common.memory import LiveTensorBytes, host_peak_rss_gib, reset_host_peak_rss
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -129,6 +130,37 @@ def test_the_chunks_cover_every_row_once(rows, chunks):
     assert all(end > start for start, end in bounds)
     sizes = [end - start for start, end in bounds]
     assert max(sizes) - min(sizes) <= 1
+
+
+def test_the_chunked_path_holds_one_extra_chunk_of_tensors_at_most(monkeypatch):
+    """What the second buffer set costs, in bytes: one chunk's receive and its expert output. A chunk's tensors that
+    outlived their combine would show here, and the ledger would have to price them."""
+    whole = _model(None, [], monkeypatch)
+    chunked = _model(2, [], monkeypatch)
+    input_ids = _microbatch(whole)
+
+    reset_host_peak_rss()
+    with LiveTensorBytes() as base:
+        whole(input_ids=input_ids)
+    base_rss = host_peak_rss_gib()
+    reset_host_peak_rss()
+    with LiveTensorBytes() as head:
+        chunked(input_ids=input_ids)
+    head_rss = host_peak_rss_gib()
+
+    hidden = chunked.get_input_embeddings().embedding_dim
+    itemsize = next(whole.parameters()).element_size()
+    one_chunk = (BATCH * SEQ // 2) * hidden * itemsize
+    print(
+        f"W8 memory, chunks 1 against 2: peak live tensors {base.peak} B against {head.peak} B, "
+        f"host peak RSS {base_rss:.3f} GiB against {head_rss:.3f} GiB, one chunk {BATCH * SEQ // 2} rows of "
+        f"{hidden} = {one_chunk} B"
+    )
+    assert head.peak <= base.peak + 4 * one_chunk, (
+        f"the chunked path held {head.peak} B against {base.peak} B for the whole-span path, past the four chunk "
+        f"sized tensors a chunk in flight needs"
+    )
+    assert head_rss <= base_rss + 0.5, f"host peak RSS {base_rss:.3f} against {head_rss:.3f} GiB"
 
 
 def test_a_transport_with_one_buffer_set_refuses_a_second():
