@@ -253,6 +253,13 @@ the busiest rank ([measured split](../optimization/throughput-benchmarks.md#wher
 Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
 Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
 
+`HALO_EP_WIRE_CHUNKS=n` hides the dispatch behind the expert GEMM instead: the layer's tokens become `n` chunks and
+chunk `i+1`'s dispatch is issued before chunk `i`'s expert compute, on a side stream that the main stream waits for
+before that chunk's GEMM. It holds two `ElasticBuffer` sets, one per chunk in flight, so it costs one extra arena at
+the layer's capacity, and it refuses `ep_buffer_backend: legacy`, whose V1 buffer is one fixed chunked pipeline. It
+stays off below 1,024 rows a chunk, where the extra launches and count reads cost more than the wire they hide. Off by
+default: whether the wire is a large enough share of the GEMM at the capped points is unmeasured.
+
 ## Dispatch token ceiling
 
 A dispatch within one NVLink domain has no token ceiling: `ElasticBuffer` addresses its wire buffer with 64-bit

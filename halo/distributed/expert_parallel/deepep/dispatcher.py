@@ -219,6 +219,12 @@ class DeepEPDispatcher:
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
+    def select_slot(self, slot: int) -> None:
+        """Point the next dispatch and combine at buffer set ``slot``, which the wire pipeline alternates over its
+        chunks. A no-op transport (all experts local) has one buffer set and nothing to alternate."""
+        if self.backend is not None:
+            self.backend.select_slot(slot)
+
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
         _release_uninitialized_memory_fill()
