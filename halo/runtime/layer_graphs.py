@@ -1,12 +1,7 @@
-"""CUDA graph replay of a layer's forward and backward, for the short rows where launching its kernels from Python costs
-more than running them.
-
-A graph keeps the addresses it was captured at, so the parameters are graph inputs, copied in on every replay. A
-parameter that moves between steps (an FSDP2 unshard, an optimizer that swaps tensors) is then read where it is now. One
-graph is captured on the first call with each tensor shape, outside backward, and at most ``max_shapes`` are kept, none for
-more than ``max_tokens`` tokens (a graph holds its activations for good); every other call, a failed capture and a layer whose previous graph still waits for its backward run the layer eagerly.
-A graph's saved activations are static, so a second graphed forward before the first one's backward would corrupt the
-first; the ``pending`` flag turns that second forward eager."""
+"""CUDA graph replay of a layer's forward and backward, for the short rows where launching kernels from Python costs
+more than running them: the parameters are graph inputs copied in on every replay, at most ``max_shapes`` graphs are
+kept per layer and none past ``max_tokens`` tokens, every other call and a failed capture run the layer eagerly, and
+``pending`` keeps a second forward off a graph's static activations."""
 
 from __future__ import annotations
 

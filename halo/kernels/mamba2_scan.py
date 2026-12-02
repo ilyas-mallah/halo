@@ -1,11 +1,8 @@
 """Mamba-2's state space scan as six Triton kernels and one autograd function, after the paper's chunked SSD form.
-Tokens are cut into chunks of ``CHUNK`` that never cross a document. A forward sweep carries the state across a
-document's chunks, and each chunk's output is its causal mixing plus the carried state read through C. The backward
-sweeps the same chunks in reverse. A head group shares B and C, so each group's backward kernel loops its heads and
-sums their B and C gradients on chip. The time step's bias, softplus and clamp run in a kernel from the raw input, and
-the backward writes the gradients of x, B, C and the raw step into rows of the caller's buffers. A chunk's score
-plane is not saved by default: both kernels that read it rebuild it, and ``mamba2_scan(recompute_scores=False)``
-keeps the plane instead, which the equality harness compares against."""
+
+Tokens are cut into chunks of ``CHUNK`` that never cross a document: a forward sweep carries the state across a
+document's chunks, each chunk's output is its causal mixing plus the carried state read through C, and the backward
+sweeps the chunks in reverse; a chunk's score plane is rebuilt where it is read, unless ``recompute_scores=False``."""
 
 from typing import NamedTuple
 
@@ -359,8 +356,8 @@ def _build_layout(cu_seqlens: torch.Tensor, device: torch.device) -> _Layout:
     return _Layout(*(tensor.to(device=device, dtype=torch.int32) for tensor in (start, chunk_len, first, per_doc)))
 
 
-_ROW_LAYOUTS: dict[tuple[int, int, torch.device], _Layout] = {}
-_PACKED_LAYOUTS: dict[tuple[tuple[int, ...], torch.device], _Layout] = {}
+_row_layouts: dict[tuple[int, int, torch.device], _Layout] = {}
+_packed_layouts: dict[tuple[tuple[int, ...], torch.device], _Layout] = {}
 
 
 def _capturing() -> bool:
@@ -369,15 +366,15 @@ def _capturing() -> bool:
 
 def _row_layout(rows: int, length: int, device: torch.device) -> _Layout:
     key = (rows, length, device)
-    if key not in _ROW_LAYOUTS:
+    if key not in _row_layouts:
         if _capturing():
             raise RuntimeError(
                 f"the chunk table of {rows}x{length} is not built yet; call the scan once outside capture first"
             )
-        if len(_ROW_LAYOUTS) >= 16:
-            _ROW_LAYOUTS.pop(next(iter(_ROW_LAYOUTS)))
-        _ROW_LAYOUTS[key] = _build_layout(torch.arange(rows + 1) * length, device)
-    return _ROW_LAYOUTS[key]
+        if len(_row_layouts) >= 16:
+            _row_layouts.pop(next(iter(_row_layouts)))
+        _row_layouts[key] = _build_layout(torch.arange(rows + 1) * length, device)
+    return _row_layouts[key]
 
 
 class Steps(NamedTuple):
@@ -531,16 +528,16 @@ def scan_layout(batch: int, length: int, cu_seqlens, cu_seqlens_cpu, device) -> 
     if int(host[-1]) != batch * length:
         raise ValueError(f"cu_seqlens ends at {int(host[-1])} of the {batch * length} tokens of these rows")
     key = (tuple(host.tolist()), device)
-    if key not in _PACKED_LAYOUTS:
+    if key not in _packed_layouts:
         if _capturing():
             raise RuntimeError(
                 f"the chunk table of {host.numel() - 1} documents is not built yet; call the scan once"
                 " outside capture first"
             )
-        if len(_PACKED_LAYOUTS) >= 64:
-            _PACKED_LAYOUTS.pop(next(iter(_PACKED_LAYOUTS)))
-        _PACKED_LAYOUTS[key] = _build_layout(host, device)
-    return _PACKED_LAYOUTS[key]
+        if len(_packed_layouts) >= 64:
+            _packed_layouts.pop(next(iter(_packed_layouts)))
+        _packed_layouts[key] = _build_layout(host, device)
+    return _packed_layouts[key]
 
 
 def mamba2_scan(

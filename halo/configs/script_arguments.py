@@ -296,7 +296,7 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "as a CUDA graph per row shape, with the parameters as graph inputs so FSDP2 and checkpointing keep "
             "working. Pays below about 2.5k tokens per row, where launching the kernels costs more than running "
             "them; costs graph memory per layer and shape, logged when training ends. Other shapes, a failed capture "
-            "and a second forward before a backward run eagerly. See halo/runtime/layer_graphs.py."
+            "and a second forward before a backward run eagerly. See `graph_forward`."
         },
     )
     cuda_graph_max_shapes: int = field(

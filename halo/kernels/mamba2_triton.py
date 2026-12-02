@@ -1,10 +1,8 @@
 """Chunked Mamba-2 SSD with grouped keys and a differentiable state carry.
 
-Operands are read in place as rows of a token-major matrix (a row stride and unit column stride), so the scan takes x,
-B and C as column slices of the conv output and the raw ``dt`` as a slice of the in projection. The time-step transform
-(bias, softplus, clamp), ``x * dt``, ``A * dt`` and the ``D`` skip run inside the kernels, and the backward writes the
-gradients of x, B, C and the raw ``dt`` straight into the caller's buffers.
-"""
+Operands are read in place as rows of a token-major matrix (a row stride and unit column stride): the scan takes x,
+B and C as slices of the conv output and the raw ``dt`` of the in projection, and the time-step transform, ``x * dt``,
+``A * dt``, the ``D`` skip and every gradient stay inside the kernels, written into the caller's buffers."""
 
 from collections.abc import Callable
 from typing import Any, NamedTuple, cast

@@ -1,10 +1,8 @@
 """The scan's output through the gated group RMSNorm in one kernel per chunk and norm group, forward and backward.
 
-A norm group is one scan group's heads, so a program holds a chunk's whole group: it computes each head's output
-(``chunk_output``), sums the squares of the gated values on chip, then computes the outputs again and writes the
-normalised row in the activations' dtype. The fp32 scan output never goes to memory. The backward recomputes the outputs
-the same way and writes the gradients of the scan output and of the gate, and per chunk partial sums of the weight's.
-"""
+A norm group is one scan group's heads: a program computes each head's output (``chunk_output``), sums the gated values'
+squares on chip and writes the normalised row, so the fp32 scan output never goes to memory. The backward recomputes
+the outputs and writes the scan output's and the gate's gradients, plus per chunk partial sums of the weight's."""
 
 import torch
 import triton
