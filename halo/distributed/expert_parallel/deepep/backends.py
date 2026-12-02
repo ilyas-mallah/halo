@@ -30,8 +30,10 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
+    DEEPEP_NUM_SMS_TOKENS_PER_SM,
     EP_CAPACITY_DEDUP,
 )
+from halo.distributed.expert_parallel.deepep.sms import pin_num_sms
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -330,7 +332,7 @@ class _ElasticBackend(DeepEPBackend):
             target = arena_capacity(needed, spans_domains=d.spans_domains)
         built = arena.ensure(target)
         self._num_topk = num_topk
-        self._resolved_num_sms = self._resolve_num_sms(num_topk)
+        self._resolved_num_sms = self._resolve_num_sms(num_topk, needed)
         if built:
             self._log_built(self._arena.capacity, deterministic)
 
@@ -358,18 +360,21 @@ class _ElasticBackend(DeepEPBackend):
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
 
-    def _resolve_num_sms(self, num_topk: int) -> int:
+    def _resolve_num_sms(self, num_topk: int, rows: int) -> int:
+        """The pin a forward carrying ``rows`` rows a rank dispatches with. ``rows`` is the capacity the forward
+        resolved, one all-reduce for every rank, so the pin is uniform without a collective of its own."""
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            theoretical = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
                 "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; "
                 f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
             )
-            return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+            theoretical = DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+        return pin_num_sms(theoretical, rows, DEEPEP_NUM_SMS_TOKENS_PER_SM)
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
