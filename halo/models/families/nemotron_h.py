@@ -267,6 +267,14 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    # Each feeds the block's residual add alone: the last projection of the Mamba, attention and dense MLP mixers, and
+    # the MoE shared expert's.
+    nemotron_modeling.NemotronHBlock.UNREAD_RECOMPUTE_OUTPUTS = (
+        "mixer.out_proj",
+        "mixer.o_proj",
+        "mixer.down_proj",
+        "mixer.shared_experts.down_proj",
+    )
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
