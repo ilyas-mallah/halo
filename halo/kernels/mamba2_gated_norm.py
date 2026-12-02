@@ -166,9 +166,45 @@ def _backward_kernel(
 
 
 def _rows(tensor: torch.Tensor, width: int) -> torch.Tensor:
-    """``tensor`` as ``[rows, width]`` with unit column stride, copying only when its layout needs it."""
+    """tensor as [rows, width] with unit column stride, copying only when its layout needs it."""
     flat = tensor.reshape(-1, width)
     return flat if flat.stride(1) == 1 else flat.contiguous()
+
+
+def _meta(group_size, head_dim, has_skip):
+    block = triton.next_power_of_2(group_size)
+    return {"HAS_SKIP": has_skip, "HEAD_DIM": head_dim, "GROUP": group_size, "BLOCK": block, "ROWS": _ROWS, "num_warps": _WARPS}
+
+
+def norm_forward(s, x, scale, g, weight, eps, group_size, head_dim, out):
+    """Rows of the scan output s, skip input x (or None), gate g into out; any row strides."""
+    has_skip = x is not None
+    x, scale = (x, scale) if has_skip else (s, weight)
+    grid = (triton.cdiv(s.shape[0], _ROWS), weight.numel() // group_size)
+    _forward_kernel[grid](
+        s, x, scale, g, weight, out, s.shape[0], s.stride(0), x.stride(0), g.stride(0), out.stride(0), eps,
+        **_meta(group_size, head_dim, has_skip),
+    )  # fmt: skip
+    return out
+
+
+def norm_backward(grad, s, x, scale, g, weight, eps, group_size, head_dim, d_s, d_x, d_gate):
+    """Writes the gradients of s, x (with a skip) and the gate into the given row buffers, and returns the
+    weight gradient and, with a skip, the D gradient."""
+    has_skip = x is not None
+    x, scale, d_x = (x, scale, d_x) if has_skip else (s, weight, d_s)
+    width, n_rows = weight.numel(), s.shape[0]
+    groups = width // group_size
+    sms = torch.cuda.get_device_properties(s.device).multi_processor_count
+    programs = max(1, min(triton.cdiv(n_rows, _ROWS), _PROGRAMS_PER_SM * sms // groups))
+    d_weight = torch.empty(programs, width, device=s.device, dtype=torch.float32)
+    d_skip = torch.empty(programs, width // head_dim, device=s.device, dtype=torch.float32) if has_skip else d_weight
+    _backward_kernel[(programs, groups)](
+        grad, s, x, scale, g, weight, d_s, d_x, d_gate, d_weight, d_skip, n_rows, grad.stride(0), s.stride(0),
+        x.stride(0), g.stride(0), d_s.stride(0), d_x.stride(0), d_gate.stride(0), eps,
+        **_meta(group_size, head_dim, has_skip),
+    )  # fmt: skip
+    return d_weight.sum(0).to(weight.dtype), d_skip.sum(0).to(scale.dtype) if has_skip else None
 
 
 class _GatedNorm(torch.autograd.Function):
@@ -176,96 +212,24 @@ class _GatedNorm(torch.autograd.Function):
     def forward(ctx, scan_output, skip_input, skip_scale, gate, weight, eps, group_size, head_dim, out_dtype):
         width = weight.numel()
         s, g = _rows(scan_output, width), _rows(gate, width)
-        has_skip = skip_input is not None
-        x = _rows(skip_input, width) if has_skip else s
-        scale = skip_scale if has_skip else weight
+        x = None if skip_input is None else _rows(skip_input, width)
         out = torch.empty(s.shape, device=s.device, dtype=out_dtype)
-        grid = (triton.cdiv(s.shape[0], _ROWS), width // group_size)
-        _forward_kernel[grid](
-            s,
-            x,
-            scale,
-            g,
-            weight,
-            out,
-            s.shape[0],
-            s.stride(0),
-            x.stride(0),
-            g.stride(0),
-            out.stride(0),
-            eps,
-            HAS_SKIP=has_skip,
-            HEAD_DIM=head_dim,
-            GROUP=group_size,
-            BLOCK=triton.next_power_of_2(group_size),
-            ROWS=_ROWS,
-            num_warps=_WARPS,
-        )
-        ctx.save_for_backward(s, x if has_skip else None, scale, g, weight)
-        ctx.config = (eps, group_size, head_dim, has_skip, scan_output.shape, gate.shape, scan_output.dtype)
-        ctx.skip_dtype = skip_input.dtype if has_skip else None
-        ctx.skip_shape = skip_input.shape if has_skip else None
-        ctx.gate_dtype = gate.dtype
+        norm_forward(s, x, skip_scale, g, weight, eps, group_size, head_dim, out)
+        ctx.save_for_backward(s, x, skip_scale, g, weight)
+        ctx.config = (eps, group_size, head_dim)
+        ctx.shapes = (scan_output.shape, gate.shape, None if skip_input is None else skip_input.shape)
         return out.reshape(gate.shape)
 
     @staticmethod
     def backward(ctx, grad_output):
         s, x, scale, g, weight = ctx.saved_tensors
-        eps, group_size, head_dim, has_skip, s_shape, gate_shape, s_dtype = ctx.config
-        width = weight.numel()
-        grad = _rows(grad_output, width)
-        n_rows = s.shape[0]
-        groups = width // group_size
-        sms = torch.cuda.get_device_properties(s.device).multi_processor_count
-        programs = max(1, min(triton.cdiv(n_rows, _ROWS), _PROGRAMS_PER_SM * sms // groups))
-        d_s = torch.empty(s.shape, device=s.device, dtype=s_dtype)
-        d_gate = torch.empty(g.shape, device=s.device, dtype=ctx.gate_dtype)
-        d_x = torch.empty(s.shape, device=s.device, dtype=ctx.skip_dtype) if has_skip else d_s
-        d_weight = torch.empty(programs, width, device=s.device, dtype=torch.float32)
-        d_skip = (
-            torch.empty(programs, width // head_dim, device=s.device, dtype=torch.float32) if has_skip else d_weight
-        )
-        _backward_kernel[(programs, groups)](
-            grad,
-            s,
-            x if has_skip else s,
-            scale,
-            g,
-            weight,
-            d_s,
-            d_x,
-            d_gate,
-            d_weight,
-            d_skip,
-            n_rows,
-            grad.stride(0),
-            s.stride(0),
-            (x if has_skip else s).stride(0),
-            g.stride(0),
-            d_s.stride(0),
-            d_x.stride(0),
-            d_gate.stride(0),
-            eps,
-            HAS_SKIP=has_skip,
-            HEAD_DIM=head_dim,
-            GROUP=group_size,
-            BLOCK=triton.next_power_of_2(group_size),
-            ROWS=_ROWS,
-            num_warps=_WARPS,
-        )
-        d_skip_input = d_x.reshape(ctx.skip_shape) if has_skip else None
-        d_scale = d_skip.sum(0).to(scale.dtype) if has_skip else None
-        return (
-            d_s.reshape(s_shape),
-            d_skip_input,
-            d_scale,
-            d_gate.reshape(gate_shape),
-            d_weight.sum(0).to(weight.dtype),
-            None,
-            None,
-            None,
-            None,
-        )
+        s_shape, gate_shape, skip_shape = ctx.shapes
+        grad = _rows(grad_output, weight.numel())
+        d_s, d_gate = torch.empty_like(s), torch.empty_like(g)
+        d_x = None if x is None else torch.empty_like(x)
+        d_weight, d_scale = norm_backward(grad, s, x, scale, g, weight, *ctx.config, d_s, d_x, d_gate)
+        d_x = None if d_x is None else d_x.reshape(skip_shape)
+        return d_s.reshape(s_shape), d_x, d_scale, d_gate.reshape(gate_shape), d_weight, None, None, None, None
 
 
 def gated_group_rms_norm(

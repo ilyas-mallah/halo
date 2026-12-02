@@ -183,95 +183,58 @@ def _input_gradient_kernel(
     )
 
 
+def conv_forward(x2, weight, bias, seq, length, out):
+    """Rows x2 [tokens, channels] (unit column stride) through the conv and silu into out."""
+    rows, channels = x2.shape
+    grid = (triton.cdiv(rows, _TOKENS), triton.cdiv(channels, _CHANNELS))
+    _forward_kernel[grid](
+        x2, x2 if seq is None else seq, weight, bias, out, rows, channels, length, x2.stride(0), out.stride(0),
+        K=weight.shape[1], HAS_SEQ=seq is not None, TOKENS=_TOKENS, CHANNELS=_CHANNELS, num_warps=_WARPS,
+    )  # fmt: skip
+    return out
+
+
+def conv_backward(dy, x2, weight, bias, seq, length, dx):
+    """Writes the input gradient into dx (rows, any row stride) and returns the weight and bias gradients."""
+    rows, channels = x2.shape
+    taps = weight.shape[1]
+    blocks = triton.cdiv(rows, _TOKENS)
+    grid = (blocks, triton.cdiv(channels, _CHANNELS))
+    seq_arg = x2 if seq is None else seq
+    d_pre = torch.empty(rows, channels, device=x2.device, dtype=torch.float32)
+    dw = torch.empty(blocks, channels * taps, device=x2.device, dtype=torch.float32)
+    db = torch.empty(blocks, channels, device=x2.device, dtype=torch.float32)
+    meta = {"K": taps, "HAS_SEQ": seq is not None, "TOKENS": _TOKENS, "CHANNELS": _CHANNELS, "num_warps": _WARPS}
+    _pre_gradient_kernel[grid](
+        dy, x2, seq_arg, weight, bias, d_pre, dw, db, rows, channels, length, dy.stride(0), x2.stride(0), **meta
+    )
+    _input_gradient_kernel[grid](d_pre, seq_arg, weight, dx, rows, channels, length, dx.stride(0), **meta)
+    return dw.sum(0).reshape(channels, taps).to(weight.dtype), db.sum(0).to(bias.dtype)
+
+
+def _rows(tensor: torch.Tensor, width: int) -> torch.Tensor:
+    rows = tensor.reshape(-1, width)
+    return rows if rows.stride(1) == 1 else rows.contiguous()
+
+
 class _CausalConv(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, seq_idx):
         batch, length, channels = x.shape
-        taps = weight.shape[1]
-        x2 = x.reshape(batch * length, channels)
-        if x2.stride(1) != 1:
-            x2 = x2.contiguous()
+        x2 = _rows(x, channels)
         seq = None if seq_idx is None else seq_idx.reshape(-1).contiguous()
-        out = torch.empty(batch * length, channels, device=x.device, dtype=x.dtype)
-        grid = (triton.cdiv(batch * length, _TOKENS), triton.cdiv(channels, _CHANNELS))
-        _forward_kernel[grid](
-            x2,
-            x2 if seq is None else seq,
-            weight,
-            bias,
-            out,
-            batch * length,
-            channels,
-            length,
-            x2.stride(0),
-            out.stride(0),
-            K=taps,
-            HAS_SEQ=seq is not None,
-            TOKENS=_TOKENS,
-            CHANNELS=_CHANNELS,
-            num_warps=_WARPS,
-        )
+        out = conv_forward(x2, weight, bias, seq, length, torch.empty_like(x2, memory_format=torch.contiguous_format))
         ctx.save_for_backward(x2, weight, bias, seq)
-        ctx.shape = (batch, length, channels)
-        return out.reshape(batch, length, channels)
+        ctx.length = length
+        return out.view(x.shape)
 
     @staticmethod
     def backward(ctx, grad_output):
         x2, weight, bias, seq = ctx.saved_tensors
-        batch, length, channels = ctx.shape
-        taps = weight.shape[1]
-        rows = batch * length
-        dy = grad_output.reshape(rows, channels)
-        if dy.stride(1) != 1:
-            dy = dy.contiguous()
-        blocks = triton.cdiv(rows, _TOKENS)
-        grid = (blocks, triton.cdiv(channels, _CHANNELS))
-        seq_arg = x2 if seq is None else seq
-        d_pre = torch.empty(rows, channels, device=x2.device, dtype=torch.float32)
-        dw = torch.empty(blocks, channels * taps, device=x2.device, dtype=torch.float32)
-        db = torch.empty(blocks, channels, device=x2.device, dtype=torch.float32)
-        dx = torch.empty(rows, channels, device=x2.device, dtype=x2.dtype)
-        _pre_gradient_kernel[grid](
-            dy,
-            x2,
-            seq_arg,
-            weight,
-            bias,
-            d_pre,
-            dw,
-            db,
-            rows,
-            channels,
-            length,
-            dy.stride(0),
-            x2.stride(0),
-            K=taps,
-            HAS_SEQ=seq is not None,
-            TOKENS=_TOKENS,
-            CHANNELS=_CHANNELS,
-            num_warps=_WARPS,
-        )
-        _input_gradient_kernel[grid](
-            d_pre,
-            seq_arg,
-            weight,
-            dx,
-            rows,
-            channels,
-            length,
-            dx.stride(0),
-            K=taps,
-            HAS_SEQ=seq is not None,
-            TOKENS=_TOKENS,
-            CHANNELS=_CHANNELS,
-            num_warps=_WARPS,
-        )
-        return (
-            dx.reshape(batch, length, channels),
-            dw.sum(0).reshape(channels, taps).to(weight.dtype),
-            db.sum(0).to(bias.dtype),
-            None,
-        )
+        dy = _rows(grad_output, x2.shape[1])
+        dx = torch.empty(x2.shape, device=x2.device, dtype=x2.dtype)
+        dw, db = conv_backward(dy, x2, weight, bias, seq, ctx.length, dx)
+        return dx.view(grad_output.shape), dw, db, None
 
 
 def causal_conv1d_silu(
