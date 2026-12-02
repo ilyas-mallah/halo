@@ -2,11 +2,7 @@
 Tokens are cut into chunks of ``_CHUNK`` that never cross a document. A forward sweep carries the state across a
 document's chunks, and each chunk's output is its causal mixing plus the carried state read through C. The backward
 sweeps the same chunks in reverse. A head group shares B and C, so each group's backward kernel loops its heads and
-sums their B and C gradients on chip.
-
-The chunk's score plane, ``C B^T`` for every pair of its tokens, is not saved: the two kernels that read it rebuild it
-from the C and B tiles they load anyway. ``_group_scores_kernel`` writes that plane for the alternative path
-``mamba2_scan(..., recompute_scores=False)`` keeps, which the equality test compares against."""
+sums their B and C gradients on chip. A chunk's score plane is not saved: both kernels that read it rebuild it."""
 
 import functools
 from typing import NamedTuple
@@ -37,7 +33,7 @@ def _decay(dt_ptr, a_head, tokens, valid, head, stride_t):
 def _group_scores_kernel(
     c_ptr, b_ptr, scores_ptr, chunk_start, chunk_len, stride_t, stride_g, groups, BQ: tl.constexpr, N: tl.constexpr
 ):
-    """``scores[chunk, group] = C B^T`` over the chunk's tokens."""
+    """``scores[chunk, group] = C B^T`` over the chunk's tokens, which only the saved-scores path asks for."""
     chunk, group = tl.program_id(0), tl.program_id(1)
     rows = tl.arange(0, BQ)
     valid = rows < tl.load(chunk_len + chunk)
