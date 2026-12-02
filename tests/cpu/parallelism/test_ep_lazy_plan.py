@@ -507,8 +507,9 @@ def test_fuser_refuses_a_gap_in_a_gateless_bank():
 def test_a_gateless_bank_slices_to_this_ranks_experts(rank_start):
     """Planned whole, it would reach the layer as the first experts on every rank while ``down_proj`` is its own."""
     planner = WeightPlanner(MockEPConfig(start=rank_start, end=rank_start + 4, total=8))
-    action, dim, start, end = planner._classify("backbone.layers.1.mixer.experts.up_proj")
+    action, dim, start, end, rows = planner._classify("backbone.layers.1.mixer.experts.up_proj")
     assert (action, dim, start, end) == (WeightAction.EXPERT_SHARD, 0, rank_start, rank_start + 4)
+    assert rows is None, "a config with no placement table keeps the contiguous range"
     assert ExpertKeyLayout.detect({"backbone.layers.1.mixer.experts.up_proj": "s"}) is ExpertKeyLayout.FUSED
 
 

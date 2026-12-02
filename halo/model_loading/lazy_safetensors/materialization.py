@@ -46,6 +46,13 @@ class WeightPlan:
     ops: tuple = ()
     # Full extent the model expects along ``shard_dim`` (the config's expert count); 0 is unknown.
     shard_total: int = 0
+    # Expert rows this rank takes when an expert placement table moves them off the contiguous range.
+    shard_rows: tuple[int, ...] | None = None
+
+    @property
+    def shard_len(self) -> int:
+        """Rows along ``shard_dim`` this plan delivers: the row list when placed, else the range's width."""
+        return len(self.shard_rows) if self.shard_rows is not None else self.shard_end - self.shard_start
 
     @property
     def disk_keys(self) -> tuple[str, ...]:
@@ -162,7 +169,7 @@ class SafetensorsWeightLoader:
                     f"checkpoint key(s) {plan.disk_keys}",
                     tensor,
                     shard_dim=plan.shard_dim if sharded else None,
-                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
+                    shard_len=plan.shard_len if sharded else None,
                 )
                 if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
                     reject_fp8_tensor(plan.model_key, tensor, dtype)
@@ -207,6 +214,10 @@ class SafetensorsWeightLoader:
                 f"would be dropped in silence. Load this checkpoint with its own config.json."
             )
         idx = [slice(None)] * len(shape)
+        if plan.shard_rows is not None:
+            # A placed rank takes the table's experts instead of the contiguous range, in slot order.
+            idx[plan.shard_dim] = list(plan.shard_rows)
+            return s[tuple(idx)]
         idx[plan.shard_dim] = slice(plan.shard_start, plan.shard_end)
         return s[tuple(idx)]
 

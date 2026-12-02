@@ -75,6 +75,7 @@ _MEMBER_ORDERS = {
         ("pipeline_parallel",),
     ),
     "distributed.expert_parallel": (
+        ("placement",),
         ("config",),
         ("deepep",),
         ("moe_layer",),

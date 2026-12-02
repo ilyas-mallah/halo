@@ -21,6 +21,7 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.expert_parallel.moe_layer.wire_pipeline import WirePipeline, wire_chunks
+from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
@@ -69,12 +70,22 @@ class EPMoELayerBase(
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
-    def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
+    # Fixed per layer expert placement, None under the default contiguous layout or on a probe that sets no state.
+    _placement: ExpertPlacement | None = None
+
+    def __init__(
+        self,
+        original_layer: nn.Module,
+        ep_config: EPConfig,
+        weights_already_sharded: bool = False,
+        layer_key: str | None = None,
+    ):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
-        sequence. ``weights_already_sharded``: the lazy loader already sliced the experts to this rank's range."""
+        sequence. ``weights_already_sharded``: the lazy loader already sliced the experts to this rank's range.
+        ``layer_key``: the block's module path, which an expert placement table keys its rows by."""
         router = self._declared_router(original_layer)
         experts = self._find_experts_container(original_layer)
-        self._init_ep_state(ep_config, self._detect_hidden_dim(router, experts))
+        self._init_ep_state(ep_config, self._detect_hidden_dim(router, experts), layer_key)
         if router is not None:
             setattr(self, self._ROUTER_ATTR, router)
         self._adopt_routing(original_layer)
@@ -128,7 +139,7 @@ class EPMoELayerBase(
             return router.weight.shape[1]
         return cls._require_fused_experts(experts).gate_up_proj.shape[2]
 
-    def _init_ep_state(self, ep_config: EPConfig, hidden_dim: int):
+    def _init_ep_state(self, ep_config: EPConfig, hidden_dim: int, layer_key: str | None = None):
         """Build the EP state every EP layer shares; callable without an HF block, as construction probes do."""
         super().__init__()
         self.ep_config = ep_config
@@ -139,6 +150,9 @@ class EPMoELayerBase(
         self.expert_start = ep_config.expert_start_idx
         self.expert_end = ep_config.expert_end_idx
         self.hidden_dim = hidden_dim
+        # Fixed per layer expert placement, None under the default contiguous layout.
+        table = getattr(ep_config, "expert_placement", None)
+        self._placement = table.resolve(layer_key) if table is not None else None
 
         self.expert_tp_size = ep_config.expert_tp_size
         self.expert_tp_rank = ep_config.expert_tp_rank
@@ -265,6 +279,7 @@ class EPMoELayerBase(
             f"glu_combine={self._glu_combine_name()}",
             f"fp32_router={self.fp32_router}",
             f"fp32_experts={self.fp32_experts}",
+            f"expert_placement={'on' if self._placement is not None else 'off'}",
         ]
         logger.info(f"{type(self).__name__}: {', '.join(fields)}")
 
@@ -324,6 +339,11 @@ class EPMoELayerBase(
         if self._capture_routing:
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+        if self._placement is not None:
+            # After the load record and the capture, so the router's own id space keeps both; every use from here
+            # on is the placement slot, which is the expert this rank holds there.
+            experts = self._placement.slot_ids(experts)
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything

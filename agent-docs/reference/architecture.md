@@ -153,7 +153,8 @@ Four subpackages own the mechanics: `expert_parallel/` (DeepEP dispatch/combine,
 layers, grouped-GEMM expert compute, gradient-sync hooks, expert gather), `context_parallel/`
 (`UlyssesModel`, sequence splitting), `tensor_parallel/` (DTensor weight sharding), and
 `pipeline_parallel/` (layer split, stage module, stage-aware loading, P2P groups, the
-`torch.distributed.pipelining` seam). Inside `expert_parallel/`, `moe_layer/` composes `EPMoELayerBase` from
+`torch.distributed.pipelining` seam). Inside `expert_parallel/`, `placement` holds the optional per layer expert
+placement table the config reads and the layers apply, and `moe_layer/` composes `EPMoELayerBase` from
 one mixin per concern, and `EPFrozenBankMixin` (`frozen_banks`) adds frozen quantized expert banks to a family layer
 that lists it; its `compute`, `routing`, `grad_sync` and `balancing_bias` modules are imported only
 from inside `expert_parallel/`, and everything else reaches them through layer instances

@@ -32,6 +32,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
         stride-2 slicing on grouped_mm outputs gives NaN backward gradients. Expert biases are optional."""
         self._require_fused_experts(experts)
         start, end = self._local_expert_range(weights_already_sharded)
+        if self._placement is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__}: expert placement is not wired to the interleaved gate_up layout; this "
+                f"family keeps the contiguous expert to rank split."
+            )
 
         if self.expert_tp_size > 1:
             self._adopt_expert_params_tp(experts, start, end)
