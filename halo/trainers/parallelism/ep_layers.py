@@ -110,7 +110,7 @@ class EPLayersMixin:
             not hasattr(optimizer, "overlap_updates")
             or self.SYNCS_TO_EXTERNAL_GENERATOR
             or self._pp_runner is not None
-            or not env_flag("HALO_EXPERT_UPDATE_OVERLAP", default=True)
+            or not env_flag("HALO_EXPERT_UPDATE_OVERLAP")
         ):
             return
         readers = [
