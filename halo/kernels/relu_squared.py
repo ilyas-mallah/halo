@@ -53,6 +53,9 @@ def _launch(x: torch.Tensor, dy: torch.Tensor, out: torch.Tensor, *, backward: b
 class _ReLUSquared(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor):
+        # The backward reads the saved output: fp16 squares to inf from 256 up and its gradient is inf, so the
+        # output-only save is a bf16 contract; every other dtype runs the eager operators.
+        assert x.dtype is torch.bfloat16, f"the output-only relu squared save is bf16 only, got {x.dtype}"
         out = torch.empty_like(x)
         _launch(x, x, out, backward=False)
         ctx.save_for_backward(out)
@@ -67,8 +70,9 @@ class _ReLUSquared(torch.autograd.Function):
 
 
 class FusedReLUSquared(ReLUSquaredActivation):
-    """Use one launch per direction on contiguous CUDA tensors. Under autocast the output keeps the input's dtype,
-    where eager's square returns fp32 that the next projection casts back."""
+    """One launch per direction on contiguous bf16 CUDA tensors. Under autocast the output keeps the input's dtype,
+    where eager's square returns fp32 that the next projection casts back. bf16 only: fp16 squares to inf from 256
+    up and the backward reads that saved output, so fp16 and every other dtype run the eager operators."""
 
     def __init__(self, *, warm_backward: bool = False) -> None:
         super().__init__()
@@ -76,7 +80,7 @@ class FusedReLUSquared(ReLUSquaredActivation):
         self._warmed: set[tuple[torch.device, torch.dtype]] = set()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and x.numel() and x.is_contiguous() and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        if x.is_cuda and x.numel() and x.is_contiguous() and x.dtype is torch.bfloat16:
             if self._warm_backward:
                 self._warm(x)
             return _ReLUSquared.apply(x)

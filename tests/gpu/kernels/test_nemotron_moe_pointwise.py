@@ -1,17 +1,19 @@
 #!/usr/bin/env python
 """Check Nemotron's fused activation and selected gate weights against PyTorch."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
-from halo.kernels.relu_squared import FusedReLUSquared, _relu_squared_kernel
+from halo.kernels.relu_squared import FusedReLUSquared, _ReLUSquared, _relu_squared_kernel
 from tests.common.harness import gpu_test_main, record_check
 
 
 def test_relu_squared(dtype, autocast):
-    """The output equals PyTorch's rounded to the input's dtype, which is what the next projection reads under autocast
-    too. The gradient, rebuilt from that output, stays within 1.5x of eager's error against float64."""
+    """The bf16 fused output equals PyTorch's rounded to the input's dtype, which is what the next projection reads
+    under autocast too; the other dtypes run the eager operators, whose autocast square returns fp32. The gradient,
+    rebuilt from the saved output, stays within 1.5x of eager's error against float64."""
     x = torch.randn(259, 1856, device="cuda", dtype=dtype).requires_grad_()
     x.detach()[0, :7] = torch.tensor(
         [0.0, -0.0, float("nan"), float("inf"), -float("inf"), 0.25, -0.25], device="cuda"
@@ -25,12 +27,25 @@ def test_relu_squared(dtype, autocast):
     grad[1, :2] = float("nan")
     (expected_dx,) = torch.autograd.grad(expected, x, grad.to(expected.dtype))
     (actual_dx,) = torch.autograd.grad(actual, x, grad)
-    torch.testing.assert_close(actual, expected.to(dtype), atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(
+        actual, expected.to(dtype) if dtype is torch.bfloat16 else expected, atol=0, rtol=0, equal_nan=True
+    )
     assert torch.equal(actual_dx.isnan(), expected_dx.isnan()), "NaN positions differ from eager"
     exact = 2 * F.relu(x.detach().double()) * grad.double()
     finite = exact.isfinite()
     errors = [(dx[finite].double() - exact[finite]).norm() / exact[finite].norm() for dx in (actual_dx, expected_dx)]
     assert errors[0] <= 1.5 * errors[1] + 1e-6, f"gradient error {errors[0]:.3g} against eager's {errors[1]:.3g}"
+
+
+def test_relu_squared_keeps_other_dtypes_eager():
+    """fp16 squares to inf from 256 up and the backward reads the saved output, so the output-only save is bf16
+    only: fp16 runs the eager operators and the fused Function refuses it."""
+    x = torch.randn(64, 128, device="cuda", dtype=torch.float16).requires_grad_()
+    with torch.no_grad():
+        fused = FusedReLUSquared()(x)
+    torch.testing.assert_close(fused, F.relu(x).square(), atol=0, rtol=0)
+    with pytest.raises(AssertionError, match="bf16 only"):
+        _ReLUSquared.apply(x)
 
 
 def test_relu_squared_saves_only_its_output():
@@ -90,6 +105,9 @@ def run(ctx) -> dict:
         for autocast in (False, True):
             record_check(checks, f"relu_squared[{dtype}-{autocast}]", lambda: test_relu_squared(dtype, autocast))
     record_check(checks, "relu_squared_saves_only_its_output", test_relu_squared_saves_only_its_output)
+    record_check(
+        checks, "relu_squared_keeps_other_dtypes_eager", test_relu_squared_keeps_other_dtypes_eager
+    )
     record_check(checks, "shared_backward_warms_before_recompute", test_shared_backward_warms_before_recompute)
     for experts, top_k in ((128, 6), (64, 4), (29, 3)):
         for mode in ("normalized", "unnormalized", "replay"):
