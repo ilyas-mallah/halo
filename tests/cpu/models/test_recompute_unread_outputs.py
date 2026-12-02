@@ -68,6 +68,11 @@ def _step(layer: nn.Module, x: torch.Tensor, upstream: torch.Tensor) -> list[tor
     return [x.grad, *(parameter.grad for parameter in layer.parameters())]
 
 
+@pytest.fixture(autouse=True)
+def _arm_on(monkeypatch):
+    monkeypatch.setenv("HALO_RECOMPUTE_DEAD_TAILS", "1")
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
 def test_the_recompute_skips_the_tail_matmul_and_keeps_every_gradient_bit(monkeypatch, dtype):
     torch.manual_seed(0)
@@ -150,6 +155,15 @@ def test_install_is_idempotent_and_leaves_the_other_linears_alone():
     layer = _checkpointed(_Layer())
     assert install_unread_output_linears(layer) == install_unread_output_linears(layer) == 1
     assert "forward" in vars(layer.tail) and "forward" not in vars(layer.head)
+
+
+@pytest.mark.parametrize("value", [None, "0", "off"])
+def test_the_arm_is_off_unless_the_env_flag_turns_it_on(monkeypatch, value):
+    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
+    if value is not None:
+        monkeypatch.setenv("HALO_RECOMPUTE_DEAD_TAILS", value)
+    layer = _checkpointed(_Layer())
+    assert install_unread_output_linears(layer) == 0 and "forward" not in vars(layer.tail)
 
 
 def _nemotron_h(dtype: torch.dtype) -> NemotronHForCausalLM:
