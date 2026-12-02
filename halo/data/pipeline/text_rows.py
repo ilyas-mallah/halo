@@ -22,6 +22,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.native_bpe import build_native_bpe
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -161,6 +162,16 @@ def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], 
     the Rust ``encode_batch_fast``, which skips the offsets the ids never read. Everything else is called text by text:
     a slow tokenizer, the gigatoken proxy, a preset padding or truncation, the special-token splitting the wrapper syncs
     from ``split_special_tokens`` before each encode, and a subclass that overrides ``__call__``."""
+    backend = _default_backend(tokenizer)
+    if backend is None:
+        return lambda texts: [
+            tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
+        ]
+    return lambda texts: [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+
+def _default_backend(tokenizer: PreTrainedTokenizer):
+    """The Rust tokenizer of a fast tokenizer left at default settings, else None."""
     backend = tokenizer.backend_tokenizer if issubclass(type(tokenizer), PreTrainedTokenizerFast) else None
     default_settings = (
         backend is not None
@@ -170,11 +181,7 @@ def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], 
         and not tokenizer.split_special_tokens
         and type(tokenizer).__call__ is PreTrainedTokenizerFast.__call__
     )
-    if not default_settings:
-        return lambda texts: [
-            tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
-        ]
-    return lambda texts: [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    return backend if default_settings else None
 
 
 def _build_token_columns(rows: list[list[int]], usable: list[bool], *, with_mask: bool = True) -> pa.Table:
@@ -184,12 +191,17 @@ def _build_token_columns(rows: list[list[int]], usable: list[bool], *, with_mask
     stored, which is the width the artifact is read back at."""
     lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
     total = int(lengths.sum())
-    offsets = pa.array(np.concatenate(([0], np.cumsum(lengths)))).cast(pa.int32())
     ids = np.fromiter(itertools.chain.from_iterable(rows), dtype=np.int64, count=total)
     # A vocabulary that needs the wide type keeps it; every ordinary one stores the narrow ids of the base.
     narrow = not total or ids.max() < 2**31
-    columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids.astype(np.int32) if narrow else ids))}
+    return _token_columns(lengths, ids.astype(np.int32) if narrow else ids, usable, with_mask)
+
+
+def _token_columns(lengths: np.ndarray, ids: np.ndarray, usable: list[bool], with_mask: bool) -> pa.Table:
+    offsets = pa.array(np.concatenate(([0], np.cumsum(lengths)))).cast(pa.int32())
+    columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids))}
     if with_mask:
+        total = len(ids)
         mask = np.ones(total, dtype=np.int8)
         mask[np.repeat(~np.asarray(usable, dtype=bool), lengths)] = 0
         columns["attention_mask"] = pa.ListArray.from_arrays(offsets, pa.array(mask))
@@ -218,11 +230,22 @@ def build_text_batch_processor(
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - 1 if add_eos else max_length
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
+    backend = _default_backend(tokenizer)
+    native = build_native_bpe(backend) if backend is not None and cap >= 0 else None
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
         usable = [isinstance(text, str) and bool(text) for text in texts]
+        if native is not None:
+            encoded = native.encode(
+                [text if keep else None for text, keep in zip(texts, usable, strict=True)],
+                cap=cap if truncate else None,
+                eos=eos_id if add_eos else None,
+                rejection=rejection_ids[0] if rejection_ids else None,
+            )
+            if encoded is not None:
+                return _token_columns(*encoded, usable, with_mask)
         encoded = iter(encode([text for text, keep in zip(texts, usable, strict=True) if keep]))
         rows = []
         for keep in usable:

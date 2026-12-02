@@ -1,0 +1,144 @@
+#!/usr/bin/env python
+"""The compiled byte level encoder gives the stock tokenizer's ids on both split grammars it covers, with and without
+the whole word lookup, around added tokens, and leaves every other configuration to the stock path."""
+
+import json
+import pickle
+import shutil
+import subprocess
+
+import pytest
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+from transformers import PreTrainedTokenizerFast
+
+from halo.data.pipeline import native_bpe
+from halo.data.pipeline.text_rows import build_text_batch_processor
+
+pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
+
+_CORPUS = [
+    "The quick brown fox jumps over the lazy dog. It's 2024, we'll see 12345 items!",
+    "HelloWORLD McDonald's DON'T they're I've naïve café ǅungla İstanbul ΣΊΣΥΦΟΣ кириллица",
+    "中文字符 日本語のテキスト 한국어 ไทย हिन्दी العربية 😀👍🏽 \t\n\r\n  spaces   and\ttabs",
+    "é ä ½ Ⅻ ٣٤٥ x² H₂O http://example.com/a?b=c <html></div> ===== ----- ____",
+] * 20
+_ADDED = ["<|start|>", "<|end|>", "[INST]", "<s>", "</s>", "<|im|>", "<"]
+_TEXTS = [
+    "",
+    " ",
+    "a",
+    "'s",
+    "Hello WORLD, it's McDonald'S and DON'T we'll x'ſ",
+    "HelloWORLD camelCaseWord ALLCAPS123 ǅungla ʰello ﬁne",
+    "1234567 3.14 ٣٤٥ Ⅻ ½ ²³ १२३ 99 bottles",
+    "  leading and trailing  ",
+    "a\n\nb \n c\t\n\r\nd   e　f g\u0085h\x0bi\x0c",
+    "é ́abc  ́ ä́ naïve",
+    "😀👍🏽👨‍👩‍👧🇳🇱 中文字符 日本語 한국어 ไทย हिन्दी العربية עברית",
+    "?!\n/ ...// \r\n/ <html></div> A.B.C. e.g.",
+    "<|start|>user<|end|> [INST] hi [/INST] <s>x</s> <|start <|im|><<",
+    "x" * 3000,
+    "ab" * 700 + " " * 300 + "=" * 600,
+    "日" * 400 + "\n" * 60,
+    "\U0010ffff￿\U000e0001͸\x00\x7f",
+]
+_O200K, _TEKKEN = sorted(native_bpe._GRAMMARS, key=len, reverse=True)
+
+
+def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None) -> Tokenizer:
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(pattern), "isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=700, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    backend.train_from_iterator(_CORPUS, trainer)
+    backend.add_special_tokens(_ADDED)
+    spec = json.loads(backend.to_str())
+    spec["model"]["ignore_merges"] = ignore_merges
+    spec["normalizer"] = normalizer
+    return Tokenizer.from_str(json.dumps(spec))
+
+
+@pytest.fixture(scope="module")
+def library(tmp_path_factory):
+    return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
+
+
+@pytest.mark.parametrize("pattern", [_O200K, _TEKKEN], ids=["o200k", "tekken"])
+@pytest.mark.parametrize("ignore_merges", [True, False])
+def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges):
+    backend = _tokenizer(pattern, ignore_merges)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native is not None
+    lengths, ids = native.encode(_TEXTS, cap=None, eos=None, rejection=None)
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    assert lengths.tolist() == [len(row) for row in stock]
+    assert ids.tolist() == [token for row in stock for token in row]
+
+
+def test_other_configurations_stay_on_the_stock_path(library, monkeypatch):
+    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True, normalizer={"type": "NFC"}), str(library)) is None
+    assert native_bpe.build_native_bpe(_tokenizer(r"\p{L}+|\s+|[^\s\p{L}]+", True), str(library)) is None
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
+    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
+
+
+def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("CC", str(tmp_path / "no-such-compiler"))
+    monkeypatch.setattr(native_bpe.tempfile, "tempdir", None)
+    native_bpe._report_unavailable.cache_clear()
+    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
+    assert "native BPE unavailable" in capsys.readouterr().err
+
+
+def test_the_source_is_warning_free_iso_c11():
+    """The build itself does not stop on warnings, so a compiler that warns differently still builds."""
+    command = ["gcc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", str(native_bpe._SOURCE)]
+    assert subprocess.run(command, capture_output=True, text=True).stderr == ""
+
+
+def test_the_build_is_named_by_its_source_and_reused(library):
+    assert native_bpe.build_native_bpe_library(library.parent) == library
+
+
+def test_a_pickled_encoder_rebuilds_with_the_same_ids(library):
+    native = native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True), str(library))
+    copy = pickle.loads(pickle.dumps(native))
+    assert (
+        copy.encode(_TEXTS, cap=None, eos=None, rejection=None)[1].tolist()
+        == native.encode(_TEXTS, cap=None, eos=None, rejection=None)[1].tolist()
+    )
+
+
+@pytest.mark.parametrize("truncate", [True, False])
+@pytest.mark.parametrize("with_mask", [True, False])
+def test_the_text_map_gives_the_stock_rows(library, monkeypatch, truncate, with_mask):
+    """Truncation, the EOS slot and rejected rows match, and a text Arrow cannot hold (a lone surrogate) goes to the
+    stock call, which refuses it the same way."""
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
+    batch = {"text": [*_TEXTS[1:], "", None]}
+    surrogate = {"text": ["bad \ud800 text"]}
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
+    stock_map = build_text_batch_processor(tokenizer, 16, truncate=truncate, with_mask=with_mask)
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, str(library))
+    native_map = build_text_batch_processor(tokenizer, 16, truncate=truncate, with_mask=with_mask)
+    stock, native = stock_map(batch), native_map(batch)
+    assert native.to_pydict() == stock.to_pydict()
+    assert native.schema == stock.schema
+    with pytest.raises(TypeError) as stock_error:
+        stock_map(surrogate)
+    with pytest.raises(TypeError) as native_error:
+        native_map(surrogate)
+    assert str(native_error.value) == str(stock_error.value)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
