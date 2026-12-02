@@ -27,8 +27,9 @@ from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import (
     _zaya,
 )
 
-# The block key is the module path an expert placement table is written against.
+# The block's module path as the EP patch hands it to a layer, and the block index a table row is keyed by.
 KEY = "model.layers.0.mixer"
+INDEX = 0
 # Reversed ids: every slot lands on the far end of the expert axis, which no contiguous run reaches.
 ROW = tuple(reversed(range(E)))
 # The sibling harness's band, ~6x its measured worst case: only the order of the weighted sum moves.
@@ -53,7 +54,7 @@ def _wrapped(factory, wrapper, dtype, row=ROW):
             nn.init.normal_(buffer, std=0.3)
     config = single_process_ep_config(E)
     placed_config = single_process_ep_config(E)
-    placed_config.expert_placement = ExpertPlacementTable({KEY: row}, E, 1)
+    placed_config.expert_placement = ExpertPlacementTable({INDEX: row}, E, 1)
     return (
         wrapper(copy.deepcopy(block), config, layer_key=KEY).cpu(),
         wrapper(copy.deepcopy(block), placed_config, layer_key=KEY).cpu(),
@@ -155,13 +156,13 @@ def test_the_load_record_sees_routed_ids_and_dispatch_sees_slots():
 
 def test_a_row_that_is_not_a_permutation_is_refused():
     with pytest.raises(ValueError, match="not a permutation"):
-        ExpertPlacementTable({KEY: (0, 1, 2, 3, 4, 5, 6, 6)}, E, 1)
+        ExpertPlacementTable({INDEX: (0, 1, 2, 3, 4, 5, 6, 6)}, E, 1)
     with pytest.raises(ValueError, match="not a permutation"):
-        ExpertPlacementTable({KEY: ROW + (E,)}, E, 1)
+        ExpertPlacementTable({INDEX: ROW + (E,)}, E, 1)
 
 
 def test_a_table_for_another_expert_count_or_width_is_refused():
-    table = ExpertPlacementTable({KEY: ROW}, E, 1)
+    table = ExpertPlacementTable({INDEX: ROW}, E, 1)
     with pytest.raises(ValueError, match="fitted for"):
         table.check(2 * E, 1)
     with pytest.raises(ValueError, match="fitted for"):
@@ -170,11 +171,11 @@ def test_a_table_for_another_expert_count_or_width_is_refused():
 
 
 def test_a_block_the_table_omits_raises_unless_the_table_allows_it():
-    table = ExpertPlacementTable({KEY: ROW}, E, 1)
+    table = ExpertPlacementTable({INDEX: ROW}, E, 1)
     with pytest.raises(ValueError, match="no row for MoE block"):
         table.resolve("model.layers.9.mixer")
     # A head beside the tower is a layout the table may leave contiguous, and it says so.
-    allowed = ExpertPlacementTable({KEY: ROW}, E, 1, unlisted_contiguous=True)
+    allowed = ExpertPlacementTable({INDEX: ROW}, E, 1, unlisted_contiguous=True)
     assert allowed.resolve("model.layers.9.mixer") is None
 
 
@@ -183,10 +184,10 @@ def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_pa
     path.write_text(
         json.dumps(
             {
-                "format": "halo-ep-expert-placement-v1",
+                "format": "halo-ep-expert-placement-v2",
                 "num_experts": E,
                 "ep_size": 1,
-                "layers": {KEY: list(ROW)},
+                "layers": {str(INDEX): list(ROW)},
             }
         )
     )
@@ -197,7 +198,7 @@ def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_pa
     monkeypatch.setenv(ENV_TABLE, str(path))
     table = single_process_ep_config(E).expert_placement
     assert table is not None and table.resolve(KEY) is not None
-    path.write_text(json.dumps({"format": "something-else", "num_experts": E, "ep_size": 1, "layers": {KEY: ROW}}))
+    path.write_text(json.dumps({"format": "something-else", "num_experts": E, "ep_size": 1, "layers": {str(INDEX): ROW}}))
     with pytest.raises(ValueError, match="format is"):
         ExpertPlacementTable.from_env()
 
@@ -205,7 +206,7 @@ def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_pa
 def _placed_plan(row=ROW):
     """The plan a placed rank plans for one fused expert tensor, from a real config."""
     config = single_process_ep_config(None)
-    config.expert_placement = ExpertPlacementTable({KEY: row}, E, 1)
+    config.expert_placement = ExpertPlacementTable({INDEX: row}, E, 1)
     config.finalize_expert_assignment(E)
     key = f"{KEY}.experts.gate_up_proj"
     return WeightPlanner(config).build({key: "model.safetensors"}, {}, {key})[0]
@@ -221,7 +222,7 @@ def test_the_planner_asks_the_loader_for_the_tables_rows():
 def test_a_per_expert_checkpoint_is_refused_under_a_placement():
     """Those keys fuse into a contiguous container, so the loader cannot take a table's rows for them."""
     config = single_process_ep_config(None)
-    config.expert_placement = ExpertPlacementTable({KEY: ROW}, E, 1)
+    config.expert_placement = ExpertPlacementTable({INDEX: ROW}, E, 1)
     config.finalize_expert_assignment(E)
     key = f"{KEY}.experts.0.gate_proj.weight"
     with pytest.raises(NotImplementedError, match="one key per expert"):
