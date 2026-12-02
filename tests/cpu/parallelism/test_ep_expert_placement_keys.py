@@ -15,8 +15,8 @@ import torch
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.expert_parallel.placement import ExpertPlacementTable, block_index
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 from tests.common.parallelism import single_process_ep_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 E = TINY_NEMOTRON_H_CONFIG["n_routed_experts"]
 # The tiny model's MoE blocks: layers_block_type is mamba, moe, attention, moe, mamba, moe.

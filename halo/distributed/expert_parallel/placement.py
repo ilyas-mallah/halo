@@ -130,5 +130,7 @@ class ExpertPlacementTable:
                 f"contiguous layout beside placed ones. Add its index to the table, or set 'unlisted_contiguous' "
                 f"to true."
             )
-        logger.warning(f"Expert placement: block {index} ({key!r}) is not in the table, running the contiguous layout.")
+        logger.warning(
+            f"Expert placement: block {index} ({key!r}) is not in the table, running the contiguous layout."
+        )
         return None

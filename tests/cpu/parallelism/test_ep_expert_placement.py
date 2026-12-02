@@ -198,7 +198,9 @@ def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_pa
     monkeypatch.setenv(ENV_TABLE, str(path))
     table = single_process_ep_config(E).expert_placement
     assert table is not None and table.resolve(KEY) is not None
-    path.write_text(json.dumps({"format": "something-else", "num_experts": E, "ep_size": 1, "layers": {str(INDEX): ROW}}))
+    path.write_text(
+        json.dumps({"format": "something-else", "num_experts": E, "ep_size": 1, "layers": {str(INDEX): ROW}})
+    )
     with pytest.raises(ValueError, match="format is"):
         ExpertPlacementTable.from_env()
 
