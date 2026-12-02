@@ -686,6 +686,7 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        self._overlap_expert_updates()
         return self.optimizer
 
     def cleanup_ep(self):

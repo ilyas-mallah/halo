@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
+from halo.env import env_flag
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.ranks import is_global_main_process
@@ -99,6 +100,27 @@ class EPLayersMixin:
                 if param is not None
             },
         )
+
+    def _overlap_expert_updates(self) -> None:
+        """Step each layer's expert banks on a side stream that runs under the next forward, where that layer's forward
+        waits for its own banks. Not for a trainer that syncs the weights to a generator right after the step, a
+        pipeline schedule, or experts FSDP2 gathers."""
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)  # accelerate's wrapper
+        if (
+            not hasattr(optimizer, "overlap_updates")
+            or self.SYNCS_TO_EXTERNAL_GENERATOR
+            or self._pp_runner is not None
+            or not env_flag("HALO_EXPERT_UPDATE_OVERLAP", default=True)
+        ):
+            return
+        readers = [
+            (layer, banks)
+            for layer in self._ep_layers()
+            if not layer.ep_config.experts_fsdp_managed
+            and (banks := [p for _name, p in layer.expert_named_params() if p is not None and p.is_cuda])
+        ]
+        if readers:
+            optimizer.overlap_updates(readers)
 
     def _install_ep_gradient_checkpointing(self) -> None:
         """Enabled here rather than by HF: EP's recompute must replay the checkpoint frame's dispatch/combine results
