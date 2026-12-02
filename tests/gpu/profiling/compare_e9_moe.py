@@ -217,9 +217,9 @@ def case(tokens, cfg, old_sort, old_perm):
         return picked / (picked.sum(-1, keepdim=True) + 1e-20) * scale
 
     def fused_gate():
-        scores = logits.detach().sigmoid()
-        idx = (scores + bias).topk(top_k, sorted=False).indices.contiguous()
-        return nemotron_gate_weights(logits, scores, idx, scale, 1e-20, True)
+        scores = logits.sigmoid()
+        idx = (scores.detach() + bias).topk(top_k, sorted=False).indices.contiguous()
+        return nemotron_gate_weights(scores, idx, scale, 1e-20, True)
 
     ge, gf = eager_gate(), fused_gate()
     gg = torch.randn_like(ge)

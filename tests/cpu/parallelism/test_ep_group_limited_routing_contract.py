@@ -124,9 +124,9 @@ def test_no_family_forks_the_shared_routing_body(cls):
     forked = [name for name in ("route_tokens_to_experts", "_group_limited_topk") if name in vars(cls)]
     assert not forked, (
         f"{cls.__name__} re-implements {forked} instead of inheriting the shared group-limited "
-        f"routing. Express the family's difference as _routing_scores / _OPTIONAL_ROUTING_KNOBS / "
-        f"_TOPK_WEIGHT_NORM_EPS, or subclass EPSharedExpertsMoELayerBase if the routing is genuinely "
-        f"a different one."
+        f"routing. Express the family's difference as _routing_scores / _group_limited_topk_weights / "
+        f"_OPTIONAL_ROUTING_KNOBS / _TOPK_WEIGHT_NORM_EPS, or subclass EPSharedExpertsMoELayerBase if the "
+        f"routing is genuinely a different one."
     )
 
 
@@ -276,6 +276,43 @@ def test_the_weight_norm_floor_is_the_familys_own(unfloored_cls, unfloored_block
     # Without a floor the tiny sum normalizes exactly; with one, 1e-20 swamps it.
     assert torch.allclose(unfloored_weights.sum(), torch.tensor(1.0) * unfloored.routed_scaling_factor)
     assert floored_weights.abs().max() < 1e-9, floored_weights
+
+
+@pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "unnormalized"])
+def test_the_gate_weights_hook_is_the_gather_the_renormalization_and_the_scale(normalize):
+    """The three steps a fused kernel replaces, pinned on the shared body so an override has a reference to match."""
+    torch.manual_seed(0)
+    layer = _build(EPGlm4MoELayer, _GroupRoutedBlock(norm_topk_prob=normalize))
+    scores = torch.rand(32, E)
+    indices = scores.topk(K, dim=-1).indices
+    picked = scores.gather(1, indices)
+    expected = picked / (picked.sum(dim=-1, keepdim=True) + layer._TOPK_WEIGHT_NORM_EPS) if normalize else picked
+    actual = layer._group_limited_topk_weights(scores, indices)
+    torch.testing.assert_close(actual, expected * layer.routed_scaling_factor, rtol=0, atol=0)
+
+
+def test_the_gate_weights_hook_sees_scores_the_router_can_train_through():
+    """The routed weights multiply every expert output, so a family that fuses their computation keeps the router's
+    gradient through them: a detached copy trains the gate differently instead of computing the same weights faster."""
+    seen = {}
+
+    class _Recorder(EPGroupLimitedMoELayerBase):
+        HF_MODULE_NAMES = ()
+        FAMILY = MoEFamilySpec(model_types=())
+
+        def _group_limited_topk_weights(self, gate_scores, topk_indices):
+            seen["live"] = gate_scores.requires_grad and gate_scores.grad_fn is not None
+            return super()._group_limited_topk_weights(gate_scores, topk_indices)
+
+    torch.manual_seed(0)
+    layer = _build(_Recorder, _GroupRoutedBlock(norm_topk_prob=True))
+    router_logits = (torch.randn(64, E) * 0.5).requires_grad_(True)
+    _indices, weights = layer.route_tokens_to_experts(router_logits)
+    upstream = torch.randn_like(weights)
+    (grad,) = torch.autograd.grad((weights * upstream).sum(), [router_logits])
+
+    assert seen["live"], "the hook was handed a tensor the router's gradient cannot reach"
+    assert grad.abs().max() > 0, "the router gets no gradient through the routed weights"
 
 
 if __name__ == "__main__":

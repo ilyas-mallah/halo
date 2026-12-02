@@ -133,6 +133,7 @@ The forward's seams, each overridden only where the family differs:
 | `_router_logits(flat)` | the gate's logits | a router whose forward also selects: LFM-2; Nemotron-H, Inkling 2 (fp32) |
 | `_gate_weights_at(logits, indices)` | required where routing replay or `_biased_route` runs | Qwen3, Qwen3.5/3.6, Qwen3-Next, Bailing, GPT-OSS and Cohere2 MoE, with the router's own arithmetic |
 | `_routing_scores(logits)` | sigmoid, on the group-limited base | Mistral4 (softmax) |
+| `_group_limited_topk_weights(scores, indices)` | gather, renormalize and scale the selected scores, on the group-limited base | Nemotron-H (one fused kernel) |
 | `_shared_expert_output(hidden)` | the shared expert | Qwen3.5/3.6 (sigmoid gate) |
 | `_dispatch_compute_combine(...)` | dispatch, compute, combine; records the expert load | Nemotron-H (latent projections around it) |
 | `_glu_ffn(x, proj)` / `_grouped_expert_ffn(...)` | the GLU FFN on either stored layout | Nemotron-H (no gate) / GptOss (three GEMMs with biases) |

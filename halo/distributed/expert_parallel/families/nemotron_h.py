@@ -104,18 +104,17 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
-    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if not router_logits.is_cuda or router_logits.dtype != torch.float32 or not router_logits.numel():
-            return super().route_tokens_to_experts(router_logits)
+    def _group_limited_topk_weights(self, gate_scores: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+        """The fused gather, renormalization and scaling on fp32 CUDA scores. Its kernel returns the gradient to the
+        scores it read, so the router trains through these weights as it does on the shared body."""
+        if not gate_scores.is_cuda or gate_scores.dtype != torch.float32 or not gate_scores.numel():
+            return super()._group_limited_topk_weights(gate_scores, topk_indices)
 
         scale, epsilon, normalize = self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS, self.norm_topk_prob
         if not self._gate_weights_warmed:
-            warm_nemotron_gate_weights(router_logits, self.top_k, scale, epsilon, normalize)
+            warm_nemotron_gate_weights(gate_scores, self.top_k, scale, epsilon, normalize)
             self._gate_weights_warmed = True
-
-        scores = self._routing_scores(router_logits.detach())
-        indices = self._group_limited_indices(self._selection_scores(scores))
-        return indices, nemotron_gate_weights(router_logits, scores, indices, scale, epsilon, normalize)
+        return nemotron_gate_weights(gate_scores, topk_indices, scale, epsilon, normalize)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
