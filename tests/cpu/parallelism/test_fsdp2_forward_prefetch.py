@@ -59,7 +59,9 @@ def _full(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _links(model: torch.nn.Module) -> int:
-    return sum(len(m._get_fsdp_state()._states_to_forward_prefetch) for m in fsdp2_modules(model))
+    """One count per distinct FSDP state: a multi-layer unit shares one state across its modules."""
+    states = {id(state): state for state in (m._get_fsdp_state() for m in fsdp2_modules(model))}
+    return sum(len(state._states_to_forward_prefetch) for state in states.values())
 
 
 def _max_diff(left: list, right: list) -> float:
