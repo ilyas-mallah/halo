@@ -56,6 +56,9 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
+# Present only in a launch with HAS_GRAD_DIVIDE: the reciprocal that tensor's gradient is multiplied by, 1.0 for a
+# tensor that takes no divide.
+_ROW_GRAD_RECIPROCAL = tl.constexpr(8)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
 # B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
@@ -115,6 +118,7 @@ def _adam_bf16_sr_kernel(
     grad_scale_ptr,
     skip_ptr,
     HAS_GRAD_SCALE: tl.constexpr,
+    HAS_GRAD_DIVIDE: tl.constexpr,
     HAS_SKIP: tl.constexpr,
     NUMEL_DIVISIBLE: tl.constexpr,
     P_ALIGNED: tl.constexpr,
@@ -150,6 +154,8 @@ def _adam_bf16_sr_kernel(
     bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
     eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
     wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+    if HAS_GRAD_DIVIDE:
+        reciprocal = tl.load(hparam_table + _ROW_GRAD_RECIPROCAL * num_tensors + tensor)
     if P_ALIGNED:
         p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
     if GRAD_ALIGNED:
@@ -167,6 +173,9 @@ def _adam_bf16_sr_kernel(
         p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
         grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
         grad = grad_raw.to(tl.float32)
+        if HAS_GRAD_DIVIDE:
+            # CUDA's ``grad.div_(n)`` multiplies by the reciprocal and rounds to the gradient's dtype.
+            grad = (grad * reciprocal).to(grad_raw.dtype).to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
@@ -203,6 +212,7 @@ class _FusedUpdate(NamedTuple):
     hparams: tuple[float, float, float, float, float, float, float, float]  # _ROW_BETA1 .. _ROW_ONE_MINUS_BETA2
     seed: int
     divisible: tuple[bool, bool, bool, bool, bool]  # _divisibility(tensors)
+    grad_reciprocal: float = 1.0  # a deferred power-of-two divide of the gradient, see defer_grad_divisor
 
     @property
     def group_key(self) -> tuple:
@@ -247,14 +257,14 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_update(p: Tensor, name: str, state: dict, group: dict, grad_reciprocal: float = 1.0) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
     beta1, beta2 = group["betas"]
     hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
-    return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
+    return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors), grad_reciprocal)
 
 
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
@@ -284,7 +294,10 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
     index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+    columns = [update.hparams for update in updates]
+    if any(update.grad_reciprocal != 1.0 for update in updates):
+        columns = [(*column, update.grad_reciprocal) for column, update in zip(columns, updates, strict=True)]
+    hparams = torch.tensor(list(zip(*columns, strict=True)), dtype=torch.float32)
     return index, hparams, num_programs
 
 
@@ -314,6 +327,7 @@ def _launch_fused(
         grad_scale if grad_scale is not None else grad,
         skip if skip is not None else grad,
         HAS_GRAD_SCALE=grad_scale is not None,
+        HAS_GRAD_DIVIDE=any(update.grad_reciprocal != 1.0 for update in updates),
         HAS_SKIP=skip is not None,
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
@@ -414,6 +428,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
         self._overlap: UpdateOverlap | None = None
+        self._grad_reciprocals: dict[int, float] = {}
 
     def overlap_updates(self, readers: Sequence[tuple[torch.nn.Module, Sequence[Tensor]]]) -> None:
         """Step these parameters on a side stream that ends under the next forward. ``readers`` are ``(module,
@@ -450,9 +465,23 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_grad_divisor(self, params: Sequence[Tensor], divisor: int) -> bool:
+        """Divide ``params``' gradients by ``divisor`` inside the next :meth:`step`, before the clip scale, instead of
+        a pass over them. Only a power of two on bf16 CUDA params this optimizer steps with its fused kernel
+        qualifies: the divide is then exact, so the step and the clip norm (the caller scales it) match divide-then-step
+        bit for bit. Returns False when it does not qualify, and the caller divides in place."""
+        if not self._use_triton or divisor < 1 or divisor & (divisor - 1):
+            return False
+        stepped = {id(p) for group in self.param_groups for p in group["params"]}
+        if any(p.dtype != torch.bfloat16 or not p.is_cuda or id(p) not in stepped for p in params):
+            return False
+        self._grad_reciprocals = {id(p): 1.0 / divisor for p in params}
+        return True
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._grad_reciprocals = {}
         if not set_to_none:
             self.join_updates()  # zeroing in place would race the side stream's reads
         super().zero_grad(set_to_none=set_to_none)
@@ -465,13 +494,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        reciprocals, self._grad_reciprocals = self._grad_reciprocals, {}
         skip = self._take_step_skip(self.param_groups)
         now, overlapped = self._split_by_reader()
-        self._update(now, grad_scale, skip)
+        self._update(now, grad_scale, skip, reciprocals)
         if overlapped:
             grads = (to_local(p.grad) for groups in overlapped.values() for _, named in groups for p, _ in named)
             held = [t for t in (grad_scale, skip, *grads) if t is not None]
-            updates = [(i, partial(self._update, groups, grad_scale, skip)) for i, groups in overlapped.items()]
+            updates = [(i, partial(self._update, groups, grad_scale, skip, reciprocals)) for i, groups in overlapped.items()]
             self._overlap.launch(updates, held)
         return loss
 
@@ -488,7 +518,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 (now if reader is None else overlapped[reader]).append((group, named))
         return now, dict(sorted(overlapped.items()))
 
-    def _update(self, groups: Iterable[tuple[dict, Sequence[tuple[Tensor, str]]]], grad_scale, skip) -> None:
+    def _update(
+        self, groups: Iterable[tuple[dict, Sequence[tuple[Tensor, str]]]], grad_scale, skip, reciprocals: dict[int, float]
+    ) -> None:
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
@@ -508,7 +540,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    update = _fused_update(p, name, state, group, reciprocals.get(id(p), 1.0))
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]

@@ -170,6 +170,7 @@ class GradientSyncMixin:
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
         expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        self._deferred_expert_divisor = 1
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
@@ -180,6 +181,8 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
+            if self._defer_expert_grad_divide(expert_params, expert_divisor):
+                return
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
             return

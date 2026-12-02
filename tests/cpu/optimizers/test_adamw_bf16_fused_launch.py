@@ -53,6 +53,13 @@ if not fused_kernel_mismatches("cpu", seed_shift=1):
     findings.append("a shifted seed changed no output: the comparison is blind to the rounding noise")
 print({_MARKER!r} + "|".join(findings))
 """
+_DIVIDE_MARKER = "ADAMW_DIVIDE_MISMATCHES:"
+_DIVIDE_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.adamw_bf16_reference import grad_divide_mismatches
+print({_DIVIDE_MARKER!r} + "|".join(grad_divide_mismatches("cpu")))
+"""
 _LOOKUP_MARKER = "ADAMW_LOOKUP_MISMATCHES:"
 _LOOKUP_PROBE = f"""
 import os
@@ -571,6 +578,11 @@ def test_lookup_matches_the_block_scan_interpreted():
 
 def test_fused_kernel_matches_per_parameter_kernel_interpreted():
     assert probe_findings(_PROBE, _MARKER) == []
+
+
+def test_fused_kernel_divides_the_gradient_as_div_would_interpreted():
+    """A power-of-two divide inside the step equals ``grad.div_`` ahead of it, bit for bit, in mixed launches."""
+    assert probe_findings(_DIVIDE_PROBE, _DIVIDE_MARKER) == []
 
 
 def test_fused_first_step_lands_where_float64_adamw_does_interpreted():

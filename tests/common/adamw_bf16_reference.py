@@ -264,6 +264,42 @@ def fused_kernel_mismatches(device: str, *, seed_shift: int = 0) -> list[str]:
     return mismatches
 
 
+def grad_divide_mismatches(device: str, divisor: int = 8) -> list[str]:
+    """The fused kernel dividing every second gradient by ``divisor`` as it reads (its reciprocal in the launch's table,
+    the others 1.0), against ``grad.div_(divisor)`` ahead of the same kernel, with and without a clip scale. Each
+    differing param or moment is named."""
+    divided, deferred = _case_tensors(device), _case_tensors(device)
+    mismatches = []
+    for grad_scale in (None, torch.tensor(0.3, device=device)):
+        launches: dict[str, dict[tuple, list[_FusedUpdate]]] = {"divided": defaultdict(list), "deferred": defaultdict(list)}
+        for i, (n, step, wd, _) in enumerate(CASE):
+            if not n:
+                continue
+            bc2_sqrt = math.sqrt(1.0 - BETAS[1] ** step)
+            step_size = LR / (1.0 - BETAS[0] ** step)
+            seed = sr_seed_pair(_SR_KEY, step, sr_param_index(f"p{i}"))[0]
+            hparams = (BETAS[0], BETAS[1], step_size, bc2_sqrt, EPS, 1.0 - LR * wd, 1.0 - BETAS[0], 1.0 - BETAS[1])
+            takes_divide = i % 2 == 0
+            if takes_divide:
+                divided[1][i].div_(divisor)
+            for name, role, reciprocal in (("divided", divided, 1.0), ("deferred", deferred, 1.0 / divisor if takes_divide else 1.0)):
+                tensors = tuple(r[i] for r in role)
+                update = _FusedUpdate(tensors[0], tensors, hparams, seed, _divisibility(tensors), reciprocal)
+                launches[name][update.group_key].append(update)
+        for name, role in (("divided", divided), ("deferred", deferred)):
+            for live in launches[name].values():
+                index, hparams, num_programs = _launch_tables(live)
+                _launch_fused(
+                    live, index.to(device), hparams.to(device), num_programs, grad_scale, None, _MAX_TENSORS_PER_LAUNCH
+                )
+        # The deferred grads stay undivided, so only the stepped tensors are compared.
+        for role_index, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+            for i, (expected, got) in enumerate(zip(divided[role_index], deferred[role_index], strict=True)):
+                if not torch.equal(expected, got):
+                    mismatches.append(f"scale={grad_scale is not None} {name}[{i}] ({CASE[i][0]} elements)")
+    return mismatches
+
+
 # Step 1 from zero moments with eps 0 and no decay moves a weight by lr * m_hat / sqrt(v_hat) = lr * sign(grad) in
 # float64, so p = -lr under a negative gradient lands on 0, and a relative error r in the step leaves r * lr.
 FIRST_STEP_LR = 2.0**-10

@@ -4,6 +4,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 
 import torch
@@ -14,6 +15,10 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+
+# "1" lets the optimizer's fused step divide the expert gradients; unset divides them in place.
+FUSED_EXPERT_DIVIDE_ENV = "HALO_FUSED_EXPERT_DIVIDE"
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -146,6 +151,23 @@ class GradientClippingMixin:
 
         return clip_grad_norm_
 
+    def _defer_expert_grad_divide(self, expert_params: list[nn.Parameter], divisor: int) -> bool:
+        """Hand the expert divide to the optimizer's fused step when :data:`FUSED_EXPERT_DIVIDE_ENV` is
+        set and the optimizer accepts it, recording the divisor so the clip norm of the undivided grads is scaled to
+        the divided ones. Otherwise the caller divides in place."""
+        self._deferred_expert_divisor = 1
+        if os.environ.get(FUSED_EXPERT_DIVIDE_ENV) != "1":
+            return False
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        if not hasattr(optimizer, "defer_grad_divisor"):
+            return False
+        live = [p for p in expert_params if p.grad is not None]
+        if not optimizer.defer_grad_divisor(live, divisor):
+            return False
+        self._deferred_expert_divisor = divisor
+        return True
+
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
         clipped ones qualifies; any other set would leave a clipped parameter unclipped or scale one the clip did not
@@ -190,7 +212,8 @@ class GradientClippingMixin:
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
+            # A deferred power-of-two divide scales each squared norm exactly, as the divided grads' norm would.
+            expert_norm_sq = norm_sq["expert"] / getattr(self, "_deferred_expert_divisor", 1) ** 2
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:
