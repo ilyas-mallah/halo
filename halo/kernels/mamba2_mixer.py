@@ -120,6 +120,8 @@ def mamba2_mixer(
     ``[batch, length, heads * head_dim]`` in its dtype. ``conv_weight`` ``[conv, taps]``, ``A`` the fp32 decay rates,
     ``seq_idx`` ``[batch, length]`` document ids for the conv, ``layout`` the scan's chunk table of the same documents,
     ``attention_mask`` ``[batch, length]`` zero on padding."""
+    if shape.heads % shape.groups:
+        raise ValueError(f"{shape.heads} heads do not split into {shape.groups} groups")
     seq = None if seq_idx is None else seq_idx.reshape(-1).contiguous()
     mask = None if attention_mask is None else attention_mask.reshape(-1, 1).to(projected.dtype)
     steps = Steps.of(dt_bias, dt_limit, True, projected.dtype)

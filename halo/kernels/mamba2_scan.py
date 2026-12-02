@@ -360,6 +360,7 @@ def _build_layout(cu_seqlens: torch.Tensor, device: torch.device) -> _Layout:
 
 
 _ROW_LAYOUTS: dict[tuple[int, int, torch.device], _Layout] = {}
+_PACKED_LAYOUTS: dict[tuple[tuple[int, ...], torch.device], _Layout] = {}
 
 
 def _capturing() -> bool:
@@ -519,16 +520,27 @@ def _unit_stride(tensor: torch.Tensor) -> torch.Tensor:
 
 def scan_layout(batch: int, length: int, cu_seqlens, cu_seqlens_cpu, device) -> _Layout:
     """The chunk table of a call, for a caller that builds it outside the captured region. It is host work: the
-    row table is cached per shape, so one eager call warms it and CUDA graph capture then replays the same
-    tensors, while packed offsets vary per batch and raise under capture instead of replaying a stale table."""
+    row table is cached per shape and the packed table per document mix, so one eager call warms them, every
+    layer of a step then reuses the same tensors with no host to device copy, and a warmed packed mix replays
+    its table under CUDA graph capture; a mix first seen under capture still raises, warm it outside capture
+    first. A captured packed graph replays the table of the mix it was warmed on, so a caller whose mixes vary
+    between replays of one shape keeps them eager."""
     if cu_seqlens is None:
         return _row_layout(batch, length, device)
-    if _capturing():
-        raise RuntimeError("a packed scan cannot be captured: its chunk table is host work per call")
     host = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.cpu()
     if int(host[-1]) != batch * length:
         raise ValueError(f"cu_seqlens ends at {int(host[-1])} of the {batch * length} tokens of these rows")
-    return _build_layout(host, device)
+    key = (tuple(host.tolist()), device)
+    if key not in _PACKED_LAYOUTS:
+        if _capturing():
+            raise RuntimeError(
+                f"the chunk table of {host.numel() - 1} documents is not built yet; call the scan once"
+                " outside capture first"
+            )
+        if len(_PACKED_LAYOUTS) >= 64:
+            _PACKED_LAYOUTS.pop(next(iter(_PACKED_LAYOUTS)))
+        _PACKED_LAYOUTS[key] = _build_layout(host, device)
+    return _PACKED_LAYOUTS[key]
 
 
 def mamba2_scan(

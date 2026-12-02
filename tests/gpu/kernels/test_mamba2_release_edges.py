@@ -67,6 +67,68 @@ def _check_scan(device, dtype):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
+def _check_packed_capture(device, dtype):
+    """A warmed packed table lets a packed mixer forward be captured and replayed; a cold one still raises."""
+    shape = MixerShape(16, 32, 4, 64, 1e-5, 129)
+    generator = torch.Generator(device=device).manual_seed(11)
+
+    def leaf(*dims):
+        return 0.125 * torch.randn(dims, device=device, generator=generator, dtype=dtype)
+
+    channels = shape.inner + 2 * shape.keys
+    projected = leaf(2, shape.length, shape.inner + channels + shape.heads)
+    weight, bias = leaf(channels, 4), leaf(channels)
+    a, d, dt_bias = -torch.ones(shape.heads, device=device), leaf(shape.heads), leaf(shape.heads)
+    norm_weight = torch.ones(shape.inner, device=device, dtype=dtype)
+    seq_idx = torch.zeros(2, shape.length, device=device, dtype=torch.int32)
+    seq_idx[0, 60:] = 1
+    seq_idx[1] = 2
+    cu = torch.tensor([0, 60, 129, 258], device=device, dtype=torch.int32)
+    cu_host = cu.cpu()  # a host to device or device to host copy inside a capture is not capturable
+
+    def call(offsets, offsets_host):
+        return mamba2_mixer(
+            projected, weight, bias, dt_bias, a, d, norm_weight, shape, (0.0, 2.0), seq_idx,
+            scan_layout(2, shape.length, offsets, offsets_host, device),
+        )
+
+    with torch.no_grad():
+        warm = call(cu, cu_host)
+        torch.testing.assert_close(warm, call(cu, cu_host), rtol=0, atol=0, msg="the cached table changed the output")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = call(cu, cu_host)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(warm, captured, rtol=0, atol=0, msg="a replayed packed capture drifted")
+    cold = torch.tensor([0, 129, 194, 258], device=device, dtype=torch.int32)
+    cold_host = cold.cpu()
+    with torch.no_grad():
+        try:
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                call(cold, cold_host)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("a packed table first seen under capture must raise instead of copying from the host")
+
+
+def _check_heads_split_groups():
+    """The mixer path refuses a shape whose heads do not split into its groups, as the scan wrapper does."""
+    shape = MixerShape(12, 32, 8, 64, 1e-5, 8)
+    projected = torch.zeros(1, 8, shape.inner + 2 * shape.keys + shape.heads)
+    try:
+        mamba2_mixer(
+            projected, torch.zeros(2 * shape.keys, 4), torch.zeros(2 * shape.keys),
+            torch.zeros(shape.heads), -torch.ones(shape.heads), torch.zeros(shape.heads),
+            torch.ones(shape.inner), shape, (0.0, 2.0), None, None,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a shape whose heads do not split into its groups must be refused")
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba2_release_edges")
 def run(ctx):
     device = ctx.device
@@ -83,6 +145,10 @@ def run(ctx):
             log(f"  {name}: skipped, the fp32 release backward needs more shared memory than this GPU has")
             continue
         record_check(checks, name, lambda dtype=dtype: _check_scan(device, dtype))
+    record_check(
+        checks, "packed mixer capture after a warm table", lambda: _check_packed_capture(device, torch.bfloat16)
+    )
+    record_check(checks, "heads that do not split into groups refused", _check_heads_split_groups)
     return {"checks": checks}
 
 
