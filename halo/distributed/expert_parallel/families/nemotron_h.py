@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.gateless_expert_ffn import HOPPER_TILES, gateless_expert_ffn
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights, warm_nemotron_gate_weights
 from halo.kernels.relu_squared import FusedReLUSquared
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -26,6 +27,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
     _gate_weights_warmed = False
+    # Rows per local expert from which the Triton FFN beats torch's GEMMs around the fused relu2 on an H100.
+    FUSED_FFN_MIN_ROWS = 6144
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -55,6 +58,22 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
+
+    def _grouped_expert_ffn(
+        self, sorted_tokens: torch.Tensor, offs: torch.Tensor, sorted_expert_ids: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """relu2 in the GEMM epilogues (:mod:`halo.kernels.gateless_expert_ffn`) for plain bf16 weights on SM90 at the
+        sizes where it wins; the host-side row count decides, so nothing is read back."""
+        up, down = self.up_proj, self.down_proj
+        if (
+            sorted_tokens.shape[0] >= self.FUSED_FFN_MIN_ROWS * self.experts_per_rank
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and self._lowp is None
+            and sorted_tokens.dtype == up.dtype == down.dtype == out_dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(sorted_tokens.device)[0] == 9
+        ):
+            return gateless_expert_ffn(sorted_tokens, up, down, offs, HOPPER_TILES)
+        return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, out_dtype)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")
