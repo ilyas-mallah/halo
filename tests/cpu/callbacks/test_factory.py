@@ -26,6 +26,7 @@ def _moe_model() -> torch.nn.Module:
 
 def _every_callback_args() -> SimpleNamespace:
     return SimpleNamespace(
+        cuda_graph_layers=False,
         enable_efficiency_metrics=True,
         enable_moe_metrics=True,
         enable_torch_profiler=True,

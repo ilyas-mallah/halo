@@ -83,6 +83,7 @@ class _MoEModel:
 
 def _perf_args():
     return SimpleNamespace(
+        cuda_graph_layers=False,
         moe_balancing="none",
         enable_efficiency_metrics=False,
         enable_moe_metrics=True,
