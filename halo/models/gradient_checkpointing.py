@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import re
 import threading
 from collections.abc import Callable
 
@@ -15,6 +16,8 @@ import torch
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.env import env_flag
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +138,27 @@ def install_recompute_scopes(model) -> int:
     return installed
 
 
+_RANDOM_FIELD = re.compile(r"dropout|jitter|noise|drop_path|layerdrop|stochastic|drop_rate")
+
+
+def _config_draws_random_numbers(value) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return any(
+        (isinstance(item, (int, float)) and not isinstance(item, bool) and item > 0 and _RANDOM_FIELD.search(key))
+        or _config_draws_random_numbers(item)
+        for key, item in value.items()
+    )
+
+
+def draws_random_numbers(model: nn.Module) -> bool:
+    """A dropout layer with p > 0, or a config field of a random op (dropout, router jitter, drop path) above zero."""
+    if any(isinstance(m, nn.modules.dropout._DropoutNd) and m.p > 0 for m in model.modules()):
+        return True
+    config = getattr(model, "config", None)
+    return config is not None and _config_draws_random_numbers(config.to_dict())
+
+
 def _split_enable_kwargs(
     gradient_checkpointing_kwargs: dict | None, every_n_layers: int = 1, offload: bool = False
 ) -> tuple[dict | None, int, bool]:
@@ -185,6 +209,11 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
         )
 
     kwargs, every_n_layers, offload = _split_enable_kwargs(gradient_checkpointing_kwargs)
+    # PyTorch saves and restores the CUDA generator around every checkpointed block. A model that draws no random
+    # number in its forward needs neither. HALO_CHECKPOINT_RNG=1 keeps PyTorch's default.
+    explicit = "preserve_rng_state" in (kwargs or {})
+    if not (explicit or env_flag("HALO_CHECKPOINT_RNG") or draws_random_numbers(model)):
+        kwargs = {**(kwargs or {}), "preserve_rng_state": False}
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
