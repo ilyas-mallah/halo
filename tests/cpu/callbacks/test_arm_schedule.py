@@ -1,6 +1,7 @@
 """The in process arm schedule: blocks of steps under one arm each, the switches set at the block's first step, and
 the medians that leave out a block's first step and the profiled ones."""
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -103,6 +104,19 @@ def test_the_o7_arm_sets_the_fused_divide_env_and_the_next_arm_clears_it(tmp_pat
         state.global_step = step + 1
         schedule.on_step_end(None, state, None)
     assert seen == [None, "1", "1", None, None]
+
+
+def test_finished_steps_are_appended_as_they_complete(tmp_path):
+    schedule = ArmSchedule("1:2:off,wire2", str(tmp_path))
+    state = SimpleNamespace(global_step=0)
+    for step in range(4):
+        state.global_step = step
+        schedule.on_step_begin(None, state, None)
+        state.global_step = step + 1
+        schedule.on_step_end(None, state, None)
+    lines = (tmp_path / "arms-rank0.jsonl").read_text().splitlines()
+    assert [json.loads(line)[:2] for line in lines] == [[0, "start"], [1, "off"], [2, "off"]]
+    assert not (tmp_path / "arms-rank0.json").exists()
 
 
 if __name__ == "__main__":

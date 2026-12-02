@@ -88,6 +88,8 @@ class ArmSchedule(TrainerCallback):
         self.rows: list[tuple] = []
         self.applied: dict[str, dict] = {}
         self._arm, self._lead, self._start = "start", False, None
+        self._written = 0
+        self._path = None
 
     def _now(self):
         if not self.cuda:
@@ -96,8 +98,34 @@ class ArmSchedule(TrainerCallback):
         event.record()
         return event
 
+    def _rank(self) -> int:
+        return dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+
+    def _flush(self, final: bool = False) -> None:
+        """Append one json line per finished step to ``arms-rank<N>.jsonl``, so a killed launch keeps its earlier arms.
+        A step whose end event is still in flight waits for the next call."""
+        if not self.out_dir:
+            return
+        if self._path is None:
+            Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+            self._path = Path(self.out_dir, f"arms-rank{self._rank()}.jsonl")
+        lines = []
+        while self._written < len(self.rows):
+            step, arm, a, b, profiled, lead = self.rows[self._written]
+            if self.cuda and not (final or b.query()):
+                break
+            ms = a.elapsed_time(b) if self.cuda else (b - a) * 1e3
+            lines.append(json.dumps([step, arm, round(ms, 3), profiled, lead]))
+            self._written += 1
+        if lines:
+            with self._path.open("a") as handle:
+                handle.write("
+".join(lines) + "
+")
+
     def on_step_begin(self, args, state, control, model=None, optimizer=None, **kwargs):
         step = state.global_step
+        self._flush()
         self._lead = step >= self.first and (step - self.first) % self.block == 0
         if self._lead:
             self._arm = self.arms[((step - self.first) // self.block) % len(self.arms)]
@@ -114,11 +142,12 @@ class ArmSchedule(TrainerCallback):
     def on_train_end(self, args, state, control, **kwargs):
         if self.cuda:
             torch.cuda.synchronize()
+        self._flush(final=True)
         steps = [
             (s, arm, a.elapsed_time(b) if self.cuda else (b - a) * 1e3, p, lead) for s, arm, a, b, p, lead in self.rows
         ]
         summary = summarize(steps) | {"applied": self.applied}
-        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        rank = self._rank()
         if self.out_dir:
             Path(self.out_dir).mkdir(parents=True, exist_ok=True)
             Path(self.out_dir, f"arms-rank{rank}.json").write_text(json.dumps(summary))
