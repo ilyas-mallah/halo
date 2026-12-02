@@ -177,12 +177,25 @@ def _packs_rows(sft_config, metadata) -> bool:
     return metadata.packed if metadata is not None else sft_config.packing
 
 
+def _pad_to_multiple_of(sft_config, parallelism_config) -> int | None:
+    """TRL's own setting outside CP: the full-sequence route then returns the collator TRL would build."""
+    return parallelism_config.cp_size if parallelism_config.is_cp_mode else sft_config.pad_to_multiple_of
+
+
+def _row_token_bound(sft_config, parallelism_config) -> int:
+    """The most tokens one rank's micro-batch feeds the decoder: each row holds at most ``max_length`` tokens, padded
+    to the collator's multiple, and context parallelism splits a row over its ranks."""
+    multiple = _pad_to_multiple_of(sft_config, parallelism_config) or 1
+    row = -(-sft_config.max_length // multiple) * multiple
+    cp_size = parallelism_config.cp_size if parallelism_config.is_cp_mode else 1
+    return sft_config.per_device_train_batch_size * row // cp_size
+
+
 def _flat_text_collator(
     args, sft_config, tokenizer, parallelism_config, hf_config, generation_config, *, packs_rows, masks_completions
 ):
     """The collator of flat text rows, packed or not."""
-    # TRL's own setting outside CP: the full-sequence route then returns the collator TRL would build.
-    pad_to_multiple_of = parallelism_config.cp_size if parallelism_config.is_cp_mode else sft_config.pad_to_multiple_of
+    pad_to_multiple_of = _pad_to_multiple_of(sft_config, parallelism_config)
     return select_data_collator(
         tokenizer=tokenizer,
         padding_free=sft_config.padding_free,
@@ -505,7 +518,7 @@ def main():
         model,
         context,
         generate_callback=generate_callback,
-        packed_rows=_packs_rows(sft_config, metadata),
+        row_token_bound=_row_token_bound(sft_config, context.parallelism_config),
         multimodal_rows=is_vlm,
     )
     if token_run:
