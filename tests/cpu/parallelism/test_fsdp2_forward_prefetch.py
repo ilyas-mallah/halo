@@ -152,3 +152,7 @@ def test_the_chain_is_armed_only_with_the_knob(runs):
             expected = LAYERS // units
             assert record["links_off"] == 0, f"rank {rank} {name}: links armed with the knob off"
             assert record["links_on"] == expected, f"rank {rank} {name}: {record['links_on']} links, {expected} wanted"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
