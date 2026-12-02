@@ -357,7 +357,7 @@ class EPMoELayerBase(
         if chunks > 1:
             return self._pipelined_dispatch_compute_combine(flat, experts, weights, input_dtype, chunks)
 
-        warm = getattr(self, "_wire_warm", False)
+        warm = getattr(self, "_priority_warm", False)
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = on_wire_stream(
                 flat, lambda: self.dispatcher.dispatch(flat, experts, weights, owner=self), warm
@@ -372,7 +372,7 @@ class EPMoELayerBase(
             combined = on_wire_stream(
                 flat, lambda: self.dispatcher.combine(output, recv_topk_weights, handle, owner=self), warm
             )
-        self._wire_warm = True
+        self._priority_warm = True
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the
