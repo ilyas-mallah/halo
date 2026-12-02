@@ -47,9 +47,9 @@ def _params(seed: int = 0):
     return dense, banks
 
 
-def _optimizer(dense, banks, *, overlap: bool, bank_order=range(LAYERS)):
+def _optimizer(dense, banks, *, overlap: bool, bank_order=None):
     named = [(f"dense{i}", p) for i, p in enumerate(dense)]
-    for layer in bank_order:
+    for layer in bank_order or range(LAYERS):
         named += [(f"layer{layer}.up", banks[layer][0]), (f"layer{layer}.down", banks[layer][1])]
     optimizer = AdamWBF16(named, lr=1e-2)
     if overlap:
