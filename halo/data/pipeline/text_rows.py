@@ -1,10 +1,14 @@
-"""Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
+"""Text row processors: the per-row chat render and the batched raw-text encode a coordinated map runs over a text
+corpus."""
 
 import functools
+import itertools
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+import numpy as np
+import pyarrow as pa
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -152,31 +156,83 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
+    """Texts to token ids, no special tokens and no truncation. A fast tokenizer at default settings encodes through
+    the Rust ``encode_batch_fast``, which skips the offsets the ids never read. Everything else is called text by text:
+    a slow tokenizer, the gigatoken proxy, a preset padding or truncation, the special-token splitting the wrapper syncs
+    from ``split_special_tokens`` before each encode, and a subclass that overrides ``__call__``."""
+    backend = tokenizer.backend_tokenizer if issubclass(type(tokenizer), PreTrainedTokenizerFast) else None
+    default_settings = (
+        backend is not None
+        and backend.padding is None
+        and backend.truncation is None
+        and not backend.encode_special_tokens
+        and not tokenizer.split_special_tokens
+        and type(tokenizer).__call__ is PreTrainedTokenizerFast.__call__
+    )
+    if not default_settings:
+        return lambda texts: [
+            tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
+        ]
+    return lambda texts: [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+
+def _build_token_columns(rows: list[list[int]], usable: list[bool], *, with_mask: bool = True) -> pa.Table:
+    """``input_ids`` of ``rows`` as an Arrow list built from one flat array, without a Python list per row, and an
+    all-ones ``attention_mask`` (zeros on the ``usable`` rows that are off) unless ``with_mask`` is off. The mask is stored a byte a
+    value, since every reader only asks whether a value is zero. The ids keep the 32 bit width the base's row dicts
+    stored, which is the width the artifact is read back at."""
+    lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
+    total = int(lengths.sum())
+    offsets = pa.array(np.concatenate(([0], np.cumsum(lengths)))).cast(pa.int32())
+    ids = np.fromiter(itertools.chain.from_iterable(rows), dtype=np.int64, count=total)
+    # A vocabulary that needs the wide type keeps it; every ordinary one stores the narrow ids of the base.
+    narrow = not total or ids.max() < 2**31
+    columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids.astype(np.int32) if narrow else ids))}
+    if with_mask:
+        mask = np.ones(total, dtype=np.int8)
+        mask[np.repeat(~np.asarray(usable, dtype=bool), lengths)] = 0
+        columns["attention_mask"] = pa.ListArray.from_arrays(offsets, pa.array(mask))
+    return pa.table(columns)
+
+
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+    with_mask: bool = True,
+) -> Callable[[dict[str, list]], pa.Table]:
+    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
+    typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
+    (``bfd_split`` keeps it, ``bfd`` drops it). The table it returns replaces the row and holds no other column, so a
+    source column does not survive a map that returns it, ``remove_columns`` or not.
+
+    ``with_mask=False`` builds no ``attention_mask`` column, for a caller that packs the rows and drops that column
+    anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
+    tokenizer found nothing in, and every other row of a usable document holds at least its EOS."""
     eos_id = tokenizer.eos_token_id
+    encode = build_text_encoder(tokenizer)
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - 1 if add_eos else max_length
+    rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
+    def process_batch(batch: dict[str, list]) -> pa.Table:
+        # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.
+        texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
+        usable = [isinstance(text, str) and bool(text) for text in texts]
+        encoded = iter(encode([text for text, keep in zip(texts, usable, strict=True) if keep]))
+        rows = []
+        for keep in usable:
+            if not keep:
+                rows.append(rejection_ids)
+                continue
+            ids = next(encoded)
+            if truncate and len(ids) > cap:
                 ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            rows.append([*ids, eos_id] if add_eos else ids)
+        return _build_token_columns(rows, usable, with_mask=with_mask)
 
-    return process_row
+    return process_batch

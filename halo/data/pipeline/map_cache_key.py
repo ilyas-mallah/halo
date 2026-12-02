@@ -126,6 +126,8 @@ def _leaf_tokenizer_identity(val: Any) -> str | None:
         str(getattr(val, attr, None))
         for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "padding_side", "truncation_side")
     )
+    # The wrapper syncs the backend's own special-token splitting from this flag before every encode.
+    specials += f":{getattr(val, 'split_special_tokens', None)}"
     source = _tokenizer_content_sig(val) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"
 
