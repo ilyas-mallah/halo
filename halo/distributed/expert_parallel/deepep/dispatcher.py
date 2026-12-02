@@ -51,7 +51,7 @@ def _release_uninitialized_memory_fill() -> None:
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        ctx.dispatcher.backend.contiguous_input(grad_recv_x), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -94,7 +94,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
+        x = dispatcher.backend.contiguous_input(x)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
@@ -218,6 +218,11 @@ class DeepEPDispatcher:
                 recv_counts=recv_counts,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    @property
+    def wire_width(self) -> int:
+        """The columns a row has on the wire, which an expert output laid out at that stride sends without a copy."""
+        return self.hidden_dim if self.backend is None else self.backend.wire_width
 
     def select_slot(self, slot: int) -> None:
         """Point the next dispatch and combine at buffer set ``slot``, which the wire pipeline alternates over its
