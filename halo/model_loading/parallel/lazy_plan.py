@@ -141,9 +141,9 @@ class WeightPlanner:
         self.start = ep_config.expert_start_idx if ep_config is not None else None
         self.end = ep_config.expert_end_idx if ep_config is not None else None
         self.num_experts = ep_config.num_experts if ep_config is not None else None
-        # This rank's expert placement, which moves its rows off the contiguous range when a table is loaded.
-        self.expert_placement = ep_config.expert_placement if ep_config is not None else None
-        self.ep_size = ep_config.ep_size if ep_config is not None else 1
+        # This rank's expert placement, which moves its rows off the contiguous range when a table is loaded. A
+        # parameter double that stands in for the assignment alone carries no table, which reads as the contiguous split.
+        self.expert_placement = getattr(ep_config, "expert_placement", None)
 
     def build(
         self,
@@ -253,7 +253,7 @@ class WeightPlanner:
     def _placement_of(self, model_key: str) -> ExpertPlacement | None:
         if self.expert_placement is None:
             return None
-        return self.expert_placement.resolve(model_key, self.num_experts, self.ep_size)
+        return self.expert_placement.resolve(model_key)
 
     def _is_expected_per_expert_key(self, disk_key: str) -> bool:
         """A per-expert key the fuser consumes; an undeclared suffix or an index past the count still reports."""

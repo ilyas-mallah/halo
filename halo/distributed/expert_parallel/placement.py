@@ -48,6 +48,9 @@ class ExpertPlacementTable:
         # Longest first, since a checkpoint key carries the block path and its tensor below it.
         self._keys = tuple(sorted(self._rows, key=len, reverse=True))
 
+    def __len__(self) -> int:
+        return len(self._rows)
+
     @classmethod
     def from_env(cls) -> ExpertPlacementTable | None:
         """The table ``HALO_EP_EXPERT_PLACEMENT`` names, or None when the switch is off."""
@@ -61,7 +64,9 @@ class ExpertPlacementTable:
         with open(path) as handle:
             data = json.load(handle)
         if data.get("format") != TABLE_FORMAT:
-            raise ValueError(f"Expert placement table {path!r}: format is {data.get('format')!r}, expected {TABLE_FORMAT!r}.")
+            raise ValueError(
+                f"Expert placement table {path!r}: format is {data.get('format')!r}, expected {TABLE_FORMAT!r}."
+            )
         num_experts, ep_size = int(data["num_experts"]), int(data["ep_size"])
         if not data["layers"]:
             raise ValueError(f"Expert placement table {path!r} holds no layer rows.")
@@ -77,18 +82,23 @@ class ExpertPlacementTable:
             )
         return row
 
-    def resolve(self, key: str | None, num_experts: int | None, ep_size: int) -> ExpertPlacement | None:
-        """The placement for the block at ``key``, an exact path or the longest one that prefixes it; None for a block
-        the table omits, which raises unless the table allows it, since one placed block beside contiguous ones is a
-        layout nobody measured."""
+    def check(self, num_experts: int, ep_size: int) -> None:
+        """Refuse a table fitted for another expert count or EP width, once the run's own numbers are final."""
         if num_experts != self.num_experts or ep_size != self.ep_size:
             raise ValueError(
                 f"Expert placement table was fitted for {self.num_experts} experts at ep_size {self.ep_size}, "
                 f"this run has {num_experts} at {ep_size}. Regenerate the table or unset {ENV_TABLE}."
             )
+
+    def resolve(self, key: str | None) -> ExpertPlacement | None:
+        """The placement for the block at ``key``, an exact path or the longest one that prefixes it; None for a block
+        the table omits, which raises unless the table allows it, since one placed block beside contiguous ones is a
+        layout nobody measured."""
         row = self._row_for(key)
         if row is not None:
-            return ExpertPlacement(row, ep_size)
+            return ExpertPlacement(row, self.ep_size)
+        if key is None:
+            raise ValueError("Expert placement: a block was built with no layer key, so the table cannot place it.")
         if not self.unlisted_contiguous:
             raise ValueError(
                 f"Expert placement table has no row for MoE block {key!r}, so it would run the contiguous layout "

@@ -163,6 +163,11 @@ class EPConfig:
         self.experts_per_rank = num_experts // self.ep_size
         self.expert_start_idx = self.dispatch_ep_rank * self.experts_per_rank
         self.expert_end_idx = self.expert_start_idx + self.experts_per_rank
+        if self.expert_placement is not None:
+            # Once, here, where the run's own numbers are final: a table fitted for another shape cannot be planned.
+            self.expert_placement.check(num_experts, self.ep_size)
+            if is_global_main_process():
+                logger.info(f"  Expert placement table loaded: {len(self.expert_placement)} MoE blocks")
 
         if is_global_main_process():
             global_rank = get_global_rank()
@@ -191,7 +196,7 @@ class EPConfig:
         which is what an unset table gives every block."""
         if self.expert_placement is None:
             return None
-        return self.expert_placement.resolve(layer_key, self.num_experts, self.ep_size)
+        return self.expert_placement.resolve(layer_key)
 
     def _build_process_groups(self):
         """COLLECTIVE over the default group: build the EP, expert-replica, expert-TP and DP-scope groups of every rank

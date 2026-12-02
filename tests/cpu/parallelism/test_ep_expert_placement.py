@@ -10,11 +10,14 @@ import json
 import pytest
 import torch
 import torch.nn as nn
+from safetensors.torch import save_file
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.zaya import EPZayaMoELayer
 from halo.distributed.expert_parallel.placement import ENV_TABLE, ExpertPlacementTable
+from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction
+from halo.model_loading.parallel.lazy_plan import WeightPlanner
 from tests.common.parallelism import single_process_ep_config
 from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import (
     E,
@@ -160,18 +163,19 @@ def test_a_row_that_is_not_a_permutation_is_refused():
 def test_a_table_for_another_expert_count_or_width_is_refused():
     table = ExpertPlacementTable({KEY: ROW}, E, 1)
     with pytest.raises(ValueError, match="fitted for"):
-        table.resolve(KEY, 2 * E, 1)
+        table.check(2 * E, 1)
     with pytest.raises(ValueError, match="fitted for"):
-        table.resolve(KEY, E, 2)
+        table.check(E, 2)
+    table.check(E, 1)
 
 
 def test_a_block_the_table_omits_raises_unless_the_table_allows_it():
     table = ExpertPlacementTable({KEY: ROW}, E, 1)
     with pytest.raises(ValueError, match="no row for MoE block"):
-        table.resolve("model.layers.9.mixer", E, 1)
+        table.resolve("model.layers.9.mixer")
     # A head beside the tower is a layout the table may leave contiguous, and it says so.
     allowed = ExpertPlacementTable({KEY: ROW}, E, 1, unlisted_contiguous=True)
-    assert allowed.resolve("model.layers.9.mixer", E, 1) is None
+    assert allowed.resolve("model.layers.9.mixer") is None
 
 
 def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_path):
@@ -195,3 +199,46 @@ def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_pa
     path.write_text(json.dumps({"format": "something-else", "num_experts": E, "ep_size": 1, "layers": {KEY: ROW}}))
     with pytest.raises(ValueError, match="format is"):
         ExpertPlacementTable.from_env()
+
+
+def _placed_plan(row=ROW):
+    """The plan a placed rank plans for one fused expert tensor, from a real config."""
+    config = single_process_ep_config(None)
+    config.expert_placement = ExpertPlacementTable({KEY: row}, E, 1)
+    config.finalize_expert_assignment(E)
+    key = f"{KEY}.experts.gate_up_proj"
+    return WeightPlanner(config).build({key: "model.safetensors"}, {}, {key})[0]
+
+
+def test_the_planner_asks_the_loader_for_the_tables_rows():
+    plan = _placed_plan()
+    assert plan.action is WeightAction.EXPERT_SHARD
+    assert plan.shard_rows == ROW, "the rank would read the contiguous range instead of its placed experts"
+    assert plan.shard_len == E
+
+
+def test_a_per_expert_checkpoint_is_refused_under_a_placement():
+    """Those keys fuse into a contiguous container, so the loader cannot take a table's rows for them."""
+    config = single_process_ep_config(None)
+    config.expert_placement = ExpertPlacementTable({KEY: ROW}, E, 1)
+    config.finalize_expert_assignment(E)
+    key = f"{KEY}.experts.0.gate_proj.weight"
+    with pytest.raises(NotImplementedError, match="one key per expert"):
+        WeightPlanner(config).build({key: "model.safetensors"}, {}, {key})
+
+
+def test_the_loader_hands_the_rank_its_placed_rows(tmp_path):
+    key = f"{KEY}.experts.gate_up_proj"
+    full = torch.arange(E * 6, dtype=torch.float32).reshape(E, 6)
+    save_file({key: full}, str(tmp_path / "model.safetensors"))
+
+    # The meta shell holds one rank's rows, so the loader checks the placed shape against it.
+    model = nn.Module()
+    node = model
+    for part in f"{KEY}.experts".split("."):
+        child = nn.Module()
+        node.add_module(part, child)
+        node = child
+    node.gate_up_proj = nn.Parameter(torch.zeros(E, 6))
+    SafetensorsWeightLoader(str(tmp_path), {key: "model.safetensors"}).load_into_model(model, [_placed_plan()])
+    assert torch.equal(model.get_parameter(key), full[list(ROW)])
