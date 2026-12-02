@@ -65,7 +65,10 @@ def graph_forward(
             torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None,
         )
         key = (
-            tuple((tuple(t.shape), t.dtype) for t in tensors), tuple(order), tuple(sorted(plain.items())),
+            tuple((tuple(t.shape), t.dtype, t.requires_grad) for t in tensors),
+            tuple(order),
+            tuple(sorted(plain.items())),
+            module.training,
             autocast,
         )
         if key not in graphs:
@@ -91,7 +94,8 @@ def graph_forward(
             if first is not None:
                 state["pending"] = True
                 first.register_hook(lambda grad: state.__setitem__("pending", False))
-        return out
+        # A replay overwrites the graph's output storage, even after its backward has run.
+        return tuple(t.clone() for t in out) if isinstance(out, tuple) else out.clone()
 
     setattr(module, method, call)
     vars(module)["graph_pool_mib"] = mib
