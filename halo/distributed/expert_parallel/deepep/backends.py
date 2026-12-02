@@ -254,6 +254,11 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def buffer_set(self) -> int:
+        """The buffer set the next dispatch and combine write, which a backward of theirs must run on too."""
+        return self._slot
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -264,16 +269,17 @@ class DeepEPBackend(ABC):
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
 
     @abstractmethod
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set: int):
+        """A dispatch's backward, a combine on the dispatch's ``buffer_set`` → ``(grad_x, grad_topk_weights)``."""
 
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
 
     @abstractmethod
-    def combine_backward(self, grad_combined_x, handle):
-        """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
+    def combine_backward(self, grad_combined_x, handle, buffer_set: int):
+        """A combine's backward, a dispatch on the combine's ``buffer_set`` reusing the layout ``handle`` carries →
+        ``grad_x``."""
 
     def select_slot(self, slot: int) -> None:
         """Point the next dispatch and combine at buffer set ``slot``. A transport holding one buffer set refuses,
@@ -406,8 +412,9 @@ class _ElasticBackend(DeepEPBackend):
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set: int):
+        # The handle's capacity is its set's: another set may be smaller, which DeepEP's size assert rejects.
+        grad_x, grad_w, _ = self._arenas[buffer_set].buffer.combine(
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
@@ -418,9 +425,9 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, buffer_set: int):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
-        grad_x, _, _, _, _ = self.buffer.dispatch(
+        grad_x, _, _, _, _ = self._arenas[buffer_set].buffer.dispatch(
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
@@ -517,7 +524,7 @@ class _LegacyBackend(DeepEPBackend):
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set: int):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
 
@@ -525,7 +532,7 @@ class _LegacyBackend(DeepEPBackend):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
         return combined_x
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, buffer_set: int):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
 
