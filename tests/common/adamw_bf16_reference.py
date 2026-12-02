@@ -280,6 +280,7 @@ def grad_divide_mismatches(device: str, divisor: int = 8) -> list[str]:
             seed = sr_seed_pair(_SR_KEY, step, sr_param_index(f"p{i}"))[0]
             hparams = (BETAS[0], BETAS[1], step_size, bc2_sqrt, EPS, 1.0 - LR * wd, 1.0 - BETAS[0], 1.0 - BETAS[1])
             takes_divide = i % 2 == 0
+            divided[1][i].copy_(deferred[1][i])
             if takes_divide:
                 divided[1][i].div_(divisor)
             for name, role, reciprocal in (("divided", divided, 1.0), ("deferred", deferred, 1.0 / divisor if takes_divide else 1.0)):
