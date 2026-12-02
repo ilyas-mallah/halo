@@ -7,7 +7,7 @@ import gc
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -22,6 +22,12 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
 from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.replicated_broadcast import (
+    DTYPES,
+    Entry,
+    broadcast_replicated_once,
+    read_once_enabled,
+)
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
@@ -149,10 +155,11 @@ class SafetensorsWeightLoader:
         plans: list[WeightPlan],
         dtype: torch.dtype | None = None,
         keep_fp32: frozenset[str] = frozenset(),
+        shared: Mapping[str, torch.Tensor] | None = None,
     ):
         """Assign every non-``IGNORE`` plan's tensor, shape-checked. Float parameters take ``dtype`` (FSDP2 rejects
         mixed dtypes in one shard group) except the ``keep_fp32`` masters; a float buffer keeps its stored dtype unless
-        the family pins it."""
+        the family pins it. A plan whose model key is in ``shared`` takes that tensor in place of a read."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
         try:
@@ -161,7 +168,9 @@ class SafetensorsWeightLoader:
             expert_sharded = 0
             for plan in live:
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, self._read)
+                tensor = shared.get(plan.model_key) if shared else None
+                if tensor is None:
+                    tensor = materialize_weight_plan(plan, self._read)
                 sharded = plan.action == WeightAction.EXPERT_SHARD
                 verify_loaded_shape(
                     model,
@@ -190,6 +199,24 @@ class SafetensorsWeightLoader:
                 os.path.join(self._model_path, shard_file), framework="pt", device=self._device
             )
         return handle
+
+    def replicated_entries(self, plans: list[WeightPlan]) -> list[Entry] | None:
+        """The whole, conversion free replicated plans a broadcast can carry, from the shard headers (no tensor data);
+        None when this rank does not offer them."""
+        if not read_once_enabled():
+            return None
+        entries = []
+        for plan in plans:
+            if plan.action is not WeightAction.REPLICATE or plan.ops:
+                continue
+            try:
+                entry = self._handle(self._weight_map[plan.disk_key]).get_slice(plan.disk_key)
+                shape, dtype = tuple(entry.get_shape()), entry.get_dtype()
+            except Exception:  # left out here, so the common set drops it and every rank reads it itself
+                continue
+            if dtype in DTYPES:
+                entries.append((plan.model_key, shape, dtype))
+        return entries
 
     def _read(self, disk_key: str, plan: WeightPlan) -> torch.Tensor:
         """``disk_key`` read the way ``plan`` reads its own key: whole, or this rank's expert slice."""
@@ -376,6 +403,26 @@ def reject_oversized_load(
         )
 
 
+def _read_once(run, loader: SafetensorsWeightLoader, plans: list[WeightPlan], device: str) -> dict[str, torch.Tensor]:
+    """COLLECTIVE: the replicated tensors rank 0 reads once and the others receive. A rank whose guard has already
+    failed still takes part, offering nothing, because its peers wait in the collectives."""
+    by_key = {plan.model_key: plan for plan in plans}
+    entered = []
+
+    def broadcast() -> dict[str, torch.Tensor]:
+        entered.append(True)
+        try:
+            offered = loader.replicated_entries(plans)
+        except Exception:  # a raise before the agreement would strand the peers in it
+            offered = None
+        return broadcast_replicated_once(offered, lambda key: materialize_weight_plan(by_key[key], loader._read), device)
+
+    shared = run(broadcast)
+    if not entered:
+        broadcast_replicated_once(None, lambda key: None, device)
+    return shared or {}
+
+
 def stream_planned_weights(
     model: nn.Module,
     plans: list[WeightPlan],
@@ -395,7 +442,8 @@ def stream_planned_weights(
     # base) is nobody else's to initialize, and the trainer's meta sweep would hand it per-rank garbage.
     run(partial(init_checkpoint_absent_modules, model, planned, device, label, dtype=dtype))
     loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
-    run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32))
+    shared = _read_once(run, loader, plans, device)
+    run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32, shared=shared))
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
