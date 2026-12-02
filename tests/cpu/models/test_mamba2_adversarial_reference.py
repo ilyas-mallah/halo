@@ -45,3 +45,7 @@ def test_reference_gradcheck():
         return module.reference(args[:7], args[7], [0, 1, 3], True, (0.001, 1.0))
 
     assert torch.autograd.gradcheck(run, tuple(values))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

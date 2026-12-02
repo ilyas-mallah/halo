@@ -10,7 +10,7 @@ import traceback
 import torch
 
 import halo.kernels.mamba2_scan as triton_scan
-from tests.common.nemotron_scan_oracle import grouped_chunk_scan
+from halo.kernels.mamba2_einsum import grouped_chunk_scan
 from tests.gpu.kernels import test_mamba2_scan as float64_checks
 
 _HEADS, _GROUPS, _HEAD_DIM, _STATE, _CHUNK = 64, 8, 64, 128, 128

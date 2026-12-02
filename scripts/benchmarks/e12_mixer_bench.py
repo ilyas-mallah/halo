@@ -19,7 +19,7 @@ from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from tests.common.nemotron_h import nemotron_h_lightning_config
-from tests.common.nemotron_scan_oracle import grouped_chunk_scan
+from halo.kernels.mamba2_einsum import grouped_chunk_scan
 
 STOCK_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 

@@ -10,7 +10,7 @@ import math
 import torch
 
 from halo.kernels.mamba2_einsum import grouped_chunk_scan
-from halo.kernels.mamba2_scan import fla_refuses_gated_backward, mamba2_scan
+from halo.kernels.mamba2_scan import mamba2_scan
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.mamba2_reference import discretized_dt, mamba2_reference
 from tests.common.numerics import fro_rel_err
@@ -227,7 +227,6 @@ def _check_carried_state(device) -> None:
 @gpu_test_main(exact_world_size=1, prefix="mamba2_scan")
 def run(ctx):
     device = ctx.device
-    log(f"  the fused scan runs on {'the einsum pipeline' if fla_refuses_gated_backward(device) else 'FLA'} here")
     checks: dict[str, bool] = {}
     record_check(
         checks,

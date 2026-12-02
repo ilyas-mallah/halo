@@ -10,7 +10,7 @@ import torch
 import triton
 
 from halo.kernels.mamba2_triton import mamba2_scan
-from tests.common.nemotron_scan_oracle import grouped_chunk_scan
+from halo.kernels.mamba2_einsum import grouped_chunk_scan
 from tests.gpu.kernels.test_mamba2_triton import _LIMIT, _inputs
 
 _LENGTHS = (1024, 2048, 4096, 8192, 16384, 32768)

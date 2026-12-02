@@ -1,9 +1,8 @@
-"""FLA's ``chunk_simple_gla`` contract as a float64 recurrence that runs on CPU, where the Triton kernel cannot: the fused
-Mamba scan's CPU tests call it in the kernel's place, so everything around the kernel call runs for real."""
+"""FLA's ``chunk_simple_gla`` contract as a float64 recurrence, kept as the reference the CPU tests of a scan that
+exports the FLA symbol compare against; under the Triton scan the einsum pipeline is the CPU path and nothing installs it."""
+
 
 import torch
-
-import halo.kernels.mamba2_scan as mamba2_scan
 
 
 def naive_chunk_simple_gla(
@@ -53,17 +52,5 @@ def naive_chunk_simple_gla(
 
 
 def install_cpu_simple_gla() -> None:
-    """Make the fused Mamba scan call ``naive_chunk_simple_gla`` for CPU tensors and FLA's kernel for CUDA ones, in this
-    process from now on. A spawned rank or a probe subprocess installs it where it builds its model."""
-    kernel = getattr(mamba2_scan, "chunk_simple_gla", None)
-    if kernel is None:
-        # the Triton scan has no FLA kernel symbol; its wrapper already runs the einsum pipeline on CPU
-        return
-    if getattr(kernel, "_cpu_reference", False):
-        return
-
-    def chunk_simple_gla(q, *args, **kwargs):
-        return (kernel if q.is_cuda else naive_chunk_simple_gla)(q, *args, **kwargs)
-
-    chunk_simple_gla._cpu_reference = True
-    mamba2_scan.chunk_simple_gla = chunk_simple_gla
+    """No-op under the Triton scan: it exports no FLA kernel and its wrapper already runs the einsum pipeline on CPU
+    tensors, so the tiny model builders and probe subprocesses that call this install nothing."""
