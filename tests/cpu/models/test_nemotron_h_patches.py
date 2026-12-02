@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba scan wiring against upstream's scan and against each document run alone, with the fused kernel
-(CUDA only, held to its reference in ``tests/gpu/kernels/test_mamba2_scan.py``) replaced by its float64 recurrence, and
+(CUDA only, held to its reference in ``tests/gpu/kernels/test_mamba2_scan.py``) replaced by the einsum pipeline the scan falls back to off CUDA, and
 the values upstream's trainer reads differently from the release and both engines. ``in_proj`` is scaled up where a row
 must cross: at stock init a crossed boundary moves the logits by rounding alone."""
 
@@ -35,7 +35,6 @@ from tests.common.mamba2_reference import discretized_dt, mamba2_reference
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
 from tests.common.packed_flash_varlen import padding_tokenizer
-from tests.common.simple_gla_reference import naive_chunk_simple_gla
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, word_level_tokenizer
 
 _SEED = 1234
@@ -73,22 +72,29 @@ def stock(monkeypatch):
 
 
 class _RecordedKernel:
-    """FLA's kernel as its float64 recurrence, which runs on CPU, recording what each call was given."""
+    """The scan's CPU pipeline, the einsum body, recording what each call was given."""
 
-    def __init__(self):
-        self.calls = []
+    def __init__(self, real):
+        self.real, self.calls = real, []
 
-    def __call__(self, *args, cu_seqlens=None, cu_seqlens_cpu=None, **kwargs):
+    def __call__(
+        self, hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states=None,
+        return_final_states=False, cu_seqlens=None, cu_seqlens_cpu=None,
+    ):
         self.calls.append(
             {"cu_seqlens": cu_seqlens, "cu_seqlens_cpu": cu_seqlens_cpu, "autocast": torch.is_autocast_enabled("cpu")}
         )
-        return naive_chunk_simple_gla(*args, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
+        return self.real(
+            hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states, return_final_states,
+            cu_seqlens, cu_seqlens_cpu,
+        )
 
 
 @pytest.fixture
 def scan(monkeypatch):
-    kernel = _RecordedKernel()
-    monkeypatch.setattr(mamba2_scan_module, "chunk_simple_gla", kernel)
+    """The einsum fallback the Triton scan calls off CUDA, recorded where the old scan called FLA's kernel."""
+    kernel = _RecordedKernel(mamba2_scan_module.mamba2_einsum_scan)
+    monkeypatch.setattr(mamba2_scan_module, "mamba2_einsum_scan", kernel)
     return kernel
 
 
