@@ -22,7 +22,7 @@ WIRE_CHUNKS = env_positive_int("HALO_EP_WIRE_CHUNKS", 1)
 WIRE_PRIORITY = env_non_negative_int("HALO_EP_WIRE_PRIORITY", 0)
 
 # One side stream per device, as the layer's shared-expert overlap keeps.
-_slot_streams: dict[int, "_SlotStream"] = {}
+_slot_streams: dict[int, _SlotStream] = {}
 
 
 class TokenExchange(Protocol):

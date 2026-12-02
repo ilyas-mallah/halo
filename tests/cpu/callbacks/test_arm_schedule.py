@@ -80,3 +80,7 @@ def test_nothing_is_added_without_the_schedule_env(monkeypatch):
     assert arm_callbacks() == []
     monkeypatch.setenv("HALO_ARM_SCHEDULE", "1:2:off,o4")
     assert [type(cb) for cb in arm_callbacks()] == [ArmSchedule]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

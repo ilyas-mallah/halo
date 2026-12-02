@@ -1,11 +1,7 @@
-"""An in process arm schedule for A/B runs: one launch walks through blocks of steps, each block under one arm, and times
-every step per arm, so the arms share a container and a warm cache. Off unless ``HALO_ARM_SCHEDULE`` is set.
-
-``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,<arm>,...`` runs steps before ``<first>`` as the launch started, then
-``<block>`` steps per arm, cycling the list. An arm is ``off`` or ``+`` joined switches: ``o4`` (expert bank update on a
-side stream), ``shared`` (shared expert beside the dispatch), ``wire<N>`` (N wire chunks). ``HALO_ARM_TRACE`` is
-``wait,warmup,active,repeat,ranks`` for a profiler window; its steps are flagged and left out of the medians. Each rank
-writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
+"""An in process arm schedule: one launch walks blocks of steps, each under one arm, and times every step per arm.
+``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,...`` (off unless set); an arm is ``off`` or ``+`` joined ``o4``, ``shared``,
+``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip.
+Each rank writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
 
 from __future__ import annotations
 
@@ -19,7 +15,12 @@ from statistics import median
 
 import torch
 import torch.distributed as dist
+from torch.profiler import ProfilerAction, schedule
 from transformers import TrainerCallback
+
+from halo.callbacks.torch_profiler import TorchProfilerCallback
+from halo.distributed.expert_parallel.moe_layer import layer as moe_layer, wire_pipeline
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +53,6 @@ def set_bank_overlap(model, optimizer, on: bool) -> bool:
     if not on:
         optimizer.stop_overlap()
         return True
-    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
-
     readers = [
         (layer, banks)
         for _, layer in named_ep_layers(model)
@@ -67,10 +66,8 @@ def set_bank_overlap(model, optimizer, on: bool) -> bool:
 
 def apply_arm(state: dict, model=None, optimizer=None) -> dict:
     """Set the arm's switches in this process; the returned dict says which took effect."""
-    from halo.distributed.expert_parallel.moe_layer import layer, wire_pipeline
-
     wire_pipeline.WIRE_CHUNKS = state["wire"]
-    layer._SHARED_OVERLAP_ENABLED = state["shared"]
+    moe_layer._SHARED_OVERLAP_ENABLED = state["shared"]
     return {"o4": set_bank_overlap(model, optimizer, state["o4"]) if model is not None else False}
 
 
@@ -141,11 +138,7 @@ def arm_callbacks(output_dir: str | None = None) -> list[TrainerCallback]:
     callbacks: list[TrainerCallback] = []
     profiled = None
     if trace := os.environ.get(TRACE_ENV):
-        from torch.profiler import ProfilerAction, schedule
-
-        from halo.callbacks.torch_profiler import TorchProfilerCallback
-
-        wait, warmup, active, repeat, ranks = trace.split(",")
+        wait, warmup, active, repeat, ranks = trace.split(",", 4)
         plan = schedule(wait=int(wait), warmup=int(warmup), active=int(active), repeat=int(repeat))
         profiled = lambda step: plan(step) != ProfilerAction.NONE  # noqa: E731
         callbacks.append(

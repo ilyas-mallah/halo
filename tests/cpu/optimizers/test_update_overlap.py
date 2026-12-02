@@ -160,14 +160,15 @@ def _trainer(*, fsdp_managed=False, **overrides):
     "change",
     [{}, {"SYNCS_TO_EXTERNAL_GENERATOR": True}, {"_pp_runner": object()}, {"fsdp_managed": True}, {"optimizer": None}],
 )
-def test_only_a_trainer_whose_readers_are_all_behind_hooks_overlaps(change):
+def test_only_a_trainer_whose_readers_are_all_behind_hooks_overlaps(change, monkeypatch):
+    monkeypatch.setenv("HALO_EXPERT_UPDATE_OVERLAP", "1")
     host, readers = _trainer(**change)
     EPLayersMixin._overlap_expert_updates(host)
     assert len(readers) == (2 if not change else 0), "a reader per layer, its banks only"
 
 
-def test_the_environment_switch_is_the_serial_path(monkeypatch):
-    monkeypatch.setenv("HALO_EXPERT_UPDATE_OVERLAP", "0")
+def test_the_environment_switch_is_off_unless_set(monkeypatch):
+    monkeypatch.delenv("HALO_EXPERT_UPDATE_OVERLAP", raising=False)
     host, readers = _trainer()
     EPLayersMixin._overlap_expert_updates(host)
     assert readers == []
