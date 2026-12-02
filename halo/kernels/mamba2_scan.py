@@ -1,8 +1,12 @@
-"""Mamba-2's state space scan as six Triton kernels and one autograd function, after the paper's chunked SSD form.
+"""Mamba-2's state space scan as five Triton kernels and one autograd function, after the paper's chunked SSD form.
 Tokens are cut into chunks of ``_CHUNK`` that never cross a document. A forward sweep carries the state across a
 document's chunks, and each chunk's output is its causal mixing plus the carried state read through C. The backward
 sweeps the same chunks in reverse. A head group shares B and C, so each group's backward kernel loops its heads and
-sums their B and C gradients on chip."""
+sums their B and C gradients on chip.
+
+The chunk's score plane, ``C B^T`` for every pair of its tokens, is not saved: the two kernels that read it rebuild it
+from the C and B tiles they load anyway. ``_group_scores_kernel`` writes that plane for the alternative path
+``mamba2_scan(..., recompute_scores=False)`` keeps, which the equality test compares against."""
 
 import functools
 from typing import NamedTuple
@@ -85,9 +89,9 @@ def _state_forward_kernel(
 
 @triton.jit
 def _scan_forward_kernel(
-    x_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, y_ptr, chunk_start, chunk_len,
-    stride_x_t, stride_x_h, stride_c_t, stride_c_g, stride_dt_t, heads, groups, heads_per_group,
-    BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
+    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, y_ptr, chunk_start, chunk_len,
+    stride_x_t, stride_x_h, stride_b_t, stride_b_g, stride_c_t, stride_c_g, stride_dt_t, heads, groups, heads_per_group,
+    RECOMPUTE: tl.constexpr, BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
 ):  # fmt: skip
     """One chunk of one head: the causal mixing of the chunk's tokens plus the entering state read through C."""
     chunk, head = tl.program_id(0), tl.program_id(1)
@@ -96,15 +100,23 @@ def _scan_forward_kernel(
     tokens = tl.load(chunk_start + chunk) + rows
     valid = rows < tl.load(chunk_len + chunk)
     dt, running, _ = _decay(dt_ptr, tl.load(a_ptr + head), tokens, valid, head, stride_dt_t)
-    scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + cols)
-    reach = tl.where(rows[:, None] >= cols, running[:, None] - running[None, :], -float("inf"))
-    x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
-    y = _dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
     c = tl.load(
         c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + tl.arange(0, N)[None, :],
         mask=valid[:, None],
         other=0.0,
     )
+    if RECOMPUTE:  # the plane is not saved, so build it here from the same two tiles ``_group_scores_kernel`` reads
+        b = tl.load(
+            b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + tl.arange(0, N)[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        scores = _dot(c, tl.trans(b))
+    else:
+        scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + cols)
+    reach = tl.where(rows[:, None] >= cols, running[:, None] - running[None, :], -float("inf"))
+    x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
+    y = _dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
     state = tl.load(
         states_ptr + (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + tl.arange(0, N)[None, :]
     )
@@ -154,7 +166,7 @@ def _state_backward_kernel(
 def _head_backward_kernel(
     x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, edges_ptr, dx_ptr, ddt_ptr, da_ptr, dd_ptr,
     chunk_start, chunk_len, stride_x_t, stride_x_h, stride_bc_t, stride_bc_g, stride_dt_t, heads, groups, heads_per_group,
-    BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr, TILES: tl.constexpr,
+    RECOMPUTE: tl.constexpr, BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr, TILES: tl.constexpr,
 ):  # fmt: skip
     """One chunk of one head: the gradients of x, dt and A."""
     chunk, head = tl.program_id(0), tl.program_id(1)
@@ -172,7 +184,10 @@ def _head_backward_kernel(
     c = tl.load(
         c_ptr + tokens[:, None] * stride_bc_t + group * stride_bc_g + ns[None, :], mask=valid[:, None], other=0.0
     )
-    scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + cols)
+    if RECOMPUTE:  # the plane is not saved, so build it here from the B and C tiles this kernel loads anyway
+        scores = _dot(c, tl.trans(b))
+    else:
+        scores = tl.load(scores_ptr + (chunk * groups + group) * BQ * BQ + rows[:, None] * BQ + cols)
     state_offsets = (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + ns[None, :]
     state = tl.load(states_ptr + state_offsets)
     grad = tl.load(grads_ptr + state_offsets)
@@ -209,7 +224,7 @@ def _head_backward_kernel(
 
 @triton.jit
 def _group_backward_kernel(
-    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, db_ptr, dc_ptr,
+    x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, dy_ptr, states_ptr, grads_ptr, db_ptr, dc_ptr,
     chunk_start, chunk_len, stride_x_t, stride_x_h, stride_bc_t, stride_bc_g, stride_dt_t, heads, groups,
     HEADS_PER_GROUP: tl.constexpr, BQ: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
 ):  # fmt: skip
@@ -283,29 +298,30 @@ class _Scan(torch.autograd.Function):
     """``y[t] = C_t . h_t`` with ``h_t = exp(A dt_t) h_(t-1) + dt_t x_t B_t^T`` per head, the state ``h`` ``[P, N]``."""
 
     @staticmethod
-    def forward(ctx, x, dt, a, d, b, c, initial, layout):
+    def forward(ctx, x, dt, a, d, b, c, initial, layout, recompute):
         tokens, heads, head_dim = x.shape
         groups, state_size = b.shape[1:]
         chunks, documents = layout.chunks, layout.documents
         tile = min(state_size, _STATE_TILE)
-        scores = torch.empty(chunks, groups, _CHUNK, _CHUNK, device=x.device)
+        scores = None if recompute else torch.empty(chunks, groups, _CHUNK, _CHUNK, device=x.device)
         states = torch.empty(chunks, heads, head_dim, state_size, device=x.device, dtype=x.dtype)
         final = torch.empty(documents, heads, head_dim, state_size, device=x.device)
         y = torch.empty(tokens, heads, head_dim, device=x.device)
-        _group_scores_kernel[(chunks, groups)](
-            c,
-            b,
-            scores,
-            layout.chunk_start,
-            layout.chunk_len,
-            c.stride(0),
-            c.stride(1),
-            groups,
-            BQ=_CHUNK,
-            N=state_size,
-            num_warps=4,
-            num_stages=2,
-        )
+        if not recompute:
+            _group_scores_kernel[(chunks, groups)](
+                c,
+                b,
+                scores,
+                layout.chunk_start,
+                layout.chunk_len,
+                c.stride(0),
+                c.stride(1),
+                groups,
+                BQ=_CHUNK,
+                N=state_size,
+                num_warps=4,
+                num_stages=2,
+            )
         _state_forward_kernel[(documents, heads, state_size // tile)](
             x, dt, a, b, initial, states, final, layout.chunk_start, layout.chunk_len, layout.doc_first, layout.doc_chunks,
             x.stride(0), x.stride(1), dt.stride(0), b.stride(0), b.stride(1), heads, heads // groups,
@@ -313,19 +329,27 @@ class _Scan(torch.autograd.Function):
             num_warps=4, num_stages=2,
         )  # fmt: skip
         _scan_forward_kernel[(chunks, heads)](
-            x, c, dt, a, d, scores, states, y, layout.chunk_start, layout.chunk_len,
-            x.stride(0), x.stride(1), c.stride(0), c.stride(1), dt.stride(0), heads, groups, heads // groups,
-            BQ=_CHUNK, P=head_dim, N=state_size,
+            x, b, c, dt, a, d, scores, states, y, layout.chunk_start, layout.chunk_len,
+            x.stride(0), x.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1), dt.stride(0),
+            heads, groups, heads // groups,
+            RECOMPUTE=recompute, BQ=_CHUNK, P=head_dim, N=state_size,
             num_warps=4, num_stages=2,
         )  # fmt: skip
-        ctx.save_for_backward(x, dt, a, d, b, c, scores, states)
-        ctx.layout, ctx.has_initial = layout, initial is not None
+        if recompute:
+            ctx.save_for_backward(x, dt, a, d, b, c, states)
+        else:
+            ctx.save_for_backward(x, dt, a, d, b, c, scores, states)
+        ctx.layout, ctx.has_initial, ctx.recompute = layout, initial is not None, recompute
         ctx.set_materialize_grads(False)
         return y, final
 
     @staticmethod
     def backward(ctx, dy, dfinal):
-        x, dt, a, d, b, c, scores, states = ctx.saved_tensors
+        if ctx.recompute:
+            x, dt, a, d, b, c, states = ctx.saved_tensors
+            scores = None
+        else:
+            x, dt, a, d, b, c, scores, states = ctx.saved_tensors
         layout = ctx.layout
         tokens, heads, head_dim = x.shape
         groups, state_size = b.shape[1:]
@@ -351,16 +375,16 @@ class _Scan(torch.autograd.Function):
         _head_backward_kernel[(chunks, heads)](
             x, b, c, dt, a, d, dy, scores, states, grads, edges, dx, ddt, da, dd, layout.chunk_start, layout.chunk_len,
             x.stride(0), x.stride(1), b.stride(0), b.stride(1), dt.stride(0), heads, groups, heads // groups,
-            BQ=_CHUNK, P=head_dim, N=state_size, TILES=state_size // tile,
+            RECOMPUTE=ctx.recompute, BQ=_CHUNK, P=head_dim, N=state_size, TILES=state_size // tile,
             num_warps=8, num_stages=3,
         )  # fmt: skip
         _group_backward_kernel[(chunks, groups)](
-            x, b, c, dt, a, dy, scores, states, grads, db, dc, layout.chunk_start, layout.chunk_len,
+            x, b, c, dt, a, dy, states, grads, db, dc, layout.chunk_start, layout.chunk_len,
             x.stride(0), x.stride(1), b.stride(0), b.stride(1), dt.stride(0), heads, groups,
             HEADS_PER_GROUP=heads // groups, BQ=_CHUNK, P=head_dim, N=state_size,
             num_warps=8, num_stages=2,
         )  # fmt: skip
-        return dx, ddt, da.sum(0), dd.sum(0), db, dc, dinitial, None
+        return dx, ddt, da.sum(0), dd.sum(0), db, dc, dinitial, None, None
 
 
 def _unit_stride(tensor: torch.Tensor) -> torch.Tensor:
@@ -382,6 +406,7 @@ def mamba2_scan(
     return_final_states: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
+    recompute_scores: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``hidden_states`` ``[batch, length, heads, head_dim]``, ``dt`` ``[batch, length, heads]``, ``A`` and ``D``
     ``[heads]``, ``B`` and ``C`` ``[batch, length, groups, state]``, ``initial_states`` ``[sequences, heads, head_dim,
@@ -390,7 +415,10 @@ def mamba2_scan(
     accumulation.
 
     ``cu_seqlens`` (``[sequences + 1]`` offsets into the ``batch * length`` tokens in row-major order, ``cu_seqlens_cpu``
-    its host copy) makes each span a sequence of its own from a zero state, however the rows cut it."""
+    its host copy) makes each span a sequence of its own from a zero state, however the rows cut it.
+
+    ``recompute_scores`` rebuilds each chunk's ``C B^T`` plane in the kernels that read it, so nothing of it is saved
+    for the backward. ``False`` keeps the plane in an fp32 buffer instead, which the equality test compares against."""
     batch, length, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2:]
     if heads % groups:
@@ -412,6 +440,6 @@ def mamba2_scan(
     b, c = (tensor.to(hidden_states.dtype).reshape(batch * length, *tensor.shape[2:]) for tensor in (B, C))
     output, final = _Scan.apply(
         _unit_stride(x), dt.reshape(-1, heads).contiguous(), A.float().contiguous(), D.float().contiguous(), _unit_stride(b), _unit_stride(c),
-        None if initial_states is None else initial_states.float().contiguous(), layout,
+        None if initial_states is None else initial_states.float().contiguous(), layout, recompute_scores,
     )  # fmt: skip
     return output.reshape(hidden_states.shape), final if return_final_states else None
