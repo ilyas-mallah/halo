@@ -22,12 +22,16 @@ from tests.common.parallelism import stubbed_rank_ep_config
 
 class LoopbackBackend(DeepEPBackend):
     """Every token returns to the rank that sent it, so each op is the identity; each is logged as ``(op,
-    dispatcher, handle)``."""
+    dispatcher, handle)`` and each buffer set it is asked for as ``slots``."""
 
     def __init__(self, dispatcher, log: list):
         super().__init__(dispatcher)
         self._log = log
         self.counts: list[tuple[int, ...]] = []
+        self.slots: list[int] = []
+
+    def select_slot(self, slot: int) -> None:
+        self.slots.append(slot)
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         pass

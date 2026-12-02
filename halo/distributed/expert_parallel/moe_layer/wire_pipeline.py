@@ -1,0 +1,153 @@
+"""The chunked dispatch, expert compute and combine pipeline: the wire of chunk ``i + 1`` is issued before the expert
+compute of chunk ``i``, so the all-to-all runs under the grouped expert GEMM. Off unless ``HALO_EP_WIRE_CHUNKS`` asks
+for more than one chunk."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable
+from typing import Protocol
+
+import torch
+
+from halo.env import env_positive_int
+
+# Fewest rows a chunk may hold: below it one dispatch and combine launch plus its host-side count read costs more than
+# the wire the chunk hides, so the small points keep the whole-span path.
+MIN_CHUNK_ROWS = 1024
+# Chunks a layer splits its dispatch into; 1 is off, which is the default.
+WIRE_CHUNKS = env_positive_int("HALO_EP_WIRE_CHUNKS", 1)
+
+# One side stream per device, as the layer's shared-expert overlap keeps.
+_slot_streams: dict[int, "_SlotStream"] = {}
+
+
+class TokenExchange(Protocol):
+    """The transport the pipeline needs: a dispatch, a combine, and which buffer set they write. Two sets are held so
+    the wire of one chunk cannot land in the receive scratch of the chunk whose GEMM is running."""
+
+    def select_slot(self, slot: int) -> None:
+        """Point the next dispatch and combine at buffer set ``slot``."""
+
+    def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner) -> tuple:
+        """Dispatch a chunk to its experts' ranks: ``(recv_x, recv_topk_idx, recv_topk_weights, handle, counts)``."""
+
+    def combine(self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner) -> torch.Tensor:
+        """Combine a chunk's expert outputs back to their token positions."""
+
+
+def wire_chunks(rows: int, ep_size: int) -> int:
+    """Chunks a layer holding ``rows`` rows dispatches in: none at one rank, where the dispatch is the identity, and
+    none where the rows do not fill two chunks of :data:`MIN_CHUNK_ROWS`."""
+    if ep_size <= 1:
+        return 1
+    return max(1, min(WIRE_CHUNKS, rows // MIN_CHUNK_ROWS))
+
+
+def chunk_bounds(rows: int, chunks: int) -> list[tuple[int, int]]:
+    """The ``[start, end)`` rows of each chunk: equal sizes with the remainder on the last chunks, from the row count
+    alone, so every rank of the group cuts at the same offsets."""
+    step, extra = divmod(rows, chunks)
+    bounds, start = [], 0
+    for index in range(chunks):
+        end = start + step + (1 if index >= chunks - extra else 0)
+        bounds.append((start, end))
+        start = end
+    return bounds
+
+
+class _SlotStream:
+    """The side stream that carries a chunk's wire, and one completion event per buffer set, so the main stream waits
+    for the dispatch it consumes and not for the one issued behind it."""
+
+    def __init__(self, device: torch.device):
+        self.stream = torch.cuda.Stream(device=device)
+        self.done = [torch.cuda.Event(), torch.cuda.Event()]
+
+    def issue(self, slot: int, call: Callable[[], tuple]) -> tuple:
+        """Run ``call`` on the side stream and record its completion for ``slot``."""
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            received = call()
+        self.done[slot].record(self.stream)
+        return received
+
+    def wait(self, slot: int, received: tuple) -> tuple:
+        """Have the main stream wait for ``slot``'s dispatch, and keep its receive allocations alive for the GEMM."""
+        current = torch.cuda.current_stream()
+        current.wait_event(self.done[slot])
+        for tensor in received[:3]:
+            if isinstance(tensor, torch.Tensor):
+                tensor.record_stream(current)
+        return received
+
+
+class WirePipeline:
+    """One MoE layer's chunked dispatch, expert compute and combine. The next chunk's dispatch is issued before this
+    chunk's GEMM so the two overlap, and the parts concatenate back in original token order."""
+
+    def __init__(
+        self,
+        exchange: TokenExchange,
+        chunks: int,
+        owner,
+        spans: Callable[[str], contextlib.AbstractContextManager],
+    ):
+        self._exchange = exchange
+        self._chunks = chunks
+        self._owner = owner
+        self._spans = spans
+
+    def run(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        compute: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, tuple], torch.Tensor],
+    ) -> torch.Tensor:
+        """Dispatch ``flat`` in chunks, run ``compute`` over each receive and combine each result."""
+        bounds = chunk_bounds(flat.shape[0], self._chunks)
+        stream = self._side_stream(flat)
+        issued = self._dispatch(flat, experts, weights, bounds[0], slot=0, stream=stream)
+        parts: list[torch.Tensor] = []
+        for index in range(len(bounds)):
+            current, issued = issued, None
+            if index + 1 < len(bounds):
+                issued = self._dispatch(flat, experts, weights, bounds[index + 1], slot=(index + 1) % 2, stream=stream)
+            received = stream.wait(index % 2, current) if stream is not None else current
+            recv_x, recv_topk_idx, recv_topk_weights, handle, counts = received
+            with self._spans("ep.expert_compute"):
+                out = compute(recv_x, recv_topk_idx, recv_topk_weights, counts)
+            with self._spans("ep.combine"):
+                self._exchange.select_slot(index % 2)
+                parts.append(self._exchange.combine(out, recv_topk_weights, handle, owner=self._owner))
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    def _dispatch(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        bounds: tuple[int, int],
+        *,
+        slot: int,
+        stream: _SlotStream | None,
+    ) -> tuple:
+        """Issue one chunk's dispatch on its buffer set, beside the previous chunk's expert compute."""
+        start, end = bounds
+
+        def issue() -> tuple:
+            self._exchange.select_slot(slot)
+            return self._exchange.dispatch(flat[start:end], experts[start:end], weights[start:end], owner=self._owner)
+
+        with self._spans("ep.dispatch"):
+            return stream.issue(slot, issue) if stream is not None else issue()
+
+    def _side_stream(self, flat: torch.Tensor) -> _SlotStream | None:
+        """This device's side stream, or None off CUDA, where the chunks run in order and the parts still match."""
+        if not flat.is_cuda:
+            return None
+        index = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
+        if index not in _slot_streams:
+            _slot_streams[index] = _SlotStream(flat.device)
+        return _slot_streams[index]

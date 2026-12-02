@@ -1,0 +1,141 @@
+#!/usr/bin/env python
+"""The chunked dispatch pipeline (``HALO_EP_WIRE_CHUNKS``, lead W8) hands every token to the same expert as the
+whole-span path, combines it back to the same position, and issues the next chunk's dispatch before this chunk's
+combine, which is the overlap it exists for."""
+
+import weakref
+from collections import defaultdict
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import halo.distributed.expert_parallel.moe_layer.layer as layer_module
+import halo.distributed.expert_parallel.moe_layer.wire_pipeline as wire_module
+from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
+from halo.distributed.expert_parallel.deepep.backends import _LegacyBackend
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.moe_layer.wire_pipeline import MIN_CHUNK_ROWS, chunk_bounds, wire_chunks
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from tests.common.ep_stubs import LoopbackBackend
+from tests.common.parallelism import single_process_ep_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+FAMILY = "nemotron_h"
+BATCH, SEQ = 2, 8
+
+
+@pytest.fixture(autouse=True)
+def loopback_transport(monkeypatch):
+    """DeepEP's index dtype without the native extension, and a dispatcher registry no earlier test shares."""
+    monkeypatch.setattr(ep_dispatcher, "deep_ep", lambda: SimpleNamespace(topk_idx_t=torch.int64))
+    monkeypatch.setattr(ep_dispatcher, "_live_dispatchers", weakref.WeakValueDictionary())
+
+
+def _model(chunks: int | None, log: list, monkeypatch) -> torch.nn.Module:
+    """The tiny model with every MoE layer on a loopback transport, so a dispatch really happens with no group.
+    ``chunks=None`` leaves the layer's own gate, which is off at one rank."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES[FAMILY]).train()
+    apply_ep_layers(model, single_process_ep_config())
+    layers = named_ep_layers(model)
+    assert layers, "the EP patch wrapped no MoE block"
+    for _, layer in layers:
+        layer.dispatcher._noop = False
+        layer.dispatcher.backend = LoopbackBackend(layer.dispatcher, log)
+    if chunks is not None:
+        monkeypatch.setattr(layer_module, "wire_chunks", lambda rows, ep_size: chunks)
+    return model
+
+
+def _microbatch(model: torch.nn.Module) -> torch.Tensor:
+    vocab_size = model.get_input_embeddings().num_embeddings
+    return torch.randint(0, vocab_size, (BATCH, SEQ), generator=torch.Generator().manual_seed(1))
+
+
+def _loss(logits: dict, model: torch.nn.Module, input_ids: torch.Tensor) -> torch.Tensor:
+    logits[id(model)] = model(input_ids=input_ids).logits
+    return logits[id(model)].float().square().mean()
+
+
+def _ops_by_layer(log: list) -> dict[int, list[str]]:
+    ops = defaultdict(list)
+    for op, dispatcher, _ in log:
+        ops[id(dispatcher)].append(op)
+    return ops
+
+
+@pytest.mark.parametrize("chunks", [2, 3, 5])
+def test_a_chunked_layer_matches_the_whole_span_path(chunks, monkeypatch):
+    """The same rows, the same experts, the same order: the pipeline only moves where the wire sits."""
+    chunked = _model(chunks, [], monkeypatch)
+    whole = _model(None, [], monkeypatch)
+    input_ids = _microbatch(chunked)
+    logits = {}
+    _loss(logits, chunked, input_ids).backward()
+    _loss(logits, whole, input_ids).backward()
+
+    torch.testing.assert_close(logits[id(chunked)], logits[id(whole)], rtol=0, atol=0)
+    for (name, param), (_, expected) in zip(chunked.named_parameters(), whole.named_parameters(), strict=True):
+        assert (param.grad is None) == (expected.grad is None), name
+        if param.grad is not None:
+            torch.testing.assert_close(param.grad, expected.grad, rtol=0, atol=0, msg=name)
+
+
+def test_the_next_chunks_dispatch_issues_before_this_chunks_combine(monkeypatch):
+    """The overlap in one assertion: two dispatches go out before the first combine, and every combine follows the
+    dispatch of its own chunk."""
+    log = []
+    model = _model(3, log, monkeypatch)
+    with torch.no_grad():
+        model(input_ids=_microbatch(model))
+
+    expected = [
+        "dispatch_forward",
+        "dispatch_forward",
+        "combine_forward",
+        "dispatch_forward",
+        "combine_forward",
+        "combine_forward",
+    ]
+    for ops in _ops_by_layer(log).values():
+        assert ops == expected
+
+
+def test_each_chunk_dispatches_on_the_other_buffer_set(monkeypatch):
+    log = []
+    model = _model(2, log, monkeypatch)
+    with torch.no_grad():
+        model(input_ids=_microbatch(model))
+
+    for _, layer in named_ep_layers(model):
+        assert layer.dispatcher.backend.slots[:4] == [0, 1, 0, 1]
+
+
+def test_the_chunk_count_follows_the_env_and_the_row_floor(monkeypatch):
+    """Off at one rank, where the dispatch is the identity, and off where the rows do not fill two chunks."""
+    monkeypatch.setattr(wire_module, "WIRE_CHUNKS", 4)
+    assert wire_chunks(4 * MIN_CHUNK_ROWS, 8) == 4
+    assert wire_chunks(3 * MIN_CHUNK_ROWS, 8) == 3
+    assert wire_chunks(2 * MIN_CHUNK_ROWS - 1, 8) == 1
+    assert wire_chunks(64 * MIN_CHUNK_ROWS, 1) == 1
+
+
+@pytest.mark.parametrize(("rows", "chunks"), [(16, 2), (16, 3), (7, 2), (49_152, 3), (49_152, 2)])
+def test_the_chunks_cover_every_row_once(rows, chunks):
+    """No gap and no empty chunk: an empty one would pay a dispatch and a combine for nothing."""
+    bounds = chunk_bounds(rows, chunks)
+    assert bounds[0][0] == 0 and bounds[-1][1] == rows
+    assert all(end > start for start, end in bounds)
+    sizes = [end - start for start, end in bounds]
+    assert max(sizes) - min(sizes) <= 1
+
+
+def test_a_transport_with_one_buffer_set_refuses_a_second():
+    """The legacy V1 buffer is one fixed chunked pipeline, so a second set is refused by name, not ignored."""
+    with pytest.raises(NotImplementedError, match="_LegacyBackend"):
+        _LegacyBackend.__new__(_LegacyBackend).select_slot(1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

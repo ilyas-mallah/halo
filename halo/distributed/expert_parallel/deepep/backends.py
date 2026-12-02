@@ -91,8 +91,9 @@ class _Arena:
         return True
 
     @classmethod
-    def acquire(cls, group, *shape) -> Self:
-        key = (cls.__name__, id(group), *shape)
+    def acquire(cls, group, *shape, slot: int = 0) -> Self:
+        # The buffer set the wire pipeline's chunk writes is part of the identity: two chunks in flight need two.
+        key = (cls.__name__, id(group), *shape, slot)
         arena = _Arena._registry.get(key) if cls.is_shared() else None
         # The key carries the class name, so anything filed under it is of this class.
         if not isinstance(arena, cls):
@@ -257,6 +258,14 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def select_slot(self, slot: int) -> None:
+        """Point the next dispatch and combine at buffer set ``slot``. A transport holding one buffer set refuses,
+        since ignoring the slot would report an overlap it does not run."""
+        raise NotImplementedError(
+            f"{type(self).__name__} holds one dispatch buffer set, so it cannot overlap two chunks; unset "
+            f"HALO_EP_WIRE_CHUNKS to dispatch a layer's whole token block at once."
+        )
+
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
         if arena is not None:
@@ -267,14 +276,23 @@ class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
 
-    _arena: _ElasticArena | None
-
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+        # One arena per buffer set, which the wire pipeline's chunks alternate over.
+        self._arenas: dict[int, _ElasticArena] = {}
+        self._slot = 0
+
+    @property
+    def _arena(self) -> _ElasticArena | None:
+        """The buffer set the next dispatch and combine write, or None before ``ensure`` builds it."""
+        return self._arenas.get(self._slot)
+
+    def select_slot(self, slot: int) -> None:
+        self._slot = slot
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -283,24 +301,26 @@ class _ElasticBackend(DeepEPBackend):
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
+        arena = self._arena
+        mode_changed = arena is not None and arena.deterministic != deterministic
         new_kind = num_topk != self._num_topk or mode_changed
-        if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
+        if arena is not None and needed <= arena.capacity and not new_kind:
             return
 
         _configure_deepep_env(d.spans_domains)
-        if self._arena is not None and new_kind:
-            self._arena.release(free_buffer=True)
-            self._arena = None
-        if self._arena is None:
-            self._arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
+        if arena is not None and new_kind:
+            arena.release(free_buffer=True)
+            arena = None
+        if arena is None:
+            arena = _ElasticArena.acquire(
+                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic, slot=self._slot
             )
+            self._arenas[self._slot] = arena
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
-        if needed > self._arena.capacity:
+        if needed > arena.capacity:
             target = arena_capacity(needed, spans_domains=d.spans_domains)
-        built = self._arena.ensure(target)
+        built = arena.ensure(target)
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
@@ -356,6 +376,12 @@ class _ElasticBackend(DeepEPBackend):
             f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms}{tp_info}"
             f"{det_info}"
         )
+
+    def destroy(self, *, free_buffer: bool) -> None:
+        """Drop this layer's claim on every buffer set it holds, not only the selected one."""
+        arenas, self._arenas = list(self._arenas.values()), {}
+        for arena in arenas:
+            arena.release(free_buffer=free_buffer)
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
