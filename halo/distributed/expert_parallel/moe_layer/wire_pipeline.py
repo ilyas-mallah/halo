@@ -86,17 +86,12 @@ class WirePipeline:
     """One MoE layer's chunked dispatch, expert compute and combine. The next chunk's dispatch is issued before this
     chunk's GEMM so the two overlap, and the parts concatenate back in original token order."""
 
-    def __init__(
-        self,
-        exchange: TokenExchange,
-        chunks: int,
-        owner,
-        spans: Callable[[str], contextlib.AbstractContextManager],
-    ):
+    def __init__(self, exchange: TokenExchange, owner, warm: set[int]):
         self._exchange = exchange
-        self._chunks = chunks
         self._owner = owner
-        self._spans = spans
+        # Buffer sets already dispatched from, which the overlap needs before it can start; the layer keeps it, so it
+        # outlives one forward.
+        self._warm = warm
 
     def run(
         self,
@@ -104,23 +99,32 @@ class WirePipeline:
         experts: torch.Tensor,
         weights: torch.Tensor,
         compute: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, tuple], torch.Tensor],
+        chunks: int,
+        spans: Callable[[str], contextlib.AbstractContextManager],
     ) -> torch.Tensor:
         """Dispatch ``flat`` in chunks, run ``compute`` over each receive and combine each result."""
-        bounds = chunk_bounds(flat.shape[0], self._chunks)
+        bounds = chunk_bounds(flat.shape[0], chunks)
         stream = self._side_stream(flat)
-        issued = self._dispatch(flat, experts, weights, bounds[0], slot=0, stream=stream)
+        if stream is not None and self._warm != set(range(2)):
+            # A buffer set's first dispatch builds its arena, and those allocations belong on the main stream, so a
+            # layer's first forward runs its chunks in order and the overlap starts once both sets exist.
+            stream = None
+        issued = self._dispatch(flat, experts, weights, bounds[0], slot=0, stream=stream, spans=spans)
         parts: list[torch.Tensor] = []
         for index in range(len(bounds)):
             current, issued = issued, None
             if index + 1 < len(bounds):
-                issued = self._dispatch(flat, experts, weights, bounds[index + 1], slot=(index + 1) % 2, stream=stream)
+                issued = self._dispatch(
+                    flat, experts, weights, bounds[index + 1], slot=(index + 1) % 2, stream=stream, spans=spans
+                )
             received = stream.wait(index % 2, current) if stream is not None else current
             recv_x, recv_topk_idx, recv_topk_weights, handle, counts = received
-            with self._spans("ep.expert_compute"):
+            with spans("ep.expert_compute"):
                 out = compute(recv_x, recv_topk_idx, recv_topk_weights, counts)
-            with self._spans("ep.combine"):
+            with spans("ep.combine"):
                 self._exchange.select_slot(index % 2)
                 parts.append(self._exchange.combine(out, recv_topk_weights, handle, owner=self._owner))
+        self._warm.update({0, 1})
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def _dispatch(
@@ -132,6 +136,7 @@ class WirePipeline:
         *,
         slot: int,
         stream: _SlotStream | None,
+        spans: Callable[[str], contextlib.AbstractContextManager],
     ) -> tuple:
         """Issue one chunk's dispatch on its buffer set, beside the previous chunk's expert compute."""
         start, end = bounds
@@ -140,7 +145,7 @@ class WirePipeline:
             self._exchange.select_slot(slot)
             return self._exchange.dispatch(flat[start:end], experts[start:end], weights[start:end], owner=self._owner)
 
-        with self._spans("ep.dispatch"):
+        with spans("ep.dispatch"):
             return stream.issue(slot, issue) if stream is not None else issue()
 
     def _side_stream(self, flat: torch.Tensor) -> _SlotStream | None:

@@ -186,6 +186,9 @@ class EPMoELayerBase(
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+        # Buffer sets a chunked forward has dispatched from; the overlap waits for both, since each set's first
+        # dispatch builds its arena.
+        self._wire_warm: set[int] = set()
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -359,14 +362,15 @@ class EPMoELayerBase(
     ) -> torch.Tensor:
         """The chunked path behind ``HALO_EP_WIRE_CHUNKS``: the layer's own dispatcher is the exchange, so DeepEP's
         dispatch and combine plug in unchanged and a stub satisfies the same three calls."""
-        pipeline = WirePipeline(self.dispatcher, chunks, self, self._perf)
-        return pipeline.run(
+        return WirePipeline(self.dispatcher, self, self._wire_warm).run(
             flat,
             experts,
             weights,
             lambda recv_x, recv_idx, recv_w, counts: self._compute_experts(
                 recv_x, recv_idx, recv_w, input_dtype, recv_counts=counts
             ),
+            chunks,
+            self._perf,
         )
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
