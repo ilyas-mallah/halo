@@ -119,9 +119,7 @@ class ArmSchedule(TrainerCallback):
             self._written += 1
         if lines:
             with self._path.open("a") as handle:
-                handle.write("
-".join(lines) + "
-")
+                handle.write(chr(10).join(lines) + chr(10))
 
     def on_step_begin(self, args, state, control, model=None, optimizer=None, **kwargs):
         step = state.global_step
