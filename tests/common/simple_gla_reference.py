@@ -55,7 +55,10 @@ def naive_chunk_simple_gla(
 def install_cpu_simple_gla() -> None:
     """Make the fused Mamba scan call ``naive_chunk_simple_gla`` for CPU tensors and FLA's kernel for CUDA ones, in this
     process from now on. A spawned rank or a probe subprocess installs it where it builds its model."""
-    kernel = mamba2_scan.chunk_simple_gla
+    kernel = getattr(mamba2_scan, "chunk_simple_gla", None)
+    if kernel is None:
+        # the Triton scan has no FLA kernel symbol; its wrapper already runs the einsum pipeline on CPU
+        return
     if getattr(kernel, "_cpu_reference", False):
         return
 
