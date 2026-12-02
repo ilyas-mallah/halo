@@ -126,7 +126,13 @@ def test_the_fused_scan_equals_upstreams(device: torch.device, stock_scan) -> No
         }
         bias = leaf(heads)
         output = function(
-            **inputs, chunk_size=256, dt_bias=bias, dt_softplus=True, dt_limit=(0.0, float("inf"))
+            **inputs,
+            chunk_size=256,
+            dt_bias=bias,
+            initial_states=None,
+            return_final_states=False,
+            dt_softplus=True,
+            dt_limit=(0.0, float("inf")),
         )
         output.float().pow(2).sum().backward()
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
