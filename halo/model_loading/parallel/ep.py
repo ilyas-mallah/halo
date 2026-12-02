@@ -44,6 +44,7 @@ from halo.model_loading.parallel.whole_model import (
     move_model_to_local_device,
 )
 from halo.models.moe.config_fields import require_expert_count
+from halo.runtime import load_probe
 from halo.runtime.filesystem import fs_aware_main_first
 from halo.runtime.load_coordination import joined_node_load, timed_global_load
 from halo.runtime.ranks import get_global_rank, is_global_main_process
@@ -77,15 +78,16 @@ def _meta_shell(
     """The meta shell the lazy plan targets; frozen experts trade their bf16 weights for the release's packed slots.
     That shell is built from the config alone: a meta ``from_pretrained`` checks the packed release tensors against the
     bf16 expert shapes and refuses them."""
-    shell = instantiate_on_meta(
-        model_name_or_path,
-        model_class,
-        config,
-        dtype=dtype,
-        trust_remote_code=trust_remote_code,
-        config_only=frozen_quantized_experts,
-        **model_kwargs,
-    )
+    with load_probe.part("shell"):
+        shell = instantiate_on_meta(
+            model_name_or_path,
+            model_class,
+            config,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            config_only=frozen_quantized_experts,
+            **model_kwargs,
+        )
     if frozen_quantized_experts:
         apply_frozen_bank_slots(shell, model_name_or_path)
     return shell

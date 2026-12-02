@@ -29,6 +29,7 @@ from halo.model_loading.lazy_safetensors.replicated_broadcast import (
     read_once_enabled,
 )
 from halo.models.introspection.param_roles import fp32_pinned_names
+from halo.runtime import load_probe
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +171,8 @@ class SafetensorsWeightLoader:
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                 tensor = shared.get(plan.model_key) if shared else None
                 if tensor is None:
-                    tensor = materialize_weight_plan(plan, self._read)
+                    with load_probe.part("read"):
+                        tensor = materialize_weight_plan(plan, self._read)
                 sharded = plan.action == WeightAction.EXPERT_SHARD
                 verify_loaded_shape(
                     model,
@@ -180,13 +182,14 @@ class SafetensorsWeightLoader:
                     shard_dim=plan.shard_dim if sharded else None,
                     shard_len=plan.shard_len if sharded else None,
                 )
-                if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
-                    reject_fp8_tensor(plan.model_key, tensor, dtype)
-                    if dtype is not None:
-                        tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
-                elif tensor.is_floating_point() and plan.model_key in pinned:
-                    tensor = tensor.to(torch.float32)
-                assign_tensor_to_model(model, plan.model_key, tensor)
+                with load_probe.part("cast_assign"):
+                    if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
+                        reject_fp8_tensor(plan.model_key, tensor, dtype)
+                        if dtype is not None:
+                            tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
+                    elif tensor.is_floating_point() and plan.model_key in pinned:
+                        tensor = tensor.to(torch.float32)
+                    assign_tensor_to_model(model, plan.model_key, tensor)
                 expert_sharded += sharded
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
@@ -442,8 +445,10 @@ def stream_planned_weights(
     # base) is nobody else's to initialize, and the trainer's meta sweep would hand it per-rank garbage.
     run(partial(init_checkpoint_absent_modules, model, planned, device, label, dtype=dtype))
     loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
-    shared = _read_once(run, loader, plans, device)
+    with load_probe.part("replicated_read_once"):
+        shared = _read_once(run, loader, plans, device)
     run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32, shared=shared))
+    load_probe.finish()
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
