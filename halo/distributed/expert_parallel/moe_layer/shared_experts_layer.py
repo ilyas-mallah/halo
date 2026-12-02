@@ -118,6 +118,14 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
     def _group_limited_topk(
         self, scores_for_select: torch.Tensor, gate_scores: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        topk_indices = self._group_limited_indices(scores_for_select)
+        topk_weights = gate_scores.gather(1, topk_indices)
+        if self.norm_topk_prob:
+            topk_weights = self._renormalize_topk_weights(topk_weights)
+        topk_weights = topk_weights * self.routed_scaling_factor
+        return topk_indices, topk_weights
+
+    def _group_limited_indices(self, scores_for_select: torch.Tensor) -> torch.Tensor:
         if self.n_group > 1:
             experts_per_group = self.num_experts // self.n_group
             group_scores = scores_for_select.view(-1, self.n_group, experts_per_group).topk(2, dim=-1)[0].sum(dim=-1)
@@ -131,9 +139,4 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             scores_for_select = scores_for_select.masked_fill(~score_mask.bool(), float("-inf"))
 
         topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
-        topk_indices = self._apply_routing_replay(topk_indices)
-        topk_weights = gate_scores.gather(1, topk_indices)
-        if self.norm_topk_prob:
-            topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
-        return topk_indices, topk_weights
+        return self._apply_routing_replay(topk_indices)

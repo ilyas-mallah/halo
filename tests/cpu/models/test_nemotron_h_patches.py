@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba scan wiring against upstream's scan and against each document run alone, with the fused kernel
-(CUDA only, held to its reference in ``tests/gpu/kernels/test_mamba2_scan.py``) replaced by its float64 reference, and
+(CUDA only, held to its reference in ``tests/gpu/kernels/test_mamba2_scan.py``) replaced by its float64 recurrence, and
 the values upstream's trainer reads differently from the release and both engines. ``in_proj`` is scaled up where a row
 must cross: at stock init a crossed boundary moves the logits by rounding alone."""
 
@@ -19,9 +19,11 @@ from transformers.models.nemotron_h_omni.modeling_nemotron_h_omni import Nemotro
 from transformers.models.radio import modeling_radio as radio_modeling
 from transformers.models.radio.configuration_radio import RadioConfig
 
+import halo.kernels.mamba2_scan as mamba2_scan_module
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.mamba2_einsum import grouped_chunk_scan
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
@@ -32,8 +34,8 @@ from halo.models.segment_markers import reject_pipeline_packed_rows, segment_mar
 from tests.common.mamba2_reference import discretized_dt, mamba2_reference
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
-from tests.common.nemotron_scan_oracle import grouped_chunk_scan
 from tests.common.packed_flash_varlen import padding_tokenizer
+from tests.common.simple_gla_reference import naive_chunk_simple_gla
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, word_level_tokenizer
 
 _SEED = 1234
@@ -70,41 +72,24 @@ def stock(monkeypatch):
     _restore_stock_attributes(monkeypatch)
 
 
-class _ReferenceScan:
-    """The fused kernel's signature over its float64 reference, which runs on CPU, recording what each call was given."""
+class _RecordedKernel:
+    """FLA's kernel as its float64 recurrence, which runs on CPU, recording what each call was given."""
 
     def __init__(self):
         self.calls = []
 
-    def __call__(
-        self,
-        hidden_states,
-        dt,
-        A,
-        B,
-        C,
-        D,
-        dt_bias,
-        dt_softplus,
-        dt_limit,
-        initial_states=None,
-        return_final_states=False,
-        cu_seqlens=None,
-        cu_seqlens_cpu=None,
-    ):
+    def __call__(self, *args, cu_seqlens=None, cu_seqlens_cpu=None, **kwargs):
         self.calls.append(
             {"cu_seqlens": cu_seqlens, "cu_seqlens_cpu": cu_seqlens_cpu, "autocast": torch.is_autocast_enabled("cpu")}
         )
-        step = discretized_dt(dt, dt_bias, dt_softplus, dt_limit)
-        output, states = mamba2_reference(hidden_states, step, A, B, C, D, initial_states, cu_seqlens)
-        return output.float(), (states.float() if return_final_states else None)
+        return naive_chunk_simple_gla(*args, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
 
 
 @pytest.fixture
 def scan(monkeypatch):
-    reference = _ReferenceScan()
-    monkeypatch.setattr(nemotron_h, "mamba2_scan", reference)
-    return reference
+    kernel = _RecordedKernel()
+    monkeypatch.setattr(mamba2_scan_module, "chunk_simple_gla", kernel)
+    return kernel
 
 
 @pytest.fixture

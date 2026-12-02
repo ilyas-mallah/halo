@@ -172,6 +172,7 @@ from tests.common.models import (
     TINY_TIED_QWEN3_MOE_FIELDS,
     TINY_ZAYA_CONFIG,
 )
+from tests.common.simple_gla_reference import install_cpu_simple_gla
 
 # Multiple a tiny family checkpoint pads the tokenizer's vocab to, and the shard size it is saved at.
 VOCAB_PAD_MULTIPLE = 128
@@ -449,6 +450,12 @@ def _with_release_scale_bias(build: Callable[[dict], PreTrainedModel]) -> Callab
     return build_filled
 
 
+def _nemotron_h_patches_and_cpu_scan() -> None:
+    """FLA's scan kernel has no CPU driver, so a CPU forward of this family calls its float64 recurrence."""
+    apply_nemotron_h_patches()
+    install_cpu_simple_gla()
+
+
 def _family_patched(apply_patches: Callable[[], None], build: Callable[[dict], PreTrainedModel]):
     """``build`` after the family's patches, which the loader applies before it builds the model."""
 
@@ -528,7 +535,7 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
     # and most hold Mamba's two projections. PEFT takes an adapter on ``out_proj`` only past the family patches.
     "nemotron_h": TinyFamily(
         _family_patched(
-            apply_nemotron_h_patches,
+            _nemotron_h_patches_and_cpu_scan,
             _with_release_scale_bias(_causal(NemotronHConfig, NemotronHForCausalLM, TINY_NEMOTRON_H_CONFIG)),
         ),
         attention_targets=("q_proj", "v_proj", "in_proj", "out_proj"),
@@ -616,16 +623,19 @@ TINY_MOE_VLM_FAMILIES: dict[str, TinyFamily] = {
         ulysses_cp=True,
     ),
     "nemotron_h_omni": TinyFamily(
-        _with_release_scale_bias(
-            _composite(
-                NemotronH_Omni_Reasoning_V3_Config,
-                NemotronH_Omni_Reasoning_V3,
-                TINY_NEMOTRON_H_CONFIG,
-                TINY_RADIO_VISION_CONFIG,
-                vision_hidden_size=TINY_RADIO_VISION_CONFIG["hidden_size"],
-                projector_hidden_size=TINY_NEMOTRON_H_CONFIG["hidden_size"],
-                image_token_id=18,
-            )
+        _family_patched(
+            install_cpu_simple_gla,
+            _with_release_scale_bias(
+                _composite(
+                    NemotronH_Omni_Reasoning_V3_Config,
+                    NemotronH_Omni_Reasoning_V3,
+                    TINY_NEMOTRON_H_CONFIG,
+                    TINY_RADIO_VISION_CONFIG,
+                    vision_hidden_size=TINY_RADIO_VISION_CONFIG["hidden_size"],
+                    projector_hidden_size=TINY_NEMOTRON_H_CONFIG["hidden_size"],
+                    image_token_id=18,
+                )
+            ),
         ),
         load_class=AutoModelForImageTextToText,
     ),

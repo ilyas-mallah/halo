@@ -103,24 +103,18 @@ def _place_kernel(
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
-    # The block's slots by expert, in slot order within one: (expert, lane) packed in one int64 and sorted, the
-    # non-local slots keyed past every expert. A sorted lane's position is its index ``lane``.
-    key = tl.where(local, expert, n_local).to(tl.int64)
-    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
-    s_key = packed >> LANE_BITS
-    s_lane = packed - (s_key << LANE_BITS)
-    s_local = s_key < n_local
-    shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
-    s_dest = tl.where(s_local, shift + lane, n_valid)
-    s_row = pid * ROWS + s_lane // K_PAD
-    s_slot = s_row * TOP_K + s_lane % K_PAD
-    tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
-    tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
-    tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
-    # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
-    # non-local slots last as the sentinel n_valid.
-    dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
-    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+    # Invert the sort in block coordinates, so the second key needs two lane indices and no global offset.
+    key_dtype: tl.constexpr = tl.uint32 if E_PAD < (1 << (32 - LANE_BITS)) else tl.uint64
+    key = tl.where(local, expert, n_local).to(key_dtype)
+    lane_mask: tl.constexpr = (1 << LANE_BITS) - 1
+    sorted_lane = (tl.sort((key << LANE_BITS) | lane) & lane_mask).to(tl.int32)
+    rank = tl.sort((sorted_lane << LANE_BITS) | lane) & lane_mask
+    shift = tl.load(shift_ptr + pid * E_PAD + expert, mask=local, other=0)
+    dest = tl.where(local, shift + rank, n_valid)
+    tl.store(sorted_token_ptr + dest, pid * ROWS + lane // K_PAD, mask=local)
+    tl.store(sorted_weight_ptr + dest, tl.load(weights_ptr + slot, mask=local), mask=local)
+    tl.store(sorted_expert_ptr + dest, expert, mask=local)
+    tl.store(dest_ptr + slot, dest, mask=exists)
     row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
