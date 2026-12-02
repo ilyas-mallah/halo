@@ -10,13 +10,16 @@ from typing import Protocol
 
 import torch
 
-from halo.env import env_positive_int
+from halo.env import env_non_negative_int, env_positive_int
 
 # Fewest rows a chunk may hold: below it one dispatch and combine launch plus its host-side count read costs more than
 # the wire the chunk hides, so the small points keep the whole-span path.
 MIN_CHUNK_ROWS = 1024
 # Chunks a layer splits its dispatch into; 1 is off, which is the default.
 WIRE_CHUNKS = env_positive_int("HALO_EP_WIRE_CHUNKS", 1)
+# CUDA priority levels the wire's side stream sits above the default, so NCCL's dense collectives never queue ahead of a
+# dispatch or combine; 0 is the default stream priority and leaves the whole-span path on the compute stream.
+WIRE_PRIORITY = env_non_negative_int("HALO_EP_WIRE_PRIORITY", 0)
 
 # One side stream per device, as the layer's shared-expert overlap keeps.
 _slot_streams: dict[int, "_SlotStream"] = {}
@@ -61,7 +64,7 @@ class _SlotStream:
     for the dispatch it consumes and not for the one issued behind it."""
 
     def __init__(self, device: torch.device):
-        self.stream = torch.cuda.Stream(device=device)
+        self.stream = torch.cuda.Stream(device=device, priority=-WIRE_PRIORITY)
         self.done = [torch.cuda.Event(), torch.cuda.Event()]
 
     def issue(self, slot: int, call: Callable[[], tuple]) -> tuple:
@@ -80,6 +83,25 @@ class _SlotStream:
             if isinstance(tensor, torch.Tensor):
                 tensor.record_stream(current)
         return received
+
+
+def slot_stream(device: torch.device) -> _SlotStream:
+    """This device's side stream, created on first use."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _slot_streams:
+        _slot_streams[index] = _SlotStream(device)
+    return _slot_streams[index]
+
+
+def on_wire_stream(like: torch.Tensor, call: Callable[[], object], warm: bool):
+    """``call()`` on the priority wire stream when ``HALO_EP_WIRE_PRIORITY`` is set, ``like`` is on CUDA and the buffer set
+    is ``warm`` (its first dispatch builds the arena on the main stream), else in place. The main stream waits for the
+    result, so the order is the serial one."""
+    if not WIRE_PRIORITY or not like.is_cuda or not warm:
+        return call()
+    stream = slot_stream(like.device)
+    out = stream.issue(0, call)
+    return stream.wait(0, out) if isinstance(out, tuple) else stream.wait(0, (out,))[0]
 
 
 class WirePipeline:
@@ -150,9 +172,4 @@ class WirePipeline:
 
     def _side_stream(self, flat: torch.Tensor) -> _SlotStream | None:
         """This device's side stream, or None off CUDA, where the chunks run in order and the parts still match."""
-        if not flat.is_cuda:
-            return None
-        index = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
-        if index not in _slot_streams:
-            _slot_streams[index] = _SlotStream(flat.device)
-        return _slot_streams[index]
+        return slot_stream(flat.device) if flat.is_cuda else None

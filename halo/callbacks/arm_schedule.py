@@ -1,0 +1,157 @@
+"""An in process arm schedule for A/B runs: one launch walks through blocks of steps, each block under one arm, and times
+every step per arm, so the arms share a container and a warm cache. Off unless ``HALO_ARM_SCHEDULE`` is set.
+
+``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,<arm>,...`` runs steps before ``<first>`` as the launch started, then
+``<block>`` steps per arm, cycling the list. An arm is ``off`` or ``+`` joined switches: ``o4`` (expert bank update on a
+side stream), ``shared`` (shared expert beside the dispatch), ``wire<N>`` (N wire chunks). ``HALO_ARM_TRACE`` is
+``wait,warmup,active,repeat,ranks`` for a profiler window; its steps are flagged and left out of the medians. Each rank
+writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+
+import torch
+import torch.distributed as dist
+from transformers import TrainerCallback
+
+logger = logging.getLogger(__name__)
+
+SCHEDULE_ENV, OUT_ENV, TRACE_ENV = "HALO_ARM_SCHEDULE", "HALO_ARM_OUT", "HALO_ARM_TRACE"
+
+
+def parse_schedule(text: str) -> tuple[int, int, list[str]]:
+    first, block, arms = text.split(":")
+    return int(first), int(block), arms.split(",")
+
+
+def parse_arm(name: str) -> dict:
+    """The switch state of one arm; a switch the arm does not name is off."""
+    state = {"o4": False, "shared": False, "wire": 1}
+    for part in [] if name == "off" else name.split("+"):
+        if part in ("o4", "shared"):
+            state[part] = True
+        elif part.startswith("wire") and part[4:].isdigit():
+            state["wire"] = int(part[4:])
+        else:
+            raise ValueError(f"unknown arm switch {part!r} in {name!r}")
+    return state
+
+
+def set_bank_overlap(model, optimizer, on: bool) -> bool:
+    """Move the expert banks' optimizer step on or off the side stream. False where the optimizer has no overlap."""
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if not hasattr(optimizer, "overlap_updates"):
+        return False
+    if not on:
+        optimizer.stop_overlap()
+        return True
+    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+
+    readers = [
+        (layer, banks)
+        for _, layer in named_ep_layers(model)
+        if not layer.ep_config.experts_fsdp_managed
+        and (banks := [p for _, p in layer.expert_named_params() if p is not None and p.is_cuda])
+    ]
+    if readers:
+        optimizer.overlap_updates(readers)
+    return bool(readers)
+
+
+def apply_arm(state: dict, model=None, optimizer=None) -> dict:
+    """Set the arm's switches in this process; the returned dict says which took effect."""
+    from halo.distributed.expert_parallel.moe_layer import layer, wire_pipeline
+
+    wire_pipeline.WIRE_CHUNKS = state["wire"]
+    layer._SHARED_OVERLAP_ENABLED = state["shared"]
+    return {"o4": set_bank_overlap(model, optimizer, state["o4"]) if model is not None else False}
+
+
+class ArmSchedule(TrainerCallback):
+    def __init__(self, spec: str, out_dir: str | None = None, profiled=None):
+        self.first, self.block, self.arms = parse_schedule(spec)
+        self.states = {name: parse_arm(name) for name in self.arms}
+        self.out_dir = out_dir
+        self.profiled = profiled or (lambda step: False)
+        self.cuda = torch.cuda.is_available()
+        self.rows: list[tuple] = []
+        self.applied: dict[str, dict] = {}
+        self._arm, self._lead, self._start = "start", False, None
+
+    def _now(self):
+        if not self.cuda:
+            return time.perf_counter()
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    def on_step_begin(self, args, state, control, model=None, optimizer=None, **kwargs):
+        step = state.global_step
+        self._lead = step >= self.first and (step - self.first) % self.block == 0
+        if self._lead:
+            self._arm = self.arms[((step - self.first) // self.block) % len(self.arms)]
+            if dist.is_available() and dist.is_initialized():
+                dist.barrier()
+            self.applied[self._arm] = apply_arm(self.states[self._arm], model, optimizer)
+            logger.info("[arms] step %d arm %s %s", step, self._arm, self.applied[self._arm])
+        self._start = self._now()
+
+    def on_step_end(self, args, state, control, **kwargs):
+        step = state.global_step - 1
+        self.rows.append((step, self._arm, self._start, self._now(), self.profiled(step), self._lead))
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if self.cuda:
+            torch.cuda.synchronize()
+        steps = [(s, arm, a.elapsed_time(b) if self.cuda else (b - a) * 1e3, p, lead) for s, arm, a, b, p, lead in self.rows]
+        summary = summarize(steps) | {"applied": self.applied}
+        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        if self.out_dir:
+            Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+            Path(self.out_dir, f"arms-rank{rank}.json").write_text(json.dumps(summary))
+        if rank == 0:
+            logger.info("[arms] %s", json.dumps({k: v for k, v in summary.items() if k != "steps"}))
+
+
+def summarize(steps: list[tuple[int, str, float, bool, bool]]) -> dict:
+    """Per arm: the median step time over the steps that are neither a block's first (the switch) nor profiled."""
+    per_arm = defaultdict(list)
+    for _, arm, ms, profiled, lead in steps:
+        if arm != "start" and not profiled and not lead:
+            per_arm[arm].append(ms)
+    return {
+        "median_ms": {arm: round(median(values), 3) for arm, values in per_arm.items()},
+        "n": {arm: len(values) for arm, values in per_arm.items()},
+        "steps": [[s, arm, round(ms, 3), p, lead] for s, arm, ms, p, lead in steps],
+    }
+
+
+def arm_callbacks(output_dir: str | None = None) -> list[TrainerCallback]:
+    """The schedule and, with ``HALO_ARM_TRACE``, its profiler window; empty when the schedule is not asked for."""
+    spec = os.environ.get(SCHEDULE_ENV)
+    if not spec:
+        return []
+    callbacks: list[TrainerCallback] = []
+    profiled = None
+    if trace := os.environ.get(TRACE_ENV):
+        from torch.profiler import ProfilerAction, schedule
+
+        from halo.callbacks.torch_profiler import TorchProfilerCallback
+
+        wait, warmup, active, repeat, ranks = trace.split(",")
+        plan = schedule(wait=int(wait), warmup=int(warmup), active=int(active), repeat=int(repeat))
+        profiled = lambda step: plan(step) != ProfilerAction.NONE  # noqa: E731
+        callbacks.append(
+            TorchProfilerCallback(
+                output_dir, wait=int(wait), warmup=int(warmup), active=int(active), repeat=int(repeat), ranks=ranks,
+                record_shapes=False, profile_memory=False, with_stack=False, export_memory_timeline=False,
+            )
+        )
+    return [ArmSchedule(spec, os.environ.get(OUT_ENV), profiled), *callbacks]

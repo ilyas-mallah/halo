@@ -20,7 +20,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
-from halo.distributed.expert_parallel.moe_layer.wire_pipeline import WirePipeline, wire_chunks
+from halo.distributed.expert_parallel.moe_layer.wire_pipeline import WirePipeline, on_wire_stream, wire_chunks
 from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
@@ -357,9 +357,10 @@ class EPMoELayerBase(
         if chunks > 1:
             return self._pipelined_dispatch_compute_combine(flat, experts, weights, input_dtype, chunks)
 
+        warm = getattr(self, "_wire_warm", False)
         with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = on_wire_stream(
+                flat, lambda: self.dispatcher.dispatch(flat, experts, weights, owner=self), warm
             )
 
         with self._perf("ep.expert_compute"):
@@ -368,7 +369,10 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+            combined = on_wire_stream(
+                flat, lambda: self.dispatcher.combine(output, recv_topk_weights, handle, owner=self), warm
+            )
+        self._wire_warm = True
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the

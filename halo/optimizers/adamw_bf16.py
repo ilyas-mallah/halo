@@ -429,6 +429,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if self._overlap is not None:
             self._overlap.join()
 
+    def stop_overlap(self) -> None:
+        """Step every parameter inside :meth:`step` again, once the side stream's updates have finished."""
+        self.join_updates()
+        if self._overlap is not None:
+            self._overlap.close()
+            self._overlap = None
+
     def state_dict(self) -> dict[str, Any]:
         self.join_updates()
         return super().state_dict()
