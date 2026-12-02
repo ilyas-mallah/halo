@@ -37,12 +37,17 @@ _TEXTS = [
     "😀👍🏽👨‍👩‍👧🇳🇱 中文字符 日本語 한국어 ไทย हिन्दी العربية עברית",
     "?!\n/ ...// \r\n/ <html></div> A.B.C. e.g.",
     "<|start|>user<|end|> [INST] hi [/INST] <s>x</s> <|start <|im|><<",
+    "<|start|>\u0301x <s>e\u0301 \u212b \u1100\u1161 'tis 'S 'Re don'T",
     "x" * 3000,
     "ab" * 700 + " " * 300 + "=" * 600,
     "日" * 400 + "\n" * 60,
     "\U0010ffff￿\U000e0001͸\x00\x7f",
 ]
-_O200K, _TEKKEN = sorted(native_bpe._GRAMMARS, key=len, reverse=True)
+_O200K, _TEKKEN, _QWEN = (
+    next(p for p, settings in native_bpe._GRAMMARS.items() if settings == wanted)
+    for wanted in ((0, 1, 3), (0, 0, 1), (1, 1, 1))
+)
+_NFC = {"type": "NFC"}
 
 
 def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None) -> Tokenizer:
@@ -70,10 +75,12 @@ def library(tmp_path_factory):
     return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
 
 
-@pytest.mark.parametrize("pattern", [_O200K, _TEKKEN], ids=["o200k", "tekken"])
+@pytest.mark.parametrize("pattern", [_O200K, _TEKKEN, _QWEN], ids=["o200k", "tekken", "qwen"])
 @pytest.mark.parametrize("ignore_merges", [True, False])
-def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges):
-    backend = _tokenizer(pattern, ignore_merges)
+@pytest.mark.parametrize("normalizer", [None, _NFC], ids=["raw", "nfc"])
+def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, normalizer):
+    """Under NFC the rows the normalizer changes (decomposed accents) take the stock call, the rest the scanner."""
+    backend = _tokenizer(pattern, ignore_merges, normalizer)
     native = native_bpe.build_native_bpe(backend, str(library))
     assert native is not None
     lengths, ids = native.encode(_TEXTS, cap=None, eos=None, rejection=None)
@@ -83,7 +90,7 @@ def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges):
 
 
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch):
-    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True, normalizer={"type": "NFC"}), str(library)) is None
+    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True, normalizer={"type": "NFKC"}), str(library)) is None
     assert native_bpe.build_native_bpe(_tokenizer(r"\p{L}+|\s+|[^\s\p{L}]+", True), str(library)) is None
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
@@ -91,12 +98,37 @@ def test_other_configurations_stay_on_the_stock_path(library, monkeypatch):
 
 def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
     monkeypatch.setenv("CC", str(tmp_path / "no-such-compiler"))
-    monkeypatch.setattr(native_bpe.tempfile, "tempdir", None)
-    native_bpe._report_unavailable.cache_clear()
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
-    assert "native BPE unavailable" in capsys.readouterr().err
+    assert "fell back to the STOCK path" in capsys.readouterr().err
+
+
+def test_a_library_that_does_not_load_says_so(tmp_path, capsys):
+    broken = tmp_path / "native_bpe.so"
+    broken.write_bytes(b"not a library")
+    native_bpe._report_unavailable.cache_clear()
+    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(broken)) is None
+    assert "fell back to the STOCK path" in capsys.readouterr().err
+
+
+def test_an_unwritable_scratch_runs_stock_and_says_so(monkeypatch, tmp_path, capsys):
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(locked))
+    assert native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True)) is None
+    assert "fell back to the STOCK path" in capsys.readouterr().err
+
+
+def test_saved_tables_give_the_same_ids(library):
+    backend = _tokenizer(_QWEN, True, _NFC)
+    built = native_bpe.build_native_bpe(backend, str(library))
+    loaded = native_bpe.build_native_bpe(backend, str(library))
+    assert list(library.parent.glob("tables-*.npz"))
+    assert [a.tolist() for a in loaded.encode(_TEXTS, None, None, None)] == [
+        a.tolist() for a in built.encode(_TEXTS, None, None, None)
+    ]
 
 
 def test_the_source_is_warning_free_iso_c11():
@@ -106,7 +138,7 @@ def test_the_source_is_warning_free_iso_c11():
 
 
 def test_the_build_is_named_by_its_source_and_reused(library):
-    assert native_bpe.build_native_bpe_library(library.parent) == library
+    assert native_bpe.build_native_bpe_library(library.parents[1]) == library
 
 
 def test_a_pickled_encoder_rebuilds_with_the_same_ids(library):
