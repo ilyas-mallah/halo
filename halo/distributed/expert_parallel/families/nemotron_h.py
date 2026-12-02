@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import env_flag
 from halo.kernels.gateless_expert_ffn import HOPPER_TILES, gateless_expert_ffn
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights, warm_nemotron_gate_weights
 from halo.kernels.relu_squared import FusedReLUSquared
@@ -44,11 +45,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
         # The container's own activation stays on the layer, as the checkpoint declared it: the fused relu2
-        # is a compute path for exactly that activation, not a replacement.
-        self._fused_act_fn = FusedReLUSquared() if type(self.act_fn) is ReLUSquaredActivation else None
-        shared = getattr(self, self._shared_expert_attr)
-        if type(getattr(shared, "act_fn", None)) is ReLUSquaredActivation:
-            shared.act_fn = FusedReLUSquared(warm_backward=True)
+        # is a compute path for exactly that activation, not a replacement. The stock kernels arm (the memory
+        # story) leaves both activations on the container's eager operators.
+        if not env_flag("HALO_NEMOTRON_STOCK_KERNELS"):
+            self._fused_act_fn = FusedReLUSquared() if type(self.act_fn) is ReLUSquaredActivation else None
+            shared = getattr(self, self._shared_expert_attr)
+            if type(getattr(shared, "act_fn", None)) is ReLUSquaredActivation:
+                shared.act_fn = FusedReLUSquared(warm_backward=True)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         rows = self._expert_container_rows(weights_already_sharded)
@@ -76,6 +79,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         up, down = self.up_proj, self.down_proj
         if (
             sorted_tokens.is_cuda
+            and not env_flag("HALO_NEMOTRON_STOCK_KERNELS")
             and sorted_tokens.shape[0] >= self.FUSED_FFN_MIN_ROWS * self.experts_per_rank
             and type(self.act_fn) is ReLUSquaredActivation
             and sorted_tokens.shape[1] % HOPPER_TILES.up.block_k == 0
@@ -107,7 +111,12 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _group_limited_topk_weights(self, gate_scores: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
         """The fused gather, renormalization and scaling on fp32 CUDA scores. Its kernel returns the gradient to the
         scores it read, so the router trains through these weights as it does on the shared body."""
-        if not gate_scores.is_cuda or gate_scores.dtype != torch.float32 or not gate_scores.numel():
+        if (
+            env_flag("HALO_NEMOTRON_STOCK_KERNELS")
+            or not gate_scores.is_cuda
+            or gate_scores.dtype != torch.float32
+            or not gate_scores.numel()
+        ):
             return super()._group_limited_topk_weights(gate_scores, topk_indices)
 
         scale, epsilon, normalize = self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS, self.norm_topk_prob
