@@ -572,6 +572,12 @@ def mamba2_scan(
     its host copy) makes each span a sequence of its own from a zero state, however the rows cut it."""
     batch, length, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2:]
+    if not hidden_states.is_cuda:  # the Triton kernels have no CPU driver, so the einsum pipeline stands in with
+        # the base's contract; the geometry and rows checks below hold the Triton launch only
+        return mamba2_einsum_scan(
+            hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states, return_final_states,
+            cu_seqlens, cu_seqlens_cpu,
+        )
     if heads % groups:
         raise ValueError(f"{heads} heads do not split into {groups} groups")
     if any(size < 16 or size & (size - 1) for size in (head_dim, state_size)):
@@ -580,11 +586,6 @@ def mamba2_scan(
     if initial_states is not None and initial_states.shape[0] != documents:
         raise ValueError(
             f"initial_states has {initial_states.shape[0]} rows for the {documents} sequences of these rows"
-        )
-    if not hidden_states.is_cuda:  # the Triton kernels have no CPU driver, so the einsum pipeline stands in
-        return mamba2_einsum_scan(
-            hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states, return_final_states,
-            cu_seqlens, cu_seqlens_cpu,
         )
     layout = scan_layout(batch, length, cu_seqlens, cu_seqlens_cpu, hidden_states.device)
     x = hidden_states.reshape(-1, heads, head_dim)
