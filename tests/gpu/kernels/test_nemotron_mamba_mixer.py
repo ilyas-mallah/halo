@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the toolkit's fused conv, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the fused scan equals upstream's, and the recompute
+here: documents equal themselves alone, each GC mode equals no GC, the stand-alone scan equals upstream's, and the recompute
 stays under its per-token memory bar."""
 
 import functools
@@ -84,10 +84,10 @@ def _graph_names(output: torch.Tensor) -> set[str]:
 
 
 def test_the_conv_kernel_runs(device: torch.device) -> None:
-    """The stack's proof of what it measured: the graph holds the fused kernel's backward, not a cuDNN convolution."""
+    """The stack's proof of what it measured: the graph holds the fused mixer's backward, not a cuDNN convolution."""
     block = _block(device)
     names = _graph_names(block(_hidden(2048, device)))
-    assert any("CausalConvBackward" in name for name in names), sorted(names)
+    assert any("_MixerBackward" in name for name in names), sorted(names)
     assert not any(name.startswith("Convolution") for name in names), sorted(names)
 
 
@@ -104,54 +104,30 @@ def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int
     assert crossed >= _CROSSED, f"the whole row moved only {crossed}, so the row tests nothing"
 
 
-def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, stock_fused) -> None:
-    """Upstream's dispatch raises on ``seq_idx`` without ``mamba-ssm``, so a packed row needs both replacements."""
-    nemotron_modeling.mamba2_chunk_scan, patched_scan = stock_scan, nemotron_modeling.mamba2_chunk_scan
-    nemotron_modeling.mamba2_split_conv1d_scan_combined, patched_fused = (
-        stock_fused,
-        nemotron_modeling.mamba2_split_conv1d_scan_combined,
-    )
-    lengths = _DOCUMENTS["even"]
-    try:
-        block = _block(device)
-        try:
-            with torch.no_grad():
-                block(_hidden(sum(lengths), device), seq_idx=_seq_idx(lengths, device))
-        except ValueError as error:
-            assert "keep packed sequences apart" in str(error), error
-        else:
-            raise AssertionError("upstream took a packed row, so its dispatch no longer refuses and the pin is moot")
-    finally:
-        nemotron_modeling.mamba2_chunk_scan = patched_scan
-        nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
-
-
 def test_the_fused_scan_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach the kernel: output and gradients."""
-    block = _block(device)
-    captured: dict[str, torch.Tensor] = {}
-    scan = nemotron_modeling.mamba2_chunk_scan
+    """The stand-alone scan against upstream's own chunk scan at the release geometry, on the fp32 path where the
+    CPU suite cannot reach the kernel. The fused mixer calls the scan kernels directly and never the upstream
+    seam a live block would, so the comparison runs on the geometry's own generated operands."""
+    generator = torch.Generator(device=device).manual_seed(_SEED)
 
-    def capture(hidden_states, dt, A, B, C, **kwargs):
-        captured.update(hidden_states=hidden_states.detach(), dt=dt.detach(), B=B.detach(), C=C.detach())
-        captured.update(arguments=(A.detach(), kwargs))
-        return scan(hidden_states, dt, A, B, C, **kwargs)
+    def leaf(*dims):
+        return (0.25 * torch.randn(*dims, device=device, generator=generator, dtype=torch.float32)).requires_grad_()
 
-    nemotron_modeling.mamba2_chunk_scan = capture
-    try:
-        with torch.no_grad():
-            block(_hidden(_ROW_TOKENS, device))
-    finally:
-        nemotron_modeling.mamba2_chunk_scan = scan
-    A, kwargs = captured.pop("arguments")
-    if kwargs["D"] is None:
-        # The mixer leaves the skip to its epilogue; both scans are compared with one.
-        kwargs = {**kwargs, "D": 1 + 0.1 * torch.randn(A.shape, device=device)}
+    heads, head_dim, groups, state = 64, 64, 8, 128
     results = []
     for function in (stock_scan, nemotron_h._document_chunk_scan):
-        # At fp32, where a leaf's stored gradient keeps what the body computed.
-        inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
-        output = function(**inputs, A=A, **kwargs)
+        inputs = {
+            "hidden_states": leaf(1, _ROW_TOKENS, heads, head_dim),
+            "dt": leaf(1, _ROW_TOKENS, heads),
+            "B": leaf(1, _ROW_TOKENS, groups, state),
+            "C": leaf(1, _ROW_TOKENS, groups, state),
+            "A": -torch.rand(heads, device=device, generator=generator).sub_(0.25).requires_grad_(True),
+            "D": leaf(heads),
+        }
+        bias = leaf(heads)
+        output = function(
+            **inputs, chunk_size=256, dt_bias=bias, dt_softplus=True, dt_limit=(0.0, float("inf"))
+        )
         output.float().pow(2).sum().backward()
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
     (upstream, upstream_grads), (ours, grads) = results
@@ -225,7 +201,6 @@ def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -
 @gpu_test_main(exact_world_size=1, prefix="nemotron_mamba_mixer")
 def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
-    stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined
     apply_nemotron_h_patches()
     device = ctx.device
     checks: dict[str, bool] = {}
@@ -236,11 +211,6 @@ def run(ctx):
             f"a_document_equals_itself_alone[{name}]",
             functools.partial(test_a_document_equals_itself_alone, device, lengths),
         )
-    record_check(
-        checks,
-        "upstreams_scan_refuses_the_marker",
-        lambda: test_upstreams_scan_refuses_the_marker(device, stock_scan, stock_fused),
-    )
     record_check(
         checks, "the_fused_scan_equals_upstreams", lambda: test_the_fused_scan_equals_upstreams(device, stock_scan)
     )
