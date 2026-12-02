@@ -20,6 +20,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
+from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
@@ -67,6 +68,9 @@ class EPMoELayerBase(
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+
+    # Fixed per layer expert placement, None under the default contiguous layout or on a probe that sets no state.
+    _placement: ExpertPlacement | None = None
 
     def __init__(
         self,

@@ -244,5 +244,6 @@ def test_the_loader_hands_the_rank_its_placed_rows(tmp_path):
     SafetensorsWeightLoader(str(tmp_path), {key: "model.safetensors"}).load_into_model(model, [_placed_plan()])
     assert torch.equal(model.get_parameter(key), full[list(ROW)])
 
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
