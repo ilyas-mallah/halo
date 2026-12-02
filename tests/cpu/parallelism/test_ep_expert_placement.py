@@ -192,10 +192,11 @@ def test_the_switch_reads_a_table_file_and_is_off_when_unset(monkeypatch, tmp_pa
     )
     monkeypatch.delenv(ENV_TABLE, raising=False)
     assert ExpertPlacementTable.from_env() is None
-    assert single_process_ep_config(E).expert_placement_of(KEY) is None
+    assert single_process_ep_config(E).expert_placement is None
 
     monkeypatch.setenv(ENV_TABLE, str(path))
-    assert single_process_ep_config(E).expert_placement_of(KEY) is not None
+    table = single_process_ep_config(E).expert_placement
+    assert table is not None and table.resolve(KEY) is not None
     path.write_text(json.dumps({"format": "something-else", "num_experts": E, "ep_size": 1, "layers": {KEY: ROW}}))
     with pytest.raises(ValueError, match="format is"):
         ExpertPlacementTable.from_env()
@@ -242,3 +243,6 @@ def test_the_loader_hands_the_rank_its_placed_rows(tmp_path):
     node.gate_up_proj = nn.Parameter(torch.zeros(E, 6))
     SafetensorsWeightLoader(str(tmp_path), {key: "model.safetensors"}).load_into_model(model, [_placed_plan()])
     assert torch.equal(model.get_parameter(key), full[list(ROW)])
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

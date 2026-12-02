@@ -7,7 +7,7 @@ from typing import Literal
 
 import torch.distributed as dist
 
-from halo.distributed.expert_parallel.placement import ExpertPlacement, ExpertPlacementTable
+from halo.distributed.expert_parallel.placement import ExpertPlacementTable
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
@@ -190,13 +190,6 @@ class EPConfig:
             logger.info(f"  - {self.stage_world_size} ranks total, {self.num_ep_groups} EP groups")
             logger.info(f"  - Each EP group has {self.ep_group_size} ranks, {self.ep_size}-way expert distribution")
             logger.info(f"  - All {self.stage_world_size} ranks participate in gradient sync (DP)")
-
-    def expert_placement_of(self, layer_key: str | None) -> ExpertPlacement | None:
-        """The placement of experts across ranks for the block at ``layer_key``, or None for the contiguous layout,
-        which is what an unset table gives every block."""
-        if self.expert_placement is None:
-            return None
-        return self.expert_placement.resolve(layer_key)
 
     def _build_process_groups(self):
         """COLLECTIVE over the default group: build the EP, expert-replica, expert-TP and DP-scope groups of every rank

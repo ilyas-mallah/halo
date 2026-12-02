@@ -146,7 +146,8 @@ class EPMoELayerBase(
         self.expert_end = ep_config.expert_end_idx
         self.hidden_dim = hidden_dim
         # Fixed per layer expert placement, None under the default contiguous layout.
-        self._placement = ep_config.expert_placement_of(layer_key)
+        table = getattr(ep_config, "expert_placement", None)
+        self._placement = table.resolve(layer_key) if table is not None else None
 
         self.expert_tp_size = ep_config.expert_tp_size
         self.expert_tp_rank = ep_config.expert_tp_rank
