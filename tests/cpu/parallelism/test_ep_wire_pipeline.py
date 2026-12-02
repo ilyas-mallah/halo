@@ -66,6 +66,20 @@ def _ops_by_layer(log: list) -> dict[int, list[str]]:
     return ops
 
 
+def test_a_chunked_forward_after_an_unchunked_one_keeps_its_buffer_set_state(monkeypatch):
+    """The arm schedule runs the whole-span path (priority flag set after its first forward) and then chunks: the two
+    states are different attributes, so the chunked path still finds its set of warmed buffer sets."""
+    count = {"now": 1}
+    model = _model(None, [], monkeypatch)
+    monkeypatch.setattr(layer_module, "wire_chunks", lambda rows, ep_size: count["now"])
+    input_ids = _microbatch(model)
+    _loss({}, model, input_ids).backward()
+    count["now"] = 2
+    _loss({}, model, input_ids).backward()
+    for _, layer in named_ep_layers(model):
+        assert isinstance(layer._wire_warm, set)
+
+
 @pytest.mark.parametrize("chunks", [2, 3, 5])
 def test_a_chunked_layer_matches_the_whole_span_path(chunks, monkeypatch):
     """The same rows, the same experts, the same order: the pipeline only moves where the wire sits."""
