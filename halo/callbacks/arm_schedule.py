@@ -18,6 +18,7 @@ import torch.distributed as dist
 from torch.profiler import ProfilerAction, schedule
 from transformers import TrainerCallback
 
+from halo.callbacks.rank_ledger import ledger_callbacks
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.expert_parallel.moe_layer import layer as moe_layer
 from halo.distributed.expert_parallel.moe_layer import wire_pipeline
@@ -167,10 +168,12 @@ def summarize(steps: list[tuple[int, str, float, bool, bool]]) -> dict:
 
 
 def arm_callbacks(output_dir: str | None = None) -> list[TrainerCallback]:
-    """The schedule and, with ``HALO_ARM_TRACE``, its profiler window; empty when the schedule is not asked for."""
+    """The schedule and, with ``HALO_ARM_TRACE``, its profiler window, and with ``HALO_ARM_LEDGER`` the rank ledger; empty
+    when none is asked for."""
     spec = os.environ.get(SCHEDULE_ENV)
+    ledger = ledger_callbacks(os.environ.get(OUT_ENV))
     if not spec:
-        return []
+        return ledger
     callbacks: list[TrainerCallback] = []
     profiled = None
     if trace := os.environ.get(TRACE_ENV):
@@ -191,4 +194,4 @@ def arm_callbacks(output_dir: str | None = None) -> list[TrainerCallback]:
                 export_memory_timeline=False,
             )
         )
-    return [ArmSchedule(spec, os.environ.get(OUT_ENV), profiled), *callbacks]
+    return [ArmSchedule(spec, os.environ.get(OUT_ENV), profiled), *callbacks, *ledger]
