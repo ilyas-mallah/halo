@@ -227,11 +227,26 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 
 
 class DeepEPBackend(ABC):
-    """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
+    """A dispatcher's transport: its claim on its arenas and the four dispatch/combine ops."""
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
-        self._arena: _Arena | None = None
+        # One arena per buffer set, which the chunked dispatch alternates over; a transport with one set keeps one.
+        self._arenas: dict[int, _Arena] = {}
+        self._slot = 0
+
+    @property
+    def _arena(self) -> _Arena | None:
+        """The arena of the buffer set the next dispatch and combine write."""
+        return self._arenas.get(self._slot)
+
+    @_arena.setter
+    def _arena(self, arena: _Arena | None) -> None:
+        """Adopt ``arena`` as the selected set's, or drop this layer's claim on that set with None."""
+        if arena is None:
+            self._arenas.pop(self._slot, None)
+        else:
+            self._arenas[self._slot] = arena
 
     @property
     def buffer(self):
@@ -267,8 +282,9 @@ class DeepEPBackend(ABC):
         )
 
     def destroy(self, *, free_buffer: bool) -> None:
-        arena, self._arena = self._arena, None
-        if arena is not None:
+        """Drop this layer's claim on every buffer set it holds, not only the selected one."""
+        arenas, self._arenas = list(self._arenas.values()), {}
+        for arena in arenas:
             arena.release(free_buffer=free_buffer)
 
 
@@ -282,14 +298,6 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
-        # One arena per buffer set, which the wire pipeline's chunks alternate over.
-        self._arenas: dict[int, _ElasticArena] = {}
-        self._slot = 0
-
-    @property
-    def _arena(self) -> _ElasticArena | None:
-        """The buffer set the next dispatch and combine write, or None before ``ensure`` builds it."""
-        return self._arenas.get(self._slot)
 
     def select_slot(self, slot: int) -> None:
         self._slot = slot
@@ -376,12 +384,6 @@ class _ElasticBackend(DeepEPBackend):
             f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms}{tp_info}"
             f"{det_info}"
         )
-
-    def destroy(self, *, free_buffer: bool) -> None:
-        """Drop this layer's claim on every buffer set it holds, not only the selected one."""
-        arenas, self._arenas = list(self._arenas.values()), {}
-        for arena in arenas:
-            arena.release(free_buffer=free_buffer)
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
