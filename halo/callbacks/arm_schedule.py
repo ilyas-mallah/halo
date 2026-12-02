@@ -19,7 +19,8 @@ from torch.profiler import ProfilerAction, schedule
 from transformers import TrainerCallback
 
 from halo.callbacks.torch_profiler import TorchProfilerCallback
-from halo.distributed.expert_parallel.moe_layer import layer as moe_layer, wire_pipeline
+from halo.distributed.expert_parallel.moe_layer import layer as moe_layer
+from halo.distributed.expert_parallel.moe_layer import wire_pipeline
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 
 logger = logging.getLogger(__name__)
@@ -107,7 +108,9 @@ class ArmSchedule(TrainerCallback):
     def on_train_end(self, args, state, control, **kwargs):
         if self.cuda:
             torch.cuda.synchronize()
-        steps = [(s, arm, a.elapsed_time(b) if self.cuda else (b - a) * 1e3, p, lead) for s, arm, a, b, p, lead in self.rows]
+        steps = [
+            (s, arm, a.elapsed_time(b) if self.cuda else (b - a) * 1e3, p, lead) for s, arm, a, b, p, lead in self.rows
+        ]
         summary = summarize(steps) | {"applied": self.applied}
         rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
         if self.out_dir:
@@ -143,8 +146,16 @@ def arm_callbacks(output_dir: str | None = None) -> list[TrainerCallback]:
         profiled = lambda step: plan(step) != ProfilerAction.NONE  # noqa: E731
         callbacks.append(
             TorchProfilerCallback(
-                output_dir, wait=int(wait), warmup=int(warmup), active=int(active), repeat=int(repeat), ranks=ranks,
-                record_shapes=False, profile_memory=False, with_stack=False, export_memory_timeline=False,
+                output_dir,
+                wait=int(wait),
+                warmup=int(warmup),
+                active=int(active),
+                repeat=int(repeat),
+                ranks=ranks,
+                record_shapes=False,
+                profile_memory=False,
+                with_stack=False,
+                export_memory_timeline=False,
             )
         )
     return [ArmSchedule(spec, os.environ.get(OUT_ENV), profiled), *callbacks]

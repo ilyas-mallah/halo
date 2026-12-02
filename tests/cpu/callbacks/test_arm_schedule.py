@@ -7,7 +7,14 @@ import pytest
 
 import halo.distributed.expert_parallel.moe_layer.layer as layer_module
 import halo.distributed.expert_parallel.moe_layer.wire_pipeline as wire_module
-from halo.callbacks.arm_schedule import ArmSchedule, arm_callbacks, parse_arm, parse_schedule, set_bank_overlap, summarize
+from halo.callbacks.arm_schedule import (
+    ArmSchedule,
+    arm_callbacks,
+    parse_arm,
+    parse_schedule,
+    set_bank_overlap,
+    summarize,
+)
 
 
 @pytest.fixture(autouse=True)

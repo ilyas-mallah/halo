@@ -106,3 +106,7 @@ def test_a_zero_division_topology_still_takes_the_token_rule() -> None:
     fallback = settings_mod.DEEPEP_DEFAULT_INTERNODE_NUM_SMS
     assert _resolve(1024, 64, _Buffer(divide_by_zero=True)) == 16
     assert _resolve(1 << 20, 64, _Buffer(divide_by_zero=True)) == fallback
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
