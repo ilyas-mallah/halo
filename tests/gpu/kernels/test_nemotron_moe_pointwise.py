@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMi
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
 from halo.kernels.relu_squared import FusedReLUSquared, _ReLUSquared, _relu_squared_kernel
+from halo.models.moe.family_specs import MoEFamilySpec
 from tests.common.harness import gpu_test_main, record_check
 
 
@@ -130,7 +131,7 @@ def test_gate_weights(experts, top_k, mode):
     expected = (picked / (picked.sum(1, keepdim=True) + epsilon) if normalize else picked) * scale
     actual = nemotron_gate_weights(scores, forced, scale, epsilon, normalize)
     grad = torch.randn_like(expected)
-    (expected_dx,) = torch.autograd.grad(expected, logits, grad)
+    (expected_dx,) = torch.autograd.grad(expected, logits, grad, retain_graph=True)
     (actual_dx,) = torch.autograd.grad(actual, logits, grad)
     torch.testing.assert_close(actual, expected, atol=5e-7, rtol=2e-6)
     torch.testing.assert_close(actual_dx, expected_dx, atol=5e-7, rtol=2e-6)
@@ -168,8 +169,8 @@ def test_gate_weights_backward_matches_finite_differences(normalize):
         fall = (weights(low.view(rows, experts)).double() * upstream64).sum()
         numeric.flatten()[i] = (rise - fall) / (2 * step)
 
-    torch.testing.assert_close(analytic.double(), numeric, rtol=2e-3, atol=2e-4)
-    print(f"{normalize=} gradient {(analytic.double() - numeric).abs().max().item():.3g}")
+    torch.testing.assert_close(analytic.double(), numeric.double(), rtol=2e-3, atol=2e-4)
+    print(f"{normalize=} gradient {(analytic.double() - numeric.double()).abs().max().item():.3g}")
 
 
 def _routing_layer(cls):
@@ -178,8 +179,10 @@ def _routing_layer(cls):
     layer.top_k, layer.num_experts = 6, 128
     layer.n_group, layer.topk_group = 8, 4
     layer.norm_topk_prob, layer.routed_scaling_factor = True, 2.5
+    layer.FAMILY = MoEFamilySpec(model_types=())  # no native balancing slot: this compares the gate weights alone
     layer._forced_topk_indices, layer._forced_cursor, layer._forced_consumed_total = None, 0, 0
     layer._replay_flip_counts = None
+    layer._capture_routing, layer._captured_routing_chunks = False, []
     return layer
 
 
@@ -189,12 +192,12 @@ def test_family_gate_weights_hook_matches_the_shared_body():
     the model changes instead of running faster."""
     torch.manual_seed(3)
     logits = torch.randn(4096, 128, device="cuda").mul_(1.5)
+    upstream = torch.randn(4096, 6, device="cuda")
     results = {}
     for name, cls in (("shared", EPGroupLimitedMoELayerBase), ("fused", nemotron_family.EPNemotronHMoELayer)):
         layer = _routing_layer(cls)
         live = logits.clone().requires_grad_(True)
         indices, weights = EPGroupLimitedMoELayerBase.route_tokens_to_experts(layer, live)
-        upstream = torch.randn_like(weights)
         (grad,) = torch.autograd.grad((weights * upstream).sum(), [live])
         results[name] = (indices, weights.detach(), grad)
 
