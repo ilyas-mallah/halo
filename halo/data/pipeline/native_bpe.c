@@ -6,6 +6,8 @@
 
 /* Code point classes, one byte per code point, filled from the regex engine the stock tokenizer runs on. */
 enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32 };
+/* Split grammars: words by case runs with an optional contraction suffix, or contractions first and letter runs. */
+enum { CASED_WORDS = 0, LETTER_RUNS = 1 };
 
 typedef struct {
     uint64_t key;
@@ -43,6 +45,7 @@ typedef struct {
     uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
     int32_t *added_ids;
     uint8_t *added_text;
+    int style;
     int contractions;
     int max_digits;
     Cached *cache;
@@ -111,12 +114,13 @@ Model *native_bpe_open(const int32_t *byte_ids, const uint8_t *classes, const in
                        const uint8_t *spellings, const uint32_t *word_offsets, const int32_t *word_ids,
                        size_t word_count, const uint8_t *added_text, const uint32_t *added_offsets,
                        const int32_t *added_ids, size_t added_count, const uint32_t *added_buckets,
-                       const uint32_t *added_order, const int32_t *added_single, int contractions, int max_digits) {
+                       const uint32_t *added_order, const int32_t *added_single, int style, int contractions, int max_digits) {
     Model *model = calloc(1, sizeof(*model));
     if (!model)
         return NULL;
     memcpy(model->byte_ids, byte_ids, sizeof(model->byte_ids));
     model->classes = classes;
+    model->style = style;
     model->contractions = contractions;
     model->max_digits = max_digits;
     size_t merge_size = table_size(merge_count);
@@ -235,8 +239,7 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
         link(model, &symbols[left->prev], symbols);
 }
 
-/* Merges a piece of n bytes, n >= 2. Short pieces scan for the lowest rank, long ones use the heap. */
-static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+static int reserve(Model *model, size_t n) {
     if (n > model->scratch) {
         size_t size = n < 4096 ? 4096 : 2 * n;
         Symbol *symbols = realloc(model->symbols, size * sizeof(Symbol));
@@ -249,9 +252,16 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
         model->heap = heap;
         model->scratch = size;
     }
+    return 0;
+}
+
+/* Merges the n symbols in scratch, linked in order. Short runs scan for the lowest rank, long ones use the heap. */
+static int merge_symbols(Model *model, size_t n, int32_t *out) {
     Symbol *symbols = model->symbols;
-    for (size_t i = 0; i < n; ++i)
-        symbols[i] = (Symbol){model->byte_ids[text[i]], (int32_t)i - 1, i + 1 < n ? (int32_t)i + 1 : -1, 0, 0};
+    for (size_t i = 0; i < n; ++i) {
+        symbols[i].prev = (int32_t)i - 1;
+        symbols[i].next = i + 1 < n ? (int32_t)i + 1 : -1;
+    }
     for (size_t i = 0; i < n; ++i)
         link(model, &symbols[i], symbols);
     if (n <= 64) {
@@ -289,9 +299,18 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
         }
     }
     int count = 0;
-    for (int32_t i = 0; i >= 0; i = symbols[i].next)
+    for (int32_t i = 0; n && i >= 0; i = symbols[i].next)
         out[count++] = symbols[i].id;
     return count;
+}
+
+/* Byte level: one symbol per byte of a piece of n >= 2 bytes. */
+static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+    if (reserve(model, n))
+        return -1;
+    for (size_t i = 0; i < n; ++i)
+        model->symbols[i].id = model->byte_ids[text[i]];
+    return merge_symbols(model, n, out);
 }
 
 static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
@@ -377,8 +396,9 @@ static Letters letters(const Model *model, const uint8_t *at, const uint8_t *end
     return found;
 }
 
-static const uint8_t *contraction(const Model *model, const uint8_t *at, const uint8_t *end) {
-    if (!model->contractions || end - at < 2 || at[0] != '\'')
+/* End of 's 't 're 've 'm 'll 'd in any case at at, else at. */
+static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
+    if (end - at < 2 || at[0] != '\'')
         return at;
     unsigned c = at[1] | 0x20;
     if (c == 's' || c == 't' || c == 'm' || c == 'd')
@@ -393,11 +413,26 @@ static const uint8_t *contraction(const Model *model, const uint8_t *at, const u
     return at;
 }
 
+static const uint8_t *contraction(const Model *model, const uint8_t *at, const uint8_t *end) {
+    return model->contractions ? apostrophe(at, end) : at;
+}
+
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
     const uint8_t *after;
     unsigned first = class_at(model, start, end, &after);
     int lead = is_lead(first);
-    if (lead || (first & LETTER)) {
+    if (model->style == LETTER_RUNS) {
+        /* A contraction first, then an optional lead character and one run of letters. */
+        const uint8_t *at = apostrophe(start, end), *next;
+        if (at > start)
+            return at;
+        at = lead && (class_at(model, after, end, &next) & LETTER) ? after : start;
+        if (at > start || (first & LETTER)) {
+            while (class_at(model, at, end, &next) & LETTER)
+                at = next;
+            return at;
+        }
+    } else if (lead || (first & LETTER)) {
         Letters led = {after, after}, bare = {start, start};
         if (lead) {
             led = letters(model, after, end);
@@ -424,7 +459,7 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
     while (at < end && !(class_at(model, at, end, &next) & (SPACE | LETTER | NUMBER)))
         at = next;
     if (at > symbols) {
-        while (at < end && (*at == '\r' || *at == '\n' || *at == '/'))
+        while (at < end && (*at == '\r' || *at == '\n' || (*at == '/' && model->style == CASED_WORDS)))
             ++at;
         return at;
     }
