@@ -72,7 +72,12 @@ class _ReLUSquared(torch.autograd.Function):
 class FusedReLUSquared(ReLUSquaredActivation):
     """One launch per direction on contiguous bf16 CUDA tensors. Under autocast the output keeps the input's dtype,
     where eager's square returns fp32 that the next projection casts back. bf16 only: fp16 squares to inf from 256
-    up and the backward reads that saved output, so fp16 and every other dtype run the eager operators."""
+    up and the backward reads that saved output, so fp16 and every other dtype run the eager operators.
+
+    The output-only save's slope is wrong where the square leaves bf16 (below 2**-67 it underflows to zero, from
+    2**64 up it overflows to inf), where eager's forward makes the same 0 or inf. The loss slice's relu2 inputs
+    measure 2e-9 to 6.75 over the gate's 200 steps, 12 and 18 orders inside those edges, and a guard would read a
+    range back per call, so the window stays documented rather than guarded."""
 
     def __init__(self, *, warm_backward: bool = False) -> None:
         super().__init__()

@@ -29,6 +29,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     _gate_weights_warmed = False
     _fused_act_fn = None
     # Rows per local expert from which the Triton FFN beats torch's GEMMs around the fused relu2 on an H100.
+    # The gate is the rank's mean over its local experts (its sorted row count over experts_per_rank), so a
+    # skewed rank can take the Triton path below the balanced cutoff: a speed cost only, as the kernel handles
+    # skewed and empty groups exactly. A per-expert minimum would read the device group ends back per call.
     FUSED_FFN_MIN_ROWS = 6144
 
     @classmethod
