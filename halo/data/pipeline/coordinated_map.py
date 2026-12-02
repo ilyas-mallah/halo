@@ -36,6 +36,7 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
+from halo.data.pipeline.pack_spans import gather_bfd_packs
 from halo.data.pipeline.rejected_rows import (
     dataset_total_size,
     has_only_valid_rows,
@@ -547,11 +548,18 @@ def coordinated_map_and_filter(
     return filtered
 
 
+def _pack_window(window: pa.Table, seq_length: int, strategy: str) -> pa.Table:
+    """One pack window packed alone: gathered where that layout applies, by the strategy's packer otherwise."""
+    packed = gather_bfd_packs(window, seq_length, strategy)
+    return packed if packed is not None else _TRL_PACKERS[strategy](window, seq_length)
+
+
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
     """Packed rows of each ``PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables(
+        [_pack_window(rows[start : start + PACK_BATCH_ROWS], seq_length, strategy) for start in starts]
+    )
 
 
 class RejectedRows(ValueError):
@@ -564,9 +572,8 @@ def pack_whole_windows(rows: pa.Table, seq_length: int, strategy: str) -> pa.Tab
     :class:`RejectedRows` otherwise."""
     if not has_only_valid_rows(Dataset(InMemoryTable(rows))):
         raise RejectedRows("a row is rejected before the pack")
-    packer = _TRL_PACKERS[strategy]
     starts = range(0, len(rows), PACK_BATCH_ROWS)
-    return pa.concat_tables([packer(rows.slice(start, PACK_BATCH_ROWS), seq_length) for start in starts])
+    return pa.concat_tables([_pack_window(rows.slice(start, PACK_BATCH_ROWS), seq_length, strategy) for start in starts])
 
 
 def coordinated_pack(
