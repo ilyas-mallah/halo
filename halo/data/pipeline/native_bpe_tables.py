@@ -99,8 +99,7 @@ def _added_tables(tokens) -> tuple:
     keys = np.array([key for key, _, _ in long], dtype=np.int64)
     buckets = np.searchsorted(keys, np.arange(ADDED_BUCKETS), side="left").astype(np.uint32)
     single = np.full(256, -1, dtype=np.int32)
-    for s, i in singles:
-        single[s[0]] = i
+    single[[s[0] for s, _ in singles]] = [i for _, i in singles]
     return np.frombuffer(text, dtype=np.uint8), offsets, ids, buckets, single
 
 
