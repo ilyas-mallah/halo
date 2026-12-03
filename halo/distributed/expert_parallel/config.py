@@ -7,6 +7,7 @@ from typing import Literal
 
 import torch.distributed as dist
 
+from halo.distributed.expert_parallel.placement import ExpertPlacementTable, placement_warmup_steps
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
@@ -61,6 +62,10 @@ class EPConfig:
         self.expert_lora = expert_lora
         self.experts_fsdp_managed = experts_fsdp_managed
         self.ep_buffer_backend = ep_buffer_backend
+        # Fixed per layer expert placement, off unless HALO_EP_EXPERT_PLACEMENT names a table (the Nemotron W5 path).
+        self.expert_placement = ExpertPlacementTable.from_env()
+        # Warm-up-derived per layer placement, off unless HALO_EP_PLACEMENT_WARMUP names a step window.
+        self.warmup_placement_steps = placement_warmup_steps()
         if stage_base_rank % stage_world_size != 0:
             raise ValueError(
                 f"stage_base_rank ({stage_base_rank}) must be a multiple of stage_world_size "
@@ -160,6 +165,15 @@ class EPConfig:
         self.experts_per_rank = num_experts // self.ep_size
         self.expert_start_idx = self.dispatch_ep_rank * self.experts_per_rank
         self.expert_end_idx = self.expert_start_idx + self.experts_per_rank
+        if self.expert_placement is not None:
+            # Once, here, where the run's own numbers are final: a table fitted for another shape cannot be planned.
+            self.expert_placement.check(num_experts, self.ep_size)
+            if is_global_main_process():
+                logger.info(f"  Expert placement table loaded: {len(self.expert_placement)} MoE blocks")
+        if self.warmup_placement_steps and is_global_main_process():
+            logger.info(
+                f"  Expert placement: fitting a per layer table from the first {self.warmup_placement_steps} steps"
+            )
 
         if is_global_main_process():
             global_rank = get_global_rank()

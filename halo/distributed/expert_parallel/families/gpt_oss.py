@@ -31,49 +31,49 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
         stride-2 slicing on grouped_mm outputs gives NaN backward gradients. Expert biases are optional."""
         self._require_fused_experts(experts)
-        start, end = self._local_expert_range(weights_already_sharded)
+        rows = self._expert_container_rows(weights_already_sharded)
 
         if self.expert_tp_size > 1:
-            self._adopt_expert_params_tp(experts, start, end)
+            self._adopt_expert_params_tp(experts, rows)
             return
 
-        local_gate_up = experts.gate_up_proj.data[start:end]
+        local_gate_up = experts.gate_up_proj.data[rows]
         if self._use_grouped_mm:
             gate, up = split_interleaved_gate_up(local_gate_up)
             self.gate_proj_gmm = nn.Parameter(gate.contiguous())
             self.up_proj_gmm = nn.Parameter(up.contiguous())
             if getattr(experts, "gate_up_proj_bias", None) is not None:
-                gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[start:end])
+                gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[rows])
                 self.gate_proj_gmm_bias = nn.Parameter(gate_bias.contiguous())
                 self.up_proj_gmm_bias = nn.Parameter(up_bias.contiguous())
         else:
             self.gate_up_proj = nn.Parameter(local_gate_up.clone())
             if getattr(experts, "gate_up_proj_bias", None) is not None:
-                self.gate_up_proj_bias = nn.Parameter(experts.gate_up_proj_bias.data[start:end].clone())
+                self.gate_up_proj_bias = nn.Parameter(experts.gate_up_proj_bias.data[rows].clone())
 
-        self.down_proj = nn.Parameter(experts.down_proj.data[start:end].clone())
+        self.down_proj = nn.Parameter(experts.down_proj.data[rows].clone())
         if getattr(experts, "down_proj_bias", None) is not None:
-            self.down_proj_bias = nn.Parameter(experts.down_proj_bias.data[start:end].clone())
+            self.down_proj_bias = nn.Parameter(experts.down_proj_bias.data[rows].clone())
 
-    def _adopt_expert_params_tp(self, experts: nn.Module, start: int, end: int):
+    def _adopt_expert_params_tp(self, experts: nn.Module, rows):
         """ETP-sharded params: de-interleave gate_up, shard the intermediate dim; ``down_proj`` shards on dim 1."""
         tp_rank = self.expert_tp_rank
 
         # [E, H, 2M] → two [E, H, M]; the biases likewise [E, 2M] → two [E, M].
-        gate, up = split_interleaved_gate_up(experts.gate_up_proj.data[start:end])
+        gate, up = split_interleaved_gate_up(experts.gate_up_proj.data[rows])
         self.gate_proj = nn.Parameter(self._etp_narrow(gate.contiguous(), 2).clone())
         self.up_proj = nn.Parameter(self._etp_narrow(up.contiguous(), 2).clone())
 
         if getattr(experts, "gate_up_proj_bias", None) is not None:
-            gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[start:end])
+            gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[rows])
             self.gate_proj_bias = nn.Parameter(self._etp_narrow(gate_bias.contiguous(), 1).clone())
             self.up_proj_bias = nn.Parameter(self._etp_narrow(up_bias.contiguous(), 1).clone())
 
-        full_down = experts.down_proj.data[start:end]
+        full_down = experts.down_proj.data[rows]
         self.down_proj = nn.Parameter(self._etp_narrow(full_down, 1).clone())
 
         if getattr(experts, "down_proj_bias", None) is not None and tp_rank == 0:
-            self.down_proj_bias = nn.Parameter(experts.down_proj_bias.data[start:end].clone())
+            self.down_proj_bias = nn.Parameter(experts.down_proj_bias.data[rows].clone())
 
     def _glu_combine_name(self) -> str:
         """Never reaches the base GLU seam; every path calls its latched combine, eager under ``HALO_FUSED_GLU=0``."""

@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
+from halo.distributed.expert_parallel.moe_layer.layer import finalize_expert_placement
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
@@ -629,6 +630,12 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        if (
+            self._ep_config is not None
+            and self._ep_config.warmup_placement_steps > 0
+            and self.state.global_step == self._ep_config.warmup_placement_steps
+        ):
+            finalize_expert_placement(self._ep_layers())
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:

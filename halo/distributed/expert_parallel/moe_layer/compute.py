@@ -19,6 +19,7 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,41 @@ class EPExpertComputeMixin:
     def _local_expert_range(self, weights_already_sharded: bool) -> tuple[int, int]:
         """This rank's ``[start, end)`` in the HF expert container: all of it once the lazy loader sliced it."""
         return (0, self.experts_per_rank) if weights_already_sharded else (self.expert_start, self.expert_end)
+
+    def _expert_container_rows(self, weights_already_sharded: bool):
+        """The container rows this rank's own slots take: its contiguous range, or the placement table's experts.
+        The lazy loader already wrote the placed rows in slot order, so a sliced container needs no reorder."""
+        start, end = self._local_expert_range(weights_already_sharded)
+        if self._placement is None or weights_already_sharded:
+            return slice(start, end)
+        if self.frozen_expert_banks():
+            raise NotImplementedError(
+                f"{type(self).__name__}: a frozen quantized expert bank keeps its contiguous range, so expert "
+                f"placement cannot move its experts between ranks."
+            )
+        return torch.tensor(self._placement.local_rows(start))
+
+    def redistribute_expert_weights(self, placement) -> None:
+        """Move this rank's expert weights to the rows ``placement`` assigns its slots, once, at the end of warm-up.
+        COLLECTIVE over the dispatch group: every rank all-gathers each expert-axis parameter and copies its placed
+        rows back in place, so the parameter identity (and the optimizer state keyed to it) survives. This runs only
+        on the lazy, ``ep_size > 1`` path; an eager single-rank layer adopts its rows at construction instead."""
+        if self.ep_size <= 1 or self.ep_config.dispatch_ep_group is None:
+            return
+        if self.expert_tp_size > 1:
+            raise NotImplementedError(
+                f"{type(self).__name__}: expert placement cannot redistribute expert-TP-sharded weights; run the fit "
+                f"with expert_tensor_parallel_size=1 or unset the placement switch."
+            )
+        if self.frozen_expert_banks():
+            raise NotImplementedError(
+                f"{type(self).__name__}: a frozen quantized expert bank keeps its contiguous range, so expert "
+                f"placement cannot move its experts between ranks."
+            )
+        rows = torch.tensor(placement.local_rows(self.expert_start), dtype=torch.long, device="cpu")
+        for name, param in self._base_expert_named_params():
+            full = all_gather_cat(param.detach(), 0, self.ep_config.dispatch_ep_group, self.ep_size)
+            param.data.copy_(full.index_select(0, rows.to(full.device)).contiguous())
 
     @staticmethod
     def _require_fused_experts(experts: nn.Module) -> nn.Module:

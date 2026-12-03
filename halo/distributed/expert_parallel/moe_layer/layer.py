@@ -10,10 +10,12 @@ from collections.abc import Callable
 from typing import ClassVar
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.placement import ExpertPlacement, place_greedily
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
@@ -23,6 +25,8 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.histogram import accumulate_bincount
+from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -68,12 +72,22 @@ class EPMoELayerBase(
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
-    def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
+    # Fixed per layer expert placement, None under the default contiguous layout or on a probe that sets no state.
+    _placement: ExpertPlacement | None = None
+
+    def __init__(
+        self,
+        original_layer: nn.Module,
+        ep_config: EPConfig,
+        weights_already_sharded: bool = False,
+        layer_key: str | None = None,
+    ):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
-        sequence. ``weights_already_sharded``: the lazy loader already sliced the experts to this rank's range."""
+        sequence. ``weights_already_sharded``: the lazy loader already sliced the experts to this rank's range.
+        ``layer_key``: the block's module path, which an expert placement table keys its rows by."""
         router = self._declared_router(original_layer)
         experts = self._find_experts_container(original_layer)
-        self._init_ep_state(ep_config, self._detect_hidden_dim(router, experts))
+        self._init_ep_state(ep_config, self._detect_hidden_dim(router, experts), layer_key)
         if router is not None:
             setattr(self, self._ROUTER_ATTR, router)
         self._adopt_routing(original_layer)
@@ -127,7 +141,7 @@ class EPMoELayerBase(
             return router.weight.shape[1]
         return cls._require_fused_experts(experts).gate_up_proj.shape[2]
 
-    def _init_ep_state(self, ep_config: EPConfig, hidden_dim: int):
+    def _init_ep_state(self, ep_config: EPConfig, hidden_dim: int, layer_key: str | None = None):
         """Build the EP state every EP layer shares; callable without an HF block, as construction probes do."""
         super().__init__()
         self.ep_config = ep_config
@@ -138,6 +152,11 @@ class EPMoELayerBase(
         self.expert_start = ep_config.expert_start_idx
         self.expert_end = ep_config.expert_end_idx
         self.hidden_dim = hidden_dim
+        # Fixed per layer expert placement, None under the default contiguous layout; a warm-up fit assigns it later.
+        table = getattr(ep_config, "expert_placement", None)
+        self._placement = table.resolve(layer_key) if table is not None else None
+        # Warm-up routing accumulators: the per expert load this rank dispatched, filled while the fit is still open.
+        self._placement_loads: torch.Tensor | None = None
 
         self.expert_tp_size = ep_config.expert_tp_size
         self.expert_tp_rank = ep_config.expert_tp_rank
@@ -185,6 +204,15 @@ class EPMoELayerBase(
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+
+    def apply_placement(self, placement: ExpertPlacement) -> None:
+        """Adopt ``placement`` for this layer: move its expert weights to the rows its slots now hold (a dispatch-group
+        collective), arm the slot remap, and drop the warm-up accumulators. Idempotent once armed."""
+        if self._placement is not None:
+            return
+        self.redistribute_expert_weights(placement)
+        self._placement = placement
+        self._placement_loads = None
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -261,6 +289,7 @@ class EPMoELayerBase(
             f"glu_combine={self._glu_combine_name()}",
             f"fp32_router={self.fp32_router}",
             f"fp32_experts={self.fp32_experts}",
+            f"expert_placement={'on' if self._placement is not None else 'off'}",
         ]
         logger.info(f"{type(self).__name__}: {', '.join(fields)}")
 
@@ -317,9 +346,20 @@ class EPMoELayerBase(
 
         self._record_expert_load(experts)
 
+        if self._placement is None and self.ep_config.warmup_placement_steps > 0 and counts_toward_expert_load():
+            if self._placement_loads is None:
+                self._placement_loads = torch.zeros(self.num_experts, device=experts.device)
+            # The warm-up fit counts the router's own ids, before the placement remap below moves them.
+            self._placement_loads = accumulate_bincount(self._placement_loads, experts, self.num_experts)
+
         if self._capture_routing:
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+        if self._placement is not None:
+            # After the load record and the capture, so the router's own id space keeps both; every use from here
+            # on is the placement slot, which is the expert this rank holds there.
+            experts = self._placement.slot_ids(experts)
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything
@@ -367,3 +407,20 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+def finalize_expert_placement(layers: list[EPMoELayerBase]) -> None:
+    """End the placement warm-up and arm every layer whose fit is open: reduce each layer's dispatch loads over its EP
+    group, build a per layer row from that layer's own routing load with ``place_greedily``, and apply it. Call once
+    after ``warmup_placement_steps`` training steps, on the ``ep_size > 1`` path; a static table or an armed layer is
+    left alone, so this is safe to call unconditionally."""
+    for layer in layers:
+        if layer._placement is not None or layer._placement_loads is None or layer.ep_size <= 1:
+            continue
+        group = layer.ep_config.dispatch_ep_group
+        if group is None:
+            continue
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(layer._placement_loads, group=group)
+        row = place_greedily(layer._placement_loads.cpu().tolist(), layer.ep_size)
+        layer.apply_placement(ExpertPlacement(row, layer.ep_size))
