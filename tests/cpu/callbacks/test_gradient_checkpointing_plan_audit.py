@@ -38,6 +38,9 @@ def test_probe_refuses_keep_after_any_microbatch_exceeds_bound():
             checkpoint(lambda value: value, hidden)
         with patch.object(planner, "in_backward_pass", return_value=True):
             checkpoint(lambda value: value, hidden)
-    callback._settle = Mock()
-    callback.on_step_end(None, SimpleNamespace(global_step=2), None)
-    assert callback._settle.call_args.args[2] == frozenset()
+    with (
+        patch.object(callback, "_settle") as settle,
+        patch.object(planner, "is_global_main_process", return_value=False),
+    ):
+        callback.on_step_end(None, SimpleNamespace(global_step=2), None)
+    assert settle.call_args.args[2] == frozenset()
