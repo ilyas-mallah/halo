@@ -20,6 +20,7 @@ import pyarrow as pa
 import tokenizers
 from tokenizers import Regex, Tokenizer, models
 from tokenizers.pre_tokenizers import Split
+from transformers import AutoTokenizer
 
 from halo.runtime import compiled_build
 
@@ -478,7 +479,14 @@ if __name__ == "__main__":
     # would score the stock path stops instead.
     parser = argparse.ArgumentParser(description=build_native_bpe_library.__doc__)
     parser.add_argument("scratch", type=Path, nargs="?")
-    scratch = parser.parse_args().scratch
-    if scratch is None and not Path(os.environ.get("HALO_SCRATCH", "")).is_absolute():
+    parser.add_argument("--tokenizer", action="append", default=[], help="REPO[@REVISION] whose tables to save too")
+    args = parser.parse_args()
+    if args.scratch is None and not Path(os.environ.get("HALO_SCRATCH", "")).is_absolute():
         sys.exit("native_bpe prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
-    raise SystemExit(0 if build_native_bpe_library(scratch) else 1)
+    library = build_native_bpe_library(args.scratch)
+    for name in args.tokenizer if library else ():
+        repo, _, revision = name.partition("@")
+        build_native_bpe(
+            AutoTokenizer.from_pretrained(repo, revision=revision or None).backend_tokenizer, str(library)
+        )
+    raise SystemExit(0 if library else 1)
