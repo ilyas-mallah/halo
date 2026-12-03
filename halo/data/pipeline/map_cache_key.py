@@ -85,7 +85,13 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
+            text = backend.to_str()
+            # The serializer writes truncation and padding first, after the version: cutting them out keeps the hash
+            # off the per-call state without parsing 10 MB. Any other layout takes the parse.
+            head, cut, tail = text.find(',"truncation":'), text.find(',"padding":'), text.find(',"added_tokens":')
+            if text.startswith('{"version":') and 0 < head < cut < tail:
+                return hashlib.md5((text[:head] + text[tail:]).encode()).hexdigest()[:16]
+            state = json.loads(text)
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
             return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
