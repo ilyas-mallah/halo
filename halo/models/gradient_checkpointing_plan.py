@@ -26,11 +26,11 @@ PLAN_OFF_REMEDY = (
 
 @dataclass(frozen=True)
 class StepMemory:
-    """Bytes and microseconds. ``static_bytes`` is what the step starts on (weights, optimizer state), ``tokens`` the
-    fewest a rank's micro-batch fed the decoder. ``head_phase_peak`` is the peak before the first backward recompute,
-    ``layer_backward_peaks[i]`` the peak from layer ``i``'s recompute to the next one (the backward runs the layers in
-    reverse, so layer 0's window runs to the backward's end) and ``optimizer_peak`` the optimizer step's;
-    ``layer_recompute_bytes[i]`` is what layer ``i``'s recompute leaves allocated (its unchecked saved set) and
+    """Bytes and microseconds. ``static_bytes`` is what the step starts on (weights, optimizer state), ``tokens`` and
+    ``most_tokens`` the fewest and most a micro-batch fed the decoder. ``head_phase_peak`` is the peak before the first
+    backward recompute, ``layer_backward_peaks[i]`` the peak from layer ``i``'s recompute to the next one (the backward
+    runs the layers in reverse, so layer 0's window runs to the backward's end) and ``optimizer_peak`` the optimizer
+    step's; ``layer_recompute_bytes[i]`` is what layer ``i``'s recompute leaves allocated (its unchecked saved set) and
     ``layer_recompute_us[i]`` its time; ``peak`` and ``reserved_peak`` are the whole step's, ``non_torch_bytes`` the
     memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
 
@@ -45,6 +45,7 @@ class StepMemory:
     non_torch_bytes: int
     static_bytes: int
     tokens: int
+    most_tokens: int = 0
 
 
 @dataclass(frozen=True)
