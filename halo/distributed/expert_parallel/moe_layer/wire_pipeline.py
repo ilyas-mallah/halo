@@ -147,6 +147,8 @@ class WirePipeline:
                 self._exchange.select_slot(index % 2)
                 parts.append(self._exchange.combine(out, recv_topk_weights, handle, owner=self._owner))
         self._warm.update({0, 1})
+        # The whole-span path writes set 0, so a later unchunked forward must not inherit the last chunk's set.
+        self._exchange.select_slot(0)
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def _dispatch(

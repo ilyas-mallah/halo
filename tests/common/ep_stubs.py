@@ -43,7 +43,7 @@ class LoopbackBackend(DeepEPBackend):
         self.counts.append(counts)
         return x.clone(), topk_idx.clone(), topk_weights.clone(), handle, counts
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set):
         self._log.append(("dispatch_backward", self._d, handle))
         grad_topk_weights = None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()
         return grad_recv_x.clone(), grad_topk_weights
@@ -52,7 +52,7 @@ class LoopbackBackend(DeepEPBackend):
         self._log.append(("combine_forward", self._d, handle))
         return x.clone()
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, buffer_set):
         self._log.append(("combine_backward", self._d, handle))
         return grad_combined_x.clone()
 

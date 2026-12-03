@@ -12,11 +12,13 @@ import torch
 
 import halo.distributed.expert_parallel.moe_layer.layer as layer_module
 import halo.distributed.expert_parallel.moe_layer.wire_pipeline as wire_module
+from halo.distributed.expert_parallel.deepep import backends as backends_mod
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.deepep.backends import _LegacyBackend
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.moe_layer.wire_pipeline import MIN_CHUNK_ROWS, chunk_bounds, wire_chunks
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.ep_stubs import LoopbackBackend
 from tests.common.memory import LiveTensorBytes, host_peak_rss_gib, reset_host_peak_rss
 from tests.common.parallelism import single_process_ep_config
@@ -175,6 +177,78 @@ def test_the_chunked_path_holds_one_extra_chunk_of_tensors_at_most(monkeypatch):
         f"sized tensors a chunk in flight needs"
     )
     assert head_rss <= base_rss + 0.5, f"host peak RSS {base_rss:.3f} against {head_rss:.3f} GiB"
+
+
+class _SizedBuffer:
+    """An ``ElasticBuffer`` that keeps DeepEP's size assert: a handle carries the capacity it was dispatched with, and
+    a handle reuse on a buffer built smaller raises as ``buffer.hpp`` does. Every token stays on its rank."""
+
+    built: list = []
+
+    def __init__(self, group, *, num_max_tokens_per_rank: int, **kwargs):
+        self.capacity = num_max_tokens_per_rank
+        _SizedBuffer.built.append(num_max_tokens_per_rank)
+
+    def get_theoretical_num_sms(self, num_experts, num_topk):
+        return 24
+
+    def _fits(self, handle) -> None:
+        if handle.capacity > self.capacity:
+            raise RuntimeError(
+                f"Assertion exception (fake buffer.hpp): get_dispatch_buffer_size({handle.capacity}, ...) <= "
+                f"num_buffer_bytes of a buffer built for {self.capacity} tokens/rank"
+            )
+
+    def dispatch(self, x, *, handle=None, topk_idx=None, topk_weights=None, num_experts=0, num_max_tokens_per_rank=0, **_):
+        if handle is not None:
+            self._fits(handle)
+            return x.clone(), None, None, handle, None
+        assert x.shape[0] <= num_max_tokens_per_rank <= self.capacity
+        counts = torch.bincount(topk_idx[topk_idx >= 0], minlength=num_experts).tolist()
+        handle = SimpleNamespace(capacity=num_max_tokens_per_rank, num_recv_tokens_per_expert_list=counts)
+        return x.clone(), topk_idx.clone(), topk_weights.clone(), handle, None
+
+    def combine(self, x, *, handle, topk_weights=None, **_):
+        self._fits(handle)
+        return x.clone(), None if topk_weights is None else topk_weights.clone(), None
+
+
+def _elastic_model(monkeypatch, *, use_reentrant: bool | None) -> torch.nn.Module:
+    """The tiny model on the real elastic backend over :class:`_SizedBuffer`, sized as the J1 launch sized its sets:
+    each arena takes 1.5 times the rows its first dispatch carried, so a chunk's set is half the whole span's."""
+    _SizedBuffer.built = []
+    monkeypatch.setattr(backends_mod, "deep_ep", lambda: SimpleNamespace(ElasticBuffer=_SizedBuffer))
+    monkeypatch.setattr(backends_mod._Arena, "_registry", {})
+    monkeypatch.setattr(backends_mod, "has_process_group", lambda: False)
+    monkeypatch.setattr(backends_mod, "_deepep_env_configured", True)
+    monkeypatch.setattr(backends_mod, "arena_capacity", lambda needed, **wire: needed * 3 // 2)
+    monkeypatch.setattr(backends_mod._ElasticBackend, "_resolve_capacity", lambda self, rows, top_k: rows)
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES[FAMILY]).train()
+    apply_ep_layers(model, single_process_ep_config())
+    for _, layer in named_ep_layers(model):
+        layer.dispatcher._noop = False
+        layer.dispatcher.backend = backends_mod._ElasticBackend(layer.dispatcher)
+    if use_reentrant is not None:
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+    return model
+
+
+@pytest.mark.parametrize("use_reentrant", [None, False, True], ids=["no_gc", "non_reentrant", "reentrant"])
+def test_a_chunks_backward_runs_on_the_buffer_set_its_forward_used(use_reentrant, monkeypatch):
+    """The J1 arm order: whole span, then two chunks, then whole span. Set 0 is built for the whole span and set 1 for
+    a chunk, so a backward that replays chunk 0's handle on set 1 trips the size assert, and a closing whole span
+    forward that stayed on set 1 grows it."""
+    model = _elastic_model(monkeypatch, use_reentrant=use_reentrant)
+    chunks = {"now": 1}
+    monkeypatch.setattr(layer_module, "wire_chunks", lambda rows, ep_size: chunks["now"])
+    input_ids = _microbatch(model)
+    rows = BATCH * SEQ
+    for now in (1, 2, 1):
+        chunks["now"] = now
+        _loss({}, model, input_ids).backward()
+    assert sorted(set(_SizedBuffer.built)) == [rows // 2 * 3 // 2, rows * 3 // 2]
+    assert len(_SizedBuffer.built) == 2, f"a set grew past its first build: {_SizedBuffer.built}"
 
 
 def test_a_transport_with_one_buffer_set_refuses_a_second():
