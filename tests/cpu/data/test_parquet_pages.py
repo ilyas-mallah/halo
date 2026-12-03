@@ -45,7 +45,7 @@ def _read(path):
     """The column through the reader in one process."""
     lib = parquet_pages._library()
     with open(path, "rb") as file:
-        optional, pages, words = parquet_pages._plan(lib, path, "text", parquet_pages._identity(file.fileno()))
+        optional, pages, words = parquet_pages._plan_pages(lib, path, "text", parquet_pages._identity(file.fileno()))
         dictionaries = [None if w is None else parquet_pages._decode(lib, file.fileno(), w, False) for w in words]
         return pa.chunked_array(
             [
@@ -98,7 +98,7 @@ def test_a_damaged_file_reads_the_stock_way_and_says_so(damage, tmp_path, capsys
     path = _write(tmp_path / "in.parquet", {"data_page_size": 8192})
     if damage == "corrupt":  # the Snappy length preamble of one data page, so neither reader accepts it
         identity = parquet_pages.ParquetPages(path, path).identity
-        _, found, _ = parquet_pages._plan(parquet_pages._library(), path, "text", identity)
+        _, found, _ = parquet_pages._plan_pages(parquet_pages._library(), path, "text", identity)
         with open(path, "r+b") as file:
             file.seek(found[0][0])
             file.write(b"\xff\xff\xff\xff\x0f")
@@ -114,7 +114,7 @@ def test_a_cut_header_is_refused_at_every_length(tmp_path):
     path = _write(tmp_path / "in.parquet")
     lib, header = parquet_pages._library(), parquet_pages._Header()
     with open(path, "rb") as file:
-        _, found, _ = parquet_pages._plan(lib, path, "text", parquet_pages._identity(file.fileno()))
+        _, found, _ = parquet_pages._plan_pages(lib, path, "text", parquet_pages._identity(file.fileno()))
         start = pq.ParquetFile(path).metadata.row_group(0).column(1).data_page_offset
         head = os.pread(file.fileno(), found[0][0] - start, start)
     assert lib.pq_header(head, len(head), header) == len(head)

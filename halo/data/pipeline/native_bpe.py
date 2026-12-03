@@ -11,7 +11,7 @@ from tokenizers import Tokenizer, models
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
-from halo.data.pipeline.native_bpe_tables import TABLES, saved_tables
+from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, saved_tables
 from halo.env import env_str
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
@@ -37,10 +37,13 @@ class NativeBpe:
         self.lock = threading.Lock()
         self.tables, self.classes = tables, unicode_classes(library)
         pointers = [tables[name].ctypes.data for name in TABLES]
-        pointers[TABLES.index("words")] = pointers[TABLES.index("words")] if has_words else None
-        counts = [*(len(tables[name]) for name in ("merges", "word_ids", "added_ids")), style, contractions, digits]
+        if not has_words:
+            pointers[TABLES.index("words")] = None
+        counts = [*(len(tables[name]) for name in COUNTS), style, contractions, digits]
         self.model = self.lib.native_bpe_open(
-            (ctypes.c_void_p * len(pointers))(*pointers), (ctypes.c_int64 * 6)(*counts), self.classes.ctypes.data
+            (ctypes.c_void_p * len(pointers))(*pointers),
+            (ctypes.c_int64 * len(counts))(*counts),
+            self.classes.ctypes.data,
         )
         if not self.model:
             raise MemoryError("the native BPE tables could not be allocated")

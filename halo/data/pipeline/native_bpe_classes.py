@@ -13,8 +13,8 @@ from tokenizers.pre_tokenizers import Split
 from halo.data.pipeline.native_bpe_tables import LOWERS, UPPERS
 
 # Class bits of native_bpe.c, each read from the regex engine the stock pre-tokenizer runs on.
-_CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
-NFC_STOP_BIT = 1 << len(_CLASSES)  # a code point after which NFC may differ from its input
+CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
+NFC_STOP_BIT = 1 << len(CLASSES)  # a code point after which NFC may differ from its input
 
 
 def save_classes(library: Path) -> list[Path]:
@@ -36,7 +36,7 @@ def unicode_classes(library: Path | None) -> np.ndarray:
             return classes
     classes = np.zeros(0x110000, dtype=np.uint8)
     chunk = 1 << 16
-    for bit, pattern in enumerate(_CLASSES):
+    for bit, pattern in enumerate(CLASSES):
         keep = Split(Regex(pattern + "+"), "removed", invert=True)
         for left in range(0, 0x110000, chunk):
             points = [p for p in range(left, left + chunk) if not 0xD800 <= p < 0xE000]

@@ -73,7 +73,7 @@ def _identity(fd: int) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def _walk(
+def _page_headers(
     lib, fd: int, start: int, end: int, codec: int, optional: bool, dictionary: int
 ) -> tuple[list, tuple | None]:
     """The data pages of one column chunk as (offset, size, raw size, rows, encoding, crc or -1, codec, dictionary),
@@ -105,7 +105,7 @@ def _walk(
     return pages, words
 
 
-def _plan(lib, path: str, column: str, identity: tuple) -> tuple[bool, list, list]:
+def _plan_pages(lib, path: str, column: str, identity: tuple) -> tuple[bool, list, list]:
     """(optional, data pages, dictionary pages) of ``column`` in file order; a PageError names any layout the reader
     does not cover, so the file is refused before a page is decoded."""
     with open(path, "rb") as file:
@@ -130,7 +130,7 @@ def _plan(lib, path: str, column: str, identity: tuple) -> tuple[bool, list, lis
                 _CODECS[chunk.compression],
                 leaf.max_definition_level,
             )
-            found, dictionary = _walk(lib, fd, start, end, codec, bool(optional), len(words))
+            found, dictionary = _page_headers(lib, fd, start, end, codec, bool(optional), len(words))
             if sum(page[3] for page in found) != meta.row_group(group).num_rows:
                 raise PageError(f"row group {group}'s pages do not hold its rows")
             pages += found
@@ -223,7 +223,7 @@ class ParquetPages:
             lib = _library()
             if lib is None:
                 raise PageError("the reader library did not build")
-            optional, pages, words = _plan(lib, self.path, column, self.identity)
+            optional, pages, words = _plan_pages(lib, self.path, column, self.identity)
             workers = max(1, min(num_proc, len(pages)))
             cuts = [len(pages) * rank // workers for rank in range(workers + 1)]
             work = Dataset.from_dict({"pages": [pages[a:b] for a, b in zip(cuts, cuts[1:], strict=False)]})
