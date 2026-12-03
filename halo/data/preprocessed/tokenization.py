@@ -25,6 +25,7 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_med
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.map_cache_key import serialized_text, tokenizer_identity
 from halo.data.pipeline.native_bpe import SEMANTICS
+from halo.data.pipeline.parquet_pages import ParquetPages
 from halo.data.pipeline.rejected_rows import has_only_valid_rows, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
@@ -247,7 +248,8 @@ def _tokenize_arrow_dataset(
 ) -> Dataset | None:
     # Indexed or formatted rows and distributed cache transport go through the coordinated map.
     if (
-        config.mode != "text"
+        isinstance(dataset, ParquetPages)
+        or config.mode != "text"
         or launcher_global_world_size() != 1
         or dataset._indices is not None
         or dataset.format["type"] is not None
@@ -282,6 +284,31 @@ def _tokenize_arrow_dataset(
     return Dataset(table, split=dataset.split, fingerprint=fingerprint)
 
 
+def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
+    """Dispatch a local Parquet text map or use the stock map."""
+    num_proc = resolve_map_num_proc(config.num_proc)
+    # The encoder closure hides the tokenizer and the encoder, so key the map from the serialization and the sources.
+    identity = tokenizer_identity(tokenizer, serialized) or tokenizer
+    extras = {"tokenizer": identity, "encoder": SEMANTICS} if config.mode == "text" else None
+    if isinstance(dataset, ParquetPages):
+        if extras is not None:
+            tokenized = dataset.tokenize(
+                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras
+            )
+            if tokenized is not None:
+                return tokenized
+        dataset = dataset.stock(f"a {config.mode} mode map")
+    return coordinated_map(
+        dataset,
+        process,
+        desc=desc,
+        num_proc=num_proc,
+        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+        remove_columns=list(dataset.column_names),
+        **({"batched": True, "cache_key_extras": extras} if extras is not None else {}),
+    )
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -299,8 +326,7 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    workers = resolve_map_num_proc(config.num_proc)
-    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, workers)
+    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, resolve_map_num_proc(config.num_proc))
     cause = (
         "a wrong field name (check conversation_field / text_field) or an "
         "assistant_message_template that does not match the rendered assistant turn"
@@ -309,16 +335,7 @@ def tokenize_dataset(
     if tokenized is None:
         serialized = serialized_text(tokenizer) if config.mode == "text" else None
         process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
-        # The encoder closure hides the tokenizer and encoder, so key the map from the serialization and sources.
-        key = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer, "encoder": SEMANTICS}
-        tokenized = coordinated_map(
-            dataset,
-            process,
-            desc=f"tokenizing {split_name}",
-            num_proc=workers,
-            remove_columns=list(dataset.column_names),
-            **({"batched": True, "cache_key_extras": key} if config.mode == "text" else {}),
-        )
+        tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, f"tokenizing {split_name}")
         tokenized = _drop_rejected_rows(
             tokenized, config, split_name, stage="tokenization", cause=cause, context=context
         )
