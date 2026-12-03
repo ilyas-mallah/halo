@@ -118,6 +118,7 @@ def sweep_ep_grads(model: torch.nn.Module) -> None:
         _top_level_model=lambda: model,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._defer_expert_grad_divide = lambda params, divisor: False
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
 
 

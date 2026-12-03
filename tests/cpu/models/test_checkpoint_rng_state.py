@@ -53,3 +53,6 @@ def test_a_model_with_dropout_and_an_explicit_choice_keep_it():
     )
     assert "preserve_rng_state" not in drawing.seen[0]
     assert explicit.seen[0]["preserve_rng_state"] is True
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

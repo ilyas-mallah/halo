@@ -79,3 +79,6 @@ def test_another_optimizer_divides_in_place():
     host = _host(torch.optim.SGD(params, lr=1e-2))
 
     assert host._defer_expert_grad_divide(params, 8) is False
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

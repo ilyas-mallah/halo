@@ -160,3 +160,6 @@ def test_a_placed_row_missing_an_experts_tensors_is_refused_before_any_read(tmp_
     table = ExpertPlacementTable({1: (3, 1, 2, 0, 4, 5, 6, 7)}, E, EP_SIZE)
     with pytest.raises(RuntimeError, match=r"absent"):
         _fuse(tmp_path, ExpertFuser(0, PER_RANK, table), tensors)
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
