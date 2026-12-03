@@ -39,6 +39,7 @@ def graph_forward(
     graphs: dict[tuple, Callable | None] = {}
     state = {"pending": False}
     mib: dict[tuple, float] = {}
+    replays = [0]  # successful graph replays, read by the callback at train end
 
     def capture(tensors, kwargs, order):
         def run(*flat):
@@ -108,6 +109,7 @@ def graph_forward(
         if graphed is None:
             return original(x, *rest, **kwargs)
         out = graphed(*tensors, *read())
+        replays[0] += 1
         if torch.is_grad_enabled():
             first = next((o for o in (out if isinstance(out, tuple) else (out,)) if o.requires_grad), None)
             if first is not None:
@@ -118,3 +120,4 @@ def graph_forward(
 
     setattr(module, method, call)
     vars(module)["graph_pool_mib"] = mib
+    vars(module)["graph_replays"] = replays

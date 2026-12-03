@@ -52,4 +52,6 @@ class LayerGraphsCallback(TrainerCallback):
             else []
         )
         total = sum(sum(pool.values()) for pool in pools)
-        logger.info(f"Layer graphs: {total:.0f} MiB captured across {sum(len(pool) for pool in pools)} graphs")
+        replays = sum(vars(m)["graph_replays"][0] for m in self.model.modules() if "graph_replays" in vars(m))
+        captured = sum(len(pool) for pool in pools)
+        logger.info(f"Layer graphs: {total:.0f} MiB captured across {captured} graphs, {replays} replays")
