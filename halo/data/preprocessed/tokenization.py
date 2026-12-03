@@ -227,11 +227,9 @@ def _bake_labels(
 
 
 def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
-    """``process`` over every row. A local Parquet file decodes its pages inside the text map's workers; any other input
-    or mode, or a file the reader refuses, takes the stock read and map."""
+    """Dispatch a local Parquet text map or use the stock map."""
     num_proc = resolve_map_num_proc(config.num_proc)
-    # A raw-text map runs batched, one Rust call per batch, and its encoder closure hides the tokenizer from the
-    # cache key, so the key gets the tokenizer's identity from the serialization the encoder tables used.
+    # The encoder closure hides the tokenizer, so key the map from the encoder's serialization.
     extras = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer} if config.mode == "text" else None
     if isinstance(dataset, ParquetPages):
         if extras is not None:

@@ -70,7 +70,6 @@ def build_library(
 
 
 def _publish(work: Path, root: Path, files: list[Path]) -> None:
-    """``work`` renamed to ``root`` with the digests of ``files``, unless an equal build is published there already."""
     (work / _MANIFEST).write_text(_manifest(files))
     if not _complete(root):
         shutil.rmtree(root, ignore_errors=True)
