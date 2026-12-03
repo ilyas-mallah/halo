@@ -44,3 +44,7 @@ def test_probe_refuses_keep_after_any_microbatch_exceeds_bound():
     ):
         callback.on_step_end(None, SimpleNamespace(global_step=2), None)
     assert settle.call_args.args[2] == frozenset()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
