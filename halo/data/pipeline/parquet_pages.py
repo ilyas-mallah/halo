@@ -116,26 +116,25 @@ def _plan_pages(lib, path: str, column: str, identity: tuple) -> tuple[bool, lis
         meta, names = parquet.metadata, [parquet.schema.column(i).path for i in range(len(parquet.schema))]
         if column not in names or parquet.schema_arrow.field(column).type != pa.string():
             raise PageError(f"{column!r} is not a top level string column")
-        leaf = parquet.schema.column(names.index(column))
+        index = names.index(column)
+        leaf = parquet.schema.column(index)
         if leaf.max_repetition_level or leaf.max_definition_level > 1 or leaf.physical_type != "BYTE_ARRAY":
             raise PageError(f"{column!r} is repeated or nested")
+        optional = bool(leaf.max_definition_level)
         pages, words = [], []
         for group in range(meta.num_row_groups):
-            chunk = meta.row_group(group).column(names.index(column))
+            row_group = meta.row_group(group)
+            chunk = row_group.column(index)
             if chunk.compression not in _CODECS or chunk.file_path:
                 raise PageError(f"a {chunk.compression} column chunk")
             start = chunk.dictionary_page_offset if chunk.has_dictionary_page else chunk.data_page_offset
-            end, codec, optional = (
-                start + chunk.total_compressed_size,
-                _CODECS[chunk.compression],
-                leaf.max_definition_level,
-            )
-            found, dictionary = _page_headers(lib, fd, start, end, codec, bool(optional), len(words))
-            if sum(page[3] for page in found) != meta.row_group(group).num_rows:
+            end = start + chunk.total_compressed_size
+            found, dictionary = _page_headers(lib, fd, start, end, _CODECS[chunk.compression], optional, len(words))
+            if sum(page[3] for page in found) != row_group.num_rows:
                 raise PageError(f"row group {group}'s pages do not hold its rows")
             pages += found
             words.append(dictionary)
-    return bool(leaf.max_definition_level), pages, words
+    return optional, pages, words
 
 
 def _decode(lib, fd: int, page, optional: bool, dictionary: pa.Array | None = None) -> pa.Array:
@@ -192,8 +191,7 @@ def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words
 
 
 class ParquetPages:
-    """Split train of a local Parquet file, read by its text map page by page (:meth:`tokenize`). Everything else a
-    Dataset answers comes from the stock read, made on first use."""
+    """Lazy train split. The text map reads pages and other requests open the stock dataset."""
 
     def __init__(self, source: str, path: str):
         self.source, self.path, self._stock = source, path, None
@@ -217,8 +215,7 @@ class ParquetPages:
         return self._stock
 
     def tokenize(self, process, column: str, *, desc: str, num_proc: int, cache_key_extras: dict) -> Dataset | None:
-        """``process`` over every row in order, each worker decoding its own run of pages, or None after taking the
-        stock read when the file's layout or one of its pages is not one the reader decodes."""
+        """Map pages in row order, or return None after opening the stock dataset."""
         try:
             lib = _library()
             if lib is None:
