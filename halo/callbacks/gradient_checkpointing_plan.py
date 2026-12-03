@@ -457,6 +457,18 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
 
 
+# "off" or "auto" overrides the config's ``gradient_checkpointing_plan`` for one launch (a measurement arm); unset keeps it.
+PLAN_ENV = "HALO_GRADIENT_CHECKPOINTING_PLAN"
+
+
+def resolve_plan_mode(configured: str) -> str:
+    """The run's ``gradient_checkpointing_plan``: :data:`PLAN_ENV` when set, else ``configured``."""
+    mode = os.environ.get(PLAN_ENV) or configured
+    if mode not in ("off", "auto"):
+        raise ValueError(f"{PLAN_ENV}={mode!r}: expected off or auto")
+    return mode
+
+
 def build_gradient_checkpointing_plan_callback(
     training_config,
     model,
