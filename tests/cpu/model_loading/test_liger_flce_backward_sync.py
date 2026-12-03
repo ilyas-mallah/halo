@@ -12,7 +12,6 @@ import torch
 from liger_kernel.ops import fused_linear_cross_entropy as liger_flce_ops
 
 from halo.model_loading.liger import cross_entropy
-from halo.model_loading.liger.cross_entropy import patch_fused_linear_cross_entropy_backward
 
 _ARGUMENTS = ["grad_output", "grad_input", "grad_weight", "grad_bias"]
 # Read at collection, before any test builds a fused forward and installs the patch.
@@ -98,13 +97,6 @@ def test_the_patch_stands_in_for_a_function_of_the_same_signature():
     """Fails when a Liger release changes the function this patch replaces."""
     assert list(inspect.signature(_LIGER_BACKWARD).parameters) == _ARGUMENTS
     assert list(inspect.signature(cross_entropy._scale_gradients_on_device).parameters) == _ARGUMENTS
-
-
-def test_patch_replaces_the_backward_liger_calls_and_is_idempotent(monkeypatch):
-    monkeypatch.setattr(liger_flce_ops, "fused_linear_cross_entropy_backward", _LIGER_BACKWARD)
-    patch_fused_linear_cross_entropy_backward()
-    patch_fused_linear_cross_entropy_backward()
-    assert liger_flce_ops.fused_linear_cross_entropy_backward is cross_entropy._scale_gradients_on_device
 
 
 def test_building_the_fused_forward_installs_the_patch(monkeypatch):

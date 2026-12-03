@@ -2,7 +2,7 @@
 """Liger's fused linear cross-entropy backward runs without a host sync and with the gradients it always produced.
 
 Stock Liger tests ``torch.equal(grad_output, torch.tensor(1.0))``, an upload plus a read back that holds the host until
-every queued kernel retires. ``patch_fused_linear_cross_entropy_backward`` multiplies on the device instead, so the
+every queued kernel retires. ``_scale_gradients_on_device`` multiplies on the device instead, so the
 backward must raise nothing under ``torch.cuda.set_sync_debug_mode("error")`` while the stock control must, and the
 gradients must match stock bit for bit at a unit, a scaled and a zero ``grad_output``.
 """
@@ -11,7 +11,7 @@ import torch
 from liger_kernel.ops import fused_linear_cross_entropy as liger_flce_ops
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 
-from halo.model_loading.liger.cross_entropy import patch_fused_linear_cross_entropy_backward
+from halo.model_loading.liger import cross_entropy
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -51,7 +51,7 @@ def _check_no_sync_and_same_gradients(device) -> None:
         liger_flce_ops.fused_linear_cross_entropy_backward = stock
         stock_synced, _, _ = _fused_backward(device, grad_output, "error")
         _, stock_dx, stock_dw = _fused_backward(device, grad_output, "default")
-        patch_fused_linear_cross_entropy_backward()
+        liger_flce_ops.fused_linear_cross_entropy_backward = cross_entropy._scale_gradients_on_device
         _fused_backward(device, grad_output, "default")  # compiles the scale kernel outside the debug mode
         patched_synced, _, _ = _fused_backward(device, grad_output, "error")
         _, dx, dw = _fused_backward(device, grad_output, "default")

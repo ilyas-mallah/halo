@@ -118,11 +118,6 @@ def _scale_gradients_on_device(
     return grad_input, grad_weight, grad_bias
 
 
-def patch_fused_linear_cross_entropy_backward() -> None:
-    """Route Liger's fused-loss backward through :func:`_scale_gradients_on_device`. Idempotent."""
-    liger_flce_ops.fused_linear_cross_entropy_backward = _scale_gradients_on_device
-
-
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
     """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
     head transform; checked before the backbone runs."""
@@ -194,7 +189,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
     objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
     backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
-    patch_fused_linear_cross_entropy_backward()
+    liger_flce_ops.fused_linear_cross_entropy_backward = _scale_gradients_on_device
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -321,7 +316,7 @@ def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], 
         raise FusedHeadLossUnavailable(
             f"{type(base).__name__}'s logit scale multiplies a biased head, so it cannot fold onto the hidden states"
         )
-    patch_fused_linear_cross_entropy_backward()
+    liger_flce_ops.fused_linear_cross_entropy_backward = _scale_gradients_on_device
     return functools.partial(fused_head_ce_sum, head, transform)
 
 
