@@ -2,6 +2,7 @@
 """The Parquet page reader gives the stock read's column on every layout it covers, refuses the others before a page
 is decoded, gives the stock map's rows in order, and reads a damaged file the stock way with a warning."""
 
+import collections
 import hashlib
 import os
 import shutil
@@ -138,3 +139,87 @@ def test_a_forking_child_that_fails_exits_and_runs_nothing_of_its_caller(tmp_pat
         parquet_pages._forked_map(None, [{}], None, cache_file_name=str(tmp_path / "cache.arrow"))
     (tmp_path / f"after-{os.getpid()}").touch()  # a child that unwound would reach this line too
     assert len(list(tmp_path.glob("after-*"))) == 1
+
+
+def _with_worker(rows: pa.Table) -> pa.Table:
+    return rows.append_column("worker", pa.array([os.getpid()] * len(rows)))
+
+
+@pytest.mark.parametrize("workers", [2, 5, 16])
+@pytest.mark.parametrize("options", [{"use_dictionary": False}, {"dictionary_pagesize_limit": 2048}, {}])
+def test_workers_share_the_text_bytes_and_give_the_stock_rows(options, workers, tmp_path):
+    """Pages of 1,024 rows with the long rows last: a cut by page count gives the last worker most of the bytes.
+    The layouts are plain pages, a dictionary coded first page before plain ones as pyarrow writes long texts, and
+    mostly dictionary coded pages, whose indices say nothing of their rows' sizes."""
+    texts = [f"{i} " + "word " * (1 + 60 * (i >= 16000) + i % 5) for i in range(20000)]
+    pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096, **options)
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        fused = parquet_pages.ParquetPages(path, path).tokenize(
+            _utf8_ids, "text", desc="t", num_proc=workers, cache_key_extras={}, finish=_with_worker
+        )
+        stock = load_dataset("parquet", data_files=path, split="train", cache_dir=str(tmp_path / "hf"))
+        stock = stock.map(_utf8_ids, batched=True, remove_columns=stock.column_names)
+    assert fused["input_ids"] == stock["input_ids"]
+    loads = collections.Counter()
+    for worker, ids in zip(fused["worker"], fused["input_ids"], strict=True):
+        loads[worker] += len(ids)
+    assert len(loads) == workers
+    if options:
+        assert max(loads.values()) < 1.5 * sum(loads.values()) / workers
+
+
+def _planned_pages(path: str) -> list:
+    identity = parquet_pages.ParquetPages(path, path).identity
+    return parquet_pages._plan_pages(parquet_pages._library(), path, "text", identity)[1]
+
+
+def _stock_ids(path: str, tmp_path) -> list:
+    stock = load_dataset("parquet", data_files=path, split="train", cache_dir=str(tmp_path / "hf"))
+    return stock.map(_utf8_ids, batched=True, remove_columns=stock.column_names)["input_ids"]
+
+
+@pytest.mark.parametrize("window", [1, 250])
+def test_one_big_page_feeds_every_worker(window, tmp_path):
+    """A row group written as one data page: the workers cut it by rows and each decodes it for its own."""
+    texts = [f"doc {i} " * 20 for i in range(4000)]
+    path = str(tmp_path / "in.parquet")
+    pq.write_table(pa.table({"text": texts}), path, data_page_size=1 << 26, use_dictionary=False)
+    assert len(_planned_pages(path)) == 1
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        fused = parquet_pages.ParquetPages(path, path).tokenize(
+            _utf8_ids, "text", desc="t", num_proc=16, cache_key_extras={}, window=window, finish=_with_worker
+        )
+    assert fused["input_ids"] == _stock_ids(path, tmp_path)
+    held = collections.Counter(fused["worker"])
+    assert len(held) == 16 and all(count % window == 0 for count in held.values())
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("group", [None, 97])
+@pytest.mark.parametrize("rows", [7, 1000, 30000])
+def test_any_row_count_and_row_group_size_gives_the_stock_rows(rows, group, dictionary, tmp_path):
+    texts = [f"{i % 50 if dictionary else i} " + "word " * (i % 7) for i in range(rows)]
+    table, path = pa.table({"id": range(rows), "text": texts}), str(tmp_path / "in.parquet")
+    pq.write_table(table, path, row_group_size=group or rows, use_dictionary=dictionary, data_page_size=4096)
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        fused = parquet_pages.ParquetPages(path, path).tokenize(
+            _utf8_ids, "text", desc="t", num_proc=5, cache_key_extras={}, window=1000
+        )
+    assert fused["input_ids"] == _stock_ids(path, tmp_path)
+
+
+def test_row_groups_of_dictionary_and_plain_pages_give_the_stock_rows(tmp_path):
+    """Three row groups, each with its own dictionary; the middle one outgrows it and goes on in plain pages."""
+    few = [f"word {i % 3}" for i in range(500)]
+    many = [f"{i} " + "long text " * 40 for i in range(500)]
+    path, schema = str(tmp_path / "in.parquet"), pa.schema({"text": pa.string()})
+    layout = {"dictionary_pagesize_limit": 2048, "data_page_size": 1024, "write_batch_size": 64}
+    with pq.ParquetWriter(path, schema, **layout) as writer:
+        for texts in (few, many, few):
+            writer.write_table(pa.table({"text": texts}))
+    assert {page[-1] for page in _planned_pages(path)} == {-1, 0, 1, 2}
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        fused = parquet_pages.ParquetPages(path, path).tokenize(
+            _utf8_ids, "text", desc="t", num_proc=7, cache_key_extras={}
+        )
+    assert fused["input_ids"] == _stock_ids(path, tmp_path)

@@ -294,9 +294,15 @@ class ParquetPages:
             if not pages:
                 raise PageError("the column holds no page")
             ends = np.cumsum([page[3] for page in pages])
-            workers = max(1, min(num_proc, len(pages)))
-            # A worker's rows end with its share of the pages, moved to the nearest whole window.
-            shares = ends[[len(pages) * rank // workers - 1 for rank in range(1, workers)]]
+            workers = max(1, min(num_proc, -(-int(ends[-1]) // window)))  # a window is the least a worker holds
+            # Text bytes through each page, which its tokens follow: a page's raw size, or for a page of
+            # dictionary indices its rows at the mean size of the dictionary's values. A row counts one more.
+            sizes = ends + np.cumsum(
+                [p[2] if p[-1] < 0 else p[3] * words[p[-1]][2] / max(1, words[p[-1]][3]) for p in pages]
+            )
+            # A worker's rows end with its share of those bytes, even inside a page, at the nearest whole window.
+            shares = np.interp(sizes[-1] * np.arange(1, workers) / workers, [0, *sizes], [0, *ends])
+            shares = shares.astype(np.int64)
             cuts = np.unique([0, *np.minimum((shares + window // 2) // window * window, ends[-1]), ends[-1]])
             first = np.searchsorted(ends, cuts[:-1], side="right")
             last = np.searchsorted(ends, cuts[1:], side="left")
