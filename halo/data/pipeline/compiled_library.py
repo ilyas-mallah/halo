@@ -17,7 +17,6 @@ from pathlib import Path
 
 from halo.env import env_str
 
-STATUS_KEY = "HALO_COMPILED_STATUS"  # one line per library under this key on every launch, compiled or stock
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
@@ -116,7 +115,8 @@ def report_unavailable(key: str, reason: str) -> None:
 
 
 def announce(key: str, record: dict) -> None:
-    line = f"{STATUS_KEY} {json.dumps({'key': key, **record}, sort_keys=True)}"
+    # One HALO_COMPILED_STATUS line per library on every launch, compiled or stock.
+    line = f"HALO_COMPILED_STATUS {json.dumps({'key': key, **record}, sort_keys=True)}"
     if record["mode"] != "compiled":
         line = f"WARNING {key} fell back to the STOCK path ({record['reason']}). {line}"
     sys.stderr.write(line + "\n")
