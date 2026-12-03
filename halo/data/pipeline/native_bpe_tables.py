@@ -13,6 +13,7 @@ from tokenizers import Tokenizer
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
 CASED_WORDS, LETTER_RUNS = 0, 1  # the styles of native_bpe.c
+ADDED_BUCKETS = 65537  # one offset per first two bytes, and the end
 UPPERS = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]"
 LOWERS = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
 _LEAD = r"[^\r\n\p{L}\p{N}]?"
@@ -108,7 +109,7 @@ def _added_tables(tokens) -> tuple:
     order = np.zeros(len(spelled), dtype=np.uint32)  # entries past the long tokens are never read
     order[: len(long)] = [k for _, _, k in long]
     keys = np.array([key for key, _, _ in long], dtype=np.int64)
-    buckets = np.searchsorted(keys, np.arange(65537), side="left").astype(np.uint32)
+    buckets = np.searchsorted(keys, np.arange(ADDED_BUCKETS), side="left").astype(np.uint32)
     single = np.full(256, -1, dtype=np.int32)
     for s, i in spelled:
         if len(s) == 1:
@@ -148,9 +149,10 @@ def _tables(spec: dict) -> dict | None:
     }
 
 
-# The tables native_bpe_open reads, in its order.
+# The tables native_bpe_open reads, in its order, then its counts.
 TABLES = ("byte_ids", "merges", "words", "word_offsets", "word_ids", "added_text", "added_offsets", "added_ids")
 TABLES += ("buckets", "order", "single")
+COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
 _TABLES_FORMAT = "native_bpe tables 2\n"  # names the layout below in the saved file's hash
 
 
@@ -158,7 +160,7 @@ def _checked(tables: dict) -> dict:
     """``tables`` when every array has the size the C side reads, else ValueError."""
     t, words, added = tables, len(tables["word_ids"]), len(tables["added_ids"])
     sizes = {"settings": 5, "byte_ids": 256, "word_offsets": words + 1, "added_offsets": added + 1, "order": added}
-    wrong = [name for name, size in {**sizes, "buckets": 65537, "single": 256}.items() if t[name].size != size]
+    wrong = [name for name, size in {**sizes, "buckets": ADDED_BUCKETS, "single": 256}.items() if t[name].size != size]
     if t["merges"].ndim != 2 or t["merges"].shape[1] != 3:
         wrong.append("merges")
     if int(t["word_offsets"][-1]) != t["words"].size or int(t["added_offsets"][-1]) != t["added_text"].size:
