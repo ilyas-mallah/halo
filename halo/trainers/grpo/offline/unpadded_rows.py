@@ -70,3 +70,13 @@ def packs_unpadded_rows(args, parallelism_config, model) -> bool:
     if unpadded_min_share() is None or (parallelism_config is not None and parallelism_config.is_pp_mode):
         return False
     return unpadded_refusal(model, args.per_device_train_batch_size) is None
+
+
+def unpadded_attn_default(padded_default: str | None, model_config, args, parallelism_config) -> str | None:
+    """The attention a run loads when its YAML pins none. sdpa cannot keep a packed row's documents apart, so a run the
+    unpadded step may take loads the loader's own pick (the GPU's flash kernel) in place of the padded default."""
+    if padded_default != "sdpa" or model_config.attn_implementation or unpadded_min_share() is None:
+        return padded_default
+    if args.per_device_train_batch_size <= 1 or parallelism_config.is_pp_mode or parallelism_config.is_cp_mode:
+        return padded_default
+    return None

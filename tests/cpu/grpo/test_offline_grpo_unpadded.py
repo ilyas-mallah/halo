@@ -14,6 +14,7 @@ from halo.trainers.grpo.offline.unpadded_rows import (
     UNPADDED_ENV,
     packs_unpadded_rows,
     padded_share,
+    unpadded_attn_default,
     unpadded_batch,
     unpadded_refusal,
 )
@@ -155,3 +156,17 @@ def test_a_run_the_gate_accepts_scores_through_the_chunked_path(monkeypatch):
     monkeypatch.setenv(UNPADDED_ENV, "0")
     model.config._attn_implementation = "flash_attention_3"
     assert not packs_unpadded_rows(args, None, model)
+
+
+def test_a_run_the_unpadded_step_may_take_loads_a_flash_kernel_in_place_of_sdpa(monkeypatch):
+    unpinned, pinned = SimpleNamespace(attn_implementation=None), SimpleNamespace(attn_implementation="sdpa")
+    rows8, rows1 = SimpleNamespace(per_device_train_batch_size=8), SimpleNamespace(per_device_train_batch_size=1)
+    plain = SimpleNamespace(is_pp_mode=False, is_cp_mode=False)
+    monkeypatch.setenv(UNPADDED_ENV, "1")
+    assert unpadded_attn_default("sdpa", unpinned, rows8, plain) is None
+    assert unpadded_attn_default("sdpa", pinned, rows8, plain) == "sdpa"
+    assert unpadded_attn_default("sdpa", unpinned, rows1, plain) == "sdpa"
+    assert unpadded_attn_default("sdpa", unpinned, rows8, SimpleNamespace(is_pp_mode=False, is_cp_mode=True)) == "sdpa"
+    assert unpadded_attn_default(None, unpinned, rows8, plain) is None
+    monkeypatch.setenv(UNPADDED_ENV, "0")
+    assert unpadded_attn_default("sdpa", unpinned, rows8, plain) == "sdpa"
