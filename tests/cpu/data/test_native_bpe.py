@@ -17,7 +17,7 @@ import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
-from halo.data.pipeline import native_bpe
+from halo.data.pipeline import compiled_library, native_bpe
 from halo.data.pipeline.text_rows import build_text_batch_processor
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
@@ -144,19 +144,19 @@ def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path,
 
 
 def test_the_prebuild_exits_nonzero_on_a_stock_fallback(tmp_path):
-    command = [sys.executable, "-m", "halo.data.pipeline.native_bpe", str(tmp_path)]
+    command = [sys.executable, "-m", "halo.data.pipeline.prebuild", str(tmp_path)]
     env = {**os.environ, "CC": str(tmp_path / "no-such-compiler")}
-    assert subprocess.run(command, env=env, capture_output=True, cwd=native_bpe._REPO).returncode == 1
-    assert subprocess.run(command, capture_output=True, cwd=native_bpe._REPO).returncode == 0
+    assert subprocess.run(command, env=env, capture_output=True, cwd=compiled_library._REPO).returncode == 1
+    assert subprocess.run(command, capture_output=True, cwd=compiled_library._REPO).returncode == 0
     unset = {k: v for k, v in os.environ.items() if k != "HALO_SCRATCH"}
-    assert subprocess.run(command[:-1], env=unset, capture_output=True, cwd=native_bpe._REPO).returncode != 0
+    assert subprocess.run(command[:-1], env=unset, capture_output=True, cwd=compiled_library._REPO).returncode != 0
 
 
 def test_the_prebuild_saves_the_tables_a_launch_looks_up(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
-    command = [sys.executable, "-m", "halo.data.pipeline.native_bpe", str(tmp_path / "s"), "--tokenizer", str(folder)]
-    assert subprocess.run(command, capture_output=True, cwd=native_bpe._REPO).returncode == 0
+    command = [sys.executable, "-m", "halo.data.pipeline.prebuild", str(tmp_path / "s"), "--tokenizer", str(folder)]
+    assert subprocess.run(command, capture_output=True, cwd=compiled_library._REPO).returncode == 0
     (saved,) = (tmp_path / "s").glob("native_bpe-*/tables-*.npz")
     library = next(saved.parent.glob("*.so"))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
@@ -171,7 +171,7 @@ def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, 
     with monkeypatch.context() as patch:
         patch.setattr(native_bpe.pa, "array", lambda texts, kind: pa.chunked_array([pa.array(texts, kind)]))
         assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
-    native_bpe._report_unavailable.cache_clear()
+    compiled_library.report_unavailable.cache_clear()
     monkeypatch.setattr(native, "_encode", lambda *args: 1 / 0)
     assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
     assert "ZeroDivisionError" in capsys.readouterr().err
@@ -180,7 +180,7 @@ def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, 
 def test_a_library_that_does_not_load_says_so(tmp_path, capsys):
     broken = tmp_path / "native_bpe.so"
     broken.write_bytes(b"not a library")
-    native_bpe._report_unavailable.cache_clear()
+    compiled_library.report_unavailable.cache_clear()
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(broken)) is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
 
@@ -196,8 +196,8 @@ def test_an_unwritable_scratch_runs_stock_and_says_so(monkeypatch, tmp_path, cap
 
 def test_a_scratch_inside_the_repo_runs_stock_and_says_so(monkeypatch, capsys):
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
-    monkeypatch.setenv("HALO_SCRATCH", str(native_bpe._REPO / "x"))
-    native_bpe._report_unavailable.cache_clear()
+    monkeypatch.setenv("HALO_SCRATCH", str(compiled_library._REPO / "x"))
+    compiled_library.report_unavailable.cache_clear()
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
     assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
 
@@ -207,6 +207,10 @@ def test_a_partial_build_is_built_again(tmp_path):
     native_bpe._classes_file(first).unlink()
     assert native_bpe.build_native_bpe_library(tmp_path) == first
     assert native_bpe._classes_file(first).is_file()
+    classes = native_bpe._classes_file(first).read_bytes()
+    native_bpe._classes_file(first).write_bytes(bytes(len(classes)))  # other bytes under the same name
+    assert native_bpe.build_native_bpe_library(tmp_path) == first
+    assert native_bpe._classes_file(first).read_bytes() == classes
 
 
 def test_a_library_that_builds_but_does_not_load_is_stock(monkeypatch, tmp_path, capsys):
@@ -214,7 +218,7 @@ def test_a_library_that_builds_but_does_not_load_is_stock(monkeypatch, tmp_path,
     fake.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho junk > "$2"\n')
     fake.chmod(0o755)
     monkeypatch.setenv("CC", str(fake))
-    native_bpe._report_unavailable.cache_clear()
+    compiled_library.report_unavailable.cache_clear()
     assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
     assert list((tmp_path / "s").iterdir()) == []
@@ -228,13 +232,13 @@ def test_a_library_on_a_noexec_mount_loads_through_memfd(library, monkeypatch):
             raise OSError("failed to map segment from shared object")
         return real(name, *args, **kw)
 
-    monkeypatch.setattr(native_bpe.ctypes, "CDLL", noexec)
+    monkeypatch.setattr(compiled_library.ctypes, "CDLL", noexec)
     assert native_bpe.load_library(library).native_bpe_open
 
 
 def test_a_relative_scratch_builds_in_the_temp_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("HALO_SCRATCH", "halo-scratch")
-    monkeypatch.setattr(native_bpe.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(compiled_library.tempfile, "gettempdir", lambda: str(tmp_path))
     assert native_bpe.build_native_bpe_library().parents[1] == tmp_path / "halo-compiled"
 
 
