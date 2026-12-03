@@ -9,8 +9,7 @@ enum { CASED_WORDS = 0, LETTER_RUNS = 1 }; /* as in native_bpe_tables.py */
 
 typedef struct {
     uint64_t key;
-    int32_t rank;
-    int32_t id;
+    int32_t rank, id;
 } Merge;
 
 typedef struct {
@@ -41,9 +40,7 @@ typedef struct {
     const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
     const int32_t *added_ids;
     const uint8_t *added_text;
-    int style;
-    int contractions;
-    int max_digits;
+    int style, contractions, max_digits;
     Cached *cache;
     struct Symbol *symbols;
     uint64_t *heap;
@@ -51,10 +48,8 @@ typedef struct {
 } Model;
 
 typedef struct Symbol {
-    int32_t id;
-    int32_t prev, next; /* -1 at the ends */
-    int32_t rank;       /* rank of the merge with the next symbol, INT32_MAX when none */
-    int32_t joined;
+    int32_t id, prev, next; /* prev and next are -1 at the ends */
+    int32_t rank, joined;   /* rank and result of the merge with the next symbol, rank INT32_MAX when none */
 } Symbol;
 
 static size_t table_size(size_t count) {
@@ -80,8 +75,6 @@ static size_t mix(uint64_t key) {
 }
 
 void native_bpe_free(Model *model) {
-    if (!model)
-        return;
     free(model->merges);
     free(model->words);
     free(model->cache);
@@ -114,8 +107,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
         goto fail;
     for (int64_t i = 0; i < n[ADDED_COUNT]; ++i)
         model->added_first[model->added_text[model->added_offsets[i]]] = 1;
-    for (size_t i = 0; i < merge_size; ++i)
-        model->merges[i].rank = -1;
+    memset(model->merges, -1, merge_size * sizeof(Merge)); /* rank -1 marks a free slot */
     for (int64_t rank = 0; rank < n[MERGE_COUNT]; ++rank) {
         uint64_t key = pair_key(merges[3 * rank], merges[3 * rank + 1]);
         size_t slot = mix(key) & model->merge_mask;
@@ -124,7 +116,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
         if (model->merges[slot].rank < 0) /* a repeated pair keeps its first rank */
             model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]};
     }
-    if (model->spellings) {
+    if (n[WORD_COUNT]) {
         size_t word_size = table_size((size_t)n[WORD_COUNT]);
         model->word_mask = word_size - 1;
         model->words = calloc(word_size, sizeof(Word));
@@ -185,16 +177,12 @@ static void heap_push(uint64_t *heap, size_t *size, uint64_t value) {
 static uint64_t heap_pop(uint64_t *heap, size_t *size) {
     uint64_t top = heap[0], last = heap[--*size];
     size_t at = 0;
-    for (;;) {
-        size_t child = 2 * at + 1;
-        if (child >= *size)
-            break;
+    for (size_t child = 1; child < *size; at = child, child = 2 * at + 1) {
         if (child + 1 < *size && heap[child + 1] < heap[child])
             ++child;
         if (heap[child] >= last)
             break;
         heap[at] = heap[child];
-        at = child;
     }
     heap[at] = last;
     return top;
@@ -238,11 +226,9 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
     if (reserve(model, n))
         return -1;
     Symbol *symbols = model->symbols;
-    for (size_t i = 0; i < n; ++i) {
-        symbols[i].id = model->byte_ids[text[i]];
-        symbols[i].prev = (int32_t)i - 1;
-        symbols[i].next = i + 1 < n ? (int32_t)i + 1 : -1;
-    }
+    for (size_t i = 0; i < n; ++i)
+        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = (int32_t)i + 1};
+    symbols[n - 1].next = -1;
     for (size_t i = 0; i < n; ++i)
         link(model, &symbols[i], symbols);
     if (n <= 64) {
@@ -290,14 +276,9 @@ static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *ou
         memcpy(out, cached->ids, cached->count * sizeof(int32_t));
         return cached->count;
     }
-    int count;
-    int32_t id = model->words ? whole_word(model, text, n, hash) : -1;
-    if (id >= 0) {
-        out[0] = id;
-        count = 1;
-    } else {
+    int count = 1; /* a known word is its one id */
+    if (!model->words || (out[0] = whole_word(model, text, n, hash)) < 0)
         count = merge_piece(model, text, n, out);
-    }
     if (n <= CACHE_BYTES && count > 0 && count <= CACHE_IDS) {
         cached->hash = hash;
         cached->length = (uint8_t)n;
@@ -333,8 +314,6 @@ invalid:
     *next = at + 1;
     return 0;
 }
-
-static int is_lead(unsigned cls) { return !(cls & (LETTER | NUMBER | NEWLINE)); }
 
 typedef struct {
     const uint8_t *lower; /* end of uppers* lowers+, or the start when that fails */
@@ -378,14 +357,10 @@ static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
     return at;
 }
 
-static const uint8_t *contraction(const Model *model, const uint8_t *at, const uint8_t *end) {
-    return model->contractions ? apostrophe(at, end) : at;
-}
-
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
     const uint8_t *after;
     unsigned first = class_at(model, start, end, &after);
-    int lead = is_lead(first);
+    int lead = !(first & (LETTER | NUMBER | NEWLINE));
     if (model->style == LETTER_RUNS) {
         const uint8_t *at = apostrophe(start, end), *next;
         if (at > start)
@@ -404,7 +379,7 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
             at = bare.lower > start ? bare.lower : (led.upper > after ? led.upper : bare.upper);
         }
         if (at > start)
-            return contraction(model, at, end);
+            return model->contractions ? apostrophe(at, end) : at;
     }
     if (first & NUMBER) {
         const uint8_t *at = after, *next;
@@ -468,17 +443,12 @@ int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const ui
         if (valid && !(valid[row >> 3] >> (row & 7) & 1))
             continue;
         const uint8_t *at = text + offsets[row], *end = text + offsets[row + 1], *next;
-        while (at < end) {
-            if (*at < 0x80) {
-                ++at;
-            } else if (class_at(model, at, end, &next) & NFC_STOP) {
-                marks[row] = 1;
-                ++marked;
-                break;
-            } else {
-                at = next;
-            }
-        }
+        for (; at < end && !marks[row]; at = next)
+            if (*at < 0x80)
+                next = at + 1;
+            else
+                marks[row] = (class_at(model, at, end, &next) & NFC_STOP) != 0;
+        marked += marks[row];
     }
     return marked;
 }
