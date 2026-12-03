@@ -46,5 +46,21 @@ def test_probe_refuses_keep_after_any_microbatch_exceeds_bound():
     assert settle.call_args.args[2] == frozenset()
 
 
+@pytest.mark.parametrize("sizes", [(4, 12), (12, 4)])
+def test_probe_keeps_the_smallest_input_storage_in_either_order(sizes):
+    layer = Mock(_gradient_checkpointing_func=lambda function, *args: function(*args))
+    reader = planner.MemoryReader(lambda: 10, lambda: 10, lambda: 10, lambda: None, lambda: 0, lambda: 0, lambda *_: 1)
+    with patch.object(planner, "plan_layers", return_value=[layer]):
+        probe = planner.StepMemoryProbe(None, reader)
+    for tokens in sizes:
+        hidden = torch.zeros(tokens, 1)
+        with patch.object(planner, "in_backward_pass", return_value=False):
+            layer._gradient_checkpointing_func(lambda value: value, hidden)
+        with patch.object(planner, "in_backward_pass", return_value=True):
+            layer._gradient_checkpointing_func(lambda value: value, hidden)
+    reading = probe.close()
+    assert (reading.layer_input_bytes, reading.tokens, reading.most_tokens) == (4 * 4, 4, 12)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
