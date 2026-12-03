@@ -33,6 +33,9 @@ class _Model(nn.Module):
         (_Model(dropout=0.1), True),
         (_Model(_Config(attention_dropout=0.1)), True),
         (_Model(_Config(router_jitter_noise=0.01)), True),
+        (_Model(_Config(p_drop=0.1)), True),
+        (_Model(_Config(resid_pdrop=0.1, hid_drop=0.1)), True),
+        (_Model(_Config(p_drop=0.0, drop_tokens=True)), False),
     ],
 )
 def test_random_draws_are_read_from_modules_and_config(model, draws):
