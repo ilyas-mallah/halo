@@ -209,8 +209,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
     kwargs, every_n_layers, offload = _split_enable_kwargs(gradient_checkpointing_kwargs)
     # PyTorch saves and restores the CUDA generator around every checkpointed block. A model that draws no random
     # number in its forward needs neither, so it drops both unless the caller chose.
-    explicit = "preserve_rng_state" in (kwargs or {})
-    if not (explicit or draws_random_numbers(model)):
+    if "preserve_rng_state" not in (kwargs or {}) and not draws_random_numbers(model):
         kwargs = {**(kwargs or {}), "preserve_rng_state": False}
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
