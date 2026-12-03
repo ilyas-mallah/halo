@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import compiled_library, native_bpe, native_bpe_classes, native_bpe_tables
@@ -393,6 +393,19 @@ def test_saved_tables_give_the_same_ids(library):
     assert [a.tolist() for a in loaded.encode(_TEXTS, None, None, None)] == [
         a.tolist() for a in built.encode(_TEXTS, None, None, None)
     ]
+
+
+@pytest.mark.parametrize("single", ["$A $A", "<|endoftext|> $A <|endoftext|>", "$A"])
+def test_a_post_processor_template_gives_the_stock_ids(library, single):
+    """With special tokens off a template still repeats its sequence, so only one emitting it once is native."""
+    backend = _tokenizer(_O200K, True)
+    backend.post_processor = processors.TemplateProcessing(
+        single=single, special_tokens=[("<|endoftext|>", backend.token_to_id("<|endoftext|>"))]
+    )
+    native = native_bpe.build_native_bpe(backend, str(library))
+    stock = sum((encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)), [])
+    assert (native is None) == (single == "$A $A")
+    assert native is None or native.encode(_TEXTS, cap=None, eos=None, rejection=None)[1].tolist() == stock
 
 
 def test_a_merge_pair_listed_twice_keeps_its_last_rank(library):

@@ -46,7 +46,8 @@ def grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
         or byte_level.get("type") != "ByteLevel"
         or byte_level.get("use_regex")
         or byte_level.get("add_prefix_space")
-        or (post is not None and post.get("type") not in ("ByteLevel", "TemplateProcessing"))
+        or (post or {}).get("type", "ByteLevel") != "ByteLevel"  # a template must emit the input once, unchanged
+        and [p["Sequence"]["id"] for p in post.get("single", ()) if "Sequence" in p] != ["A"]
     )
     grammar = None if refused else GRAMMARS.get((split.get("pattern") or {}).get("Regex"))
     return None if grammar is None else (grammar, normalizer is not None)
