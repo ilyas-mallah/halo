@@ -40,7 +40,9 @@ def _x(shape: tuple[int, int], dtype: torch.dtype, device: torch.device) -> torc
 
 
 def _weight(hidden: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.randn(hidden, generator=torch.Generator(device=device).manual_seed(1), device=device, dtype=dtype) * 0.2
+    return (
+        torch.randn(hidden, generator=torch.Generator(device=device).manual_seed(1), device=device, dtype=dtype) * 0.2
+    )
 
 
 def _bounds(dtype: torch.dtype) -> tuple[float, float]:
@@ -68,11 +70,16 @@ def _unweighted(device: torch.device, dtype: torch.dtype, shape: tuple[int, int]
     fwd_tol, grad_tol = _bounds(dtype)
     x = _x(shape, dtype, device).requires_grad_(True)
     actual = fused_rms_norm_unweighted(x, _EPS)
-    actual.pow(2).sum().backward()
+    # A random upstream gradient, not `pow(2).sum()`: the unweighted norm's squared norm is (almost exactly) one, so
+    # that loss's dx is ~2 * eps * x, whose relative error is rounding noise. A fixed-seed gradient makes dx order one.
+    grad_output = torch.randn(
+        shape, generator=torch.Generator(device=device).manual_seed(2), device=device, dtype=dtype
+    )
+    actual.backward(grad_output)
 
     rx = x.detach().clone().requires_grad_(True)
     reference = _eager_unweighted(rx, _EPS)
-    reference.pow(2).sum().backward()
+    reference.backward(grad_output.detach().clone())
 
     assert fro_rel_err(actual, reference) <= fwd_tol
     assert max_abs_rel_err(x.grad, rx.grad) <= grad_tol
@@ -89,7 +96,9 @@ def run(ctx):
                 checks, f"weighted_{label}_{rows}x{hidden}", lambda d=dtype, s=(rows, hidden): _weighted(device, d, s)
             )
             record_check(
-                checks, f"unweighted_{label}_{rows}x{hidden}", lambda d=dtype, s=(rows, hidden): _unweighted(device, d, s)
+                checks,
+                f"unweighted_{label}_{rows}x{hidden}",
+                lambda d=dtype, s=(rows, hidden): _unweighted(device, d, s),
             )
     return {"checks": checks}
 
