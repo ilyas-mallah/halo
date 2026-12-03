@@ -156,9 +156,7 @@ def _patch_mamba_mixer() -> None:
         original_init(self, config, *args, **kwargs)
         # Upstream clamps at ``time_step_min``; both engines apply (0, inf) whether a release declares it or not.
         self.time_step_limit = tuple(config.time_step_limit)
-        # Keep is the default of the head to head (12 shapes, one H100 container): 1.037x geomean over E2 + E8,
-        # tied beyond 2,048 tokens, and a checked layer holds 68.9 KiB a token against recompute's 38.6. Recompute
-        # stays an option a keep plan may trade for memory where it binds.
+        # The checkpointing plan can trade kept scan intermediates for recompute.
         self.keep_scan_intermediates = True
 
     @functools.wraps(original_forward)
