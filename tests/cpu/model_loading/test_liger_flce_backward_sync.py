@@ -1,88 +1,116 @@
 """The fused-loss backward patch (``halo/model_loading/liger/cross_entropy.py``): Liger's backward tests
 ``torch.equal(grad_output, torch.tensor(1.0))``, an upload that blocks the host until the queue drains, and
-``_scale_gradients_on_device`` always multiplies on the device instead. The scale kernel runs on CPU tensors under
-``TRITON_INTERPRET=1``, which has to be set before triton is imported, so the comparison against Liger's own function
-runs in a child process."""
+``_scale_gradients_on_device`` always multiplies on the device instead. Triton's interpreter cannot run Liger's scale
+kernel here, so a torch emulation of it stands in on both sides and the launches are compared: the stock function and
+the patch must launch the same kernel the same way at every ``grad_output`` but 1.0, which stock skips and the patch
+multiplies by. ``tests/gpu/kernels/test_liger_flce_backward_no_sync.py`` runs the real kernel."""
 
 import inspect
-import os
-import subprocess
-import sys
-import textwrap
 
 import pytest
+import torch
 from liger_kernel.ops import fused_linear_cross_entropy as liger_flce_ops
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import patch_fused_linear_cross_entropy_backward
 
-_COMPARE_AGAINST_LIGER = textwrap.dedent(
-    """
-    import torch
-    from liger_kernel.ops import fused_linear_cross_entropy as ops
-    from halo.model_loading.liger.cross_entropy import _scale_gradients_on_device
+_ARGUMENTS = ["grad_output", "grad_input", "grad_weight", "grad_bias"]
+# Read at collection, before any test builds a fused forward and installs the patch.
+_LIGER_BACKWARD = liger_flce_ops.fused_linear_cross_entropy_backward
 
-    liger_backward = ops.fused_linear_cross_entropy_backward
+
+class _EmulatedScaleKernel:
+    """``element_mul_kernel[grid](x, stride, grad_output, n_cols, BLOCK_SIZE=, num_warps=)`` on torch tensors: each
+    program scales one row in fp32 and stores it back in the tensor's dtype."""
+
+    def __init__(self):
+        self.launches = []
+
+    def __getitem__(self, grid):
+        def launch(x, stride, grad_output, n_cols, *, BLOCK_SIZE, num_warps):
+            self.launches.append((grid, stride, n_cols, BLOCK_SIZE, num_warps))
+            flat = x.view(-1)
+            for row in range(grid[0]):
+                span = flat[row * stride : row * stride + n_cols]
+                span.copy_((span.float() * grad_output.float()).to(x.dtype))
+
+        return launch
+
+
+@pytest.fixture
+def emulated_kernel(monkeypatch):
+    kernel = _EmulatedScaleKernel()
+    monkeypatch.setattr(cross_entropy, "element_mul_kernel", kernel)
+    monkeypatch.setattr(liger_flce_ops, "element_mul_kernel", kernel)
+    return kernel
+
+
+def _gradients(dtype: torch.dtype, with_bias: bool):
     torch.manual_seed(0)
-    for dtype in (torch.bfloat16, torch.float32):
-        for value in (1.0, 0.5, 0.3, 1 / 3, -2.0, 0.0, 3.0e-3):
-            for with_bias in (False, True):
-                parts = (torch.randn(6, 40).to(dtype), torch.randn(50, 40).to(dtype))
-                parts += (torch.randn(50).to(dtype) if with_bias else None,)
-                grad_output = torch.tensor(value, dtype=torch.float32)
-                expected = liger_backward(grad_output, *(None if p is None else p.clone() for p in parts))
-                actual = _scale_gradients_on_device(grad_output, *(None if p is None else p.clone() for p in parts))
-                bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
-                for want, got in zip(expected, actual):
-                    assert (want is None) == (got is None)
-                    if want is not None:
-                        assert want.dtype == got.dtype
-                        assert torch.equal(want.view(bits), got.view(bits)), (dtype, value, with_bias)
-    print("bitwise equal to Liger's backward")
-    """
-)
+    parts = [torch.randn(6, 40).to(dtype), torch.randn(50, 40).to(dtype), torch.randn(50).to(dtype)]
+    parts[0].view(-1)[:3] = torch.tensor([0.0, -0.0, torch.finfo(dtype).tiny], dtype=dtype)
+    return parts if with_bias else parts[:2] + [None]
 
 
-def test_scaling_is_bitwise_equal_to_liger_backward_for_unit_and_other_gradients():
-    result = subprocess.run(
-        [sys.executable, "-c", _COMPARE_AGAINST_LIGER],
-        env={**os.environ, "TRITON_INTERPRET": "1"},
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "bitwise equal" in result.stdout
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.int16 if tensor.dtype == torch.bfloat16 else torch.int32)
 
 
-def test_patch_replaces_the_backward_liger_calls_and_keeps_its_signature():
-    original = liger_flce_ops.fused_linear_cross_entropy_backward
-    try:
-        patch_fused_linear_cross_entropy_backward()
-        patch_fused_linear_cross_entropy_backward()
-        assert liger_flce_ops.fused_linear_cross_entropy_backward is cross_entropy._scale_gradients_on_device
-        names = list(inspect.signature(cross_entropy._scale_gradients_on_device).parameters)
-        assert names == ["grad_output", "grad_input", "grad_weight", "grad_bias"]
-    finally:
-        liger_flce_ops.fused_linear_cross_entropy_backward = original
+def _clone(parts):
+    return [None if part is None else part.clone() for part in parts]
 
 
-def test_liger_backward_keeps_the_signature_the_patch_replaces():
-    """Fails when a Liger release changes the function this patch stands in for."""
-    original = liger_flce_ops.fused_linear_cross_entropy_backward
-    if original is cross_entropy._scale_gradients_on_device:
-        pytest.skip("already patched by an earlier test in this process")
-    assert list(inspect.signature(original).parameters) == ["grad_output", "grad_input", "grad_weight", "grad_bias"]
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("value", [0.5, 0.3, 1 / 1024, -2.0, 0.0])
+def test_same_launches_and_gradients_as_liger_for_a_scaled_gradient(emulated_kernel, dtype, with_bias, value):
+    grad_output = torch.tensor(value, dtype=torch.float32)
+    parts = _gradients(dtype, with_bias)
+
+    stock = _LIGER_BACKWARD(grad_output, *_clone(parts))
+    stock_launches, emulated_kernel.launches = emulated_kernel.launches, []
+    patched = cross_entropy._scale_gradients_on_device(grad_output, *_clone(parts))
+
+    assert emulated_kernel.launches == stock_launches
+    assert len(stock_launches) == 2 + with_bias
+    for want, got in zip(stock, patched, strict=True):
+        assert (want is None) == (got is None)
+        if want is not None:
+            assert torch.equal(_bits(want), _bits(got))
 
 
-def test_building_the_fused_forward_installs_the_patch():
-    original = liger_flce_ops.fused_linear_cross_entropy_backward
-    try:
-        liger_flce_ops.fused_linear_cross_entropy_backward = original
-        cross_entropy.build_lce_forward()
-        assert liger_flce_ops.fused_linear_cross_entropy_backward is cross_entropy._scale_gradients_on_device
-    finally:
-        liger_flce_ops.fused_linear_cross_entropy_backward = original
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_unit_gradient_leaves_every_gradient_bitwise_unchanged(emulated_kernel, dtype, with_bias):
+    parts = _gradients(dtype, with_bias)
+    stock = _LIGER_BACKWARD(torch.tensor(1.0), *_clone(parts))
+    assert emulated_kernel.launches == []  # stock's shortcut
+    patched = cross_entropy._scale_gradients_on_device(torch.tensor(1.0), *_clone(parts))
+    assert len(emulated_kernel.launches) == 2 + with_bias
+    for original, want, got in zip(parts, stock, patched, strict=True):
+        assert (original is None) == (got is None)
+        if original is not None:
+            assert torch.equal(_bits(original), _bits(want))
+            assert torch.equal(_bits(original), _bits(got))
+
+
+def test_the_patch_stands_in_for_a_function_of_the_same_signature():
+    """Fails when a Liger release changes the function this patch replaces."""
+    assert list(inspect.signature(_LIGER_BACKWARD).parameters) == _ARGUMENTS
+    assert list(inspect.signature(cross_entropy._scale_gradients_on_device).parameters) == _ARGUMENTS
+
+
+def test_patch_replaces_the_backward_liger_calls_and_is_idempotent(monkeypatch):
+    monkeypatch.setattr(liger_flce_ops, "fused_linear_cross_entropy_backward", _LIGER_BACKWARD)
+    patch_fused_linear_cross_entropy_backward()
+    patch_fused_linear_cross_entropy_backward()
+    assert liger_flce_ops.fused_linear_cross_entropy_backward is cross_entropy._scale_gradients_on_device
+
+
+def test_building_the_fused_forward_installs_the_patch(monkeypatch):
+    monkeypatch.setattr(liger_flce_ops, "fused_linear_cross_entropy_backward", object())
+    cross_entropy.build_lce_forward()
+    assert liger_flce_ops.fused_linear_cross_entropy_backward is cross_entropy._scale_gradients_on_device
 
 
 if __name__ == "__main__":
