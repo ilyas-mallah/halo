@@ -17,6 +17,7 @@ from halo.callbacks.arm_schedule import (
     set_bank_overlap,
     summarize,
 )
+from halo.callbacks.torch_profiler import TorchProfilerCallback
 
 
 @pytest.fixture(autouse=True)
@@ -91,6 +92,21 @@ def test_nothing_is_added_without_the_schedule_env(monkeypatch):
     assert arm_callbacks() == []
     monkeypatch.setenv("HALO_ARM_SCHEDULE", "1:2:off,o4")
     assert [type(cb) for cb in arm_callbacks()] == [ArmSchedule]
+
+
+def test_only_the_trace_stack_ranks_record_python_stacks(monkeypatch, tmp_path):
+    monkeypatch.setenv("HALO_ARM_SCHEDULE", "1:2:off")
+    monkeypatch.setenv("HALO_ARM_TRACE", "20,1,2,1,0,4")
+
+    def with_stack():
+        return next(cb for cb in arm_callbacks(str(tmp_path)) if isinstance(cb, TorchProfilerCallback)).with_stack
+
+    monkeypatch.delenv("HALO_ARM_TRACE_STACK", raising=False)
+    assert with_stack() is False
+    monkeypatch.setenv("HALO_ARM_TRACE_STACK", "0")
+    assert with_stack() is True
+    monkeypatch.setenv("HALO_ARM_TRACE_STACK", "4")
+    assert with_stack() is False
 
 
 def test_the_o7_arm_sets_the_fused_divide_env_and_the_next_arm_clears_it(tmp_path):

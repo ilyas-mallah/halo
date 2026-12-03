@@ -1,6 +1,7 @@
 """An in process arm schedule: one launch walks blocks of steps, each under one arm, and times every step per arm.
 ``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,...`` (off unless set); an arm is ``off`` or ``+`` joined ``o4``, ``o7``,
-``shared``, ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip.
+``shared``, ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip,
+and ``HALO_ARM_TRACE_STACK=<ranks>`` gives those ranks' window python stacks (the host timeline).
 Each rank writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from transformers import TrainerCallback
 
 from halo.callbacks.rank_ledger import ledger_callbacks
 from halo.callbacks.torch_profiler import TorchProfilerCallback
+from halo.diagnostics.profiling import should_profile_this_rank
 from halo.distributed.expert_parallel.moe_layer import layer as moe_layer
 from halo.distributed.expert_parallel.moe_layer import wire_pipeline
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
@@ -28,6 +30,7 @@ from halo.trainers.parallelism.grad_clipping import FUSED_EXPERT_DIVIDE_ENV
 logger = logging.getLogger(__name__)
 
 SCHEDULE_ENV, OUT_ENV, TRACE_ENV = "HALO_ARM_SCHEDULE", "HALO_ARM_OUT", "HALO_ARM_TRACE"
+TRACE_STACK_ENV = "HALO_ARM_TRACE_STACK"
 
 
 def parse_schedule(text: str) -> tuple[int, int, list[str]]:
@@ -190,7 +193,7 @@ def arm_callbacks(output_dir: str | None = None) -> list[TrainerCallback]:
                 ranks=ranks,
                 record_shapes=False,
                 profile_memory=False,
-                with_stack=False,
+                with_stack=bool(stack := os.environ.get(TRACE_STACK_ENV)) and should_profile_this_rank(stack),
                 export_memory_timeline=False,
             )
         )
