@@ -209,7 +209,8 @@ def _trained_step(mode: str, latent: bool, replay_unread: bool, monkeypatch) -> 
 
     def spy(x, topk_weights, handle, dispatcher, combined):
         replayed_bytes.append(combined.untyped_storage().nbytes())
-        if replayed_bytes[-1] == combined.element_size():  # the placeholder, poisoned: a read would reach the gradients
+        # The placeholder is poisoned, so a read of it would reach the gradients.
+        if replayed_bytes[-1] == combined.element_size():
             combined.as_strided((1,), (1,)).fill_(float("nan"))
         return replay(x, topk_weights, handle, dispatcher, combined)
 

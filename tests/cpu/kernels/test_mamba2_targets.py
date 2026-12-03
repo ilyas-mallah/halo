@@ -34,9 +34,7 @@ def test_head_backward_compiles_for_each_target(arch, recompute):
         for name in kernel.arg_names
     }
     attrs = {(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in _POINTERS}
-    source = ASTSource(
-        fn=kernel, signature=signature, constexprs={**_CONSTEXPRS, "RECOMPUTE": recompute}, attrs=attrs
-    )
+    source = ASTSource(fn=kernel, signature=signature, constexprs={**_CONSTEXPRS, "RECOMPUTE": recompute}, attrs=attrs)
     asm = triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": 8, "num_stages": 3}).asm
     # With a GPU visible, a compile that drops the target builds for that GPU instead of raising.
     assert f'ttg.target = "cuda:{arch}"' in asm["ttgir"], f"not compiled for sm_{arch}"
