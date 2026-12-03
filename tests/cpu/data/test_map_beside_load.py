@@ -11,6 +11,7 @@ import shutil
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from datasets import load_dataset
 from tokenizers import normalizers
 from transformers import PreTrainedTokenizerFast
 
@@ -48,15 +49,16 @@ _DECOMPOSED = "cafe" + chr(0x301) + " au lait"
 def bake(request, tmp_path, monkeypatch):
     """(run, calls): ``run()`` tokenizes one Parquet file with a tokenizer loaded as the tool loads it, and ``calls``
     lists for each page map whether it ran beside the load and whether its rows were kept. A parameter gives the
-    tokenizer's normalizer and whether the file keeps the rows NFC changes."""
-    normalizer, changed = getattr(request, "param", (None, True))
+    tokenizer's normalizer and more texts for the file, which holds no other row that normalizer changes.
+    ``run.stock()`` gives the rows of the stock read's map."""
+    normalizer, extra = getattr(request, "param", (None, ()))
     nfc = normalizers.NFC().normalize_str
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
     folder = tmp_path / "tokenizer"
     backend = _tokenizer(_O200K, True, normalizer)
     PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|end|>").save_pretrained(folder)
-    texts = [text for text in [*_TEXTS, _DECOMPOSED] if changed or nfc(text) == text] * 40
+    texts = [text for text in _TEXTS if normalizer is None or nfc(text) == text] * 40 + list(extra)
     pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
     config = PreprocessingConfig(model_name_or_path=str(folder), mode="text", pack_sequences=True, max_length=64)
     calls, tokenize = [], parquet_pages.ParquetPages.tokenize
@@ -75,6 +77,12 @@ def bake(request, tmp_path, monkeypatch):
             rows = tokenize_dataset(parquet_pages.open_parquet_pages(path)["train"], tokenizer, config)
             return rows["input_ids"], tokenizer
 
+    def stock():
+        with scratch_dataset_maps(str(tmp_path / "maps-stock")):
+            rows = load_dataset("parquet", data_files=path, split="train", cache_dir=str(tmp_path / "hf"))
+            return tokenize_dataset(rows, load_tokenizer(config), config)["input_ids"]
+
+    run.stock = stock
     return run, calls
 
 
@@ -106,21 +114,34 @@ def test_a_batch_the_saved_encoder_does_not_take_runs_again_with_the_tokenizer(b
     assert calls[1:] == [(True, False), (False, True)] and second == first
 
 
-@pytest.mark.parametrize("bake", [(_NFC, False)], indirect=True)
+@pytest.mark.parametrize("bake", [(_NFC, ())], indirect=True)
 def test_an_nfc_tokenizer_maps_beside_its_load(bake):
     run, calls = bake
     first, _ = run()
     second, _ = run()
-    assert calls == [(False, True), (True, True)] and second == first
+    assert calls == [(False, True), (True, True)] and second == first == run.stock()
 
 
-@pytest.mark.parametrize("bake", [(_NFC, True)], indirect=True)
+@pytest.mark.parametrize("bake", [(_NFC, (_DECOMPOSED,))], indirect=True)
 def test_a_row_nfc_changes_runs_again_with_the_tokenizer(bake):
     run, calls = bake
     first, _ = run()
     second, _ = run()
     assert normalizers.NFC().normalize_str(_DECOMPOSED) != _DECOMPOSED, "control: NFC changes the row"
-    assert calls[1:] == [(True, False), (False, True)] and second == first
+    assert calls[1:] == [(True, False), (False, True)] and second == first == run.stock()
+
+
+_LONG = "a" * 2000 + " and a tail"
+
+
+@pytest.mark.parametrize("bake", [(None, (_LONG,))], indirect=True)
+def test_a_piece_over_the_cap_runs_again_with_the_tokenizer(bake):
+    run, calls = bake
+    first, _ = run()
+    second, _ = run()
+    encoder = native_bpe.build_native_bpe(_tokenizer(_O200K, True))
+    assert encoder.encode([_LONG], None, None, None) is None, "control: the C encoder leaves the piece"
+    assert calls[1:] == [(True, False), (False, True)] and second == first == run.stock()
 
 
 def test_a_saved_nfc_encoder_takes_the_rows_nfc_keeps(tmp_path, monkeypatch):
