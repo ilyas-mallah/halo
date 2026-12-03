@@ -298,7 +298,7 @@ def _closure_fingerprint(func: Callable, _seen: frozenset = frozenset()) -> str:
             parts.append(tok_sig)
             continue
         if isinstance(val, (types.FunctionType, functools.partial)):
-            # What a captured function captured keys the map too (the page reader wraps the text map's process).
+            # What a captured function captured keys the map too, as when a map callable wraps the text map.
             parts.append(function_cache_id(val) + ("" if val in _seen else _closure_fingerprint(val, _seen | {func})))
             continue
         _warn_unfingerprintable(getattr(func, "__qualname__", repr(func)), type(val).__name__)
