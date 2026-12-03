@@ -608,7 +608,12 @@ def _ratio_worker(rank: int, out_dir: str):
     world = step_memory_across_ranks(local, local.tokens, local.tokens)
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
         json.dump(
-            {"peak": world.peak, "reserved": world.reserved_peak, "budget": plan_budget_bytes(world, 1000, 1)}, f
+            {
+                "peak": world.peak,
+                "reserved": world.reserved_peak,
+                "budget": plan_budget_bytes(world, 1000, 1, expandable_segments=False),
+            },
+            f,
         )
 
 
@@ -619,7 +624,11 @@ def test_the_budget_takes_the_reserve_ratio_of_the_most_fragmented_rank(tmp_path
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert all(r == {"peak": 100, "reserved": 134, "budget": 850 * 100 // 134} for r in results)
     # At this budget the fragmented rank's reserve fits its 850-byte share; at max(peak) / max(reserved) it would not.
-    assert results[0]["budget"] * 120 / 90 <= 850 < plan_budget_bytes(_memory(reserved_peak=120), 1000, 1) * 120 / 90
+    assert (
+        results[0]["budget"] * 120 / 90
+        <= 850
+        < plan_budget_bytes(_memory(reserved_peak=120), 1000, 1, expandable_segments=False) * 120 / 90
+    )
 
 
 def test_an_unfinished_plan_caps_the_next_launch_at_half_its_kept_layers_and_a_finished_one_sets_none():
@@ -879,7 +888,7 @@ def _callback_worker(rank: int, out_dir: str, budget_case: str):
                 "restarted_cap": restarted.max_kept,
                 "late": [plan is not None for _peak, plan in late_trace],
                 "predicted": predict_peak(world, frozenset(kept)),
-                "budget": plan_budget_bytes(world, total_device_bytes, 1),
+                "budget": plan_budget_bytes(world, total_device_bytes, 1, expandable_segments=False),
                 "peaks": [peak for peak, _plan in trace],
                 "restarted_peaks": [peak for peak, _plan in restarted_trace],
                 "grown_peaks": [peak for peak, _plan in grown_trace],

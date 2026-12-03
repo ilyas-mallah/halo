@@ -439,7 +439,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         # An EP rank's expert activations grow with every rank's tokens, so it prices from the world's fewest.
         world = step_memory_across_ranks(reading, fewest if self.context.ep_group_size > 1 else reading.tokens, bound)
         budget = plan_budget_bytes(
-            world, self.total_device_bytes, self.context.ep_group_size, expandable_segments=expandable_segments_active()
+            world,
+            self.total_device_bytes,
+            self.context.ep_group_size,
+            expandable_segments=expandable_segments_active(),
         )
         kept, predicted = resolve_kept_layers(world, budget, self.max_kept)
         self._settle(args, model, kept)
