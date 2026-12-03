@@ -15,6 +15,7 @@ from ruamel.yaml import YAML
 from transformers import HfArgumentParser
 
 from halo.config_validation import is_retired_choice
+from halo.env import env_str
 
 # Name -> (value, guard): applies only to a field the config leaves unset, and only when the guard holds over the rest.
 _TOOLKIT_DEFAULTS = {
@@ -184,7 +185,7 @@ class HaloArgumentParser(HfArgumentParser):
         argv = sys.argv[1:] if argv is None else argv
         if argv and argv[0].endswith((".yaml", ".yml")):
             # A launcher that passes no arguments (the benchmark kit) sets one launch's overrides here.
-            extra = shlex.split(os.environ.get("HALO_CONFIG_OVERRIDES", ""))
+            extra = shlex.split(env_str("HALO_CONFIG_OVERRIDES", ""))
             values = self._merge_cli_overrides(_load_yaml(os.path.abspath(argv[0])), [*argv[1:], *extra])
         else:
             values = self._flag_values(argv)

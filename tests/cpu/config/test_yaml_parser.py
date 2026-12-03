@@ -163,12 +163,10 @@ def test_cli_override_int():
 
 def test_env_overrides_follow_the_command_line(monkeypatch):
     monkeypatch.setenv("HALO_CONFIG_OVERRIDES", "--learning_rate=0.5 --name='two words'")
-    result = _parse_yaml_launch(HaloArgumentParser((SimpleConfig,)), "name: yaml
-", "--max_length=2048")
+    result = _parse_yaml_launch(HaloArgumentParser((SimpleConfig,)), "name: yaml\n", "--max_length=2048")
     assert (result.max_length, result.learning_rate, result.name) == (2048, 0.5, "two words")
     with pytest.raises(ValueError, match="Duplicate"):
-        _parse_yaml_launch(HaloArgumentParser((SimpleConfig,)), "{}
-", "--learning_rate=0.1")
+        _parse_yaml_launch(HaloArgumentParser((SimpleConfig,)), "{}\n", "--learning_rate=0.1")
 
 
 def test_cli_override_list_str_replaces_yaml_list():
