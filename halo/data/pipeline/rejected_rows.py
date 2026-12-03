@@ -123,13 +123,10 @@ def has_only_valid_rows(dataset: Dataset, filter_field: str = "input_ids") -> bo
     columns = [filter_field, *(["attention_mask"] if "attention_mask" in dataset.column_names else [])]
     if len(dataset) == 0 or not set(columns) <= set(dataset.column_names):
         return False
-    for table in dataset.select_columns(columns).with_format("arrow").iter(batch_size=_VALIDITY_BATCH_ROWS):
-        if not all(
-            _lists_with_content(table[column].combine_chunks(), any_nonzero=column == "attention_mask")
-            for column in columns
-        ):
-            return False
-    return True
+    tables = dataset.select_columns(columns).with_format("arrow").iter(batch_size=_VALIDITY_BATCH_ROWS)
+    return all(
+        _lists_with_content(t[c].combine_chunks(), any_nonzero=c == "attention_mask") for t in tables for c in columns
+    )
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

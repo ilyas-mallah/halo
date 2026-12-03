@@ -1,6 +1,7 @@
 """The flat arrays the native encoder is opened from, built from a tokenizer.json of a split grammar it covers,
 and their copy saved beside the library."""
 
+import contextlib
 import hashlib
 import json
 import operator
@@ -104,12 +105,10 @@ def _added_tables(tokens) -> tuple:
 
 
 def _tables(spec: dict) -> dict | None:
-    settings = grammar(spec)
-    if settings is None:
+    if (settings := grammar(spec)) is None:
         return None
     (style, contractions, digits), nfc = settings
-    model, added = spec["model"], spec.get("added_tokens", ())
-    vocab = model["vocab"]
+    model, added, vocab = spec["model"], spec.get("added_tokens", ()), spec["model"]["vocab"]
     if max([*vocab.values(), *(t["id"] for t in added)], default=0) > np.iinfo(np.int32).max:
         return None
     alphabet = _byte_alphabet()
@@ -125,8 +124,7 @@ def _tables(spec: dict) -> dict | None:
 
 
 # The tables native_bpe_open reads, in its order, then its counts.
-TABLES = ("byte_ids", "merges", "words", "word_offsets", "word_ids", "added_text", "added_offsets", "added_ids")
-TABLES += ("buckets", "single")
+TABLES = "byte_ids merges words word_offsets word_ids added_text added_offsets added_ids buckets single".split()
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
 _TABLES_FORMAT = "native_bpe tables 4\n"  # names the layout below in the saved file's hash
 
@@ -157,10 +155,8 @@ def saved_tables(backend: Tokenizer, library: Path, serialized: str | None = Non
         except Exception as error:  # a damaged file costs one build, never the run
             sys.stderr.write(f"WARNING native_bpe rebuilds the damaged table {saved.name}: {error!r}\n")
     tables = _tables(json.loads(text))
-    try:
+    with contextlib.suppress(OSError):  # a read only scratch only costs the next launch this build
         partial = saved.with_suffix(f".{os.getpid()}.npz")
         np.savez(partial, **(_checked(tables) if tables else {}))
         partial.replace(saved)
-    except OSError:
-        pass  # a read only scratch only costs the next launch this build
     return tables
