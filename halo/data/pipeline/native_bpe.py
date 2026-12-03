@@ -164,44 +164,41 @@ class NativeBpe:
     def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
         try:
-            return self._encode(texts_in, cap, eos, rejection)
+            texts, changed = texts_in, []
+            try:
+                array = pa.array(texts, pa.string())
+                if self.normalize is not None and isinstance(array, pa.StringArray):
+                    changed = [i for i in self._nfc_candidates(array) if self.normalize(texts[i]) != texts[i]]
+                    if changed:
+                        texts = list(texts)
+                        for i in changed:
+                            texts[i] = None
+                        array = pa.array(texts, pa.string())
+            except (pa.ArrowException, UnicodeError, TypeError):
+                array = None
+            if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
+                report_unavailable("native_bpe", "a batch Arrow cannot hold as one string array encodes the stock way")
+                return None
+            validity, offsets, data = array.buffers()
+            lengths = np.empty(len(texts), dtype=np.int32)
+            ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
+            with self.lock:
+                total = self.lib.native_bpe_encode(
+                    self.model, *_addresses(offsets, data, validity), len(texts), _INT32_MAX if cap is None else cap,
+                    -1 if eos is None else eos, -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data
+                )  # fmt: skip
+            if total < 0:  # the scratch for a very long piece could not be allocated
+                report_unavailable("native_bpe", "scratch memory for a long piece, this batch encodes the stock way")
+                return None
+            ids = ids[:total]
+            if changed:
+                lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
+            return lengths, ids
         except Exception as error:
             report_unavailable(
                 "native_bpe", f"{type(error).__name__} on a batch, which encodes the stock way: {error}"
             )
             return None
-
-    def _encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
-        texts, changed = texts_in, []
-        try:
-            array = pa.array(texts, pa.string())
-            if self.normalize is not None and isinstance(array, pa.StringArray):
-                changed = [i for i in self._nfc_candidates(array) if self.normalize(texts[i]) != texts[i]]
-                if changed:
-                    texts = list(texts)
-                    for i in changed:
-                        texts[i] = None
-                    array = pa.array(texts, pa.string())
-        except (pa.ArrowException, UnicodeError, TypeError):
-            array = None
-        if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
-            report_unavailable("native_bpe", "a batch Arrow cannot hold as one string array encodes the stock way")
-            return None
-        validity, offsets, data = array.buffers()
-        lengths = np.empty(len(texts), dtype=np.int32)
-        ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
-        with self.lock:
-            total = self.lib.native_bpe_encode(
-                self.model, *_addresses(offsets, data, validity), len(texts), _INT32_MAX if cap is None else cap,
-                -1 if eos is None else eos, -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data
-            )  # fmt: skip
-        if total < 0:  # the scratch for a very long piece could not be allocated
-            report_unavailable("native_bpe", "scratch memory for a long piece, this batch encodes the stock way")
-            return None
-        ids = ids[:total]
-        if changed:
-            lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
-        return lengths, ids
 
     def _nfc_candidates(self, array: pa.Array) -> list[int]:
         """The rows holding a code point NFC may change; every other row is NFC already."""

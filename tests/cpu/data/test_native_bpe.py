@@ -168,12 +168,14 @@ def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, 
     """A chunked array (Arrow splits a batch over 2 GiB), a negative cap and any failure inside the call."""
     native = native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(library))
     assert native.encode(_TEXTS, cap=-1, eos=None, rejection=None)[0].tolist() == [0] * len(_TEXTS)
+    make_array = pa.array
     with monkeypatch.context() as patch:
-        patch.setattr(native_bpe.pa, "array", lambda texts, kind: pa.chunked_array([pa.array(texts, kind)]))
+        patch.setattr(native_bpe.pa, "array", lambda texts, kind: pa.chunked_array([make_array(texts, kind)]))
         assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
     compiled_library.report_unavailable.cache_clear()
-    monkeypatch.setattr(native, "_encode", lambda *args: 1 / 0)
-    assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(native.lib, "native_bpe_encode", lambda *args: 1 / 0)
+        assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
     assert "ZeroDivisionError" in capsys.readouterr().err
 
 
