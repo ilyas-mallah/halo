@@ -1,5 +1,6 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
+import contextlib
 import hashlib
 import os
 import pickle
@@ -93,17 +94,18 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder == "parquet" and os.path.isfile(key):  # one file; a selector of shards stays with the builder
-                stat, real = os.stat(key), os.path.realpath(key)
-                name = hashlib.md5(f"{real}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
-                os.makedirs(datasets_cache_dir(), exist_ok=True)
-                cache = os.path.join(datasets_cache_dir(), f"{name}.arrow")
-                if not os.path.exists(cache):
-                    file, part = pq.ParquetFile(key), f"{cache}.{os.urandom(8).hex()}"
-                    with pa.OSFile(part, "wb") as sink, pa.ipc.new_stream(sink, file.schema_arrow) as writer:
-                        for group in range(file.num_row_groups):  # one in memory at a time
-                            writer.write_table(file.read_row_group(group))
-                    os.replace(part, cache)
-                return DatasetDict({"train": Dataset.from_file(cache)})
+                with contextlib.suppress(OSError):  # a cache that cannot be written or read back: the builder loads
+                    stat, real = os.stat(key), os.path.realpath(key)
+                    name = hashlib.md5(f"{real}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+                    os.makedirs(datasets_cache_dir(), exist_ok=True)
+                    cache = os.path.join(datasets_cache_dir(), f"{name}.arrow")
+                    if not os.path.exists(cache):
+                        file, part = pq.ParquetFile(key), f"{cache}.{os.urandom(8).hex()}"
+                        with pa.OSFile(part, "wb") as sink, pa.ipc.new_stream(sink, file.schema_arrow) as writer:
+                            for group in range(file.num_row_groups):  # one in memory at a time
+                                writer.write_table(file.read_row_group(group))
+                        os.replace(part, cache)
+                    return DatasetDict({"train": Dataset.from_file(cache)})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
