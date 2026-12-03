@@ -201,5 +201,53 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
     assert out.shape == (recv_n, hidden) and out.stride() == (wire_width, 1)
 
 
+@pytest.mark.parametrize("expert_dtype", [torch.float32, torch.float64])
+def test_grouped_path_preserves_the_explicit_output_conversion(expert_dtype):
+    class Layer(_GroupedPathLayer):
+        def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype):
+            return sorted_tokens.to(expert_dtype)
+
+    layer = Layer(ep_size=1, experts_per_rank=2)
+    tokens = torch.tensor([[1.1, -2.13], [3.23, -4.25]], dtype=torch.float64, requires_grad=True)
+    experts = torch.tensor([[1, 0], [0, 1]])
+    weights = torch.tensor([[0.7, 0.3], [0.2, 0.8]], dtype=torch.float64, requires_grad=True)
+    sorted_tokens, _, sorted_idx, sorted_weights, _, inv_map = layer._sort_tokens_for_grouped_mm(
+        tokens, experts, weights, recv_counts=None
+    )
+    expected = MoEWeightedUnpermute.apply(
+        sorted_tokens.to(expert_dtype).to(tokens.dtype).contiguous(),
+        sorted_weights,
+        sorted_idx,
+        inv_map,
+        layer.dispatcher.wire_width,
+    )
+    actual = layer._compute_experts_grouped(tokens, experts, weights, tokens.dtype, recv_counts=None)
+    for result, reference in zip(
+        (actual, *torch.autograd.grad(actual.sum(), (tokens, weights))),
+        (expected, *torch.autograd.grad(expected.sum(), (tokens, weights))),
+        strict=True,
+    ):
+        assert result.dtype == reference.dtype
+        assert torch.equal(result.contiguous().view(torch.int64), reference.contiguous().view(torch.int64))
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_expert_base_projection_preserves_the_explicit_weight_conversion(weight_dtype, monkeypatch):
+    layer = _GroupedPathLayer(ep_size=1, experts_per_rank=1)
+    layer.weight = torch.tensor([[[1.101, -2.17], [-3.23, 4.25]]], dtype=weight_dtype, requires_grad=True)
+    monkeypatch.setattr(layer, "_grouped_mm", lambda x, w, *, offs: x @ w[0])
+    x = torch.tensor([[1.23, -2.5]], dtype=torch.bfloat16, requires_grad=True)
+    offs = torch.tensor([1], dtype=torch.int32)
+    expected = x @ layer.weight.to(x.dtype)[0]
+    actual = layer._expert_base_proj(x, "weight", offs, x.dtype)
+    for result, reference in zip(
+        (actual, *torch.autograd.grad(actual.sum(), (x, layer.weight))),
+        (expected, *torch.autograd.grad(expected.sum(), (x, layer.weight))),
+        strict=True,
+    ):
+        assert result.dtype == reference.dtype
+        assert torch.equal(result.contiguous().view(torch.uint8), reference.contiguous().view(torch.uint8))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

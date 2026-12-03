@@ -264,8 +264,10 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        if expert_out.dtype != output_dtype:
+            expert_out = expert_out.to(output_dtype)
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(),
+            expert_out.contiguous(),
             sorted_weights.to(output_dtype),
             sorted_token_idx,
             inv_map,
@@ -328,7 +330,10 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        if weight.dtype != out_dtype:
+            weight = weight.to(out_dtype)
+        return self._grouped_mm(x, weight, offs=offs)
 
     def _grouped_mm(
         self,
