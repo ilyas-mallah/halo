@@ -64,6 +64,8 @@ _MAX_TENSORS_PER_LAUNCH = 256
 # Hopper, B200 and B300. Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone tensor's
 # per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
+# The arm schedule's ``nomulti`` block clears it to price the multi-tensor launch inside one run.
+MULTI_TENSOR_LAUNCH = True
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -338,8 +340,12 @@ def _launch_fused(
     )
 
 
-@functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
+    return _device_tensors_per_launch(device) if MULTI_TENSOR_LAUNCH else 1
+
+
+@functools.cache
+def _device_tensors_per_launch(device: torch.device) -> int:
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
@@ -501,7 +507,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if overlapped:
             grads = (to_local(p.grad) for groups in overlapped.values() for _, named in groups for p, _ in named)
             held = [t for t in (grad_scale, skip, *grads) if t is not None]
-            updates = [(i, partial(self._update, groups, grad_scale, skip, reciprocals)) for i, groups in overlapped.items()]
+            updates = [
+                (i, partial(self._update, groups, grad_scale, skip, reciprocals)) for i, groups in overlapped.items()
+            ]
             self._overlap.launch(updates, held)
         return loss
 
@@ -519,7 +527,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         return now, dict(sorted(overlapped.items()))
 
     def _update(
-        self, groups: Iterable[tuple[dict, Sequence[tuple[Tensor, str]]]], grad_scale, skip, reciprocals: dict[int, float]
+        self,
+        groups: Iterable[tuple[dict, Sequence[tuple[Tensor, str]]]],
+        grad_scale,
+        skip,
+        reciprocals: dict[int, float],
     ) -> None:
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)

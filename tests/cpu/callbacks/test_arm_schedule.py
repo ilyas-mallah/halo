@@ -6,6 +6,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 import halo.distributed.expert_parallel.moe_layer.layer as layer_module
 import halo.distributed.expert_parallel.moe_layer.wire_pipeline as wire_module
@@ -20,6 +21,7 @@ from halo.callbacks.arm_schedule import (
 )
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.expert_parallel.deepep import backends as backends_module
+from halo.optimizers import adamw_bf16
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +29,7 @@ def restore_switches(monkeypatch):
     monkeypatch.setattr(wire_module, "WIRE_CHUNKS", 1)
     monkeypatch.setattr(layer_module, "_SHARED_OVERLAP_ENABLED", False)
     monkeypatch.setattr(backends_module, "PAD_ONCE", True)
+    monkeypatch.setattr(adamw_bf16, "MULTI_TENSOR_LAUNCH", True)
     monkeypatch.delenv("HALO_FUSED_EXPERT_DIVIDE", raising=False)
 
 
@@ -102,6 +105,14 @@ def test_the_nopad_arm_turns_pad_once_off_and_the_next_arm_back_on():
     assert backends_module.PAD_ONCE is False and wire_module.WIRE_CHUNKS == 2
     apply_arm(parse_arm("off"))
     assert backends_module.PAD_ONCE is True and wire_module.WIRE_CHUNKS == 1
+
+
+def test_the_nomulti_arm_steps_one_tensor_a_launch_and_the_next_arm_restores_it(monkeypatch):
+    monkeypatch.setattr(adamw_bf16, "_device_tensors_per_launch", lambda device: 256)
+    apply_arm(parse_arm("nomulti"))
+    assert adamw_bf16._tensors_per_launch(torch.device("cpu")) == 1
+    apply_arm(parse_arm("off"))
+    assert adamw_bf16._tensors_per_launch(torch.device("cpu")) == 256
 
 
 def test_only_the_trace_stack_ranks_record_python_stacks(monkeypatch, tmp_path):
