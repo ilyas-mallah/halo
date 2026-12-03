@@ -183,7 +183,7 @@ def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words
                 which = page[-1]
                 if which >= 0 and which not in dictionaries:
                     dictionaries[which] = _decode(lib, fd, words[which], False)
-                texts = _decode(lib, fd, page, optional, dictionaries.get(which))
+                texts = _decode(lib, fd, page, optional, dictionaries.get(which)).to_pylist()
                 tables.append(process({column: texts}))
         return pa.concat_tables(tables)
 
