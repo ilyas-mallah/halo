@@ -223,6 +223,32 @@ def _bake_labels(
     )
 
 
+def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, desc: str) -> Dataset:
+    """``process`` over every row. A local Parquet file decodes its pages inside the text map's workers; any other input
+    or mode, or a file the reader refuses, takes the stock read and map."""
+    num_proc = resolve_map_num_proc(config.num_proc)
+    if isinstance(dataset, ParquetPages):
+        if config.mode == "text":
+            extras = {"tokenizer": tokenizer}
+            tokenized = dataset.tokenize(
+                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras
+            )
+            if tokenized is not None:
+                return tokenized
+        dataset = dataset.stock(f"a {config.mode} mode map")
+    return coordinated_map(
+        dataset,
+        process,
+        desc=desc,
+        num_proc=num_proc,
+        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+        remove_columns=list(dataset.column_names),
+        # A raw-text map runs batched, so one Rust call covers a whole batch; a chat map stays row by row. Its encoder
+        # closure hides the tokenizer from the cache key, so the key is handed the tokenizer itself.
+        **({"batched": True, "cache_key_extras": {"tokenizer": tokenizer}} if config.mode == "text" else {}),
+    )
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -241,28 +267,7 @@ def tokenize_dataset(
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     process = _tokenize_map(config, tokenizer, eos_token_ids)
-    desc, num_proc = f"tokenizing {split_name}", resolve_map_num_proc(config.num_proc)
-    tokenized = None
-    if isinstance(dataset, ParquetPages):
-        # A local Parquet file decodes its pages inside the text map's workers, else takes the stock read.
-        if config.mode == "text":
-            tokenized = dataset.tokenize(
-                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras={"tokenizer": tokenizer}
-            )
-        if tokenized is None:
-            dataset = dataset.stock(f"a {config.mode} mode map")
-    if tokenized is None:
-        tokenized = coordinated_map(
-            dataset,
-            process,
-            desc=desc,
-            num_proc=num_proc,
-            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-            remove_columns=list(dataset.column_names),
-            # A raw-text map runs batched, so one Rust call covers a whole batch; a chat map stays row by row. Its encoder
-            # closure hides the tokenizer from the cache key, so the key is handed the tokenizer itself.
-            **({"batched": True, "cache_key_extras": {"tokenizer": tokenizer}} if config.mode == "text" else {}),
-        )
+    tokenized = _map_tokenized(dataset, process, config, tokenizer, f"tokenizing {split_name}")
     tokenized = _drop_rejected_rows(
         tokenized,
         config,
