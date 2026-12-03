@@ -158,6 +158,10 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+# Rows of logits a chunk of the fused loss holds at least where the batch has them: Liger's chunk at 32,768 tokens.
+HEAD_CHUNK_ROWS = 1024
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -175,13 +179,17 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    vocab, hidden = model.lm_head.weight.shape
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
         labels=labels,
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        hidden_size=hidden,
+        # Liger sizes a chunk to the hidden states' bytes, 32 rows of 1,024, and each chunk reads the head's weight
+        # twice and rewrites its gradient: short rows keep about HEAD_CHUNK_ROWS, long ones Liger's own chunk.
+        chunk_mem_const=max(1, vocab * HEAD_CHUNK_ROWS // max(1, fused_hidden_states.numel())),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
