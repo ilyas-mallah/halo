@@ -271,7 +271,10 @@ def grad_divide_mismatches(device: str, divisor: int = 8) -> list[str]:
     divided, deferred = _case_tensors(device), _case_tensors(device)
     mismatches = []
     for grad_scale in (None, torch.tensor(0.3, device=device)):
-        launches: dict[str, dict[tuple, list[_FusedUpdate]]] = {"divided": defaultdict(list), "deferred": defaultdict(list)}
+        launches: dict[str, dict[tuple, list[_FusedUpdate]]] = {
+            "divided": defaultdict(list),
+            "deferred": defaultdict(list),
+        }
         for i, (n, step, wd, _) in enumerate(CASE):
             if not n:
                 continue
@@ -283,7 +286,10 @@ def grad_divide_mismatches(device: str, divisor: int = 8) -> list[str]:
             divided[1][i].copy_(deferred[1][i])
             if takes_divide:
                 divided[1][i].div_(divisor)
-            for name, role, reciprocal in (("divided", divided, 1.0), ("deferred", deferred, 1.0 / divisor if takes_divide else 1.0)):
+            for name, role, reciprocal in (
+                ("divided", divided, 1.0),
+                ("deferred", deferred, 1.0 / divisor if takes_divide else 1.0),
+            ):
                 tensors = tuple(r[i] for r in role)
                 update = _FusedUpdate(tensors[0], tensors, hparams, seed, _divisibility(tensors), reciprocal)
                 launches[name][update.group_key].append(update)

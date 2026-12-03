@@ -71,7 +71,9 @@ def _backward_kernel(
         y = chunk_output(x_ptr, dt_ptr, a_ptr, d_ptr, states_ptr, scores, c, chunk, head, tokens, valid, stride_x_t,
                          stride_x_h, stride_dt_t, heads, BQ, P, N)  # fmt: skip
         _, _, u = _gated(y, gate_ptr, tokens, valid, head, stride_g, P)
-        grad = tl.load(grad_ptr + tokens[:, None] * stride_grad + head * P + ps[None, :], mask=valid[:, None], other=0.0)
+        grad = tl.load(
+            grad_ptr + tokens[:, None] * stride_grad + head * P + ps[None, :], mask=valid[:, None], other=0.0
+        )
         weight = tl.load(weight_ptr + head * P + ps).to(tl.float32)
         total += tl.sum(u * u, axis=1)
         inner += tl.sum(grad.to(tl.float32) * weight[None, :] * u, axis=1)
@@ -83,7 +85,9 @@ def _backward_kernel(
         y = chunk_output(x_ptr, dt_ptr, a_ptr, d_ptr, states_ptr, scores, c, chunk, head, tokens, valid, stride_x_t,
                          stride_x_h, stride_dt_t, heads, BQ, P, N)  # fmt: skip
         gate, sig, u = _gated(y, gate_ptr, tokens, valid, head, stride_g, P)
-        grad = tl.load(grad_ptr + tokens[:, None] * stride_grad + head * P + ps[None, :], mask=valid[:, None], other=0.0)
+        grad = tl.load(
+            grad_ptr + tokens[:, None] * stride_grad + head * P + ps[None, :], mask=valid[:, None], other=0.0
+        )
         grad = grad.to(tl.float32)
         weight = tl.load(weight_ptr + head * P + ps).to(tl.float32)
         normed = u * rstd[:, None]

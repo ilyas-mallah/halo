@@ -11,7 +11,7 @@ from halo.distributed.expert_parallel.families import nemotron_h as nemotron_fam
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.nemotron_gate_weights import nemotron_gate_weights
-from halo.kernels.relu_squared import FusedReLUSquared, _ReLUSquared, _relu_squared_kernel
+from halo.kernels.relu_squared import FusedReLUSquared, _relu_squared_kernel, _ReLUSquared
 from halo.models.moe.family_specs import MoEFamilySpec
 from tests.common.harness import gpu_test_main, record_check
 

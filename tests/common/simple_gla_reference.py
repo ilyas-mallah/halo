@@ -1,7 +1,6 @@
 """FLA's ``chunk_simple_gla`` contract as a float64 recurrence, kept as the reference the CPU tests of a scan that
 exports the FLA symbol compare against; under the Triton scan the einsum pipeline is the CPU path and nothing installs it."""
 
-
 import torch
 
 

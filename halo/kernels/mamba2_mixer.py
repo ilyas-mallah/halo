@@ -57,13 +57,19 @@ def _core(s: MixerShape, rows, conv_weight, conv_bias, A, D, steps, seq, mask, l
 
 class _Mixer(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, projected, conv_weight, conv_bias, dt_bias, A, D, norm_weight, seq, mask, layout, shape, steps, keep):
+    def forward(
+        ctx, projected, conv_weight, conv_bias, dt_bias, A, D, norm_weight, seq, mask, layout, shape, steps, keep
+    ):
         s: MixerShape = shape
         rows = projected.reshape(-1, projected.shape[-1])
         steps = steps._replace(bias=dt_bias)
-        xbc, (x, step, _, _, _, c, scores, states) = _core(s, rows, conv_weight, conv_bias, A, D, steps, seq, mask, layout)
+        xbc, (x, step, _, _, _, c, scores, states) = _core(
+            s, rows, conv_weight, conv_bias, A, D, steps, seq, mask, layout
+        )
         gate = s.columns(rows)[0]
-        out = scan_norm_forward(x, step, A, D, c, scores, states, layout, gate, norm_weight, s.eps, gate.new_empty(gate.shape))
+        out = scan_norm_forward(
+            x, step, A, D, c, scores, states, layout, gate, norm_weight, s.eps, gate.new_empty(gate.shape)
+        )
         kept = (xbc, step, scores, states) if keep else ()
         ctx.save_for_backward(rows, conv_weight, conv_bias, dt_bias, A, D, norm_weight, seq, mask, *kept)
         ctx.layout, ctx.shape, ctx.steps, ctx.projected_shape = layout, s, steps, projected.shape

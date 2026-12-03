@@ -16,7 +16,6 @@ from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
-
 # "1" lets the optimizer's fused step divide the expert gradients; unset divides them in place.
 FUSED_EXPERT_DIVIDE_ENV = "HALO_FUSED_EXPERT_DIVIDE"
 

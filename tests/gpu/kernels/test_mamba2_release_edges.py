@@ -57,7 +57,8 @@ def _release_scan(device, dtype, recompute):
 
 def _check_mixer(device, dtype):
     both = {keep: _release_mixer(device, dtype, keep) for keep in (False, True)}
-    for name, got in zip(("output", "projected", "weight", "bias", "D", "dt_bias", "norm weight"), zip(*both.values()), strict=True):
+    names = ("output", "projected", "weight", "bias", "D", "dt_bias", "norm weight")
+    for name, got in zip(names, zip(*both.values(), strict=True), strict=True):
         torch.testing.assert_close(got[1], got[0], rtol=0, atol=0, msg=f"keep and recompute disagree on {name}")
 
 

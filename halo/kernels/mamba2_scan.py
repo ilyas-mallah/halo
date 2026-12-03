@@ -126,7 +126,9 @@ def chunk_output(
     x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
     y = _dot((scores * tl.exp(reach) * dt[None, :]).to(x.dtype), x)
     state = tl.load(states_ptr + (chunk * heads + head).to(tl.int64) * P * N + ps[:, None] * N + ns[None, :])
-    return y + tl.exp(running)[:, None] * _dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
+    return (
+        y + tl.exp(running)[:, None] * _dot(c, tl.trans(state.to(c.dtype))) + tl.load(d_ptr + head) * x.to(tl.float32)
+    )
 
 
 @triton.jit
@@ -175,8 +177,19 @@ def _scan_forward_kernel(
     group = head // heads_per_group
     if RECOMPUTE:  # the plane is not saved, so the helper rebuilds it from B and C
         tokens, valid, scores, c = chunk_group_rebuilt(
-            b_ptr, c_ptr, chunk_start, chunk_len, chunk, group, groups, stride_b_t, stride_b_g, stride_c_t,
-            stride_c_g, BQ, N
+            b_ptr,
+            c_ptr,
+            chunk_start,
+            chunk_len,
+            chunk,
+            group,
+            groups,
+            stride_b_t,
+            stride_b_g,
+            stride_c_t,
+            stride_c_g,
+            BQ,
+            N,
         )
     else:
         tokens, valid, scores, c = chunk_group(
@@ -244,8 +257,12 @@ def _head_backward_kernel(
     dt, running, total = _decay(dt_ptr, a_head, tokens, valid, head, stride_dt_t)
     x = tl.load(x_ptr + tokens[:, None] * stride_x_t + head * stride_x_h + ps[None, :], mask=valid[:, None], other=0.0)
     dy = tl.load(dy_ptr + tokens[:, None] * heads * P + head * P + ps[None, :], mask=valid[:, None], other=0.0)
-    b = tl.load(b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + ns[None, :], mask=valid[:, None], other=0.0)
-    c = tl.load(c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + ns[None, :], mask=valid[:, None], other=0.0)
+    b = tl.load(
+        b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + ns[None, :], mask=valid[:, None], other=0.0
+    )
+    c = tl.load(
+        c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + ns[None, :], mask=valid[:, None], other=0.0
+    )
     if RECOMPUTE:  # the plane is not saved, so build it here from the B and C tiles this kernel loads anyway
         scores = _dot(c, tl.trans(b))
     else:
@@ -302,8 +319,12 @@ def _group_backward_kernel(
     rows, cols, ps, ns = tl.arange(0, BQ), tl.arange(0, BQ)[None, :], tl.arange(0, P), tl.arange(0, N)
     tokens = tl.load(chunk_start + chunk).to(tl.int64) + rows
     valid = rows < tl.load(chunk_len + chunk)
-    b = tl.load(b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + ns[None, :], mask=valid[:, None], other=0.0)
-    c = tl.load(c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + ns[None, :], mask=valid[:, None], other=0.0)
+    b = tl.load(
+        b_ptr + tokens[:, None] * stride_b_t + group * stride_b_g + ns[None, :], mask=valid[:, None], other=0.0
+    )
+    c = tl.load(
+        c_ptr + tokens[:, None] * stride_c_t + group * stride_c_g + ns[None, :], mask=valid[:, None], other=0.0
+    )
     d_scores = tl.zeros((BQ, BQ), dtype=tl.float32)
     d_b = tl.zeros((BQ, N), dtype=tl.float32)
     d_c = tl.zeros((BQ, N), dtype=tl.float32)
@@ -573,8 +594,19 @@ def mamba2_scan(
     if not hidden_states.is_cuda:  # the Triton kernels have no CPU driver, so the einsum pipeline stands in with
         # the base's contract; the geometry and rows checks below hold the Triton launch only
         return mamba2_einsum_scan(
-            hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states, return_final_states,
-            cu_seqlens, cu_seqlens_cpu,
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            dt_softplus,
+            dt_limit,
+            initial_states,
+            return_final_states,
+            cu_seqlens,
+            cu_seqlens_cpu,
         )
     if heads % groups:
         raise ValueError(f"{heads} heads do not split into {groups} groups")

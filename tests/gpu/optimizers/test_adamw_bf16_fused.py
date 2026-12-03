@@ -344,7 +344,9 @@ def test_fused_kernel_divides_the_gradient_as_div_would():
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "fused_kernel_matches_per_parameter_kernel", test_fused_kernel_matches_per_parameter_kernel)
-    record_check(checks, "fused_kernel_divides_the_gradient_as_div_would", test_fused_kernel_divides_the_gradient_as_div_would)
+    record_check(
+        checks, "fused_kernel_divides_the_gradient_as_div_would", test_fused_kernel_divides_the_gradient_as_div_would
+    )
     record_check(checks, "step_matches_per_parameter_optimizer", test_step_matches_per_parameter_optimizer)
     record_check(checks, "fsdp2_shards_match", test_fsdp2_shards_match)
     record_check(checks, "resumed_state_matches", test_resumed_state_matches)

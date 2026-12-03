@@ -94,10 +94,10 @@ def _fused(seq_idx, mask, keep, mixer, hidden):
 
 
 def _check(device, dtype, batch, length, docs=None, padded=False, overrides=None):
-    if dtype == torch.float32 and overrides is None:
-        if torch.cuda.get_device_properties(device).shared_memory_per_block_optin < _LIGHTNING_FP32_SMEM:
-            log("  skipped: Lightning's fp32 backward needs more shared memory than this GPU has")
-            return
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    if dtype == torch.float32 and overrides is None and smem < _LIGHTNING_FP32_SMEM:
+        log("  skipped: Lightning's fp32 backward needs more shared memory than this GPU has")
+        return
     mixer = _mixer(device, dtype, overrides or {})
     wide = copy.deepcopy(mixer).double()
     generator = torch.Generator(device=device).manual_seed(7)

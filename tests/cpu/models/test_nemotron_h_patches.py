@@ -78,15 +78,38 @@ class _RecordedKernel:
         self.real, self.calls = real, []
 
     def __call__(
-        self, hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states=None,
-        return_final_states=False, cu_seqlens=None, cu_seqlens_cpu=None,
+        self,
+        hidden_states,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        dt_softplus,
+        dt_limit,
+        initial_states=None,
+        return_final_states=False,
+        cu_seqlens=None,
+        cu_seqlens_cpu=None,
     ):
         self.calls.append(
             {"cu_seqlens": cu_seqlens, "cu_seqlens_cpu": cu_seqlens_cpu, "autocast": torch.is_autocast_enabled("cpu")}
         )
         return self.real(
-            hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, initial_states, return_final_states,
-            cu_seqlens, cu_seqlens_cpu,
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            dt_softplus,
+            dt_limit,
+            initial_states,
+            return_final_states,
+            cu_seqlens,
+            cu_seqlens_cpu,
         )
 
 
