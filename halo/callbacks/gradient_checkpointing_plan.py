@@ -439,7 +439,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"{world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, recompute "
                 f"{sum(world.layer_recompute_us) / 1000:.1f} ms a step)."
             )
-            ledger = [(us, round(b / 2**20, 1)) for us, b in zip(world.layer_recompute_us, world.layer_recompute_bytes)]
+            pairs = zip(world.layer_recompute_us, world.layer_recompute_bytes, strict=True)
+            ledger = [(us, round(nbytes / 2**20, 1)) for us, nbytes in pairs]
             logger.info(f"Plan ledger (recompute us, recompute MiB) per layer at {bound} tokens: {ledger}")
 
     def _settle(self, args, model, kept: frozenset[int]) -> None:
