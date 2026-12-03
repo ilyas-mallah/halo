@@ -123,3 +123,7 @@ def test_a_cut_header_is_refused_at_every_length(tmp_path):
         head = os.pread(file.fileno(), found[0][0] - start, start)
     assert lib.pq_header(head, len(head), header) == len(head)
     assert all(lib.pq_header(head[:n], n, header) == 0 for n in range(len(head)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
