@@ -7,16 +7,18 @@ import functools
 import logging
 import os
 import sys
+import traceback
 import zlib
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, concatenate_datasets
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
-from halo.data.pipeline.coordinated_map import coordinated_map
+from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
+from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
 from halo.env import env_str
@@ -190,6 +192,46 @@ def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words
     return run
 
 
+def _fork_workers(run, runs: list, shards: list[str]) -> int:
+    """One forked worker per run of pages, each writing the shard it encodes; nonzero when any of them failed."""
+    pids = []
+    for pages, shard in zip(runs, shards, strict=True):
+        if not (pid := os.fork()):
+            status = 1
+            try:
+                table = run({"pages": [pages]})
+                with pa.OSFile(partial := f"{shard}.{os.getpid()}", "wb") as sink:
+                    with pa.ipc.new_stream(sink, table.schema) as writer:
+                        writer.write_table(table)
+                os.replace(partial, shard)
+                status = 0
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                os._exit(status)
+        pids.append(pid)
+    return int(any([os.waitpid(pid, 0)[1] for pid in pids]))
+
+
+def _forked_map(run, runs: list, beside, *, cache_file_name: str, **_) -> Dataset:
+    """The shards of ``runs`` in row order. The workers are forked by one child of this process, so their forks cost it
+    a single one, and ``beside`` runs here while they work: False from it, or a failed worker, drops the shards."""
+    count = len(runs)
+    shards = [cache_file_name.replace(".arrow", f"_{rank:05d}_of_{count:05d}.arrow") for rank in range(count)]
+    pid = None if all(map(os.path.exists, shards)) else os.fork()  # shards another rank or run wrote are read back
+    if pid == 0:
+        os._exit(_fork_workers(run, runs, shards))
+    try:
+        kept = beside is None or beside()
+    finally:
+        failed = pid is not None and os.waitpid(pid, 0)[1]
+    if failed or not kept:
+        for shard in shards:
+            Path(shard).unlink(missing_ok=True)
+        raise PageError("a page worker failed" if failed else "the check that ran beside the map refused it")
+    return concatenate_datasets([Dataset.from_file(shard) for shard in shards])
+
+
 class ParquetPages:
     """Lazy train split. The text map reads pages and other requests open the stock dataset."""
 
@@ -214,8 +256,11 @@ class ParquetPages:
             self._stock = load_dataset_from_source(self.source)["train"]
         return self._stock
 
-    def tokenize(self, process, column: str, *, desc: str, num_proc: int, cache_key_extras: dict) -> Dataset | None:
-        """Map pages in row order, or return None after opening the stock dataset."""
+    def tokenize(
+        self, process, column: str, *, desc: str, num_proc: int, cache_key_extras: dict, beside=None
+    ) -> Dataset | None:
+        """Map pages in row order (:func:`_forked_map`), or return None after opening the stock dataset. With
+        ``beside``, a failure returns None and opens nothing."""
         try:
             lib = _library()
             if lib is None:
@@ -224,18 +269,18 @@ class ParquetPages:
             workers = max(1, min(num_proc, len(pages)))
             cuts = [len(pages) * rank // workers for rank in range(workers + 1)]
             work = Dataset.from_dict({"pages": [pages[a:b] for a, b in zip(cuts, cuts[1:], strict=False)]})
-            return coordinated_map(
-                work,
-                _encode_pages(self.path, self.identity, column, optional, tuple(words), process),
-                desc=desc,
+            run = _encode_pages(self.path, self.identity, column, optional, tuple(words), process)
+            extras = {**cache_key_extras, "parquet_pages": [self.path, *self.identity, column]}
+            return coordinated_dataset_operation(
+                functools.partial(_forked_map, run, work["pages"], beside),
+                dataset=work,
+                operation_name=f"map operation ({desc})",
                 num_proc=workers,
-                batched=True,
-                batch_size=1,
-                remove_columns=["pages"],
-                cache_key_extras={**cache_key_extras, "parquet_pages": [self.path, *self.identity, column]},
+                cache_file_name=map_cache_file_name("map", run, work, desc, {}, cache_key_extras=extras),
             )
         except (PageError, OSError, MemoryError, pa.ArrowException) as error:
-            self.stock(str(error))
+            if beside is None:
+                self.stock(str(error))
             return None
 
 
