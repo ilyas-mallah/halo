@@ -13,6 +13,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.gate_lerp import (
+    fused_gate_lerp,
+    supports_fused_gate_lerp,
+    warm_fused_gate_lerp_kernels,
+)
 from halo.kernels.l2_clip import (
     fused_l2_clip,
     fused_scaled_l2_clip,
@@ -137,6 +142,8 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
+    if supports_fused_gate_lerp(hidden_states):
+        return fused_gate_lerp(forget_gate, message_gate, hidden_states, message)
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
@@ -452,10 +459,21 @@ def _warm_inkling2_l2_clips(model) -> None:
             warm_fused_l2_clip_kernels(device, x_dtype, scale_dtype, dim, threshold)
 
 
+def _warm_inkling2_gate_lerps(model) -> None:
+    if not torch.cuda.is_available():
+        return
+    for module in model.modules():
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate):
+            device = module.forget_gate_proj.weight.device
+            if device.type == "cuda":
+                warm_fused_gate_lerp_kernels(device, torch.float32, module.message_gate_proj.out_features)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_rms_norms)
     register_kernel_warmup(_warm_inkling2_l2_clips)
+    register_kernel_warmup(_warm_inkling2_gate_lerps)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
