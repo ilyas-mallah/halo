@@ -142,6 +142,30 @@ def _reader(tracker: _LiveBytes) -> MemoryReader:
     )
 
 
+def test_probe_prices_a_non_reentrant_checkpoint_with_keyword_hidden_states(monkeypatch):
+    class KeywordLayer(GradientCheckpointingLayer):
+        def forward(self, *, hidden_states):
+            return hidden_states.sin()
+
+    layer = KeywordLayer()
+    layer.gradient_checkpointing = True
+    layer._gradient_checkpointing_func = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+    monkeypatch.setattr(plan_callback, "plan_layers", lambda _: [layer])
+    hidden = torch.randn(2, 65, 16, requires_grad=True)
+    tracker = _LiveBytes()
+    probe = StepMemoryProbe(layer, _reader(tracker))
+    try:
+        with tracker:
+            layer(hidden_states=hidden).sum().backward()
+    finally:
+        reading = probe.close()
+
+    assert reading is not None
+    assert reading.tokens == 130
+    assert reading.layer_input_bytes == hidden.untyped_storage().nbytes()
+    torch.testing.assert_close(hidden.grad, hidden.detach().cos(), rtol=0, atol=0)
+
+
 def _tiny(kind: str, layers: int = LAYERS):
     """``hybrid`` interleaves dense MLP layers with MoE layers, so layers keep different activation sets.
     ``nemotron_h`` is the family's own six layer Mamba, MoE and attention mix, with no dropout and no cache, as the SFT
