@@ -2,12 +2,14 @@
 
 import ctypes
 import functools
+import sys
 import threading
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 from tokenizers import Tokenizer, models
+from transformers import AutoTokenizer
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
@@ -145,3 +147,14 @@ def build_native_bpe(
     except Exception as error:  # anything at all ends in the stock path
         _stock(f"{type(error).__name__}: {error}")
         return None
+
+
+if __name__ == "__main__":  # the prebuild before a run: python -m halo.data.pipeline.native_bpe [REPO[@REVISION] ...]
+    if not Path(env_str("HALO_SCRATCH", "")).is_absolute():
+        sys.exit("prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
+    library = build_native_bpe_library()
+    stock = library is None  # exit 1 when the library or a named tokenizer would run stock
+    for repo, _, revision in (name.partition("@") for name in sys.argv[1:] if library):
+        tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision or None)
+        stock |= build_native_bpe(tokenizer.backend_tokenizer, str(library)) is None
+    sys.exit(int(stock))

@@ -150,17 +150,17 @@ def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path,
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
-    module = [sys.executable, "-m", "halo.data.pipeline.prebuild"]
-    command = [*module, str(tmp_path / "s"), "--tokenizer", str(folder)]
-    assert subprocess.run(command, capture_output=True, cwd=compiled_library._REPO).returncode == 0
-    (saved,) = (tmp_path / "s").glob("native_bpe-*/tables-*.npz")
+    module = [sys.executable, "-m", "halo.data.pipeline.native_bpe"]
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path)}
+    built = subprocess.run([*module, str(folder)], env=env, capture_output=True, cwd=compiled_library._REPO)
+    assert built.returncode == 0
+    (saved,) = (tmp_path / "halo-compiled").glob("native_bpe-*/tables-*.npz")
     library = next(saved.parent.glob("*.so"))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     assert native_bpe_tables.saved_tables(backend, library) is not None
     assert list(saved.parent.glob("tables-*.npz")) == [saved]
-    env = {**os.environ, "CC": str(tmp_path / "no-such-compiler")}
-    failed = subprocess.run([*module, str(tmp_path / "t")], env=env, capture_output=True, cwd=compiled_library._REPO)
-    assert failed.returncode == 1
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path / "t"), "CC": str(tmp_path / "no-such-compiler")}
+    assert subprocess.run(module, env=env, capture_output=True, cwd=compiled_library._REPO).returncode == 1
     unset = {k: v for k, v in os.environ.items() if k != "HALO_SCRATCH"}
     assert subprocess.run(module, env=unset, capture_output=True, cwd=compiled_library._REPO).returncode != 0
 
