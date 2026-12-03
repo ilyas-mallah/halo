@@ -12,6 +12,7 @@ from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.padded import NEMOTRON_UNPADDED_MASK
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -154,6 +155,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         TRL gathers and reads them per micro-batch."""
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
+        unpadded_nemotron = inputs.pop(NEMOTRON_UNPADDED_MASK, False)
         inputs["use_cache"] = False
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
@@ -167,9 +169,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            model_inputs = inputs
+            if unpadded_nemotron:
+                # Nemotron consumes the ready masks without reading the all-ones tensor on the GPU.
+                model_inputs = {**inputs, "attention_mask": {"full_attention": None, "linear_attention": None}}
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    self, model, model_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
