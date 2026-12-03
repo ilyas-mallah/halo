@@ -25,7 +25,7 @@ class ModeLadder(ModeSetupMixin, EPLayersMixin):
         self.model = model
         self.parallelism_config = parallelism_config
         self._ep_config = ep_config
-        self.args = SimpleNamespace(bf16=False, fp16=False)
+        self.args = SimpleNamespace(bf16=False, fp16=False, per_device_train_batch_size=2)
         self._param_id_caches = {}
 
     def _top_level_model(self):

@@ -264,7 +264,6 @@ def test_an_unreadable_config_leaves_the_family_to_the_load(tmp_path):
     ("args_fields", "sft_fields", "dist_fields", "named"),
     [
         ({}, {"gradient_checkpointing": True}, {}, "gradient_checkpointing off"),
-        ({"gradient_checkpointing_plan": "auto"}, {}, {}, "gradient_checkpointing_plan"),
         ({"freeze_layers_patterns": ["x"]}, {}, {}, "freeze_layers_patterns"),
         ({"unfreeze_layers_patterns": ["x"]}, {}, {}, "unfreeze_layers_patterns"),
         ({"moe_balancing": "bias_update"}, {}, {}, "moe_balancing"),

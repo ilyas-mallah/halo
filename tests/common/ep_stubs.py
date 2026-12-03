@@ -102,8 +102,8 @@ def bare_ep_layer(cls: type[EPMoELayerBase], **expert_params):
 class _NoDispatcher:
     """DeepEP's stand-in for a layer whose expert compute a test calls on a dispatched view."""
 
-    def __init__(self, *args, **kwargs):
-        pass
+    def __init__(self, _config=None, _num_experts=None, hidden_dim=None):
+        self.wire_width = hidden_dim
 
 
 @contextmanager
