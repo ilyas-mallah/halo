@@ -161,15 +161,18 @@ def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], 
     """Texts to token ids, no special tokens and no truncation. A fast tokenizer at default settings encodes through
     the Rust ``encode_batch_fast``, which skips the offsets the ids never read. Everything else is called text by text:
     a slow tokenizer, the gigatoken proxy, a preset padding or truncation, the special-token splitting the wrapper syncs
-    from ``split_special_tokens`` before each encode, and a subclass that overrides ``__call__``."""
+    from ``split_special_tokens`` before each encode, and a subclass that overrides a step of its call."""
     backend = _default_backend(tokenizer)
     if backend is None:
         return lambda texts: [tokenizer(t, add_special_tokens=False, truncation=False)["input_ids"] for t in texts]
     return lambda texts: [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
 
+_CALL_STEPS = ("__call__", "_call_one", "encode_plus", "batch_encode_plus", "_encode_plus", "_batch_encode_plus")
+
+
 def _default_backend(tokenizer: PreTrainedTokenizer):
-    """The Rust tokenizer of a fast tokenizer left at default settings, else None."""
+    """The Rust tokenizer of a fast tokenizer at default settings whose class changes no step of its call, else None."""
     backend = tokenizer.backend_tokenizer if issubclass(type(tokenizer), PreTrainedTokenizerFast) else None
     default_settings = (
         backend is not None
@@ -177,7 +180,7 @@ def _default_backend(tokenizer: PreTrainedTokenizer):
         and backend.truncation is None
         and not backend.encode_special_tokens
         and not tokenizer.split_special_tokens
-        and type(tokenizer).__call__ is PreTrainedTokenizerFast.__call__
+        and all(getattr(type(tokenizer), s, None) is getattr(PreTrainedTokenizerFast, s, None) for s in _CALL_STEPS)
     )
     return backend if default_settings else None
 
