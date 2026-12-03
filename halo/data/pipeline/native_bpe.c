@@ -156,7 +156,6 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
     left->next = symbols[gone].next;
     if (left->next >= 0)
         symbols[left->next].prev = at;
-    symbols[gone].rank = INT32_MAX;
     link(model, left, symbols);
     if (left->prev >= 0)
         link(model, &symbols[left->prev], symbols);
