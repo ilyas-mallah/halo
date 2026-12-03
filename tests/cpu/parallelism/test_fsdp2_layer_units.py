@@ -452,6 +452,23 @@ def _mesh_4_worker(rank: int, out: str) -> None:
         json.dump(results, fh)
 
 
+def _batch_one_worker(rank: int, out: str) -> None:
+    mesh = init_device_mesh("cpu", (dist.get_world_size(),))
+    cases = (
+        Case(layers=6, gc="off"),
+        Case(layers=7),
+        Case(layers=8, gc="nonreentrant"),
+        Case(layers=7, placement="call"),
+        Case(layers=8, placement="call", every_n_layers=2),
+        Case(layers=7, variant="fp32_rope"),
+        Case(layers=7, family="hybrid", gc="nonreentrant"),
+        Case(layers=7, family="moe", variant="ep_ignored"),
+    )
+    results = [(case.name, _attempt(_train, case, 2, mesh), _attempt(_train, case, 6, mesh)) for case in cases]
+    with open(f"{out}.{rank}", "w") as fh:
+        json.dump(results, fh)
+
+
 def _spawn(worker, tmp_path_factory, name: str, world: int) -> list[dict]:
     out = str(tmp_path_factory.mktemp(name) / "runs")
     run_gloo_ranks(worker, world, out, pg_timeout=PG_TIMEOUT)
@@ -460,6 +477,17 @@ def _spawn(worker, tmp_path_factory, name: str, world: int) -> list[dict]:
         with open(f"{out}.{rank}") as fh:
             per_rank.append(json.load(fh))
     return per_rank
+
+
+def test_six_layer_units_match_two_layer_units_on_eight_ranks(tmp_path_factory):
+    for cases in _spawn(_batch_one_worker, tmp_path_factory, "batch_one", 8):
+        for name, control, candidate in cases:
+            two = _ok(control, name)
+            six = _ok(candidate, name)
+            assert six["groups"] < two["groups"], name
+            assert six["settled"] == [True] * STEPS, name
+            for key in ("loss", "grads", "weights", "layout"):
+                assert six[key] == two[key], (name, key)
 
 
 @pytest.fixture(scope="module")

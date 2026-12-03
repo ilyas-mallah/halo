@@ -442,6 +442,7 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    layers_per_unit: int | None = None,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -449,13 +450,14 @@ def _apply_fsdp2(
         cast_forward_inputs=_should_cast_forward_inputs(model),
     )
     label = "FULL_SHARD" if reshard_after_forward else "SHARD_GRAD_OP"
+    per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
 
     if is_global_main_process():
         logger.info(f"  Applying FSDP2 for data parallelism ({label}, {topology}):")
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
+        logger.info(f"    - Decoder layers per shard group: {per_unit}")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:
@@ -469,6 +471,7 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        layers_per_unit=per_unit,
     )
 
     if is_global_main_process():
@@ -530,6 +533,7 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    layers_per_unit: int | None = None,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
@@ -555,6 +559,7 @@ def apply_fsdp2_for_dp(
         ),
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        layers_per_unit=layers_per_unit,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)

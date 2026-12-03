@@ -126,6 +126,20 @@ def test_both_entry_points_carry_the_reshard_and_precision_knobs_into_the_wrap()
         )
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "reshard", "layers_per_unit"), [(1, False, 6), (2, False, None), (1, True, None)]
+)
+def test_dp_trainer_uses_wider_units_for_single_row_batches(batch_size, reshard, layers_per_unit):
+    host = ModeSetupMixin()
+    host.args = SimpleNamespace(bf16=True, per_device_train_batch_size=batch_size)
+    host.parallelism_config = SimpleNamespace(
+        fsdp_reduces_in_fp32=True, fsdp_reshard_after_forward=reshard, ep_group_size=1
+    )
+    with patch.object(mode_setup, "apply_fsdp2_for_dp", return_value=True) as wrap:
+        host._apply_dp_fsdp2(_CausalLmLike(), 8)
+    assert wrap.call_args.kwargs["layers_per_unit"] == layers_per_unit
+
+
 class _PureTPHost(ModeSetupMixin):
     """The state the mode ladder's TP branch reads."""
 
