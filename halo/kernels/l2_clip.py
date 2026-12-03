@@ -67,7 +67,7 @@ def _l2_clip_fwd_kernel(
 
 @triton.jit
 def _l2_clip_bwd_kernel(
-    grad_ptr, x_ptr, scale_ptr, norm_ptr, dx_ptr, dim, heads, threshold, HAS_SCALE: tl.constexpr, BLOCK: tl.constexpr
+    grad_ptr, x_ptr, scale_ptr, norm_ptr, h_grad_ptr, dim, heads, threshold, HAS_SCALE: tl.constexpr, BLOCK: tl.constexpr
 ):
     row = tl.program_id(0).to(tl.int64)
     base = row * dim
@@ -92,18 +92,21 @@ def _l2_clip_bwd_kernel(
         in_col = cols < dim
         grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         h = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        dx = grad * tl.where(ratio <= 1.0, ratio, 1.0) - h * coefficient
-        tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
+        if HAS_SCALE:
+            scale = tl.load(scale_ptr + head * dim + cols, mask=in_col, other=0.0).to(tl.float32)
+            h = h * scale
+        h_grad = grad * tl.where(ratio <= 1.0, ratio, 1.0) - h * coefficient
+        tl.store(h_grad_ptr + base + cols, h_grad.to(h_grad_ptr.dtype.element_ty), mask=in_col)
 
 
-def _scale_gradient(dx: torch.Tensor, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """``sum_rows(dx * x)`` accumulated in chunks, so the peak fp32 transients stay bounded at any row count."""
+def _scale_gradient(h_grad: torch.Tensor, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``sum_rows(h_grad * x)``, the chain rule through ``h = x * scale``, in fp32 chunks so the transients stay bounded."""
     rows = x.numel() // scale.numel()
-    flat_dx, flat_x = dx.reshape(rows, *scale.shape), x.reshape(rows, *scale.shape)
+    flat_grad, flat_x = h_grad.reshape(rows, *scale.shape), x.reshape(rows, *scale.shape)
     dscale = torch.zeros_like(scale, dtype=torch.float32)
     for start in range(0, rows, _SCALE_GRAD_ROWS):
         stop = min(start + _SCALE_GRAD_ROWS, rows)
-        dscale += (flat_dx[start:stop].float() * flat_x[start:stop].float()).sum(0)
+        dscale += (flat_grad[start:stop] * flat_x[start:stop].float()).sum(0)
     return dscale.to(scale.dtype)
 
 
@@ -160,11 +163,14 @@ class _FusedScaledL2Clip(torch.autograd.Function):
         dim = ctx.dim
         heads = _heads(scale)
         grad_out = grad_out.contiguous()
-        dx = torch.empty_like(x)
+        # The gradient wrt h stays fp32: the scale's gradient sums it and the input's is its product with the scale,
+        # both as upstream's autograd of ``x.float() * scale.float()`` before the cast back to ``x``'s dtype.
+        h_grad = torch.empty(x.shape, device=x.device, dtype=torch.float32)
         _l2_clip_bwd_kernel[(norm.numel(),)](
-            grad_out, x, scale, norm, dx, dim, heads, ctx.threshold, HAS_SCALE=True, BLOCK=_block(dim)
+            grad_out, x, scale, norm, h_grad, dim, heads, ctx.threshold, HAS_SCALE=True, BLOCK=_block(dim)
         )
-        dscale = _scale_gradient(dx, x, scale) if ctx.needs_input_grad[1] else None
+        dx = (h_grad * scale.float()).to(x.dtype)
+        dscale = _scale_gradient(h_grad, x, scale) if ctx.needs_input_grad[1] else None
         return dx, dscale, None
 
 
@@ -185,8 +191,8 @@ def fused_l2_clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
 
 def fused_scaled_l2_clip(x: torch.Tensor, scale: torch.Tensor, threshold: float) -> torch.Tensor:
     """``(x * scale).float() * clamp(threshold / (norm + 1e-6), max=1)`` in fp32, stored in ``x``'s dtype; ``scale``
-    broadcasts over the leading dims. The input's gradient is the unscaled one on ``h = x * scale`` and the scale's
-    is ``sum_rows(dx * x)`` in fp32 chunks, cast to the scale's dtype."""
+    broadcasts over the leading dims. With ``dh`` the backward above on ``h = x * scale``, the input's gradient is
+    ``dh * scale`` and the scale's ``sum_rows(dh * x)`` in fp32 chunks, each cast to its stored dtype."""
     return _FusedScaledL2Clip.apply(x, scale, threshold)
 
 

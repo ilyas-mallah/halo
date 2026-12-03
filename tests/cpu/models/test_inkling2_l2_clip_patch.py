@@ -2,7 +2,8 @@
 eager forward on CPU bit-identical to upstream, and gates the fused kernel to CUDA. The live path is the loader's order
 (family patches, then Liger, then the model is built) and a training step: every L2 clip of the built model must
 dispatch to the fused kernel, while Liger overrides the weighted norm, which is what dropped the RMS-norm lever. The
-Triton kernel's own forward and backward against upstream are proven on GPU (``tests/gpu/kernels/test_inkling2_l2_clip.py``)."""
+Triton kernel's own forward and backward against upstream are proven on GPU (``tests/gpu/kernels/test_inkling2_l2_clip.py``) and under
+Triton's interpreter on CPU (``tests/cpu/kernels/test_inkling2_l2_clip.py``)."""
 
 import importlib.util
 from pathlib import Path
