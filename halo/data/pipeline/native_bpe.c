@@ -434,9 +434,8 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
     return end;
 }
 
-int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
-                            int64_t count, uint8_t *marks) {
-    int64_t marked = 0;
+void native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
+                         int64_t count, uint8_t *marks) {
     for (int64_t row = 0; row < count; ++row) {
         marks[row] = 0;
         if (valid && !(valid[row >> 3] >> (row & 7) & 1))
@@ -447,9 +446,7 @@ int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const ui
                 next = at + 1;
             else
                 marks[row] = (class_at(model, at, end, &next) & NFC_STOP) != 0;
-        marked += marks[row];
     }
-    return marked;
 }
 
 /* Output holds one id per byte plus one per row. Returns total ids or -1 on allocation failure. */
