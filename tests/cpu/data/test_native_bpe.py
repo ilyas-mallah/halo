@@ -51,6 +51,7 @@ _TEXTS = [
     "don't<|end|>'s<s>12345<|end|>678 we'll<s>9<s>",
     "a@@xb @@x@@x é@@x\u0301 @@",
     "x" * 3000,
+    "q" * 64 + " " + "q" * 65 + " " + "ab" * 32 + " " + "ab" * 32 + "a",
     "ab" * 700 + " " * 300 + "=" * 600,
     "日" * 400 + "\n" * 60,
     "\U0010ffff￿\U000e0001͸\x00\x7f",
@@ -306,8 +307,12 @@ def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path
 
 def test_a_piece_past_the_scratch_cap_encodes_the_stock_way(library, capsys):
     compiled_library.report_unavailable.cache_clear()
-    native = native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(library))
-    assert native.encode(["a" * 70_000], None, None, None) is None
+    backend = _tokenizer(_O200K, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    at_cap = "a" * 65_536
+    stock = backend.encode(at_cap, add_special_tokens=False).ids
+    assert native.encode([at_cap], None, None, None)[1].tolist() == stock
+    assert native.encode([at_cap + "a"], None, None, None) is None
     assert "long piece" in capsys.readouterr().err
 
 
