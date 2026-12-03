@@ -202,8 +202,15 @@ class NativeBpe:
         return _rebuild, (self.backend, str(self.library))
 
     def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
-        """``(lengths, ids)`` for ``texts``, None marking a rejected row, or None when the texts cannot be Arrow
-        strings (a lone surrogate) so the caller encodes them the stock way."""
+        """``(lengths, ids)`` for ``texts``, None marking a rejected row, or None when the caller should encode the
+        batch the stock way: texts Arrow cannot hold (a lone surrogate), or any failure here, which is announced."""
+        try:
+            return self._encode(texts_in, cap, eos, rejection)
+        except Exception as error:
+            _report_unavailable(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
+            return None
+
+    def _encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
         texts, changed = texts_in, []
         try:
             array = pa.array(texts, pa.string())
@@ -215,6 +222,8 @@ class NativeBpe:
                         texts[i] = None
                     array = pa.array(texts, pa.string())
         except (pa.ArrowException, UnicodeError, TypeError):
+            return None
+        if not isinstance(array, pa.StringArray) or array.offset:  # over 2 GiB Arrow splits it into chunks
             return None
         validity, offsets, data = array.buffers()
         lengths = np.empty(len(texts), dtype=np.int32)
@@ -469,4 +478,7 @@ if __name__ == "__main__":
     # would score the stock path stops instead.
     parser = argparse.ArgumentParser(description=build_native_bpe_library.__doc__)
     parser.add_argument("scratch", type=Path, nargs="?")
-    raise SystemExit(0 if build_native_bpe_library(parser.parse_args().scratch) else 1)
+    scratch = parser.parse_args().scratch
+    if scratch is None and not Path(os.environ.get("HALO_SCRATCH", "")).is_absolute():
+        sys.exit("native_bpe prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
+    raise SystemExit(0 if build_native_bpe_library(scratch) else 1)

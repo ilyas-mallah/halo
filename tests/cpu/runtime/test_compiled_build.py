@@ -166,6 +166,15 @@ class EnsureTests(Base):
         with mock.patch.object(cb.ctypes, "CDLL", noexec):
             self.assertEqual(cb.load_library(library).seven(), 7)
 
+    def test_a_status_record_of_another_shape_is_reused_or_built_again(self):
+        res, _ = self.ensure(good_build)
+        status = self.tmp / "scratch" / "k1" / cb.STATUS_FILE
+        status.write_text(json.dumps({"mode": cb.COMPILED, "artifact": str(res.artifact)}))
+        self.assertTrue(self.ensure(good_build)[0].reused)
+        status.write_text("[]")
+        again, _ = self.ensure(good_build)
+        self.assertTrue(again.compiled and not again.reused)
+
     def test_a_relative_scratch_is_not_used(self):
         with mock.patch.dict(os.environ, {"HALO_SCRATCH": "halo-scratch"}):
             self.assertEqual(cb.default_scratch(), Path(tempfile.gettempdir()) / "halo-compiled")

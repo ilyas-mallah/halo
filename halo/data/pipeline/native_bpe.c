@@ -537,6 +537,8 @@ int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const ui
 int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
     int64_t total = 0;
+    if (cap < 0)
+        cap = 0;
     for (size_t row = 0; row < count; ++row) {
         int64_t start = total;
         if (valid && !(valid[row / 8] >> (row % 8) & 1)) {
