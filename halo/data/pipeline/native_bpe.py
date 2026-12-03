@@ -465,7 +465,8 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
 
 
 if __name__ == "__main__":
-    # The reproduce command builds once before the kit, so no measured launch compiles; a failure is not an error.
+    # The prebuild before the kit, so no measured launch compiles. It exits 1 on a stock fallback, so a run that
+    # would score the stock path stops instead.
     parser = argparse.ArgumentParser(description=build_native_bpe_library.__doc__)
     parser.add_argument("scratch", type=Path, nargs="?")
-    build_native_bpe_library(parser.parse_args().scratch)
+    raise SystemExit(0 if build_native_bpe_library(parser.parse_args().scratch) else 1)

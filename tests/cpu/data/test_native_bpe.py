@@ -4,9 +4,11 @@ the whole word lookup, around added tokens, and leaves every other configuration
 
 import ctypes
 import json
+import os
 import pickle
 import shutil
 import subprocess
+import sys
 import unicodedata
 
 import numpy as np
@@ -139,6 +141,13 @@ def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path,
     monkeypatch.setenv("CC", str(tmp_path / "no-such-compiler"))
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
+
+
+def test_the_prebuild_exits_nonzero_on_a_stock_fallback(tmp_path):
+    command = [sys.executable, "-m", "halo.data.pipeline.native_bpe", str(tmp_path)]
+    env = {**os.environ, "CC": str(tmp_path / "no-such-compiler")}
+    assert subprocess.run(command, env=env, capture_output=True, cwd=native_bpe._REPO).returncode == 1
+    assert subprocess.run(command, capture_output=True, cwd=native_bpe._REPO).returncode == 0
 
 
 def test_a_library_that_does_not_load_says_so(tmp_path, capsys):
