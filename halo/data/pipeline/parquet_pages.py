@@ -206,9 +206,11 @@ def _fork_workers(run, runs: list, shards: list[str]) -> int:
             status = 1
             try:
                 table = run({name: [value] for name, value in work.items()})
-                with pa.OSFile(partial := f"{shard}.{os.getpid()}", "wb") as sink:
-                    with pa.ipc.new_stream(sink, table.schema) as writer:
-                        writer.write_table(table)
+                with (
+                    pa.OSFile(partial := f"{shard}.{os.getpid()}", "wb") as sink,
+                    pa.ipc.new_stream(sink, table.schema) as writer,
+                ):
+                    writer.write_table(table)
                 os.replace(partial, shard)
                 status = 0
             except BaseException:
@@ -216,7 +218,8 @@ def _fork_workers(run, runs: list, shards: list[str]) -> int:
             finally:
                 os._exit(status)
         pids.append(pid)
-    return int(any([os.waitpid(pid, 0)[1] for pid in pids]))
+    statuses = [os.waitpid(pid, 0)[1] for pid in pids]  # every worker is waited for, failed or not
+    return int(any(statuses))
 
 
 def _forked_map(run, runs: list, beside, *, cache_file_name: str, **_) -> Dataset:
