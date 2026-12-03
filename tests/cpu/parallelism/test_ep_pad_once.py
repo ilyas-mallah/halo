@@ -174,7 +174,7 @@ def test_a_view_that_is_not_a_plane_takes_the_pad_copy():
     contiguous = torch.randn(ROWS, HIDDEN)
     wider = torch.randn(ROWS, WIRE + 8)[:, :HIDDEN]
     # The wire's row stride and width, but the storage ends inside the last row's padding.
-    short = torch.empty(ROWS * WIRE - (WIRE - HIDDEN)).as_strided((ROWS, HIDDEN), (WIRE, 1))
+    short = torch.randn(ROWS * WIRE - (WIRE - HIDDEN)).as_strided((ROWS, HIDDEN), (WIRE, 1))
     cube = torch.randn(2, ROWS, WIRE)[..., :HIDDEN]
 
     for t in (contiguous, wider, short, cube):
@@ -186,16 +186,21 @@ def test_a_view_that_is_not_a_plane_takes_the_pad_copy():
 
 
 def test_the_gradient_of_a_gather_takes_its_input_row_stride():
+    """Read where autograd hands it on: a leaf's accumulated gradient is restrided to the leaf, a wire plane is not."""
     sorted_idx, inv_map = _routing()
-    plain = torch.randn(ROWS, HIDDEN, requires_grad=True)
-    wire = torch.randn(ROWS, WIRE)[:, :HIDDEN].requires_grad_()
     cotangent = torch.randn(ROWS * TOP_K, HIDDEN)
+    data = torch.randn(ROWS, HIDDEN)
+    wire_base = torch.zeros(ROWS, WIRE)
+    wire_base[:, :HIDDEN] = data
+    grads = {}
+    for name, base, width in (("plain", data.clone(), HIDDEN), ("wire", wire_base, WIRE)):
+        base.requires_grad_()
+        tokens = base[:, :HIDDEN]
+        tokens.register_hook(lambda g, name=name: grads.setdefault(name, g.detach()))
+        MoEGatherPermute.apply(tokens, sorted_idx, inv_map).backward(cotangent)
+        assert grads[name].stride() == (width, 1), f"{name}: {grads[name].stride()}"
 
-    MoEGatherPermute.apply(plain, sorted_idx, inv_map).backward(cotangent)
-    MoEGatherPermute.apply(wire, sorted_idx, inv_map).backward(cotangent)
-
-    assert plain.grad.is_contiguous() and wire.grad.stride() == (WIRE, 1)
-    assert torch.equal(wire.grad, plain.grad)
+    assert torch.equal(grads["wire"], grads["plain"])
 
 
 def test_a_layer_without_padding_never_leaves_its_hidden_width():
