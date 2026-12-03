@@ -13,6 +13,12 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.l2_clip import (
+    fused_l2_clip,
+    fused_scaled_l2_clip,
+    supports_fused_l2_clip,
+    warm_fused_l2_clip_kernels,
+)
 from halo.kernels.rms_norm import (
     fused_rms_norm,
     fused_rms_norm_unweighted,
@@ -61,6 +67,31 @@ def _unweighted_rms_norm_forward(upstream):
         if not supports_fused_rms_norm(hidden_states):
             return upstream(self, hidden_states)
         return fused_rms_norm_unweighted(hidden_states, self.eps)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    """The key projection's eager fp32 chain (cast, norm, division, clamp, two multiplies, cast) as one fused
+    Triton kernel with our own backward on CUDA; CPU and the parity tests keep upstream's chain."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not supports_fused_l2_clip(hidden_states):
+            return upstream(self, hidden_states)
+        return fused_l2_clip(hidden_states, self.threshold)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """The query and relative-bias norms' chain as above, after the learned per-head scale."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if not supports_fused_l2_clip(hidden_states):
+            return upstream(self, hidden_states, position_ids)
+        return fused_scaled_l2_clip(hidden_states, self.scale, self.threshold)
 
     return forward
 
@@ -325,10 +356,16 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
         "rms_norm": cls("RMSNorm").forward,
         "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(upstream["rms_norm"], ("self", "hidden_states"), "_rms_norm_forward")
     verify_upstream_parameters(upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward")
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
     verify_upstream_parameters(
         upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
@@ -358,6 +395,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     patch_layer_forward(cls("RMSNorm"), _rms_norm_forward(upstream["rms_norm"]))
     patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -384,9 +423,39 @@ def _warm_inkling2_rms_norms(model) -> None:
             warm_fused_rms_norm_kernels(device, x_dtype, weight_dtype, hidden, eps)
 
 
+_CLIP_CLASSES = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
+_LOG_SCALED_CLASSES = (inkling2_modeling.Inkling2LogScaledL2Clip, inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip)
+
+
+def _l2_clip_layouts(model) -> set[tuple]:
+    """``(device, x dtype, scale dtype, dim, threshold)`` of each clip of ``model``. A scaled clip reads the run
+    dtype; its LogScaled parent hands its inner unscaled clip an fp32 tensor, so that clip compiles at fp32 too."""
+    scaled = {
+        (module.scale.device, model.dtype, module.scale.dtype, module.scale.shape[-1], float(module.threshold))
+        for module in model.modules()
+        if isinstance(module, _CLIP_CLASSES)
+    }
+    inner = {
+        (module.scale.device, torch.float32, torch.float32, module.scale.shape[-1], float(module.l2_clip.threshold))
+        for module in model.modules()
+        if isinstance(module, _LOG_SCALED_CLASSES)
+    }
+    return scaled | inner
+
+
+
+def _warm_inkling2_l2_clips(model) -> None:
+    if not torch.cuda.is_available():
+        return
+    for device, x_dtype, scale_dtype, dim, threshold in sorted(_l2_clip_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_fused_l2_clip_kernels(device, x_dtype, scale_dtype, dim, threshold)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_rms_norms)
+    register_kernel_warmup(_warm_inkling2_l2_clips)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
