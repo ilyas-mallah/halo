@@ -36,15 +36,15 @@ typedef struct {
     size_t merge_mask;
     Word *words; /* whole piece lookup, only when the model skips merges for known words */
     size_t word_mask;
-    uint8_t *spellings;
+    const uint8_t *spellings;
     /* Added tokens, leftmost longest: bucket by the first two bytes, longest first, then single byte tokens. */
     uint8_t added_first[256];
-    int32_t added_single[256];
-    uint32_t *added_buckets; /* 65537 offsets into added_order */
-    uint32_t *added_order;
-    uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
-    int32_t *added_ids;
-    uint8_t *added_text;
+    const int32_t *added_single;
+    const uint32_t *added_buckets; /* 65537 offsets into added_order */
+    const uint32_t *added_order;
+    const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
+    const int32_t *added_ids;
+    const uint8_t *added_text;
     int style;
     int contractions;
     int max_digits;
@@ -89,58 +89,40 @@ void native_bpe_free(Model *model) {
         return;
     free(model->merges);
     free(model->words);
-    free(model->spellings);
-    free(model->added_buckets);
-    free(model->added_order);
-    free(model->added_offsets);
-    free(model->added_ids);
-    free(model->added_text);
     free(model->cache);
     free(model->symbols);
     free(model->heap);
     free(model);
 }
 
-static void *copy(const void *source, size_t size) {
-    void *target = malloc(size ? size : 1);
-    if (target && size)
-        memcpy(target, source, size);
-    return target;
-}
+/* The tables, owned by the caller, in this order (TABLES in native_bpe.py), and the counts: merges, words, added
+   tokens, then the split settings. merges: rank ordered (left, right, joined). Spellings are NULL when merges always
+   run. */
+enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, ORDER, SINGLE };
+enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT, STYLE, CONTRACTIONS, MAX_DIGITS };
 
-/* merges: rank ordered triples (left, right, joined). words: byte spellings with offsets, NULL when merges always run.
-   added: spellings with offsets, ids and the bucket order built by the caller. classes stays owned by the caller. */
-Model *native_bpe_open(const int32_t *byte_ids, const uint8_t *classes, const int32_t *merges, size_t merge_count,
-                       const uint8_t *spellings, const uint32_t *word_offsets, const int32_t *word_ids,
-                       size_t word_count, const uint8_t *added_text, const uint32_t *added_offsets,
-                       const int32_t *added_ids, size_t added_count, const uint32_t *added_buckets,
-                       const uint32_t *added_order, const int32_t *added_single, int style, int contractions, int max_digits) {
+Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *classes) {
     Model *model = calloc(1, sizeof(*model));
     if (!model)
         return NULL;
-    memcpy(model->byte_ids, byte_ids, sizeof(model->byte_ids));
-    model->classes = classes;
-    model->style = style;
-    model->contractions = contractions;
-    model->max_digits = max_digits;
-    size_t merge_size = table_size(merge_count);
+    const int32_t *merges = t[MERGES], *word_ids = t[WORD_IDS];
+    const uint32_t *word_offsets = t[WORD_OFFSETS];
+    *model = (Model){.classes = classes, .style = (int)n[STYLE], .contractions = (int)n[CONTRACTIONS],
+                     .max_digits = (int)n[MAX_DIGITS], .spellings = t[SPELLINGS], .added_single = t[SINGLE],
+                     .added_buckets = t[BUCKETS], .added_order = t[ORDER], .added_offsets = t[ADDED_OFFSETS],
+                     .added_ids = t[ADDED_IDS], .added_text = t[ADDED_TEXT]};
+    memcpy(model->byte_ids, t[BYTE_IDS], sizeof(model->byte_ids));
+    size_t merge_size = table_size((size_t)n[MERGE_COUNT]);
     model->merge_mask = merge_size - 1;
     model->merges = malloc(merge_size * sizeof(Merge));
     model->cache = calloc(CACHE_SLOTS, sizeof(Cached));
-    model->added_buckets = copy(added_buckets, 65537 * sizeof(uint32_t));
-    model->added_order = copy(added_order, added_count * sizeof(uint32_t));
-    model->added_offsets = copy(added_offsets, (added_count + 1) * sizeof(uint32_t));
-    model->added_ids = copy(added_ids, added_count * sizeof(int32_t));
-    model->added_text = copy(added_text, added_offsets[added_count]);
-    if (!model->merges || !model->cache || !model->added_buckets || !model->added_order || !model->added_offsets ||
-        !model->added_ids || !model->added_text)
+    if (!model->merges || !model->cache)
         goto fail;
-    memcpy(model->added_single, added_single, sizeof(model->added_single));
-    for (size_t i = 0; i < added_count; ++i)
-        model->added_first[added_text[added_offsets[i]]] = 1;
+    for (int64_t i = 0; i < n[ADDED_COUNT]; ++i)
+        model->added_first[model->added_text[model->added_offsets[i]]] = 1;
     for (size_t i = 0; i < merge_size; ++i)
         model->merges[i].rank = -1;
-    for (size_t rank = 0; rank < merge_count; ++rank) {
+    for (int64_t rank = 0; rank < n[MERGE_COUNT]; ++rank) {
         uint64_t key = pair_key(merges[3 * rank], merges[3 * rank + 1]);
         size_t slot = mix(key) & model->merge_mask;
         while (model->merges[slot].rank >= 0 && model->merges[slot].key != key)
@@ -148,16 +130,15 @@ Model *native_bpe_open(const int32_t *byte_ids, const uint8_t *classes, const in
         if (model->merges[slot].rank < 0) /* a repeated pair keeps its first rank */
             model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]};
     }
-    if (spellings) {
-        size_t word_size = table_size(word_count);
+    if (model->spellings) {
+        size_t word_size = table_size((size_t)n[WORD_COUNT]);
         model->word_mask = word_size - 1;
         model->words = calloc(word_size, sizeof(Word));
-        model->spellings = copy(spellings, word_offsets[word_count]);
-        if (!model->words || !model->spellings)
+        if (!model->words)
             goto fail;
-        for (size_t i = 0; i < word_count; ++i) {
+        for (int64_t i = 0; i < n[WORD_COUNT]; ++i) {
             uint32_t start = word_offsets[i], length = word_offsets[i + 1] - start;
-            uint32_t hash = hash_bytes(spellings + start, length);
+            uint32_t hash = hash_bytes(model->spellings + start, length);
             size_t slot = hash & model->word_mask;
             while (model->words[slot].length)
                 slot = (slot + 1) & model->word_mask;
@@ -506,9 +487,6 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
     return NULL;
 }
 
-/* Encodes count rows of Arrow string buffers. An invalid row gets the rejection id when it is >= 0, every other row
-   is cut at cap ids and gets eos when it is >= 0. lengths takes each row's id count. out must hold one id per text
-   byte plus one per row. Returns the total, or -1 when scratch memory runs out. */
 /* Marks the valid rows holding a code point NFC may change or compose (NFC_STOP), so only those need the
    normalizer; the others are already NFC. Returns how many it marked. */
 int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
@@ -534,6 +512,9 @@ int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const ui
     return marked;
 }
 
+/* Encodes count rows of Arrow string buffers. An invalid row gets the rejection id when it is >= 0, every other row
+   is cut at cap ids and gets eos when it is >= 0. lengths takes each row's id count. out must hold one id per text
+   byte plus one per row. Returns the total, or -1 when scratch memory runs out. */
 int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
     int64_t total = 0;
