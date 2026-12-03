@@ -13,9 +13,16 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.rms_norm import (
+    fused_rms_norm,
+    fused_rms_norm_unweighted,
+    supports_fused_rms_norm,
+    warm_fused_rms_norm_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -31,6 +38,31 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+
+
+def _rms_norm_forward(upstream):
+    """The layer norm's eager fp32 chain (cast, square, mean, reciprocal root, two multiplies, cast) as one fused
+    Triton kernel with our own backward on CUDA; CPU and the parity tests keep upstream's chain."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not supports_fused_rms_norm(hidden_states):
+            return upstream(self, hidden_states)
+        return fused_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+
+    return forward
+
+
+def _unweighted_rms_norm_forward(upstream):
+    """``torch.rsqrt(x.square().mean(-1) + eps)`` fused as above, without the weight scale."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not supports_fused_rms_norm(hidden_states):
+            return upstream(self, hidden_states)
+        return fused_rms_norm_unweighted(hidden_states, self.eps)
+
+    return forward
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -291,8 +323,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "rms_norm": cls("RMSNorm").forward,
+        "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
+    verify_upstream_parameters(upstream["rms_norm"], ("self", "hidden_states"), "_rms_norm_forward")
+    verify_upstream_parameters(upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward")
     verify_upstream_parameters(
         upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
@@ -320,13 +356,37 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    patch_layer_forward(cls("RMSNorm"), _rms_norm_forward(upstream["rms_norm"]))
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+_NORM_CLASSES = (inkling2_modeling.Inkling2RMSNorm, inkling2_loop_modeling.Inkling2LoopRMSNorm)
+
+
+def _rms_norm_layouts(model) -> set[tuple]:
+    """``(device, x dtype, weight dtype, hidden, eps)`` of each weighted norm of ``model``; the unweighted norm shares
+    the weighted one's hidden width, so warming the weighted kernel warms the same ``BLOCK`` the unweighted one takes."""
+    return {
+        (module.weight.device, model.dtype, module.weight.dtype, module.weight.numel(), float(module.variance_epsilon))
+        for module in model.modules()
+        if isinstance(module, _NORM_CLASSES)
+    }
+
+
+def _warm_inkling2_rms_norms(model) -> None:
+    if not torch.cuda.is_available():
+        return
+    for device, x_dtype, weight_dtype, hidden, eps in sorted(_rms_norm_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_fused_rms_norm_kernels(device, x_dtype, weight_dtype, hidden, eps)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(_warm_inkling2_rms_norms)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
