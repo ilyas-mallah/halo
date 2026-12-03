@@ -2,19 +2,13 @@
 the encode runs in ``native_bpe.c``, built with the system C compiler into a scratch directory. A configuration it
 does not recognise leaves the stock encoder in place, and so does a failed build, with one line on stderr."""
 
-import argparse
-import contextlib
 import ctypes
 import functools
 import hashlib
 import json
-import logging
 import operator
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import unicodedata
 from pathlib import Path
@@ -24,19 +18,14 @@ import pyarrow as pa
 import tokenizers
 from tokenizers import Regex, Tokenizer, models
 from tokenizers.pre_tokenizers import Split
-from transformers import AutoTokenizer
 
-logger = logging.getLogger(__name__)
+from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"
 _SOURCE = Path(__file__).with_suffix(".c")
-_REPO = Path(__file__).resolve().parents[3]
 # ISO C11 with no extension, so any C11 compiler builds it (the Halo image has gcc 13).
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
 _INT32_MAX = 2**31 - 1
-_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
-STATUS_KEY = "HALO_COMPILED_STATUS"  # every launch prints one line under this key, compiled or stock
-_DIGEST = "sha256"
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
 # Style 0 cuts words by case runs with an optional contraction suffix, style 1 takes contractions first, then letter runs.
@@ -62,73 +51,13 @@ _NFC_STOP_BIT = 1 << len(_CLASSES)  # a code point after which NFC may differ fr
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
-    """The one build: the system C compiler (no download) builds the encoder into ``scratch`` (``HALO_SCRATCH`` when it
-    is absolute, else the temp dir), keyed by the source and flags so later calls reuse it. The library is loaded once
-    as a test and saved with its class table, then published in one rename. None, announced, means the stock path."""
-    named = _SOURCE.read_bytes() + " ".join(_FLAGS).encode()
-    chosen = Path(os.environ.get("HALO_SCRATCH") or tempfile.gettempdir())
-    chosen = Path(scratch or Path(chosen if chosen.is_absolute() else tempfile.gettempdir()) / "halo-compiled")
-    root = chosen.resolve() / f"native_bpe-{hashlib.sha256(named).hexdigest()[:16]}"
-    library, work = root / "native_bpe.so", root.with_name(f"{root.name}.work-{os.getpid()}")
-    if _complete(library):
-        _announce({"mode": "compiled", "reason": "reused", "artifact": str(library)})
-        return library
-    try:
-        if _REPO in (root, *root.parents):
-            raise ValueError("the scratch directory must be outside the repo tree")
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(parents=True)
-        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        built = subprocess.run(
-            [cc or "cc", *_FLAGS, "-o", work / library.name, _SOURCE], capture_output=True, text=True, timeout=_BUILD_S
-        )
-        if built.returncode:
-            raise OSError(
-                f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(built.stderr.split())[-300:]}"
-            )
-        load_library(work / library.name)
-        unicode_classes(None).tofile(_classes_file(work / library.name))
-        (work / _DIGEST).write_text(_digest(work / library.name))
-        if not _complete(library):  # another process may have published the same build meanwhile
-            shutil.rmtree(root, ignore_errors=True)
-            with contextlib.suppress(OSError):  # a racing publisher renamed the same build first
-                os.replace(work, root)
-    except Exception as error:  # anything at all ends in the stock path
-        _report_unavailable(f"{type(error).__name__}: {error}")
-        return None
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    _announce({"mode": "compiled", "reason": "built", "artifact": str(library)})
-    return library
+    """The encoder built into the shared scratch with its class table (``compiled_library.build_library``)."""
+    return build_library(_SOURCE, _FLAGS, scratch, _save_classes)
 
 
-def _complete(library: Path) -> bool:
-    """The library and its class table as published: their digest matches the one saved beside them."""
-    try:
-        return library.with_name(_DIGEST).read_text() == _digest(library)
-    except OSError:
-        return False
-
-
-def _digest(library: Path) -> str:
-    return hashlib.sha256(library.read_bytes() + _classes_file(library).read_bytes()).hexdigest()
-
-
-def load_library(path: Path) -> ctypes.CDLL:
-    """The library at ``path``, or the same bytes through an anonymous file when its mount is noexec. That file stays
-    open: the loader knows a library by its path, so a reused fd number would return the earlier library."""
-    try:
-        return ctypes.CDLL(str(path))
-    except OSError:
-        if not hasattr(os, "memfd_create"):
-            raise
-    fd = os.memfd_create(path.name, os.MFD_CLOEXEC)
-    try:
-        os.write(fd, path.read_bytes())
-        return ctypes.CDLL(f"/proc/self/fd/{fd}")
-    except BaseException:
-        os.close(fd)
-        raise
+def _save_classes(library: Path) -> list[Path]:
+    unicode_classes(None).tofile(saved := _classes_file(library))
+    return [saved]
 
 
 def _classes_file(library: Path) -> Path:
@@ -252,7 +181,9 @@ class NativeBpe:
         try:
             return self._encode(texts_in, cap, eos, rejection)
         except Exception as error:
-            _report_unavailable(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
+            report_unavailable(
+                "native_bpe", f"{type(error).__name__} on a batch, which encodes the stock way: {error}"
+            )
             return None
 
     def _encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
@@ -269,7 +200,7 @@ class NativeBpe:
         except (pa.ArrowException, UnicodeError, TypeError):
             array = None
         if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
-            _report_unavailable("a batch Arrow cannot hold as one string array encodes the stock way")
+            report_unavailable("native_bpe", "a batch Arrow cannot hold as one string array encodes the stock way")
             return None
         validity, offsets, data = array.buffers()
         lengths = np.empty(len(texts), dtype=np.int32)
@@ -280,7 +211,7 @@ class NativeBpe:
                 -1 if eos is None else eos, -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data
             )  # fmt: skip
         if total < 0:  # the scratch for a very long piece could not be allocated
-            _report_unavailable("scratch memory for a long piece, this batch encodes the stock way")
+            report_unavailable("native_bpe", "scratch memory for a long piece, this batch encodes the stock way")
             return None
         ids = ids[:total]
         if changed:
@@ -376,18 +307,6 @@ def _rebuild(backend: Tokenizer, library: str):
     return build_native_bpe(backend, library)
 
 
-@functools.lru_cache(maxsize=1)
-def _report_unavailable(reason: str) -> None:
-    _announce({"mode": "stock fallback", "reason": reason})
-
-
-def _announce(record: dict) -> None:
-    line = f"{STATUS_KEY} {json.dumps({'key': 'native_bpe', **record}, sort_keys=True)}"
-    if record["mode"] != "compiled":
-        line = f"WARNING native_bpe fell back to the STOCK path ({record['reason']}). {line}"
-    sys.stderr.write(line + "\n")
-
-
 def _library() -> Path | None:
     """``HALO_NATIVE_BPE_LIBRARY`` when set (``0`` turns the encoder off), else the build in the shared scratch."""
     configured = os.environ.get(LIBRARY_ENV)
@@ -478,27 +397,9 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
             return None
         tables = _saved_tables(backend, path) if isinstance(backend.model, models.BPE) else None
         if tables is None:
-            _report_unavailable("the encoder does not cover this tokenizer configuration")
+            report_unavailable("native_bpe", "the encoder does not cover this tokenizer configuration")
             return None
         return NativeBpe(path, backend, tables)
     except Exception as error:  # anything at all ends in the stock path
-        _report_unavailable(f"{type(error).__name__}: {error}")
+        report_unavailable("native_bpe", f"{type(error).__name__}: {error}")
         return None
-
-
-if __name__ == "__main__":
-    # The prebuild before the kit, so no measured launch compiles or builds tables. It exits 1 when any named
-    # tokenizer would run stock.
-    parser = argparse.ArgumentParser(description=build_native_bpe_library.__doc__)
-    parser.add_argument("scratch", type=Path, nargs="?")
-    parser.add_argument("--tokenizer", action="append", default=[], help="REPO[@REVISION] whose tables to save too")
-    args = parser.parse_args()
-    if args.scratch is None and not Path(os.environ.get("HALO_SCRATCH", "")).is_absolute():
-        sys.exit("native_bpe prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
-    library = build_native_bpe_library(args.scratch)
-    stock = library is None
-    for name in args.tokenizer if library else ():
-        repo, _, revision = name.partition("@")
-        tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision or None)
-        stock |= build_native_bpe(tokenizer.backend_tokenizer, str(library)) is None
-    raise SystemExit(1 if stock else 0)
