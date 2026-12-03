@@ -15,7 +15,6 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.expert_parallel.moe_layer.grad_sync import dp_params_deferred
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
@@ -24,9 +23,6 @@ from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
 
 logger = logging.getLogger(__name__)
-
-# The flat-buffer cap of the router and replicated params' sweep: 64 MB of bf16 grads, 128 MB of their fp32 upcast.
-DP_PARAMS_BUCKET_BYTES = 64 * 1024 * 1024
 
 
 def register_grad_sync_step_hook(
@@ -181,8 +177,6 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            if dp_params_deferred() and ep_cfg.has_grad_sync_peers:
-                self._sweep_dp_averaged_params(ep_cfg)
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
@@ -217,21 +211,6 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
-
-    def _sweep_dp_averaged_params(self, ep_cfg) -> None:
-        """COLLECTIVE. The router and replicated EP params' DP average, in a few flat reduces after the backward in
-        place of one blocking all-reduce per parameter inside it: the hook's SUM over the DP scope, fp32 as it is,
-        then its exact divide. Presence is agreed first, so no rank enters a bucket its peers size differently."""
-        params = [p for layer in self._ep_layers() for p in layer.dp_averaged_trainable_params()]
-        grads = [p.grad for p in agree_grad_presence(params, ep_cfg.dp_scope_group)]
-        reduce_grads_bucketed(
-            grads,
-            op=dist.ReduceOp.SUM,
-            divisor=ep_cfg.stage_world_size,
-            group=ep_cfg.dp_scope_group,
-            fp32=ep_cfg.fp32_grad_reduce,
-            max_bucket_bytes=DP_PARAMS_BUCKET_BYTES,
-        )
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated

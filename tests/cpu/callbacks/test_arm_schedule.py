@@ -39,10 +39,9 @@ class FakeOptimizer:
 
 def test_the_spec_parses_into_arms():
     assert parse_schedule("5:4:off,o4,wire2+shared") == (5, 4, ["off", "o4", "wire2+shared"])
-    assert parse_arm("off") == {"o4": False, "o7": False, "shared": False, "dp": False, "wire": 1}
-    assert parse_arm("wire2+shared") == {"o4": False, "o7": False, "shared": True, "dp": False, "wire": 2}
-    assert parse_arm("o7") == {"o4": False, "o7": True, "shared": False, "dp": False, "wire": 1}
-    assert parse_arm("dp+o7") == {"o4": False, "o7": True, "shared": False, "dp": True, "wire": 1}
+    assert parse_arm("off") == {"o4": False, "o7": False, "shared": False, "wire": 1}
+    assert parse_arm("wire2+shared") == {"o4": False, "o7": False, "shared": True, "wire": 2}
+    assert parse_arm("o7") == {"o4": False, "o7": True, "shared": False, "wire": 1}
     with pytest.raises(ValueError, match="unknown arm switch"):
         parse_arm("wire")
 
