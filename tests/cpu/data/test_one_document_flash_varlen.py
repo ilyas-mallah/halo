@@ -17,6 +17,7 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.packing import DataCollatorWithPacking
 from halo.data.collators.padded import (
+    NEMOTRON_UNPADDED_MASK,
     DataCollatorForCausalLMWithPadding,
     DataCollatorForCompletionOnlyLM,
     DataCollatorForLanguageModelingWithVarlen,
@@ -152,6 +153,19 @@ def test_the_full_sequence_route_is_trls_collator(rows, pad_to_multiple_of):
         _assert_transformers_derivation(handed)
     if pad_to_multiple_of is not None and len(rows) == 1:
         assert not unpadded_row, "anti-vacuity: the padded one-row batch was not padded"
+
+
+@pytest.mark.parametrize(
+    ("rows", "pad_to_multiple_of", "precomputes"),
+    [(TWO_ROWS[:1], None, True), (TWO_ROWS[:1], 8, False), (TWO_ROWS, None, False)],
+)
+def test_nemotron_marks_only_unpadded_one_document_rows(rows, pad_to_multiple_of, precomputes):
+    config = SimpleNamespace(model_type="nemotron_h", _attn_implementation="flash_attention_3")
+    collator = _collator(config, pad_to_multiple_of=pad_to_multiple_of)
+    batch = collator([dict(row) for row in rows])
+    assert batch.pop(NEMOTRON_UNPADDED_MASK, False) is precomputes
+    trl = TRLDataCollatorForLanguageModeling(pad_token_id=PAD_ID, pad_to_multiple_of=pad_to_multiple_of)
+    assert _equal_batches(without_set(batch), trl([dict(row) for row in rows]))
 
 
 def test_a_wrapped_packed_row_gets_the_set():

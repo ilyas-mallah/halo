@@ -2,6 +2,7 @@
 route's label-preserving padder."""
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -12,6 +13,8 @@ from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_s
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.segment_markers import single_row_varlen_kwargs
+
+NEMOTRON_UNPADDED_MASK = "_nemotron_unpadded_mask"
 
 
 class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
@@ -53,12 +56,18 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         return batch
 
 
+@dataclass
 class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeling):
     """TRL's SFT collator, handing a one-document batch its varlen set."""
 
+    precompute_nemotron_masks: bool = False
+
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         batch = super().torch_call(examples)
-        batch.update(single_row_varlen_kwargs(batch))
+        varlen = single_row_varlen_kwargs(batch)
+        if self.precompute_nemotron_masks and varlen:
+            batch[NEMOTRON_UNPADDED_MASK] = True
+        batch.update(varlen)
         return batch
 
 

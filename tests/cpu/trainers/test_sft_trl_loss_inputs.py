@@ -11,6 +11,7 @@ import torch
 from transformers import Trainer
 from trl import SFTTrainer
 
+from halo.data.collators.padded import NEMOTRON_UNPADDED_MASK
 from halo.trainers.sft import DistributedSFTTrainer
 
 
@@ -30,12 +31,14 @@ def _host(*, training, liger, loss_type, aux_loss, compute_metrics):
     return trainer
 
 
-def _forwarded(compute_loss, trainer, prediction_loss_only):
+def _forwarded(compute_loss, trainer, prediction_loss_only, *, unpadded_nemotron=False):
     """The inputs ``compute_loss`` hands the base ``Trainer.compute_loss``."""
     ids = torch.arange(6).reshape(1, 6)
     inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids.clone()}
     if prediction_loss_only is not None:
         inputs["_prediction_loss_only"] = prediction_loss_only
+    if unpadded_nemotron:
+        inputs[NEMOTRON_UNPADDED_MASK] = True
     seen = {}
 
     def base_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -44,6 +47,7 @@ def _forwarded(compute_loss, trainer, prediction_loss_only):
 
     with mock.patch.object(Trainer, "compute_loss", base_loss), pytest.raises(_ReachedTheForward):
         compute_loss(trainer, None, inputs)
+    assert inputs["attention_mask"].equal(torch.ones_like(ids))
     return seen
 
 
@@ -81,6 +85,13 @@ def test_the_forward_sees_trls_loss_inputs(switches, prediction_loss_only):
     assert trl.keys() == halo.keys()
     for key, value in trl.items():
         assert torch.equal(halo[key], value) if torch.is_tensor(value) else halo[key] == value, key
+
+
+def test_nemotron_forward_receives_precomputed_unpadded_masks():
+    seen = _forwarded(DistributedSFTTrainer.compute_loss, _host(**_NO_AUX), None, unpadded_nemotron=True)
+    assert NEMOTRON_UNPADDED_MASK not in seen
+    assert seen["attention_mask"] == {"full_attention": None, "linear_attention": None}
+    assert seen["use_cache"] is False
 
 
 if __name__ == "__main__":

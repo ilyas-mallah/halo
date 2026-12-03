@@ -116,7 +116,9 @@ def select_data_collator(
     elif one_document:
         prefix, name = "ℹ️", "DataCollatorForLanguageModelingWithVarlen (TRL's, with the one-document varlen set)"
         collator = DataCollatorForLanguageModelingWithVarlen(
-            pad_token_id=tokenizer.pad_token_id, pad_to_multiple_of=pad_to_multiple_of
+            pad_token_id=tokenizer.pad_token_id,
+            pad_to_multiple_of=pad_to_multiple_of,
+            precompute_nemotron_masks=getattr(model_config, "model_type", None) == "nemotron_h",
         )
     else:
         prefix, name, collator = "ℹ️", "None (default TRL behavior)", None
