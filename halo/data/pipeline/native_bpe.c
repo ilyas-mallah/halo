@@ -113,8 +113,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
         size_t slot = mix(key) & model->merge_mask;
         while (model->merges[slot].rank >= 0 && model->merges[slot].key != key)
             slot = (slot + 1) & model->merge_mask;
-        if (model->merges[slot].rank < 0) /* a repeated pair keeps its first rank */
-            model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]};
+        model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]}; /* a repeated pair: its last rank */
     }
     if (n[WORD_COUNT]) {
         size_t word_size = table_size((size_t)n[WORD_COUNT]);
