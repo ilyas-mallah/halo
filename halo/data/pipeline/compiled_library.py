@@ -48,6 +48,7 @@ def build_library(
         with subprocess.Popen(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True
         ) as built:
+            written = extras(work / library.name) if extras else []  # made while the compiler runs
             try:
                 errors = built.communicate(timeout=_BUILD_S)[1]
             except subprocess.TimeoutExpired:
@@ -56,7 +57,7 @@ def build_library(
         if built.returncode:
             raise OSError(f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(errors.split())[-300:]}")
         load_library(work / library.name)
-        _publish(work, root, [work / library.name, *(extras(work / library.name) if extras else ())])
+        _publish(work, root, [work / library.name, *written])
     except Exception as error:  # anything at all ends in the stock path
         report_unavailable(key, f"{type(error).__name__}: {error}")
         return None
