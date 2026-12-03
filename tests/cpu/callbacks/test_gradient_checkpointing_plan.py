@@ -2,6 +2,7 @@
 policy switch, refusals, consensus and record. Exact live bytes come from a ``TorchDispatchMode`` ledger, the CPU
 stand-in for ``torch.cuda.memory_allocated``, and its op count stands in for recompute time."""
 
+import ast
 import dataclasses
 import functools
 import gc
@@ -953,6 +954,16 @@ def test_a_measured_step_past_the_rows_bound_keeps_every_layer_checkpointed(tmp_
         trace, flags = _drive(callback, "dense", tracker, str(tmp_path), 3)
     assert callback.plan.kept_layers == () and all(flags)
     assert "past the 256 its rows allow" in caplog.text
+
+
+def test_the_plan_logs_every_layers_recompute_microseconds_and_bytes_once(tmp_path, caplog):
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**40, reader=_reader(tracker))
+    with caplog.at_level(logging.INFO, logger=plan_callback.__name__):
+        _drive(callback, "dense", tracker, str(tmp_path), 3)
+    (line,) = [record.message for record in caplog.records if record.message.startswith("Plan ledger")]
+    ledger = ast.literal_eval(line.split(": ", 1)[1])
+    assert len(ledger) == LAYERS and all(us >= 0 and mib > 0 for us, mib in ledger)
 
 
 def test_the_token_bound_guard_raises_on_a_training_forward_past_the_bound_only():

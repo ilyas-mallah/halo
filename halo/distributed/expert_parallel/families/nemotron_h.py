@@ -125,6 +125,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             self._gate_weights_warmed = True
         return nemotron_gate_weights(gate_scores, topk_indices, scale, epsilon, normalize)
 
+    @property
+    def combined_output_unread(self) -> bool:
+        """Without a latent ``fc2_latent_proj`` is the identity, so the combine feeds the shared expert's add only."""
+        return isinstance(self.fc2_latent_proj, nn.Identity)
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
