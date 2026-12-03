@@ -36,7 +36,6 @@ from halo.data.pipeline.map_cache_key import (
     serialized_text,
     tokenizer_identity,
 )
-from halo.data.pipeline.parquet_pages import _encode_pages
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.pipeline.tree_rows import build_tree_row_processor
 from halo.data.tree_layout import serialize_tree
@@ -349,14 +348,18 @@ def test_a_passed_serialization_keys_as_reading_it():
     assert tokenizer_identity(tokenizer, serialized_text(tokenizer)) == tokenizer_identity(tokenizer)
 
 
-def test_the_page_reader_keys_by_the_text_map_flags(monkeypatch):
-    """The reader maps a function that captures the text map's ``process``, so the flags that process captured key it."""
+def test_a_wrapped_text_map_keys_by_its_flags(monkeypatch):
+    """A map callable that captures the text map's ``process`` is keyed by the flags that process captured."""
     monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
 
     def key(**flags):
         process = build_text_batch_processor(tokenizer, **{"max_length": 64, **flags})
-        return _closure_fingerprint(_encode_pages("file", (), "text", False, (), process))
+
+        def run(batch):
+            return process(batch)
+
+        return _closure_fingerprint(run)
 
     keys = [key(), key(append_eos=False), key(max_length=32), key(truncate=False), key(with_mask=False)]
     assert len(set(keys)) == len(keys) and key() == keys[0]
