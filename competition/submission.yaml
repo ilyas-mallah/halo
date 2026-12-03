@@ -57,6 +57,7 @@ run:
   command: >-       # ONE command that reproduces your result
     sh -c 'set -e; export HALO_SCRATCH=/tmp/halo-scratch;
     if [ -f halo/data/pipeline/native_bpe.py ]; then python -m halo.data.pipeline.native_bpe
+    --tokenizer openai/gpt-oss-20b@6cee5e81ee83917806bbde320786a8fb61efebee
     || echo "WARNING native_bpe prebuild failed, the launches run stock" >&2; fi;
     exec python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16'
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
