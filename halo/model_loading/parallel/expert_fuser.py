@@ -14,7 +14,6 @@ import torch.nn as nn
 from safetensors import safe_open
 
 from halo.checkpoint.reading import StreamingCheckpointReader
-from halo.distributed.expert_parallel.placement import ExpertPlacementTable, block_index
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import reject_fp8_tensor
 from halo.model_loading.lazy_safetensors.materialization import assign_tensor_to_model, verify_loaded_shape
@@ -55,31 +54,11 @@ def _enclosing_layer_prefix(container_prefix: str) -> str | None:
 
 
 class ExpertFuser:
-    """Fuses this rank's experts of a per-expert checkpoint: ``[ep_start, ep_end)`` in ascending order, or the ids a
-    ``placement`` table puts in this rank's slots, in slot order."""
+    """Fuses this rank's ``[ep_start, ep_end)`` experts of a per-expert checkpoint."""
 
-    def __init__(self, ep_start: int, ep_end: int, placement: ExpertPlacementTable | None = None):
+    def __init__(self, ep_start: int, ep_end: int):
         self.ep_start = ep_start
         self.ep_end = ep_end
-        self.placement = placement
-        self._rows: dict[int | None, tuple[int, ...]] = {}
-
-    @classmethod
-    def for_ep(cls, ep_config) -> ExpertFuser:
-        """The fuser of ``ep_config``'s rank, holding its expert placement table (a double without one reads as none)."""
-        return cls(ep_config.expert_start_idx, ep_config.expert_end_idx, getattr(ep_config, "expert_placement", None))
-
-    def rows_of(self, model_key: str) -> tuple[int, ...]:
-        """The original expert ids this rank holds in the block ``model_key`` sits in, in local slot order."""
-        if self.placement is None:
-            return tuple(range(self.ep_start, self.ep_end))
-        block = block_index(model_key)
-        if block not in self._rows:
-            placement = self.placement.resolve(model_key)
-            self._rows[block] = (
-                tuple(range(self.ep_start, self.ep_end)) if placement is None else placement.local_rows(self.ep_start)
-            )
-        return self._rows[block]
 
     def detect_tasks(
         self, weight_map: dict[str, str], disk_to_model: dict[str, str], model_keys: set[str]
@@ -95,16 +74,16 @@ class ExpertFuser:
             if not m:
                 continue
 
+            expert_idx = int(m.group(2))
+            if expert_idx < self.ep_start or expert_idx >= self.ep_end:
+                continue
+
             suffix = disk_key[m.end() :]
             if suffix not in per_expert_fusion_map():
                 continue
 
-            mapped = disk_to_model.get(disk_key, disk_key)
-            expert_idx = int(m.group(2))
-            if expert_idx not in self.rows_of(mapped):
-                continue
-
             kind, _ = per_expert_fusion_map()[suffix]
+            mapped = disk_to_model.get(disk_key, disk_key)
             mapped_m = PER_EXPERT_KEY_PATTERN.search(mapped)
             if mapped_m is None:
                 raise RuntimeError(
@@ -162,14 +141,13 @@ class ExpertFuser:
         return tasks
 
     def validate_task(self, task: FusionTask) -> None:
-        """Require every one of this rank's experts and both GLU halves before any read: the fuse stacks the
-        rows in local slot order, so a gap would shift every later expert."""
-        rows = self.rows_of(task.model_key)
-        missing = sorted(set(rows) - set(task.experts))
+        """Require this rank's full contiguous expert range and both GLU halves before any read: the fuse
+        stacks ``sorted(experts)`` into local slots, so a gap would shift every later expert."""
+        missing = sorted(set(range(self.ep_start, self.ep_end)) - set(task.experts))
         if missing:
             raise RuntimeError(
                 f"EP lazy load: the checkpoint carries {len(task.experts)} of this rank's "
-                f"{len(rows)} experts for {task.model_key!r} — global expert index(es) "
+                f"{self.ep_end - self.ep_start} experts for {task.model_key!r} — global expert index(es) "
                 f"{missing[:KEY_PREVIEW_COUNT]} are absent from it. Fusing the rest would shift every later expert "
                 f"into the wrong local slot."
             )
@@ -248,7 +226,7 @@ class ExpertFuser:
     def _fuse_gate_up(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> torch.Tensor:
         """The gate and up halves (resolved by position) → ``gate_up_proj [E_local, 2M, H]``."""
         slices = []
-        for expert_idx in self.rows_of(task.model_key):
+        for expert_idx in sorted(task.experts):
             by_pos = {per_expert_fusion_map()[s][1]: entry for s, entry in task.experts[expert_idx].items()}
             gate = self._read_tensor(handles, *by_pos[0])
             up = self._read_tensor(handles, *by_pos[1])
@@ -258,10 +236,7 @@ class ExpertFuser:
     def _fuse_single(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> torch.Tensor:
         """The one projection of a kind (``down_proj`` or ``w2`` ``[E_local, H, M]``, a gateless ``up_proj``) stacked."""
         return torch.stack(
-            [
-                self._read_tensor(handles, *next(iter(task.experts[idx].values())))
-                for idx in self.rows_of(task.model_key)
-            ],
+            [self._read_tensor(handles, *next(iter(task.experts[idx].values()))) for idx in sorted(task.experts)],
             dim=0,
         )
 

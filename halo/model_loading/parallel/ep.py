@@ -149,7 +149,11 @@ def load_ep_model_lazy(
         what=f"EP lazy load from {model_name_or_path}",
         label=f"EP lazy load (rank {rank})",
         report=report,
-        fuser=(ExpertFuser.for_ep(ep_config) if base.expert_layout == ExpertKeyLayout.PER_EXPERT else None),
+        fuser=(
+            ExpertFuser(ep_config.expert_start_idx, ep_config.expert_end_idx)
+            if base.expert_layout == ExpertKeyLayout.PER_EXPERT
+            else None
+        ),
     )
 
     logger.info(f"[Rank {rank}] Applying EP patching...")

@@ -82,10 +82,6 @@ def draw_planned_weights_(
     planned ``IGNORE`` (another rank's expert) stays on meta. Returns whether any tensor holds a slice of its experts,
     as a checkpoint load reports it to the EP patch."""
     by_key = {plan.model_key: plan for plan in plans}
-    if any(plan.shard_rows is not None for plan in plans):
-        raise NotImplementedError(
-            "Expert placement reads its rows from a checkpoint, so a from-scratch draw cannot fill them."
-        )
     sliced: dict[str, range] = {}
     for name, param in list(model.named_parameters()):
         plan = by_key.get(name)

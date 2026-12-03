@@ -239,7 +239,7 @@ def _stage_expert_fuser(layout: ExpertKeyLayout, config, ep_config: EPConfig | N
     if layout != ExpertKeyLayout.PER_EXPERT:
         return None
     if ep_config is not None:
-        return ExpertFuser.for_ep(ep_config)
+        return ExpertFuser(ep_config.expert_start_idx, ep_config.expert_end_idx)
     return ExpertFuser(0, resolve_expert_count(config))
 
 

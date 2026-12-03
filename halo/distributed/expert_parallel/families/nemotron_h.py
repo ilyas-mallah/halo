@@ -51,9 +51,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             shared.act_fn = FusedReLUSquared(warm_backward=True)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
-        rows = self._expert_container_rows(weights_already_sharded)
-        up = experts.up_proj.data[rows]  # [E, M, L]
-        down = experts.down_proj.data[rows]  # [E, L, M]
+        start, end = self._local_expert_range(weights_already_sharded)
+        up = experts.up_proj.data[start:end]  # [E, M, L]
+        down = experts.down_proj.data[start:end]  # [E, L, M]
         if self.expert_tp_size > 1:
             up, down = self._etp_narrow(up, 1), self._etp_narrow(down, 2)
         self.up_proj = nn.Parameter(up.transpose(1, 2).contiguous())

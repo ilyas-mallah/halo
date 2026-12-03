@@ -14,7 +14,6 @@ import torch.nn as nn
 
 from halo.checkpoint.reading import has_whole_model_weight_file, read_checkpoint_config, resolve_checkpoint_weights
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.lazy_safetensors.conversion import FanIn
@@ -141,9 +140,6 @@ class WeightPlanner:
         self.start = ep_config.expert_start_idx if ep_config is not None else None
         self.end = ep_config.expert_end_idx if ep_config is not None else None
         self.num_experts = ep_config.num_experts if ep_config is not None else None
-        # This rank's expert placement, which moves its rows off the contiguous range when a table is loaded. A
-        # parameter double that stands in for the assignment alone carries no table, which reads as the contiguous split.
-        self.expert_placement = getattr(ep_config, "expert_placement", None)
 
     def build(
         self,
@@ -186,7 +182,7 @@ class WeightPlanner:
 
                 # Classified on the canonical key: a converted family's disk spelling (Inkling's
                 # ``w13_weight``) never matches the fused-expert pattern.
-                action, shard_dim, start, end, shard_rows = self._classify(model_key)
+                action, shard_dim, start, end = self._classify(model_key)
                 if action == WeightAction.EXPERT_SHARD and any(op.dim == shard_dim for op in ops):
                     raise ValueError(
                         f"Conversion op on the expert shard axis for {disk_key!r} — the ranged "
@@ -203,7 +199,6 @@ class WeightPlanner:
                         end,
                         ops,
                         shard_total=self.num_experts or 0,
-                        shard_rows=shard_rows,
                     )
                 )
                 claimed_by[model_key] = disk_key
@@ -224,36 +219,21 @@ class WeightPlanner:
 
         return plans
 
-    def _classify(self, model_key: str) -> tuple[WeightAction, int, int, int, tuple[int, ...] | None]:
+    def _classify(self, model_key: str) -> tuple[WeightAction, int, int, int]:
         if self.start is None or self.end is None:
-            return WeightAction.REPLICATE, 0, 0, 0, None
+            return WeightAction.REPLICATE, 0, 0, 0
 
         if FUSED_EXPERT_KEY_PATTERN.search(model_key) or _FROZEN_SIDECAR_KEY_PATTERN.search(model_key):
-            return WeightAction.EXPERT_SHARD, 0, self.start, self.end, self._placed_rows(model_key)
+            return WeightAction.EXPERT_SHARD, 0, self.start, self.end
 
         m = PER_EXPERT_KEY_PATTERN.search(model_key)
         if m:
-            if self._placement_of(model_key) is not None:
-                raise NotImplementedError(
-                    f"Expert placement needs a fused expert tensor, and {model_key!r} is one key per expert. "
-                    f"Load a checkpoint with fused experts or unset the placement table."
-                )
             expert_idx = int(m.group(2))
             if self.start <= expert_idx < self.end:
-                return WeightAction.REPLICATE, 0, 0, 0, None
-            return WeightAction.IGNORE, 0, 0, 0, None
+                return WeightAction.REPLICATE, 0, 0, 0
+            return WeightAction.IGNORE, 0, 0, 0
 
-        return WeightAction.REPLICATE, 0, 0, 0, None
-
-    def _placed_rows(self, model_key: str) -> tuple[int, ...] | None:
-        """This rank's expert rows for the block ``model_key`` sits in, or None under the contiguous layout."""
-        placement = self._placement_of(model_key)
-        return placement.local_rows(self.start) if placement is not None else None
-
-    def _placement_of(self, model_key: str) -> ExpertPlacement | None:
-        if self.expert_placement is None:
-            return None
-        return self.expert_placement.resolve(model_key)
+        return WeightAction.REPLICATE, 0, 0, 0
 
     def _is_expected_per_expert_key(self, disk_key: str) -> bool:
         """A per-expert key the fuser consumes; an undeclared suffix or an index past the count still reports."""
