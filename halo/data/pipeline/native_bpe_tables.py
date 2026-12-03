@@ -19,15 +19,10 @@ LOWERS = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
 _LEAD = r"[^\r\n\p{L}\p{N}]?"
 _CONTRACTION = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
 _TAIL = r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"  # LETTER_RUNS drops the slash
+_WORDS = f"{_LEAD}{UPPERS}*{LOWERS}+%s|{_LEAD}{UPPERS}+{LOWERS}*%s|%s|{_TAIL}"  # suffix, suffix, digits
 GRAMMARS = {
-    **{
-        f"{_LEAD}{UPPERS}*{LOWERS}+{suffix}|{_LEAD}{UPPERS}+{LOWERS}*{suffix}|{digits}|{_TAIL}": (
-            CASED_WORDS,
-            int(bool(suffix)),
-            n,
-        )
-        for suffix, digits, n in ((_CONTRACTION, r"\p{N}{1,3}", 3), ("", r"\p{N}", 1))
-    },
+    _WORDS % (_CONTRACTION, _CONTRACTION, r"\p{N}{1,3}"): (CASED_WORDS, 1, 3),
+    _WORDS % ("", "", r"\p{N}"): (CASED_WORDS, 0, 1),
     rf"{_CONTRACTION[:-1]}|{_LEAD}\p{{L}}+|\p{{N}}|{_TAIL.replace('/', '')}": (LETTER_RUNS, 1, 1),
 }
 
@@ -74,7 +69,7 @@ def _merge_table(vocab: dict, merges: list) -> np.ndarray:
     return np.array(ids, dtype=np.int32).reshape(3, -1).T.copy()
 
 
-def _word_table(vocab: dict, alphabet: list[str]) -> tuple[bytes, np.ndarray, np.ndarray]:
+def _word_table(vocab: dict, alphabet: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The byte spelling of every vocabulary entry spelled only in the ByteLevel alphabet, converted in one pass."""
     tokens = [token for token in vocab if token]
     points = np.frombuffer("".join(tokens).encode("utf-32-le"), dtype=np.uint32)
@@ -84,7 +79,7 @@ def _word_table(vocab: dict, alphabet: list[str]) -> tuple[bytes, np.ndarray, np
     lengths = np.fromiter(map(len, tokens), dtype=np.int64, count=len(tokens))
     starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
     keep = np.add.reduceat(values < 0, starts) == 0
-    spelled = values[np.repeat(keep, lengths)].astype(np.uint8).tobytes()
+    spelled = values[np.repeat(keep, lengths)].astype(np.uint8)
     offsets = np.concatenate(([0], np.cumsum(lengths[keep]))).astype(np.uint32)
     ids = np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1)[keep]
     return spelled, offsets, ids
@@ -104,7 +99,7 @@ def _added_tables(tokens) -> tuple:
     single = np.full(256, -1, dtype=np.int32)
     for s, i in singles:
         single[s[0]] = i
-    return text, offsets, ids, buckets, single
+    return np.frombuffer(text, dtype=np.uint8), offsets, ids, buckets, single
 
 
 def _tables(spec: dict) -> dict | None:
@@ -117,25 +112,15 @@ def _tables(spec: dict) -> dict | None:
     if max([*vocab.values(), *(t["id"] for t in added)], default=0) > np.iinfo(np.int32).max:
         return None
     alphabet = _byte_alphabet()
-    byte_ids = np.array([vocab[ch] for ch in alphabet], dtype=np.int32)
-    has_words = bool(model.get("ignore_merges"))
-    words, word_offsets, word_ids = b"", np.zeros(1, np.uint32), np.zeros(0, np.int32)
-    if has_words:
-        words, word_offsets, word_ids = _word_table(vocab, alphabet)
-    added_text, added_offsets, added_ids, buckets, single = _added_tables(added)
-    return {
-        "settings": np.array([style, contractions, digits, nfc], dtype=np.int32),
-        "byte_ids": byte_ids,
-        "merges": _merge_table(vocab, model["merges"]),
-        "words": np.frombuffer(words, dtype=np.uint8),
-        "word_offsets": word_offsets,
-        "word_ids": word_ids,
-        "added_text": np.frombuffer(added_text, dtype=np.uint8),
-        "added_offsets": added_offsets,
-        "added_ids": added_ids,
-        "buckets": buckets,
-        "single": single,
-    }
+    no_words = np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32)
+    arrays = (
+        np.array([style, contractions, digits, nfc], dtype=np.int32),
+        np.array([vocab[ch] for ch in alphabet], dtype=np.int32),
+        _merge_table(vocab, model["merges"]),
+        *(_word_table(vocab, alphabet) if model.get("ignore_merges") else no_words),
+        *_added_tables(added),
+    )
+    return dict(zip(("settings", *TABLES), arrays, strict=True))
 
 
 # The tables native_bpe_open reads, in its order, then its counts.
