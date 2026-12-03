@@ -506,10 +506,7 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "runtime/test_layer_graphs.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
     "kernels/test_mamba2_scan.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
-    "kernels/test_mamba2_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
-    "kernels/test_mamba2_gated_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
     "kernels/test_mamba2_conv.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
-    "kernels/test_mamba2_fla_inputs.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
     "kernels/test_mamba2_mixer.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=1800),
     "kernels/test_mamba2_release_edges.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
@@ -3164,7 +3161,6 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_loss_head.py",
     "profiling/benchmark_lowp_kernels.py",
     "profiling/benchmark_mamba2_scan.py",
-    "profiling/benchmark_mamba_pointwise.py",
     "profiling/benchmark_matmul_precision.py",
     "profiling/benchmark_memory_hierarchy.py",
     "profiling/benchmark_moe_block.py",
@@ -3177,7 +3173,6 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_torch_compile.py",
     "profiling/benchmark_training_step.py",
     "profiling/benchmark_trl_baseline.py",
-    "profiling/tune_mamba_gated_norm.py",
 }
 
 
