@@ -30,6 +30,7 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     fingerprint_mismatches,
     plan_budget_bytes,
+    plan_budget_fraction,
     plan_layers,
     price_at_token_bound,
     refusal_reasons,
@@ -438,11 +439,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             return
         # An EP rank's expert activations grow with every rank's tokens, so it prices from the world's fewest.
         world = step_memory_across_ranks(reading, fewest if self.context.ep_group_size > 1 else reading.tokens, bound)
+        expandable = expandable_segments_active()
         budget = plan_budget_bytes(
-            world,
-            self.total_device_bytes,
-            self.context.ep_group_size,
-            expandable_segments=expandable_segments_active(),
+            world, self.total_device_bytes, self.context.ep_group_size, expandable_segments=expandable
         )
         kept, predicted = resolve_kept_layers(world, budget, self.max_kept)
         self._settle(args, model, kept)
@@ -454,7 +453,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"unchecked {list(self.plan.kept_layers)}{cap}, predicted peak {predicted / gib:.2f} GiB allocated at "
                 f"{bound} tokens a micro-batch against a {budget / gib:.2f} GiB budget (fully checkpointed: peak "
                 f"{world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, recompute "
-                f"{sum(world.layer_recompute_us) / 1000:.1f} ms a step)."
+                f"{sum(world.layer_recompute_us) / 1000:.1f} ms a step; budget fraction "
+                f"{plan_budget_fraction(self.context.ep_group_size, expandable_segments=expandable)} with expandable "
+                f"segments {'on' if expandable else 'off'})."
             )
             pairs = zip(world.layer_recompute_us, world.layer_recompute_bytes, strict=True)
             ledger = [(us, round(nbytes / 2**20, 1)) for us, nbytes in pairs]

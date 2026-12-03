@@ -1000,6 +1000,19 @@ def test_the_plan_logs_every_layers_recompute_microseconds_and_bytes_once(tmp_pa
     assert len(ledger) == LAYERS and all(us >= 0 and mib > 0 for us, mib in ledger)
 
 
+@pytest.mark.parametrize(
+    ("setting", "state"), [("expandable_segments:True", "on"), ("expandable_segments:False", "off")]
+)
+def test_the_plan_line_names_its_budget_fraction_and_allocator_state(tmp_path, caplog, monkeypatch, setting, state):
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", setting)
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**40, reader=_reader(tracker))
+    with caplog.at_level(logging.INFO, logger=plan_callback.__name__):
+        _drive(callback, "dense", tracker, str(tmp_path), 3)
+    (line,) = [record.message for record in caplog.records if record.message.startswith("Checkpointing plan at")]
+    assert line.endswith(f"budget fraction {DENSE_BUDGET_FRACTION} with expandable segments {state}).")
+
+
 def test_the_token_bound_guard_raises_on_a_training_forward_past_the_bound_only():
     model = _enabled("dense")
     handle = install_token_bound_guard(model, SEQ)
@@ -1125,7 +1138,9 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
     ):
-        args = SimpleNamespace(gradient_checkpointing_plan="auto")
+        args = SimpleNamespace(
+            gradient_checkpointing_plan="auto", fused_loss_head_chunk_floor=True, step_walk_memo=True
+        )
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, row_token_bound=SEQ, multimodal_rows=True
         ) == ["plan"]

@@ -156,12 +156,17 @@ def predict_peak(step: StepMemory, kept_layers: frozenset[int] | set[int]) -> in
     return max(step.head_phase_peak + below, backward, step.optimizer_peak)
 
 
+def plan_budget_fraction(ep_group_size: int, *, expandable_segments: bool) -> float:
+    """The device share a plan may fill: less under EP, whose fixed size segments fragment, unless they expand."""
+    return EP_BUDGET_FRACTION if ep_group_size > 1 and not expandable_segments else DENSE_BUDGET_FRACTION
+
+
 def plan_budget_bytes(
     step: StepMemory, total_device_bytes: int, ep_group_size: int, *, expandable_segments: bool
 ) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 and not expandable_segments else DENSE_BUDGET_FRACTION
+    fraction = plan_budget_fraction(ep_group_size, expandable_segments=expandable_segments)
     device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
