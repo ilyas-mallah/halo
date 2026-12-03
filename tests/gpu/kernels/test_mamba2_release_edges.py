@@ -89,7 +89,16 @@ def _check_packed_capture(device, dtype):
 
     def call(offsets, offsets_host):
         return mamba2_mixer(
-            projected, weight, bias, dt_bias, a, d, norm_weight, shape, (0.0, 2.0), seq_idx,
+            projected,
+            weight,
+            bias,
+            dt_bias,
+            a,
+            d,
+            norm_weight,
+            shape,
+            (0.0, 2.0),
+            seq_idx,
             scan_layout(2, shape.length, offsets, offsets_host, device),
         )
 
@@ -120,9 +129,17 @@ def _check_heads_split_groups():
     projected = torch.zeros(1, 8, shape.inner + 2 * shape.keys + shape.heads)
     try:
         mamba2_mixer(
-            projected, torch.zeros(2 * shape.keys, 4), torch.zeros(2 * shape.keys),
-            torch.zeros(shape.heads), -torch.ones(shape.heads), torch.zeros(shape.heads),
-            torch.ones(shape.inner), shape, (0.0, 2.0), None, None,
+            projected,
+            torch.zeros(2 * shape.keys, 4),
+            torch.zeros(2 * shape.keys),
+            torch.zeros(shape.heads),
+            -torch.ones(shape.heads),
+            torch.zeros(shape.heads),
+            torch.ones(shape.inner),
+            shape,
+            (0.0, 2.0),
+            None,
+            None,
         )
     except ValueError:
         pass
