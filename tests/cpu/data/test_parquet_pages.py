@@ -127,3 +127,14 @@ def test_a_cut_header_is_refused_at_every_length(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_forking_child_that_fails_exits_and_runs_nothing_of_its_caller(tmp_path, monkeypatch):
+    def no_more_processes(*args):
+        raise OSError("fork: resource temporarily unavailable")
+
+    monkeypatch.setattr(parquet_pages, "_fork_workers", no_more_processes)
+    with pytest.raises(parquet_pages.PageError):
+        parquet_pages._forked_map(None, [{}], None, cache_file_name=str(tmp_path / "cache.arrow"))
+    (tmp_path / f"after-{os.getpid()}").touch()  # a child that unwound would reach this line too
+    assert len(list(tmp_path.glob("after-*"))) == 1

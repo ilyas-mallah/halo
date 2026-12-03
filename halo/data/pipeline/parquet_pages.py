@@ -226,7 +226,13 @@ def _forked_map(run, runs: list, beside, *, cache_file_name: str, **_) -> Datase
     shards = [cache_file_name.replace(".arrow", f"_{rank:05d}_of_{count:05d}.arrow") for rank in range(count)]
     pid = None if all(map(os.path.exists, shards)) else os.fork()  # shards another rank or run wrote are read back
     if pid == 0:
-        os._exit(_fork_workers(run, runs, shards))
+        status = 1
+        try:  # a fork that fails in this child must not unwind into its copy of the caller
+            status = _fork_workers(run, runs, shards)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(status)
     try:
         kept = beside is None or beside()
     finally:
