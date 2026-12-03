@@ -34,35 +34,26 @@ GRAMMARS = {
 
 def grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
     """Returns the exact scanner settings and NFC flag for supported tokenizers."""
-    model = spec.get("model") or {}
-    added, normalizer = spec.get("added_tokens", ()), spec.get("normalizer")
-    if any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added):
-        return None
-    if (
-        model.get("type") != "BPE"
+    model, pre = spec.get("model") or {}, spec.get("pre_tokenizer") or {}
+    added, normalizer, post = spec.get("added_tokens", ()), spec.get("normalizer"), spec.get("post_processor")
+    split, byte_level = pre["pretokenizers"] if len(pre.get("pretokenizers", ())) == 2 else ({}, {})
+    refused = (
+        any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added)
+        or model.get("type") != "BPE"
         or model.get("dropout") is not None
         or model.get("unk_token") is not None
         or any(map(model.get, ("continuing_subword_prefix", "end_of_word_suffix", "byte_fallback")))
         or normalizer not in (None, {"type": "NFC"})
-    ):
-        return None
-    pre = spec.get("pre_tokenizer") or {}
-    if pre.get("type") != "Sequence" or len(pre.get("pretokenizers", ())) != 2:
-        return None
-    split, byte_level = pre["pretokenizers"]
-    if (
-        split.get("type") != "Split"
+        or pre.get("type") != "Sequence"
+        or split.get("type") != "Split"
         or split.get("behavior") != "Isolated"
         or split.get("invert")
         or byte_level.get("type") != "ByteLevel"
         or byte_level.get("use_regex")
         or byte_level.get("add_prefix_space")
-    ):
-        return None
-    post = spec.get("post_processor")
-    if post is not None and post.get("type") not in ("ByteLevel", "TemplateProcessing"):
-        return None
-    grammar = GRAMMARS.get((split.get("pattern") or {}).get("Regex"))
+        or (post is not None and post.get("type") not in ("ByteLevel", "TemplateProcessing"))
+    )
+    grammar = None if refused else GRAMMARS.get((split.get("pattern") or {}).get("Regex"))
     return None if grammar is None else (grammar, normalizer is not None)
 
 
@@ -133,7 +124,7 @@ def _tables(spec: dict) -> dict | None:
         words, word_offsets, word_ids = _word_table(vocab, alphabet)
     added_text, added_offsets, added_ids, buckets, single = _added_tables(added)
     return {
-        "settings": np.array([style, contractions, digits, nfc, has_words], dtype=np.int32),
+        "settings": np.array([style, contractions, digits, nfc], dtype=np.int32),
         "byte_ids": byte_ids,
         "merges": _merge_table(vocab, model["merges"]),
         "words": np.frombuffer(words, dtype=np.uint8),
@@ -151,13 +142,13 @@ def _tables(spec: dict) -> dict | None:
 TABLES = ("byte_ids", "merges", "words", "word_offsets", "word_ids", "added_text", "added_offsets", "added_ids")
 TABLES += ("buckets", "single")
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
-_TABLES_FORMAT = "native_bpe tables 3\n"  # names the layout below in the saved file's hash
+_TABLES_FORMAT = "native_bpe tables 4\n"  # names the layout below in the saved file's hash
 
 
 def _checked(tables: dict) -> dict:
     """``tables`` when every array has the size the C side reads, else ValueError."""
     t, words, added = tables, len(tables["word_ids"]), len(tables["added_ids"])
-    sizes = {"settings": 5, "byte_ids": 256, "word_offsets": words + 1, "added_offsets": added + 1}
+    sizes = {"settings": 4, "byte_ids": 256, "word_offsets": words + 1, "added_offsets": added + 1}
     wrong = [name for name, size in {**sizes, "buckets": ADDED_BUCKETS, "single": 256}.items() if t[name].size != size]
     if t["merges"].ndim != 2 or t["merges"].shape[1] != 3:
         wrong.append("merges")
