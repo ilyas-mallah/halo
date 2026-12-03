@@ -93,13 +93,9 @@ class NativeBpe:
     def _nfc_candidates(self, array: pa.Array) -> list[int]:
         """The rows holding a code point NFC may change; every other row is NFC already."""
         validity, offsets, data = array.buffers()
-        if data is None:
-            return []
         marks = np.empty(len(array), dtype=np.uint8)
-        marked = self.lib.native_bpe_nfc_rows(
-            self.model, *_addresses(offsets, data, validity), len(array), marks.ctypes.data
-        )
-        return np.flatnonzero(marks).tolist() if marked else []
+        self.lib.native_bpe_nfc_rows(self.model, *_addresses(offsets, data, validity), len(array), marks.ctypes.data)
+        return np.flatnonzero(marks).tolist()
 
     def _stock_rows(self, lengths, ids, texts, rows, cap, eos):
         """Puts the stock ids of ``texts`` (cut at ``cap``, then ``eos``) in place of ``rows``."""
@@ -126,7 +122,7 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_encode.argtypes = [p, p, p, p, n, i64, i32, i32, p, p]
     lib.native_bpe_encode.restype = i64
     lib.native_bpe_nfc_rows.argtypes = [p, p, p, p, i64, p]
-    lib.native_bpe_nfc_rows.restype = i64
+    lib.native_bpe_nfc_rows.restype = None
     return lib
 
 
