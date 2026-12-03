@@ -4,6 +4,7 @@ the whole word lookup, around added tokens, and leaves every other configuration
 
 import ctypes
 import json
+import multiprocessing
 import os
 import pickle
 import shutil
@@ -178,6 +179,29 @@ def test_a_build_ahead_that_fails_or_is_turned_off_leaves_the_stock_path(monkeyp
     assert native_bpe.build_native_bpe(backend) is None
     assert capfd.readouterr().err.count("fell back to the STOCK path") == 3, "each process says so once"
     assert not (tmp_path / "halo-compiled").exists() or not list((tmp_path / "halo-compiled").iterdir())
+
+
+def test_a_process_that_cannot_start_a_build_ahead_passes_it_over(monkeypatch, tmp_path):
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
+    monkeypatch.setattr(native_bpe, "_ahead", [])
+    daemon = multiprocessing.get_context("fork").Process(target=native_bpe.build_ahead, daemon=True)
+    daemon.start()
+    daemon.join(60)
+    assert daemon.exitcode == 0, "a daemonic process may have no children, and its load still returns"
+    monkeypatch.setattr(native_bpe, "get_context", lambda kind: 1 / 0)
+    native_bpe.build_ahead()
+    assert native_bpe._ahead == []
+
+
+def test_a_build_ahead_still_running_does_not_hold_the_end_of_the_launch(tmp_path):
+    slow = tmp_path / "cc"
+    slow.write_text("#!/bin/sh\nsleep 40\n")
+    slow.chmod(0o755)
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(slow)}
+    env.pop(native_bpe.LIBRARY_ENV, None)
+    launch = "from halo.data.pipeline import native_bpe; native_bpe.build_ahead()"
+    subprocess.run([sys.executable, "-c", launch], env=env, cwd=compiled_library._REPO, timeout=30, check=True)
 
 
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
