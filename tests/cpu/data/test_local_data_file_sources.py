@@ -95,6 +95,16 @@ def test_two_threads_loading_one_cold_parquet_file_both_get_its_rows(tmp_path, m
     assert [each["train"].to_list() for each in loaded] == [ROWS, ROWS]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into a read only folder")
+def test_a_parquet_file_loads_through_the_builder_when_the_cache_cannot_be_written(tmp_path, monkeypatch):
+    path = tmp_path / "samples.parquet"
+    Dataset.from_list(ROWS).to_parquet(str(path))
+    (tmp_path / "cache").mkdir(mode=0o500)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    assert load_dataset_from_source(str(path))["train"].to_list() == ROWS
+    assert list((tmp_path / "cache").iterdir()) == []
+
+
 def test_saved_directory_still_loads_through_load_from_disk(tmp_path):
     """The file branch must not capture the directory form it shares a source type with."""
     directory = tmp_path / "saved"
