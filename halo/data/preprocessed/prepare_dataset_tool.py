@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -346,8 +347,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        # The tokenizer builds on a thread while the input reads.
+        with ThreadPoolExecutor(1) as pool:
+            loading = pool.submit(load_vlm_processor if config.is_vlm else load_tokenizer, config)
+            dataset = load_input_dataset(args)
+            tokenizer_or_processor = loading.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
