@@ -1,6 +1,6 @@
 """An in process arm schedule: one launch walks blocks of steps, each under one arm, and times every step per arm.
 ``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,...`` (off unless set); an arm is ``off`` or ``+`` joined ``o4``, ``o7``,
-``shared``, ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip.
+``shared``, ``dp``, ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip.
 Each rank writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from transformers import TrainerCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.expert_parallel.moe_layer import layer as moe_layer
 from halo.distributed.expert_parallel.moe_layer import wire_pipeline
+from halo.distributed.expert_parallel.moe_layer.grad_sync import DEFER_DP_PARAMS_ENV
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.trainers.parallelism.grad_clipping import FUSED_EXPERT_DIVIDE_ENV
 
@@ -36,9 +37,9 @@ def parse_schedule(text: str) -> tuple[int, int, list[str]]:
 
 def parse_arm(name: str) -> dict:
     """The switch state of one arm; a switch the arm does not name is off."""
-    state = {"o4": False, "o7": False, "shared": False, "wire": 1}
+    state = {"o4": False, "o7": False, "shared": False, "dp": False, "wire": 1}
     for part in [] if name == "off" else name.split("+"):
-        if part in ("o4", "o7", "shared"):
+        if part in ("o4", "o7", "shared", "dp"):
             state[part] = True
         elif part.startswith("wire") and part[4:].isdigit():
             state["wire"] = int(part[4:])
@@ -75,6 +76,11 @@ def apply_arm(state: dict, model=None, optimizer=None) -> dict:
         os.environ[FUSED_EXPERT_DIVIDE_ENV] = "1"
     else:
         os.environ.pop(FUSED_EXPERT_DIVIDE_ENV, None)
+    # The router hooks read the dp switch when they fire, the sweep when it runs.
+    if state["dp"]:
+        os.environ[DEFER_DP_PARAMS_ENV] = "1"
+    else:
+        os.environ.pop(DEFER_DP_PARAMS_ENV, None)
     return {"o4": set_bank_overlap(model, optimizer, state["o4"]) if model is not None else False}
 
 
