@@ -20,6 +20,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.native_bpe import build_ahead
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -83,8 +84,12 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    if config.mode == "text":  # the text map's encoder builds beside the loads: its library, then its tables
+        build_ahead()
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
+    if config.mode == "text" and tokenizer.is_fast:
+        build_ahead(tokenizer.backend_tokenizer)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
