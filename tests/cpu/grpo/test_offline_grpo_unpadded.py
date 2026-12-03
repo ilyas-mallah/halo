@@ -170,3 +170,7 @@ def test_a_run_the_unpadded_step_may_take_loads_a_flash_kernel_in_place_of_sdpa(
     assert unpadded_attn_default(None, unpinned, rows8, plain) is None
     monkeypatch.setenv(UNPADDED_ENV, "0")
     assert unpadded_attn_default("sdpa", unpinned, rows8, plain) == "sdpa"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
