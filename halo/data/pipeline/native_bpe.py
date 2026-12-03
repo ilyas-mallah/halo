@@ -115,8 +115,7 @@ class NativeBpe:
         """Puts the stock ids of ``texts`` (cut at ``cap``, then ``eos``) in place of ``rows``."""
         pieces = np.split(ids, np.cumsum(lengths)[:-1])
         for row, encoding in zip(rows, self.backend.encode_batch_fast(texts, add_special_tokens=False), strict=True):
-            row_ids = encoding.ids[:cap] if cap is not None else encoding.ids
-            pieces[row] = np.array([*row_ids, *([] if eos is None else [eos])], dtype=np.int32)
+            pieces[row] = np.array([*encoding.ids[:cap], *([] if eos is None else [eos])], dtype=np.int32)
             lengths[row] = len(pieces[row])
         return lengths, np.concatenate(pieces) if pieces else ids
 

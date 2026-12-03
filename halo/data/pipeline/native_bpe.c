@@ -1,4 +1,3 @@
-/* Byte level BPE for Arrow string buffers. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -167,8 +166,7 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
         return -1;
     Symbol *symbols = model->symbols;
     for (size_t i = 0; i < n; ++i)
-        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = (int32_t)i + 1};
-    symbols[n - 1].next = -1;
+        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1};
     for (size_t i = 0; i < n; ++i)
         link(model, &symbols[i], symbols);
     for (;;) {
