@@ -277,9 +277,9 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
         },
     )
     gradient_checkpointing_plan: Literal["off", "auto"] = field(
-        default="off",
+        default="auto",
         metadata={
-            "help": "auto: measure one fully checkpointed step, then keep unchecked the text decoder layers whose "
+            "help": "auto (the default): measure one fully checkpointed step, then keep unchecked the text decoder layers whose "
             "recompute saves the most time per byte while the peak predicted at per_device_train_batch_size times "
             "max_length tokens fits the device memory budget, one plan for every rank; a relaunch into the same "
             "output_dir after an unfinished run keeps at most half as many. SFT text rows on a GPU only; a run "
