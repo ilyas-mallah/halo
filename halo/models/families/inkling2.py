@@ -25,6 +25,11 @@ from halo.kernels.rms_norm import (
     supports_fused_rms_norm,
     warm_fused_rms_norm_kernels,
 )
+from halo.kernels.softcapped_swiglu import (
+    fused_softcapped_swiglu,
+    supports_fused_softcapped_swiglu,
+    warm_fused_softcapped_swiglu_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -92,6 +97,19 @@ def _scaled_l2_clip_forward(upstream):
         if not supports_fused_l2_clip(hidden_states):
             return upstream(self, hidden_states, position_ids)
         return fused_scaled_l2_clip(hidden_states, self.scale, self.threshold)
+
+    return forward
+
+
+def _swiglu_forward(upstream):
+    """The experts' softcapped SwiGLU chain (cast, two softcaps, a sigmoid, three multiplies, cast) as one fused
+    Triton kernel with our own backward on CUDA; CPU and the parity tests keep upstream's chain."""
+
+    @functools.wraps(upstream)
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if not supports_fused_softcapped_swiglu(gate):
+            return upstream(self, gate, up)
+        return fused_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
 
     return forward
 
@@ -358,6 +376,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
         "l2_clip": cls("L2Clip").forward,
         "scaled_l2_clip": cls("ScaledL2Clip").forward,
+        "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(upstream["rms_norm"], ("self", "hidden_states"), "_rms_norm_forward")
@@ -366,6 +385,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
     )
+    verify_upstream_parameters(upstream["softcapped_swiglu"], ("self", "gate", "up"), "_swiglu_forward")
     verify_upstream_parameters(
         upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
@@ -397,6 +417,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
     patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(cls("SoftcappedSwiGLU"), _swiglu_forward(upstream["softcapped_swiglu"]))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -452,10 +473,37 @@ def _warm_inkling2_l2_clips(model) -> None:
             warm_fused_l2_clip_kernels(device, x_dtype, scale_dtype, dim, threshold)
 
 
+_SWIGLU_CLASSES = (inkling2_modeling.Inkling2Experts, inkling2_loop_modeling.Inkling2LoopExperts)
+
+
+def _swiglu_layouts(model) -> set[tuple]:
+    """``(device, x dtype, intermediate width, gate softcap, up softcap)`` of each expert stack's activation."""
+    return {
+        (
+            module.gate_up_proj.device,
+            model.dtype,
+            module.intermediate_dim,
+            float(module.act_fn.gate_softcap.softcap),
+            float(module.act_fn.up_softcap.softcap),
+        )
+        for module in model.modules()
+        if isinstance(module, _SWIGLU_CLASSES)
+    }
+
+
+def _warm_inkling2_swiglus(model) -> None:
+    if not torch.cuda.is_available():
+        return
+    for device, x_dtype, width, gate_softcap, up_softcap in sorted(_swiglu_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_fused_softcapped_swiglu_kernels(device, x_dtype, width, gate_softcap, up_softcap)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_rms_norms)
     register_kernel_warmup(_warm_inkling2_l2_clips)
+    register_kernel_warmup(_warm_inkling2_swiglus)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
