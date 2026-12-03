@@ -33,6 +33,7 @@ from tests.common.parallelism import make_parallelism_config, single_process_ep_
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 E, H, M, K = 4, 8, 16, 2  # experts, hidden, intermediate, top_k
+KEPT_RNG_KWARGS = {"use_reentrant": True, "preserve_rng_state": False}  # the stub model draws no random numbers
 
 
 def _parallelism_config(world: int = 2, **kwargs) -> ParallelismConfig:
@@ -135,12 +136,12 @@ def test_enable_keywords_are_lifted_out_of_the_checkpoint_kwargs():
     )
     trainer._install_ep_gradient_checkpointing()
     model = trainer.model
-    assert (model.gc_kwargs, model.every_n_layers, model.offload) == ({"use_reentrant": True}, 2, True)
+    assert (model.gc_kwargs, model.every_n_layers, model.offload) == (KEPT_RNG_KWARGS, 2, True)
     assert trainer.args.gradient_checkpointing_kwargs == {"every_n_layers": 2, "offload": True, "use_reentrant": True}
 
     model.every_n_layers, model.offload = None, None
     model.gradient_checkpointing_enable(trainer.args.gradient_checkpointing_kwargs)  # TRL's raw re-enable.
-    assert (model.gc_kwargs, model.every_n_layers, model.offload) == ({"use_reentrant": True}, 2, True)
+    assert (model.gc_kwargs, model.every_n_layers, model.offload) == (KEPT_RNG_KWARGS, 2, True)
 
 
 def test_gc_enable_requires_a_real_checkpoint_function():
