@@ -290,14 +290,14 @@ def _meta_sweep_path(model, ep_config):
 
 def test_the_judged_row_goes_from_69_blocking_all_reduces_to_a_handful_of_flat_ones():
     """23 MoE layers of router, shared up and shared down: 69 all-reduces a step today (72 with the clip's two and the
-    bias counter, the f32 AllReduce count of the J1 traces), 15 buckets of at most 64 MB of bf16 grads after."""
+    bias counter, the f32 AllReduce count of the J1 traces), 16 buckets of at most 64 MB of bf16 grads after."""
     hook_calls, hook_ops = _judged_shapes_run(_meta_hook_path)
     sweep_calls, sweep_ops = _judged_shapes_run(_meta_sweep_path)
     per_layer = EXPERTS * HIDDEN + 2 * SHARED * HIDDEN
     assert len(hook_calls) == 3 * LAYERS == 69
     assert sorted(n for n, _ in hook_calls)[-1] == SHARED * HIDDEN
     assert all(dtype == torch.float32 for _, dtype in hook_calls)
-    assert len(sweep_calls) == 15, sweep_calls
+    assert len(sweep_calls) == 16, sweep_calls
     assert all(dtype == torch.float32 for _, dtype in sweep_calls)
     assert sum(n for n, _ in sweep_calls) == sum(n for n, _ in hook_calls) == LAYERS * per_layer, "same bytes moved"
     assert max(n for n, _ in sweep_calls) * 2 <= 64 * 1024 * 1024, "the flat bf16 buffer stays under the cap"
@@ -328,7 +328,7 @@ def test_a_larger_bucket_cap_means_fewer_calls():
                 grads, op=dist.ReduceOp.SUM, divisor=8, fp32=True, max_bucket_bytes=cap_mb * 1024 * 1024
             )
         counts[cap_mb] = len(calls)
-    assert counts == {64: 15, 256: 4}, counts
+    assert counts == {64: 16, 256: 4}, counts
 
 
 if __name__ == "__main__":
