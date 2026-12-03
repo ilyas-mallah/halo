@@ -141,7 +141,7 @@ def test_enable_keywords_are_lifted_out_of_the_checkpoint_kwargs():
 
     model.every_n_layers, model.offload = None, None
     model.gradient_checkpointing_enable(trainer.args.gradient_checkpointing_kwargs)  # TRL's raw re-enable.
-    assert (model.gc_kwargs, model.every_n_layers, model.offload) == (KEPT_RNG_KWARGS, 2, True)
+    assert (model.gc_kwargs, model.every_n_layers, model.offload) == ({"use_reentrant": True}, 2, True)
 
 
 def test_gc_enable_requires_a_real_checkpoint_function():
