@@ -1,7 +1,7 @@
 """CUDA graph replay of a layer's forward and backward, for the short rows where launching kernels from Python costs
-more than running them: the parameters are graph inputs copied in on every replay, at most ``max_shapes`` graphs are
-kept per layer and none past ``max_tokens`` tokens, every other call and a failed capture run the layer eagerly, and
-``pending`` keeps a second forward off a graph's static activations."""
+more than running them: the parameters the layer reads are graph inputs copied in on every replay, at most
+``max_shapes`` graphs are kept per layer and none past ``max_tokens`` tokens, a checkpointed layer, every other call
+and a failed capture run the layer eagerly, and ``pending`` keeps a second forward off a graph's static activations."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def graph_forward(
     returns a tensor or a tuple of tensors, and may read a buffer that is updated in place."""
     original = getattr(module, method)
     owner = _Call(module, original)
-    names = [name for name, _ in owner.named_parameters()]
+    names: list[str] = []
     graphs: dict[tuple, Callable | None] = {}
     state = {"pending": False}
     mib: dict[tuple, float] = {}
@@ -47,14 +47,33 @@ def graph_forward(
             return functional_call(owner, params, (args[0],), {**kwargs, **{k: v for k, v in args.items() if k != 0}})
 
         samples = [t.detach().clone().requires_grad_(i == 0 or t.requires_grad) for i, t in enumerate(tensors)]
-        params = [p.detach().clone().requires_grad_(p.requires_grad) for p in owner.parameters()]
         with torch.enable_grad():
+            if not names:
+                # One eager backward names the trainable parameters the method reads; the others stay out of the graph.
+                named = dict(owner.named_parameters())
+                trainable = [n for n, p in named.items() if p.requires_grad]
+                out = original(samples[0], **kwargs, **dict(zip(order[1:], samples[1:], strict=True)))
+                outs = [o for o in (out if isinstance(out, tuple) else (out,)) if o.requires_grad]
+                ones = [torch.ones_like(o) for o in outs]
+                grads = torch.autograd.grad(outs, [named[n] for n in trainable], ones, allow_unused=True)
+                unread = {n for n, g in zip(trainable, grads, strict=True) if g is None}
+                names.extend(n for n in named if n not in unread)
+            params = [p.detach().clone().requires_grad_(p.requires_grad) for p in read()]
             return torch.cuda.make_graphed_callables(run, (*samples, *params))
+
+    def read():
+        return [p for n, p in owner.named_parameters() if n in names]
 
     def call(x, *rest, **kwargs):
         tensor_kwargs = {k: v for k, v in kwargs.items() if isinstance(v, torch.Tensor)}
         plain = {k: v for k, v in kwargs.items() if k not in tensor_kwargs}
-        if rest or not x.is_cuda or not all(isinstance(v, _PLAIN) for v in plain.values()) or state["pending"]:
+        if (
+            rest
+            or not x.is_cuda
+            or not all(isinstance(v, _PLAIN) for v in plain.values())
+            or state["pending"]
+            or getattr(module, "gradient_checkpointing", False)
+        ):
             return original(x, *rest, **kwargs)
         order = (0, *tensor_kwargs)
         tensors = [x, *tensor_kwargs.values()]
@@ -81,14 +100,14 @@ def graph_forward(
             before = torch.cuda.memory_allocated()
             try:
                 graphs[key] = capture(tensors, plain, order)
+                mib[key] = (torch.cuda.memory_allocated() - before) / 2**20
             except Exception as error:
                 logger.warning(f"{type(module).__name__}.{method}: no graph for {key[0]}: {error}")
                 graphs[key] = None
-            mib[key] = (torch.cuda.memory_allocated() - before) / 2**20
         graphed = graphs[key]
         if graphed is None:
             return original(x, *rest, **kwargs)
-        out = graphed(*tensors, *owner.parameters())
+        out = graphed(*tensors, *read())
         if torch.is_grad_enabled():
             first = next((o for o in (out if isinstance(out, tuple) else (out,)) if o.requires_grad), None)
             if first is not None:

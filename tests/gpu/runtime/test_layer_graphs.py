@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 """A tiny Nemotron-H with graphed layers trains like the eager one: same loss and gradients through reentrant
-checkpointing, after an in-place parameter update, for a second row shape, past the shape limit, and when two forwards
-run before their backwards."""
+checkpointing, with every layer kept unchecked, after an in-place parameter update, for a second row shape, past the
+shape limit, and when two forwards run before their backwards. No capture may fail."""
+
+import logging
 
 import torch
 from torch.distributed.device_mesh import init_device_mesh
@@ -12,6 +14,7 @@ from halo.callbacks.layer_graphs import graph_model_layers
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing_plan import apply_checkpointing_policy
 from tests.common.harness import gpu_test_main
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.rank_log import log
@@ -77,15 +80,30 @@ def graphs_captured(model) -> int:
     return sum(len(vars(m)["graph_pool_mib"]) for m in model.modules() if "graph_pool_mib" in vars(m))
 
 
+class _Failures(logging.Handler):
+    """Counts the warnings a failed capture logs."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.count = 0
+
+    def emit(self, record):
+        self.count += 1
+
+
 def run(ctx):
+    failures = _Failures()
+    logging.getLogger("halo.runtime.layer_graphs").addHandler(failures)
     eager, graphed = build(False), build(True)
+    moe_layers = sum(isinstance(module, EPNemotronHMoELayer) for module in eager.modules())
     ids = {n: torch.randint(0, 128, (1, n), device="cuda") for n in (32, 48, 64, 128)}
     checks = {}
     rerun = build(False)
     log(f"  eager against a second eager build: {rel_error(step(eager, ids[32]), step(rerun, ids[32])):.2e}")
     for _ in range(2):
         checks["first_shape"] = same(step(eager, ids[32]), step(graphed, ids[32]))
-    checks["graphs_captured"] = graphs_captured(graphed) > 0
+    # A checkpointed block runs eagerly, so only each MoE layer's static half replays, in the forward without grad.
+    checks["graphs_captured"] = graphs_captured(graphed) == moe_layers
     with torch.no_grad():
         for model in (eager, graphed):
             for p in model.parameters():
@@ -99,6 +117,20 @@ def run(ctx):
     for _ in range(2):
         checks["fsdp2"] = same(step(sharded_eager, ids[32]), step(sharded, ids[32]))
     checks["fsdp2_graphs_captured"] = graphs_captured(sharded) > 0
+    kept_eager, kept = build(False), build(True)
+    for model in (kept_eager, kept):
+        apply_checkpointing_policy(model, frozenset(range(len(model.model.layers))))
+    for _ in range(3):
+        checks["kept_layers"] = same(step(kept_eager, ids[32]), step(kept, ids[32]))
+    checks["kept_layers_all_graphed"] = all(
+        len(vars(m)["graph_pool_mib"]) == 1 for m in kept.modules() if "graph_pool_mib" in vars(m)
+    )
+    with torch.no_grad():
+        for model in (kept_eager, kept):
+            for p in model.parameters():
+                p.add_(0.01)
+    checks["kept_layers_in_place_update"] = same(step(kept_eager, ids[32]), step(kept, ids[32]))
+    checks["no_failed_capture"] = failures.count == 0
     two_forwards = []
     for model in (eager, graphed):
         model.zero_grad(set_to_none=True)
