@@ -66,6 +66,13 @@ def grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initi
     return (output[:, :length] if pad_size > 0 else output), final_state
 
 
+def checked_offsets(offsets: list[int], tokens: int) -> list[int]:
+    """``cu_seqlens`` refused unless it starts at 0, never falls and ends at the row's token count."""
+    if offsets[:1] != [0] or offsets[-1] != tokens or offsets != sorted(offsets):
+        raise ValueError(f"cu_seqlens {offsets[:8]} must start at 0, never fall and end at the {tokens} tokens")
+    return offsets
+
+
 def mamba2_einsum_scan(
     hidden_states: torch.Tensor,
     dt: torch.Tensor,
@@ -89,7 +96,8 @@ def mamba2_einsum_scan(
         )
         return output, (final_state if return_final_states else None)
     flat = [tensor.reshape(1, -1, *tensor.shape[2:]) for tensor in (hidden_states, dt, B, C)]
-    offsets = (cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens).tolist()
+    tokens = hidden_states.shape[0] * hidden_states.shape[1]
+    offsets = checked_offsets((cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens).tolist(), tokens)
     outputs, finals = [], []
     for index, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
         x, step, keys, queries = (tensor[:, start:stop] for tensor in flat)

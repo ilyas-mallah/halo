@@ -130,5 +130,17 @@ def test_exact_fit_regrows_on_the_logged_sequence(backend, monkeypatch):
     assert _Buffer.built == list(LOGGED_GROWS)
 
 
+def test_a_forward_past_the_gin_ceiling_is_refused_before_an_arena_is_built(backend):
+    """A forward that carries more tokens than the Gin ceiling has no arena that holds it inside the validated limit, so
+    ``ensure`` refuses it instead of building a dispatch that wedges in transit."""
+    backend._d.spans_domains = True
+    limit = max_dispatch_capacity(spans_domains=True)
+    with pytest.raises(ValueError, match="proxy-GIN ceiling"):
+        _replay(backend, (limit + EP_CAPACITY_ALIGN,))
+    assert _Buffer.built == []
+    _replay(backend, (limit,))
+    assert _Buffer.built == [limit]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
