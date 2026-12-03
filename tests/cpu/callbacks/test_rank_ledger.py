@@ -45,7 +45,9 @@ def clock(monkeypatch):
 
 def _layers(monkeypatch, count: int):
     layers = [SimpleNamespace(_perf=None) for _ in range(count)]
-    monkeypatch.setattr(rank_ledger, "named_ep_layers", lambda model: [(f"l{i}", layer) for i, layer in enumerate(layers)])
+    monkeypatch.setattr(
+        rank_ledger, "named_ep_layers", lambda model: [(f"l{i}", layer) for i, layer in enumerate(layers)]
+    )
     return layers
 
 
@@ -85,7 +87,9 @@ def test_a_step_is_read_two_steps_later_and_never_inside_its_own_window(monkeypa
 def test_the_gathered_tensor_holds_each_spans_milliseconds_per_layer(monkeypatch, clock):
     layers = _layers(monkeypatch, 2)
     ledger = SpanLedger()
-    _run_step(ledger, layers, clock, 0, {(0, "ep.dispatch"): 1.5, (0, "ep.expert_compute"): 4.0, (1, "ep.combine"): 2.5})
+    _run_step(
+        ledger, layers, clock, 0, {(0, "ep.dispatch"): 1.5, (0, "ep.expert_compute"): 4.0, (1, "ep.combine"): 2.5}
+    )
     ledger.on_train_end(None, None, None)
 
     (step,) = ledger._gathered
