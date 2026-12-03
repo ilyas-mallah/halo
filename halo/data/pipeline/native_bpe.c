@@ -17,6 +17,12 @@ typedef struct {
     int32_t id;
 } Word;
 
+enum { MAX_PIECE = 1 << 10 }; /* a longer piece sends its batch the stock way */
+typedef struct {
+    int32_t id, prev, next; /* prev and next are -1 at the ends */
+    int32_t rank, joined;   /* rank and result of the merge with the next symbol, rank INT32_MAX when none */
+} Symbol;
+
 typedef struct {
     int32_t byte_ids[256];
     const uint8_t *classes;
@@ -33,15 +39,8 @@ typedef struct {
     const int32_t *added_ids;
     const uint8_t *added_text;
     int style, contractions, max_digits;
-    struct Symbol *symbols;
-    uint64_t *heap;
-    size_t scratch;
+    Symbol symbols[MAX_PIECE];
 } Model;
-
-typedef struct Symbol {
-    int32_t id, prev, next; /* prev and next are -1 at the ends */
-    int32_t rank, joined;   /* rank and result of the merge with the next symbol, rank INT32_MAX when none */
-} Symbol;
 
 static size_t table_size(size_t count) {
     size_t size = 16;
@@ -68,8 +67,6 @@ static size_t mix(uint64_t key) {
 void native_bpe_free(Model *model) {
     free(model->merges);
     free(model->words);
-    free(model->symbols);
-    free(model->heap);
     free(model);
 }
 
@@ -152,30 +149,6 @@ static void link(const Model *model, Symbol *symbol, const Symbol *symbols) {
     }
 }
 
-/* Lowest rank first, leftmost among equal ranks: (rank << 32 | position) ordered in a binary min heap. */
-static void heap_push(uint64_t *heap, size_t *size, uint64_t value) {
-    size_t at = (*size)++;
-    while (at && heap[(at - 1) / 2] > value) {
-        heap[at] = heap[(at - 1) / 2];
-        at = (at - 1) / 2;
-    }
-    heap[at] = value;
-}
-
-static uint64_t heap_pop(uint64_t *heap, size_t *size) {
-    uint64_t top = heap[0], last = heap[--*size];
-    size_t at = 0;
-    for (size_t child = 1; child < *size; at = child, child = 2 * at + 1) {
-        if (child + 1 < *size && heap[child + 1] < heap[child])
-            ++child;
-        if (heap[child] >= last)
-            break;
-        heap[at] = heap[child];
-    }
-    heap[at] = last;
-    return top;
-}
-
 static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
     Symbol *left = &symbols[at];
     int32_t gone = left->next;
@@ -189,29 +162,9 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
         link(model, &symbols[left->prev], symbols);
 }
 
-enum { MAX_PIECE = 1 << 16 }; /* a longer piece takes the stock path, which bounds the scratch */
-
-static int reserve(Model *model, size_t n) {
-    if (n > MAX_PIECE)
-        return -1;
-    if (n > model->scratch) {
-        size_t size = n < 4096 ? 4096 : 2 * n;
-        Symbol *symbols = realloc(model->symbols, size * sizeof(Symbol));
-        if (!symbols)
-            return -1;
-        model->symbols = symbols;
-        uint64_t *heap = realloc(model->heap, 3 * size * sizeof(uint64_t));
-        if (!heap)
-            return -1;
-        model->heap = heap;
-        model->scratch = size;
-    }
-    return 0;
-}
-
-/* One symbol per byte. Short runs scan for the lowest rank, long ones use the heap. */
+/* One symbol per byte, merged lowest rank first, leftmost among equal ranks. */
 static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
-    if (reserve(model, n))
+    if (n > MAX_PIECE)
         return -1;
     Symbol *symbols = model->symbols;
     for (size_t i = 0; i < n; ++i)
@@ -219,33 +172,14 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
     symbols[n - 1].next = -1;
     for (size_t i = 0; i < n; ++i)
         link(model, &symbols[i], symbols);
-    if (n <= 64) {
-        for (;;) {
-            int32_t best = -1, rank = INT32_MAX;
-            for (int32_t i = 0; i >= 0; i = symbols[i].next)
-                if (symbols[i].rank < rank)
-                    rank = symbols[best = i].rank;
-            if (best < 0)
-                break;
-            merge_at(model, symbols, best);
-        }
-    } else {
-        size_t size = 0;
-        for (size_t i = 0; i < n; ++i)
-            if (symbols[i].rank != INT32_MAX)
-                heap_push(model->heap, &size, (uint64_t)symbols[i].rank << 32 | i);
-        while (size) {
-            uint64_t top = heap_pop(model->heap, &size);
-            int32_t at = (int32_t)(uint32_t)top, rank = (int32_t)(top >> 32);
-            if (symbols[at].rank != rank)
-                continue; /* stale: the symbol merged away or its pair changed */
-            int32_t prev = symbols[at].prev;
-            merge_at(model, symbols, at);
-            if (symbols[at].rank != INT32_MAX)
-                heap_push(model->heap, &size, (uint64_t)symbols[at].rank << 32 | (uint32_t)at);
-            if (prev >= 0 && symbols[prev].rank != INT32_MAX)
-                heap_push(model->heap, &size, (uint64_t)symbols[prev].rank << 32 | (uint32_t)prev);
-        }
+    for (;;) {
+        int32_t best = -1, rank = INT32_MAX;
+        for (int32_t i = 0; i >= 0; i = symbols[i].next)
+            if (symbols[i].rank < rank)
+                rank = symbols[best = i].rank;
+        if (best < 0)
+            break;
+        merge_at(model, symbols, best);
     }
     int count = 0;
     for (int32_t i = 0; i >= 0; i = symbols[i].next)
@@ -424,7 +358,7 @@ void native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8
     }
 }
 
-/* Output holds one id per byte plus one per row. Returns total ids or -1 on allocation failure. */
+/* Output holds one id per byte plus one per row. Returns total ids, or -1 at a piece over MAX_PIECE bytes. */
 int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
     int64_t total = 0;

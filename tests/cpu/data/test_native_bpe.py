@@ -333,7 +333,7 @@ def test_a_piece_past_the_scratch_cap_encodes_the_stock_way(library, capsys):
     compiled_library.report_unavailable.cache_clear()
     backend = _tokenizer(_O200K, True)
     native = native_bpe.build_native_bpe(backend, str(library))
-    at_cap = "a" * 65_536
+    at_cap = "a" * 1024
     stock = backend.encode(at_cap, add_special_tokens=False).ids
     assert native.encode([at_cap], None, None, None)[1].tolist() == stock
     assert native.encode([at_cap + "a"], None, None, None) is None
