@@ -149,15 +149,6 @@ def _fetch_inherited_callable(cache_key: str) -> Callable:
         ) from None
 
 
-def _map_pool_forks() -> bool:
-    """Whether the pool ``datasets`` builds for a multi-worker map forks: it builds ``multiprocess.Pool``, the default
-    context's, so that context's start method answers for it."""
-    try:
-        return os.name == "posix" and multiprocess.get_start_method() == "fork"
-    except (RuntimeError, ValueError):  # a context that names no start method yet
-        return False
-
-
 def _pool_children_forked() -> bool | None:
     """Whether the pool's live children were forked from this process: a child's class is its start method. ``None``
     while no child is up, which leaves the start method's own answer standing."""
@@ -181,7 +172,10 @@ class _WorkerCallable:
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
         self._payload: bytes | None = None
-        self._inherited = _map_pool_forks()
+        try:
+            self._inherited = os.name == "posix" and multiprocess.get_start_method() == "fork"
+        except (RuntimeError, ValueError):  # a context that names no start method yet
+            self._inherited = False
         self._children_forked: bool | None = None
 
     def _inherits(self) -> bool:
