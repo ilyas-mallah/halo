@@ -214,7 +214,11 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
         link(model, &symbols[left->prev], symbols);
 }
 
+enum { MAX_PIECE = 1 << 16 }; /* a longer piece takes the stock path, which bounds the scratch */
+
 static int reserve(Model *model, size_t n) {
+    if (n > MAX_PIECE)
+        return -1;
     if (n > model->scratch) {
         size_t size = n < 4096 ? 4096 : 2 * n;
         Symbol *symbols = realloc(model->symbols, size * sizeof(Symbol));
