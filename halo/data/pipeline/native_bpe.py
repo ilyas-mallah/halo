@@ -128,7 +128,7 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_free.restype = None
     lib.native_bpe_encode.argtypes = [p, p, p, p, n, i64, i32, i32, p, p]
     lib.native_bpe_encode.restype = i64
-    lib.native_bpe_nfc_rows.argtypes = [p, p, p, p, n, p]
+    lib.native_bpe_nfc_rows.argtypes = [p, p, p, p, i64, p]
     lib.native_bpe_nfc_rows.restype = i64
     return lib
 
