@@ -14,8 +14,7 @@ logger = logging.getLogger(__name__)
 
 # The dropped share of a corpus past which the drop is a likely config bug, reported as a WARNING.
 _HIGH_REJECTION_WARN_FRACTION = 0.5
-# Rows per Arrow batch of :func:`has_only_valid_rows`.
-_VALIDITY_BATCH_ROWS = 10_000
+_VALIDITY_BATCH_ROWS = 10_000  # rows per Arrow batch of :func:`has_only_valid_rows`
 
 
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
