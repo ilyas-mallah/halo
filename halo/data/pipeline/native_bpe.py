@@ -22,6 +22,7 @@ from halo.env import env_str
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
 _SOURCE = Path(__file__).with_suffix(".c")
+_stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
 _INT32_MAX = 2**31 - 1
 
@@ -177,7 +178,7 @@ class NativeBpe:
             except (pa.ArrowException, UnicodeError, TypeError):
                 array = None
             if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
-                report_unavailable("native_bpe", "a batch Arrow cannot hold as one string array encodes the stock way")
+                _stock("a batch Arrow cannot hold as one string array encodes the stock way")
                 return None
             validity, offsets, data = array.buffers()
             lengths = np.empty(len(texts), dtype=np.int32)
@@ -188,16 +189,14 @@ class NativeBpe:
                     -1 if eos is None else eos, -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data
                 )  # fmt: skip
             if total < 0:  # the scratch for a very long piece could not be allocated
-                report_unavailable("native_bpe", "scratch memory for a long piece, this batch encodes the stock way")
+                _stock("scratch memory for a long piece, this batch encodes the stock way")
                 return None
             ids = ids[:total]
             if changed:
                 lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
             return lengths, ids
         except Exception as error:
-            report_unavailable(
-                "native_bpe", f"{type(error).__name__} on a batch, which encodes the stock way: {error}"
-            )
+            _stock(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
             return None
 
     def _nfc_candidates(self, array: pa.Array) -> list[int]:
@@ -369,9 +368,9 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
             return None
         tables = _saved_tables(backend, path) if isinstance(backend.model, models.BPE) else None
         if tables is None:
-            report_unavailable("native_bpe", "the encoder does not cover this tokenizer configuration")
+            _stock("the encoder does not cover this tokenizer configuration")
             return None
         return NativeBpe(path, backend, tables)
     except Exception as error:  # anything at all ends in the stock path
-        report_unavailable("native_bpe", f"{type(error).__name__}: {error}")
+        _stock(f"{type(error).__name__}: {error}")
         return None
