@@ -88,7 +88,7 @@ def _page_headers(
                 break
         body = start + length
         if not length or body + header.compressed > end:
-            raise PageError(f"a malformed page header at byte {start}")
+            raise PageError(f"a page header the reader does not take (v2, empty dictionary or damage) at byte {start}")
         crc = header.crc & 0xFFFFFFFF if header.crc_set else -1
         page = (body, header.compressed, header.raw, header.rows, header.encoding, crc, codec, -1)
         if header.kind == 2 and words is None and not pages and header.encoding in (_PLAIN, 2):
