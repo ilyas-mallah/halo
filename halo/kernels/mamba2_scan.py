@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from halo.kernels.mamba2_einsum import mamba2_einsum_scan
+from halo.kernels.mamba2_einsum import checked_offsets, mamba2_einsum_scan
 
 CHUNK = 64
 _STATE_TILE = 64
@@ -547,9 +547,7 @@ def scan_layout(batch: int, length: int, cu_seqlens, cu_seqlens_cpu, device) -> 
     if cu_seqlens is None:
         return _row_layout(batch, length, device)
     host = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.cpu()
-    if int(host[-1]) != batch * length:
-        raise ValueError(f"cu_seqlens ends at {int(host[-1])} of the {batch * length} tokens of these rows")
-    key = (tuple(host.tolist()), device)
+    key = (tuple(checked_offsets(host.tolist(), batch * length)), device)
     if key not in _packed_layouts:
         if _capturing():
             raise RuntimeError(
