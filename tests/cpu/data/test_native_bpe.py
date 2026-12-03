@@ -152,6 +152,18 @@ def test_the_prebuild_exits_nonzero_on_a_stock_fallback(tmp_path):
     assert subprocess.run(command[:-1], env=unset, capture_output=True, cwd=native_bpe._REPO).returncode != 0
 
 
+def test_the_prebuild_saves_the_tables_a_launch_looks_up(tmp_path):
+    folder = tmp_path / "tokenizer"
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
+    command = [sys.executable, "-m", "halo.data.pipeline.native_bpe", str(tmp_path / "s"), "--tokenizer", str(folder)]
+    assert subprocess.run(command, capture_output=True, cwd=native_bpe._REPO).returncode == 0
+    (saved,) = (tmp_path / "s").glob("native_bpe-*/tables-*.npz")
+    library = next(saved.parent.glob("*.so"))
+    backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
+    assert native_bpe._saved_tables(backend, library) is not None
+    assert list(saved.parent.glob("tables-*.npz")) == [saved]
+
+
 def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, capsys):
     """A chunked array (Arrow splits a batch over 2 GiB), a negative cap and any failure inside the call."""
     native = native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(library))
