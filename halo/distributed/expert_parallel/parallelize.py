@@ -45,7 +45,9 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
 
     # No descent into a wrapped block: Gemma4 registers the expert tensors on the mapped class
     # itself, so walking a match's subtree would re-match what was just wrapped.
-    patched = len(swap_registered_modules(model, MOE_LAYER_MAP, build, descend_into_match=False))
+    swapped = swap_registered_modules(model, MOE_LAYER_MAP, build, descend_into_match=False)
+    patched = len(swapped)
+    _check_placement_covers(ep_config, [layer for _path, layer in swapped])
 
     if patched == 0:
         if ep_config.ep_group_size > 1:
@@ -67,3 +69,16 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 
     return model
+
+
+def _check_placement_covers(ep_config: EPConfig, layers: list[nn.Module]) -> None:
+    """A table that places no block matched nothing of this model, which is a key mistake and never a layout."""
+    if ep_config.expert_placement is None or not layers:
+        return
+    placed = sum(1 for layer in layers if layer._placement is not None)
+    if placed == 0:
+        raise ValueError(
+            f"Expert placement table holds {len(ep_config.expert_placement)} blocks and placed none of this model's "
+            f"{len(layers)} MoE blocks. Its layer indices do not match the model's."
+        )
+    logger.info(f"Expert placement applied to {placed} of {len(layers)} MoE blocks")
