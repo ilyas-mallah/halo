@@ -5,6 +5,7 @@ import functools
 import hashlib
 import sys
 import threading
+from multiprocessing import connection, get_context
 from pathlib import Path
 
 import numpy as np
@@ -23,11 +24,21 @@ _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line p
 # The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
+_ahead: list = []  # the builds this process started ahead of its loads
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
     """The encoder built into the shared scratch with its class table (``compiled_library.build_library``)."""
     return build_library(_SOURCE, _FLAGS, scratch, save_classes)
+
+
+def build_ahead(*backend: Tokenizer) -> None:
+    """Runs a build in a forked process beside what a cold launch loads next: the library, or with a backend all."""
+    if len(_ahead) > len(backend) or not backend and env_str(LIBRARY_ENV):  # once a process, no named or off library
+        return
+    build = get_context("fork").Process(target=build_native_bpe if backend else build_native_bpe_library, args=backend)
+    build.start()
+    _ahead.append(build)
 
 
 class NativeBpe:
@@ -123,6 +134,8 @@ def _load(path: str) -> ctypes.CDLL:
 def build_native_bpe(backend: Tokenizer, library: str | None = None, text: str | None = None) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
     try:
+        for build in _ahead:  # its files are reused below, a stuck build is not waited for
+            connection.wait([build.sentinel], 300)
         configured = library or env_str(LIBRARY_ENV)
         if not library and configured == "0":
             return None
