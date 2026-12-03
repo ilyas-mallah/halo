@@ -3,6 +3,7 @@ stock split runs on, and the NFC stop bit."""
 
 import functools
 import hashlib
+import multiprocessing
 import unicodedata
 from pathlib import Path
 
@@ -37,26 +38,24 @@ def unicode_classes(library: Path | None) -> np.ndarray:
         if classes.size == 0x110000:
             return classes
     classes = np.zeros(0x110000, dtype=np.uint8)
-    chunk = 1 << 16
-    for bit, pattern in enumerate(CLASSES):
-        keep = Split(Regex(pattern + "+"), "removed", invert=True)
-        for left in range(0, 0x110000, chunk):
-            points = [p for p in range(left, left + chunk) if not 0xD800 <= p < 0xE000]
-            text = "".join(map(chr, points))
-            for _, (begin, end) in keep.pre_tokenize_str(text):
-                classes[points[begin:end]] |= 1 << bit
-    classes[_nfc_stop_points()] |= NFC_STOP_BIT
+    with multiprocessing.get_context("fork").Pool(len(CLASSES) + 1) as pool:  # a cold launch has idle CPUs
+        for bit, points in enumerate(pool.map(_class_points, range(len(CLASSES) + 1))):
+            classes[points] |= 1 << bit
     return classes
 
 
-def _nfc_stop_points() -> list[int]:
-    """Finds non-ASCII inputs NFC can change, including unknown points and composition tails."""
-    stop = {*range(0x1161, 0x1176), *range(0x11A8, 0x11C3)}
-    for cp in range(0x80, 0x110000):
-        c = chr(cp)
+def _class_points(bit: int) -> np.ndarray:
+    """The code points of one class bit: a regex class, or last the non-ASCII inputs NFC can change."""
+    if bit < len(CLASSES):
+        points = [p for p in range(0x110000) if not 0xD800 <= p < 0xE000]
+        runs = [points[left : left + (1 << 16)] for left in range(0, len(points), 1 << 16)]  # a long text is slower
+        spans = Split(Regex(CLASSES[bit] + "+"), "removed", invert=True).pre_tokenize_str
+        return np.array([p for run in runs for _, (b, e) in spans("".join(map(chr, run))) for p in run[b:e]], int)
+    stop = {*range(0x1161, 0x1176), *range(0x11A8, 0x11C3)}  # composition tails, then changed and unknown points
+    for cp, c in enumerate(map(chr, range(0x80, 0x110000)), 0x80):
         if unicodedata.category(c) in ("Cn", "Cs") or unicodedata.combining(c) or unicodedata.normalize("NFC", c) != c:
             stop.add(cp)
         parts = unicodedata.decomposition(c).split()
         if len(parts) == 2 and not parts[0].startswith("<"):
             stop.add(int(parts[1], 16))
-    return sorted(stop)
+    return np.array(sorted(stop))
