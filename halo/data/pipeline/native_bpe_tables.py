@@ -102,19 +102,18 @@ def _word_table(vocab: dict, alphabet: list[str]) -> tuple[bytes, np.ndarray, np
 def _added_tables(tokens) -> tuple:
     """Added tokens for a leftmost longest match: spellings bucketed by their first two bytes, longest first."""
     spelled = [(t["content"].encode(), t["id"]) for t in tokens]
-    text = b"".join(s for s, _ in spelled)
-    offsets = np.concatenate(([0], np.cumsum([len(s) for s, _ in spelled]))).astype(np.uint32)
-    ids = np.array([i for _, i in spelled], dtype=np.int32)
     long = sorted((s[0] << 8 | s[1], -len(s), k) for k, (s, _) in enumerate(spelled) if len(s) >= 2)
-    order = np.zeros(len(spelled), dtype=np.uint32)  # entries past the long tokens are never read
-    order[: len(long)] = [k for _, _, k in long]
+    singles = [(s, i) for s, i in spelled if len(s) == 1]
+    ordered = [spelled[k] for _, _, k in long] + singles
+    text = b"".join(s for s, _ in ordered)
+    offsets = np.concatenate(([0], np.cumsum([len(s) for s, _ in ordered]))).astype(np.uint32)
+    ids = np.array([i for _, i in ordered], dtype=np.int32)
     keys = np.array([key for key, _, _ in long], dtype=np.int64)
     buckets = np.searchsorted(keys, np.arange(ADDED_BUCKETS), side="left").astype(np.uint32)
     single = np.full(256, -1, dtype=np.int32)
-    for s, i in spelled:
-        if len(s) == 1:
-            single[s[0]] = i
-    return text, offsets, ids, buckets, order, single
+    for s, i in singles:
+        single[s[0]] = i
+    return text, offsets, ids, buckets, single
 
 
 def _tables(spec: dict) -> dict | None:
@@ -132,7 +131,7 @@ def _tables(spec: dict) -> dict | None:
     words, word_offsets, word_ids = b"", np.zeros(1, np.uint32), np.zeros(0, np.int32)
     if has_words:
         words, word_offsets, word_ids = _word_table(vocab, alphabet)
-    added_text, added_offsets, added_ids, buckets, order, single = _added_tables(added)
+    added_text, added_offsets, added_ids, buckets, single = _added_tables(added)
     return {
         "settings": np.array([style, contractions, digits, nfc, has_words], dtype=np.int32),
         "byte_ids": byte_ids,
@@ -144,22 +143,21 @@ def _tables(spec: dict) -> dict | None:
         "added_offsets": added_offsets,
         "added_ids": added_ids,
         "buckets": buckets,
-        "order": order,
         "single": single,
     }
 
 
 # The tables native_bpe_open reads, in its order, then its counts.
 TABLES = ("byte_ids", "merges", "words", "word_offsets", "word_ids", "added_text", "added_offsets", "added_ids")
-TABLES += ("buckets", "order", "single")
+TABLES += ("buckets", "single")
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
-_TABLES_FORMAT = "native_bpe tables 2\n"  # names the layout below in the saved file's hash
+_TABLES_FORMAT = "native_bpe tables 3\n"  # names the layout below in the saved file's hash
 
 
 def _checked(tables: dict) -> dict:
     """``tables`` when every array has the size the C side reads, else ValueError."""
     t, words, added = tables, len(tables["word_ids"]), len(tables["added_ids"])
-    sizes = {"settings": 5, "byte_ids": 256, "word_offsets": words + 1, "added_offsets": added + 1, "order": added}
+    sizes = {"settings": 5, "byte_ids": 256, "word_offsets": words + 1, "added_offsets": added + 1}
     wrong = [name for name, size in {**sizes, "buckets": ADDED_BUCKETS, "single": 256}.items() if t[name].size != size]
     if t["merges"].ndim != 2 or t["merges"].shape[1] != 3:
         wrong.append("merges")
