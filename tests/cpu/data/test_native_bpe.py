@@ -408,6 +408,21 @@ def test_a_post_processor_template_gives_the_stock_ids(library, single):
     assert native is None or native.encode(_TEXTS, cap=None, eos=None, rejection=None)[1].tolist() == stock
 
 
+def test_special_tokens_a_template_adds_come_from_the_stock_way(library, capsys):
+    """The encoder adds no special tokens, so a call that wants the ones its template adds takes the stock way."""
+    backend = _tokenizer(_O200K, True)
+    eot = backend.token_to_id("<|endoftext|>")
+    backend.post_processor = processors.TemplateProcessing(
+        single="<|endoftext|> $A <|endoftext|>", special_tokens=[("<|endoftext|>", eot)]
+    )
+    native = native_bpe.build_native_bpe(backend, str(library))
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(["a"], add_special_tokens=False)]
+    assert native.encode(["a"], None, None, None)[1].tolist() == stock[0]
+    assert native.encode(["a"], None, None, None, special=True) is None
+    assert "post-processor adds" in capsys.readouterr().err
+    assert backend.encode("a").ids == [eot, *stock[0], eot]
+
+
 def test_a_merge_pair_listed_twice_keeps_its_last_rank(library):
     """The stock BPE ranks a repeated pair where it stands last. A tokenizer saves each pair once, so the encoder reads
     the file as written, the way a launch does."""

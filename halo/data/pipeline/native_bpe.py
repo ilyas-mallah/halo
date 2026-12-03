@@ -57,8 +57,10 @@ class NativeBpe:
     def __reduce__(self):
         return build_native_bpe, (self.backend, str(self.library))
 
-    def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
+    def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None, special: bool = False):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
+        if special and (post := self.backend.post_processor) and post.num_special_tokens_to_add(False):
+            return _stock("special tokens a post-processor adds come from the stock way")
         try:
             texts, changed = texts_in, []
             try:
@@ -73,8 +75,7 @@ class NativeBpe:
             except (pa.ArrowException, UnicodeError, TypeError):
                 array = None
             if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
-                _stock("a batch Arrow cannot hold as one string array encodes the stock way")
-                return None
+                return _stock("a batch Arrow cannot hold as one string array encodes the stock way")
             validity, offsets, data = array.buffers()
             lengths = np.empty(len(texts), dtype=np.int32)
             ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
@@ -85,15 +86,13 @@ class NativeBpe:
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
             if total < 0:  # a piece over MAX_PIECE bytes
-                _stock("a long piece (over 1 KiB), this batch encodes the stock way")
-                return None
+                return _stock("a long piece (over 1 KiB), this batch encodes the stock way")
             ids = ids[:total]
             if changed:
                 lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
             return lengths, ids
         except Exception as error:
-            _stock(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
-            return None
+            return _stock(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
 
     def _nfc_candidates(self, array: pa.Array) -> list[int]:
         """The rows holding a code point NFC may change; every other row is NFC already."""
@@ -144,12 +143,10 @@ def build_native_bpe(
             return None
         tables = saved_tables(backend, path, serialized) if isinstance(backend.model, models.BPE) else None
         if tables is None:
-            _stock("the encoder does not cover this tokenizer configuration")
-            return None
+            return _stock("the encoder does not cover this tokenizer configuration")
         return NativeBpe(path, backend, tables)
     except Exception as error:  # anything at all ends in the stock path
-        _stock(f"{type(error).__name__}: {error}")
-        return None
+        return _stock(f"{type(error).__name__}: {error}")
 
 
 if __name__ == "__main__":  # the prebuild before a run: python -m halo.data.pipeline.native_bpe [REPO[@REVISION] ...]
