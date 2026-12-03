@@ -5,7 +5,7 @@
 #include <string.h>
 
 /* Code point classes, one byte per code point, filled from the regex engine the stock tokenizer runs on. */
-enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32 };
+enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32, NFC_STOP = 64 };
 /* Split grammars: words by case runs with an optional contraction suffix, or contractions first and letter runs. */
 enum { CASED_WORDS = 0, LETTER_RUNS = 1 };
 
@@ -509,6 +509,31 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
 /* Encodes count rows of Arrow string buffers. An invalid row gets the rejection id when it is >= 0, every other row
    is cut at cap ids and gets eos when it is >= 0. lengths takes each row's id count. out must hold one id per text
    byte plus one per row. Returns the total, or -1 when scratch memory runs out. */
+/* Marks the valid rows holding a code point NFC may change or compose (NFC_STOP), so only those need the
+   normalizer; the others are already NFC. Returns how many it marked. */
+int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
+                            int64_t count, uint8_t *marks) {
+    int64_t marked = 0;
+    for (int64_t row = 0; row < count; ++row) {
+        marks[row] = 0;
+        if (valid && !(valid[row >> 3] >> (row & 7) & 1))
+            continue;
+        const uint8_t *at = text + offsets[row], *end = text + offsets[row + 1], *next;
+        while (at < end) {
+            if (*at < 0x80) {
+                ++at;
+            } else if (class_at(model, at, end, &next) & NFC_STOP) {
+                marks[row] = 1;
+                ++marked;
+                break;
+            } else {
+                at = next;
+            }
+        }
+    }
+    return marked;
+}
+
 int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
     int64_t total = 0;

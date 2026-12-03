@@ -12,6 +12,7 @@ import operator
 import os
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +52,7 @@ _GRAMMARS = {
 }
 # Class bits of native_bpe.c, each read from the regex engine the stock pre-tokenizer runs on.
 _CLASSES = (r"\p{L}", r"\p{N}", r"\s", _UPPERS, _LOWERS, r"[\r\n]")
+_NFC_STOP_BIT = 1 << len(_CLASSES)  # a code point after which NFC may differ from its input
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
@@ -71,7 +73,7 @@ def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
 
 def _classes_file(library: Path) -> Path:
     """The class table saved next to the library, named by the regex engine's version that produced it."""
-    return library.with_name(f"classes-{tokenizers.__version__}.bin")
+    return library.with_name(f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}.bin")
 
 
 @functools.lru_cache(maxsize=2)
@@ -92,7 +94,23 @@ def unicode_classes(library: Path | None) -> np.ndarray:
             text = "".join(map(chr, points))
             for _, (begin, end) in keep.pre_tokenize_str(text):
                 classes[points[begin:end]] |= 1 << bit
+    classes[_nfc_stop_points()] |= _NFC_STOP_BIT
     return classes
+
+
+def _nfc_stop_points() -> list[int]:
+    """Non ASCII code points NFC may change or compose with what precedes: unassigned in this Python's Unicode (so a
+    newer or older table only stops more rows), non starters, NFC_QC No, second characters of canonical pairs, and
+    Hangul vowel and trailing jamo."""
+    stop = {*range(0x1161, 0x1176), *range(0x11A8, 0x11C3)}
+    for cp in range(0x80, 0x110000):
+        c = chr(cp)
+        if unicodedata.category(c) in ("Cn", "Cs") or unicodedata.combining(c) or unicodedata.normalize("NFC", c) != c:
+            stop.add(cp)
+        parts = unicodedata.decomposition(c).split()
+        if len(parts) == 2 and not parts[0].startswith("<"):
+            stop.add(int(parts[1], 16))
+    return sorted(stop)
 
 
 def _grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
@@ -188,13 +206,14 @@ class NativeBpe:
         strings (a lone surrogate) so the caller encodes them the stock way."""
         texts, changed = texts_in, []
         try:
+            array = pa.array(texts, pa.string())
             if self.normalize is not None:
-                changed = [i for i, t in enumerate(texts) if t and not t.isascii() and self.normalize(t) != t]
+                changed = [i for i in self._nfc_candidates(array) if self.normalize(texts[i]) != texts[i]]
                 if changed:
                     texts = list(texts)
                     for i in changed:
                         texts[i] = None
-            array = pa.array(texts, pa.string())
+                    array = pa.array(texts, pa.string())
         except (pa.ArrowException, UnicodeError, TypeError):
             return None
         validity, offsets, data = array.buffers()
@@ -220,6 +239,22 @@ class NativeBpe:
         if changed:
             lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
         return lengths, ids
+
+    def _nfc_candidates(self, array: pa.Array) -> list[int]:
+        """The rows holding a code point NFC may change; every other row is NFC already."""
+        validity, offsets, data = array.buffers()
+        if data is None:
+            return []
+        marks = np.empty(len(array), dtype=np.uint8)
+        marked = self.lib.native_bpe_nfc_rows(
+            self.model,
+            offsets.address,
+            data.address,
+            validity.address if validity is not None else None,
+            len(array),
+            marks.ctypes.data,
+        )
+        return np.flatnonzero(marks).tolist() if marked else []
 
     def _stock_rows(self, lengths, ids, texts, rows, cap, eos):
         """Puts the stock ids of ``texts`` (cut at ``cap``, then ``eos``) in place of ``rows``."""
@@ -305,6 +340,8 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_free.restype = None
     lib.native_bpe_encode.argtypes = [p, p, p, p, n, i64, i32, i32, p, p]
     lib.native_bpe_encode.restype = i64
+    lib.native_bpe_nfc_rows.argtypes = [p, p, p, p, n, p]
+    lib.native_bpe_nfc_rows.restype = i64
     return lib
 
 

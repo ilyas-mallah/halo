@@ -7,10 +7,12 @@ import json
 import pickle
 import shutil
 import subprocess
+import unicodedata
 
 import numpy as np
+import pyarrow as pa
 import pytest
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import native_bpe
@@ -89,6 +91,39 @@ def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, n
     stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
     assert lengths.tolist() == [len(row) for row in stock]
     assert ids.tolist() == [token for row in stock for token in row]
+
+
+def _nfc_stop() -> np.ndarray:
+    stop = native_bpe.unicode_classes(None) & native_bpe._NFC_STOP_BIT != 0
+    stop[0xD800:0xE000] = False
+    return stop
+
+
+def test_code_points_outside_the_nfc_stop_set_are_nfc_on_their_own():
+    """Each one after a newline, which composes with nothing, so one crate call checks them all."""
+    clean = np.flatnonzero(~_nfc_stop())
+    clean = clean[(clean >= 0x80) & ((clean < 0xD800) | (clean >= 0xE000))]
+    text = "".join("\n" + chr(cp) for cp in clean)
+    assert normalizers.NFC().normalize_str(text) == text
+
+
+def test_every_second_character_of_a_canonical_pair_stops():
+    stop = _nfc_stop()
+    for cp in range(0x80, 0x110000):
+        parts = unicodedata.decomposition(chr(cp)).split()
+        if len(parts) == 2 and not parts[0].startswith("<"):
+            assert stop[int(parts[1], 16)], hex(cp)
+
+
+def test_the_nfc_scan_marks_rows_with_a_stop_code_point(library):
+    native = native_bpe.build_native_bpe(_tokenizer(_QWEN, True, _NFC), str(library))
+    texts = [*_TEXTS, None, "cafe\u0301", "caf\u00e9", "\uac00\u11a8", "\uac00", "\U00011935\U00011930"]
+    stop = _nfc_stop()
+    expected = [i for i, t in enumerate(texts) if t and any(stop[ord(c)] for c in t)]
+    assert native._nfc_candidates(pa.array(texts, pa.string())) == expected
+    rows = [t for t in texts if t is not None]
+    stock = [e.ids for e in native.backend.encode_batch_fast(rows, add_special_tokens=False)]
+    assert native.encode(rows, cap=None, eos=None, rejection=None)[1].tolist() == [t for row in stock for t in row]
 
 
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch):
