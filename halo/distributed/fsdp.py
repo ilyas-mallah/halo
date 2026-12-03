@@ -24,7 +24,6 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -46,15 +45,6 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
-
-# 1 links each decoder unit to the next with FSDP2's explicit forward prefetch, so a unit's all-gather is issued
-# at the previous unit's pre-forward instead of its own and hides under that unit's compute.
-FORWARD_PREFETCH_ENV = "HALO_FSDP2_FORWARD_PREFETCH"
-
-
-def forward_prefetch_enabled() -> bool:
-    """Whether :data:`FORWARD_PREFETCH_ENV` is set: torch 2.11 prefetches in backward by default, not forward."""
-    return env_flag(FORWARD_PREFETCH_ENV)
 
 
 class IdentityParamSet:
@@ -289,14 +279,6 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
-def _chain_forward_prefetch(entries: Sequence[FSDPModule]) -> None:
-    """Link each entry to the next with FSDP2's explicit forward prefetch, so a group's all-gather is issued at
-    its predecessor's pre-forward and waits there under that compute, not at its own first layer. The collectives
-    are the same ones, issued earlier: torch's ``_pre_forward`` walks the chain after its own group's gather."""
-    for here, target in zip(entries, entries[1:], strict=False):
-        here.set_modules_to_forward_prefetch([target])
-
-
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -417,10 +399,6 @@ def apply_fsdp2_per_layer(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
                 f"dtype per group: {sorted(set(split_off))}"
             )
-        if forward_prefetch_enabled():
-            # An MTP head runs from the backbone's forward hook, not between trunk units, so it stays out.
-            trunk_units = units[: len(units) - (head is not None)]
-            _chain_forward_prefetch([embed_backbone, *(layers[unit[0]] for unit in trunk_units)])
 
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
@@ -462,8 +440,6 @@ def _apply_fsdp2(
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:
             logger.info(f"    - Ignored params: {len(ignored_params)} (EP-module params and frozen dtype exclusions)")
-        if forward_prefetch_enabled():
-            logger.info("    - Explicit forward prefetch: next unit's all-gather issued under this unit's compute")
 
     sharded = apply_fsdp2_per_layer(
         model,
