@@ -41,7 +41,6 @@ from halo.runtime.consensus import (
     barrier_on_exit,
     rank_max,
     rank_min,
-    reject_across_ranks,
     reject_divergent_settings,
 )
 from halo.runtime.filesystem import is_fs_save_rank
@@ -125,6 +124,7 @@ class StepMemoryProbe:
         self._recompute_marks: list[list[tuple[object, object]]] = [[] for _ in layers]
         self._layer_input = 0
         self._tokens: int | None = None
+        self._most_tokens = 0
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in layers}
         for index, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
@@ -162,6 +162,7 @@ class StepMemoryProbe:
             non_torch_bytes=self._reader.non_torch(),
             static_bytes=self._static,
             tokens=self._tokens,
+            most_tokens=self._most_tokens,
         )
 
     def _read_and_reset_peak(self) -> int:
@@ -193,8 +194,10 @@ class StepMemoryProbe:
             self._in_backward_recompute = False
             tokens = _decoder_tokens(args, kwargs)
             if tokens is not None:
-                self._layer_input = args[0].untyped_storage().nbytes()
+                nbytes = args[0].untyped_storage().nbytes()
+                self._layer_input = nbytes if self._tokens is None else min(self._layer_input, nbytes)
                 self._tokens = tokens if self._tokens is None else min(self._tokens, tokens)
+                self._most_tokens = max(self._most_tokens, tokens)
             return function(*args, **kwargs)
         if self._in_backward_recompute:
             self._close_window()
@@ -408,14 +411,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
             return
-        reading, self._probe = self._probe.close(), None
-        # Joined before the reduce: a rank raising alone would strand its peers in it.
-        reject_across_ranks(
-            None if reading is not None else "no checkpointed layer recomputed in the measured step",
-            "The checkpointing plan's measurement",
-        )
+        probe, self._probe = self._probe, None
+        # A failing close is joined before the reduce: a rank raising alone would strand its peers in it.
+        guard = DeferredRankFailure("The checkpointing plan's measurement")
+        reading = guard.run(probe.close)
+        if reading is None:
+            guard.reason = guard.reason or "no checkpointed layer recomputed in the measured step"
+        guard.reject()
         bound = self.context.row_token_bound
-        fewest, negated_most = rank_min([reading.tokens, -reading.tokens])
+        fewest, negated_most = rank_min([reading.tokens, -reading.most_tokens])
         if -negated_most > bound:
             self._settle(args, model, frozenset())
             if is_global_main_process():
