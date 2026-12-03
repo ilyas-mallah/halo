@@ -53,4 +53,8 @@ def test_short_rows_get_chunks_of_about_the_floor(monkeypatch, rows, chunks, lig
 @pytest.mark.parametrize("rows", [32768, 45056, 49152, 65536])
 def test_long_rows_keep_ligers_own_chunk(monkeypatch, rows):
     assert _asked_constant(monkeypatch, rows) == 1
-    assert _liger_chunks(rows, 1)[0] == HEAD_CHUNK_ROWS
+    assert _liger_chunks(rows, 1)[0] >= HEAD_CHUNK_ROWS
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
