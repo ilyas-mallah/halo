@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
@@ -241,7 +242,7 @@ def build_text_batch_processor(
     truncate: bool = True,
     with_mask: bool = True,
     serialized: str | None = None,
-) -> Callable[[dict[str, list]], pa.Table]:
+) -> Callable[[dict[str, list | pa.Array]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it). The table it returns replaces the row and holds no other column, so a
@@ -256,13 +257,18 @@ def build_text_batch_processor(
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
     limits = cap if truncate else None, eos, rejection_ids[0] if rejection_ids else None
 
-    def process_batch(batch: dict[str, list]) -> pa.Table:
+    def process_batch(batch: dict[str, list | pa.Array]) -> pa.Table:
+        # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
-        usable = [isinstance(text, str) and bool(text) for text in texts]
+        texts = pc.if_else(pc.equal(texts, ""), None, texts) if (arrow := hasattr(texts, "to_pylist")) else texts
+        usable = texts.is_valid().to_pylist() if arrow else [isinstance(t, str) and bool(t) for t in texts]
         if native is not None:
-            encoded = native.encode([t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits)
+            encoded = native.encode(
+                texts if arrow else [t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits
+            )
             if encoded is not None:
                 return _token_columns(*encoded, usable, with_mask)
+        texts = texts.to_pylist() if arrow else texts
         encoded = iter(encode([text for text, keep in zip(texts, usable, strict=True) if keep]))
         rows = []
         for keep in usable:

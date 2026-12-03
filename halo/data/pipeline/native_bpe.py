@@ -146,7 +146,14 @@ class NativeBpe:
         self.serialized = text
         return True
 
-    def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None, special: bool = False):
+    def encode(
+        self,
+        texts_in: list | pa.StringArray,
+        cap: int | None,
+        eos: int | None,
+        rejection: int | None,
+        special: bool = False,
+    ):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
         if special and (post := self.backend.post_processor) and post.num_special_tokens_to_add(False):
             return _stock("special tokens a post-processor adds come from the stock way")
@@ -157,11 +164,11 @@ class NativeBpe:
                         return _stock("the encoder does not cover this tokenizer configuration")
             texts, stock = texts_in, []
             try:
-                array = pa.array(texts, pa.string())
-                if isinstance(array, pa.StringArray):
+                array = texts_in if isinstance(texts_in, pa.StringArray) else pa.array(texts, pa.string())
+                if isinstance(array, pa.StringArray) and not array.offset:
                     edits = {}
                     for i in self._nfc_candidates(array):
-                        original = texts[i]
+                        original = array[i].as_py()
                         normalized = self.normalize(original)
                         if original == normalized:
                             continue
@@ -172,7 +179,7 @@ class NativeBpe:
                         else:
                             edits[i] = normalized
                     if edits:
-                        texts = list(texts)
+                        texts = array.to_pylist()
                         for i, text in edits.items():
                             texts[i] = text
                         array = pa.array(texts, pa.string())
@@ -181,11 +188,11 @@ class NativeBpe:
             if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
                 return _stock("a batch Arrow cannot hold as one string array encodes the stock way")
             validity, offsets, data = array.buffers()
-            lengths = np.empty(len(texts), dtype=np.int32)
-            ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
+            lengths = np.empty(len(array), dtype=np.int32)
+            ids = np.empty((data.size if data is not None else 0) + len(array), dtype=np.int32)
             with self.lock:
                 total = self.lib.native_bpe_encode(
-                    self.model, *_addresses(offsets, data, validity), len(texts),
+                    self.model, *_addresses(offsets, data, validity), len(array),
                     2**31 - 1 if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
@@ -197,7 +204,8 @@ class NativeBpe:
             rows = stock + long
             if rows:
                 logger.info("The stock tokenizer encodes %d of this batch's rows", len(rows))
-                lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in rows], rows, cap, eos)
+                originals = [texts_in[i].as_py() if isinstance(texts_in, pa.StringArray) else texts_in[i] for i in rows]
+                lengths, ids = self._stock_rows(lengths, ids, originals, rows, cap, eos)
             return lengths, ids
         except Exception as error:
             return _stock(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
