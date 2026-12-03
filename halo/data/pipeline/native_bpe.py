@@ -10,7 +10,10 @@ import json
 import logging
 import operator
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import unicodedata
 from pathlib import Path
@@ -22,8 +25,6 @@ from tokenizers import Regex, Tokenizer, models
 from tokenizers.pre_tokenizers import Split
 from transformers import AutoTokenizer
 
-from halo.runtime import compiled_build
-
 logger = logging.getLogger(__name__)
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"
@@ -32,6 +33,8 @@ _REPO = Path(__file__).resolve().parents[3]
 # ISO C11 with no extension, so any C11 compiler builds it (the Halo image has gcc 13).
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
 _INT32_MAX = 2**31 - 1
+_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
+STATUS_KEY = "HALO_COMPILED_STATUS"  # every launch prints one line under this key, compiled or stock
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
 # Style 0 cuts words by case runs with an optional contraction suffix, style 1 takes contractions first, then letter runs.
@@ -57,19 +60,63 @@ _NFC_STOP_BIT = 1 << len(_CLASSES)  # a code point after which NFC may differ fr
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
-    """The one build call: compiled_build compiles the encoder with the system C compiler (no download) into
-    ``scratch``, keyed by the source hash so a later call reuses it, and saves the class table beside it. None means
-    the stock path, which the helper has announced on stderr with its reason."""
-
-    def build(work: Path, budget: compiled_build.Budget) -> Path:
-        library = compiled_build.compile_c([_SOURCE], work / "native_bpe.so", budget, flags=_FLAGS)
-        unicode_classes(None).tofile(_classes_file(library))
-        return library
-
+    """The one build: the system C compiler (no download) builds the encoder into ``scratch`` (``HALO_SCRATCH`` when it
+    is absolute, else the temp dir), keyed by the source and flags so later calls reuse it. The library is loaded once
+    as a test and saved with its class table, then published in one rename. None, announced, means the stock path."""
     named = _SOURCE.read_bytes() + " ".join(_FLAGS).encode()
-    key = f"native_bpe-{hashlib.sha256(named).hexdigest()[:16]}"
-    built = compiled_build.ensure(scratch or compiled_build.default_scratch(), key, build, repo=_REPO)
-    return built.artifact if built.compiled else None
+    chosen = Path(os.environ.get("HALO_SCRATCH") or tempfile.gettempdir())
+    chosen = Path(scratch or Path(chosen if chosen.is_absolute() else tempfile.gettempdir()) / "halo-compiled")
+    root = chosen.resolve() / f"native_bpe-{hashlib.sha256(named).hexdigest()[:16]}"
+    library, work = root / "native_bpe.so", root.with_name(f"{root.name}.work-{os.getpid()}")
+    if _complete(library):
+        _announce({"mode": "compiled", "reason": "reused", "artifact": str(library)})
+        return library
+    try:
+        if _REPO in (root, *root.parents):
+            raise ValueError("the scratch directory must be outside the repo tree")
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        built = subprocess.run(
+            [cc or "cc", *_FLAGS, "-o", work / library.name, _SOURCE], capture_output=True, text=True, timeout=_BUILD_S
+        )
+        if built.returncode:
+            raise OSError(
+                f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(built.stderr.split())[-300:]}"
+            )
+        load_library(work / library.name)
+        unicode_classes(None).tofile(_classes_file(work / library.name))
+        if not _complete(library):  # another process may have published the same build meanwhile
+            shutil.rmtree(root, ignore_errors=True)
+            os.replace(work, root)
+    except Exception as error:  # anything at all ends in the stock path
+        _report_unavailable(f"{type(error).__name__}: {error}")
+        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    _announce({"mode": "compiled", "reason": "built", "artifact": str(library)})
+    return library
+
+
+def _complete(library: Path) -> bool:
+    return library.is_file() and _classes_file(library).is_file()
+
+
+def load_library(path: Path) -> ctypes.CDLL:
+    """The library at ``path``, or the same bytes through an anonymous file when its mount is noexec. That file stays
+    open: the loader knows a library by its path, so a reused fd number would return the earlier library."""
+    try:
+        return ctypes.CDLL(str(path))
+    except OSError:
+        if not hasattr(os, "memfd_create"):
+            raise
+    fd = os.memfd_create(path.name, os.MFD_CLOEXEC)
+    try:
+        os.write(fd, path.read_bytes())
+        return ctypes.CDLL(f"/proc/self/fd/{fd}")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _classes_file(library: Path) -> Path:
@@ -323,7 +370,7 @@ def _added_tables(tokens) -> tuple:
 
 @functools.lru_cache(maxsize=2)
 def _load(path: str) -> ctypes.CDLL:
-    lib = compiled_build.load_library(Path(path))
+    lib = load_library(Path(path))
     p, n, i32, i64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int64
     lib.native_bpe_open.argtypes = [
         p,
@@ -361,11 +408,13 @@ def _rebuild(backend: Tokenizer, library: str):
 
 @functools.lru_cache(maxsize=1)
 def _report_unavailable(reason: str) -> None:
-    record = {"mode": compiled_build.STOCK, "reason": reason, "key": "native_bpe"}
-    line = (
-        f"WARNING native_bpe fell back to the STOCK path ({reason}). {compiled_build.STATUS_KEY} {json.dumps(record)}"
-    )
-    logger.warning(line)
+    _announce({"mode": "stock fallback", "reason": reason})
+
+
+def _announce(record: dict) -> None:
+    line = f"{STATUS_KEY} {json.dumps({'key': 'native_bpe', **record}, sort_keys=True)}"
+    if record["mode"] != "compiled":
+        line = f"WARNING native_bpe fell back to the STOCK path ({record['reason']}). {line}"
     sys.stderr.write(line + "\n")
 
 

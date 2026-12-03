@@ -202,12 +202,40 @@ def test_a_scratch_inside_the_repo_runs_stock_and_says_so(monkeypatch, capsys):
     assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
 
 
-def test_a_stock_record_is_retried_by_the_next_build(tmp_path):
+def test_a_partial_build_is_built_again(tmp_path):
     first = native_bpe.build_native_bpe_library(tmp_path)
-    status = first.parent / "status.json"
-    status.write_text(json.dumps({"mode": "stock fallback", "reason": "earlier failure", "artifact": None}))
+    native_bpe._classes_file(first).unlink()
     assert native_bpe.build_native_bpe_library(tmp_path) == first
-    assert json.loads(status.read_text())["mode"] == "compiled"
+    assert native_bpe._classes_file(first).is_file()
+
+
+def test_a_library_that_builds_but_does_not_load_is_stock(monkeypatch, tmp_path, capsys):
+    fake = tmp_path / "cc"
+    fake.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho junk > "$2"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    native_bpe._report_unavailable.cache_clear()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    assert "fell back to the STOCK path" in capsys.readouterr().err
+    assert list((tmp_path / "s").iterdir()) == []
+
+
+def test_a_library_on_a_noexec_mount_loads_through_memfd(library, monkeypatch):
+    real = ctypes.CDLL
+
+    def noexec(name, *args, **kw):
+        if name == str(library):
+            raise OSError("failed to map segment from shared object")
+        return real(name, *args, **kw)
+
+    monkeypatch.setattr(native_bpe.ctypes, "CDLL", noexec)
+    assert native_bpe.load_library(library).native_bpe_open
+
+
+def test_a_relative_scratch_builds_in_the_temp_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("HALO_SCRATCH", "halo-scratch")
+    monkeypatch.setattr(native_bpe.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert native_bpe.build_native_bpe_library().parents[1] == tmp_path / "halo-compiled"
 
 
 def test_a_damaged_saved_table_is_built_again(library, capsys):
