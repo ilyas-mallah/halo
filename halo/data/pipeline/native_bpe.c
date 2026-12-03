@@ -1,12 +1,9 @@
-/* Byte level BPE encoder driven by tables taken from a tokenizer.json: added token matching, the split grammar,
-   byte level merges and a per process piece cache, writing token ids straight into flat buffers. */
+/* Byte level BPE for Arrow string buffers. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Code point classes, one byte per code point, filled from the regex engine the stock tokenizer runs on. */
 enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32, NFC_STOP = 64 };
-/* Split grammars: words by case runs with an optional contraction suffix, or contractions first and letter runs. */
 enum { CASED_WORDS = 0, LETTER_RUNS = 1 };
 
 typedef struct {
@@ -20,7 +17,6 @@ typedef struct {
     int32_t id;
 } Word;
 
-/* A cached piece: up to CACHE_BYTES bytes and CACHE_IDS ids, overwritten on collision. */
 enum { CACHE_BYTES = 30, CACHE_IDS = 8, CACHE_SLOTS = 1 << 16 };
 typedef struct {
     uint32_t hash;
@@ -49,7 +45,6 @@ typedef struct {
     int contractions;
     int max_digits;
     Cached *cache;
-    /* Scratch for pieces of any length. */
     struct Symbol *symbols;
     uint64_t *heap;
     size_t scratch;
@@ -95,9 +90,7 @@ void native_bpe_free(Model *model) {
     free(model);
 }
 
-/* The tables, owned by the caller, in this order (TABLES in native_bpe.py), and the counts: merges, words, added
-   tokens, then the split settings. merges: rank ordered (left, right, joined). Spellings are NULL when merges always
-   run. */
+/* The caller owns the arrays in TABLES order. Merges are rank ordered. */
 enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, ORDER, SINGLE };
 enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT, STYLE, CONTRACTIONS, MAX_DIGITS };
 
@@ -323,8 +316,6 @@ static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *ou
     return count;
 }
 
-/* ---- Split grammar. Text is valid UTF-8 (Arrow strings). ---- */
-
 static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **next) {
     if (at >= end) {
         *next = at;
@@ -352,7 +343,6 @@ static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *e
     return cp < 0x110000 ? model->classes[cp] : 0;
 }
 
-/* Not a newline, letter or number: the optional lead character of a word. */
 static int is_lead(unsigned cls) { return !(cls & (LETTER | NUMBER | NEWLINE)); }
 
 typedef struct {
@@ -406,7 +396,6 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
     unsigned first = class_at(model, start, end, &after);
     int lead = is_lead(first);
     if (model->style == LETTER_RUNS) {
-        /* A contraction first, then an optional lead character and one run of letters. */
         const uint8_t *at = apostrophe(start, end), *next;
         if (at > start)
             return at;
@@ -487,8 +476,6 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
     return NULL;
 }
 
-/* Marks the valid rows holding a code point NFC may change or compose (NFC_STOP), so only those need the
-   normalizer; the others are already NFC. Returns how many it marked. */
 int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                             int64_t count, uint8_t *marks) {
     int64_t marked = 0;
@@ -512,9 +499,7 @@ int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const ui
     return marked;
 }
 
-/* Encodes count rows of Arrow string buffers. An invalid row gets the rejection id when it is >= 0, every other row
-   is cut at cap ids and gets eos when it is >= 0. lengths takes each row's id count. out must hold one id per text
-   byte plus one per row. Returns the total, or -1 when scratch memory runs out. */
+/* Output holds one id per byte plus one per row. Returns total ids or -1 on allocation failure. */
 int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
     int64_t total = 0;

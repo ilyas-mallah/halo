@@ -1,6 +1,4 @@
-"""Compiled byte level BPE for the raw text map. The tables come from the active tokenizer's own ``tokenizer.json``;
-the encode runs in ``native_bpe.c``, built with the system C compiler into a scratch directory. A configuration it
-does not recognise leaves the stock encoder in place, and so does a failed build, with one line on stderr."""
+"""Builds a native byte level BPE encoder from the active tokenizer configuration."""
 
 import ctypes
 import functools
@@ -24,12 +22,10 @@ from halo.env import env_str
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"
 _SOURCE = Path(__file__).with_suffix(".c")
-# ISO C11 with no extension, so any C11 compiler builds it (the Halo image has gcc 13).
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
 _INT32_MAX = 2**31 - 1
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
-# Style 0 cuts words by case runs with an optional contraction suffix, style 1 takes contractions first, then letter runs.
 _UPPERS = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]"
 _LOWERS = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
 _LEAD = r"[^\r\n\p{L}\p{N}]?"
@@ -62,14 +58,12 @@ def _save_classes(library: Path) -> list[Path]:
 
 
 def _classes_file(library: Path) -> Path:
-    """The class table saved next to the library, named by the regex engine's version that produced it."""
     return library.with_name(f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}.bin")
 
 
 @functools.lru_cache(maxsize=2)
 def unicode_classes(library: Path | None) -> np.ndarray:
-    """One byte of class bits per code point, from the same regex engine the stock split runs on: read from the
-    table the build saved next to ``library`` for this engine version, else computed (about a second)."""
+    """Reads or builds one byte of stock regex classes per code point."""
     saved = _classes_file(library) if library is not None else None
     if saved is not None and saved.exists():
         classes = np.fromfile(saved, dtype=np.uint8)
@@ -89,9 +83,7 @@ def unicode_classes(library: Path | None) -> np.ndarray:
 
 
 def _nfc_stop_points() -> list[int]:
-    """Non ASCII code points NFC may change or compose with what precedes: unassigned in this Python's Unicode (so a
-    newer or older table only stops more rows), non starters, NFC_QC No, second characters of canonical pairs, and
-    Hangul vowel and trailing jamo."""
+    """Finds non-ASCII inputs NFC can change, including unknown points and composition tails."""
     stop = {*range(0x1161, 0x1176), *range(0x11A8, 0x11C3)}
     for cp in range(0x80, 0x110000):
         c = chr(cp)
@@ -104,8 +96,7 @@ def _nfc_stop_points() -> list[int]:
 
 
 def _grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
-    """The scanner settings for a tokenizer.json this encoder reproduces exactly and whether it normalizes to NFC, else
-    None."""
+    """Returns the exact scanner settings and NFC flag for supported tokenizers."""
     model = spec.get("model") or {}
     added = spec.get("added_tokens", ())
     if any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added):
@@ -134,7 +125,6 @@ def _grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
     ):
         return None
     post = spec.get("post_processor")
-    # Without special tokens neither of these changes an id.
     if post is not None and post.get("type") not in ("ByteLevel", "TemplateProcessing"):
         return None
     grammar = _GRAMMARS.get((split.get("pattern") or {}).get("Regex"))
@@ -142,7 +132,6 @@ def _grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
 
 
 def _byte_alphabet() -> list[str]:
-    """The character ByteLevel spells each byte with."""
     printable = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     shifted = iter(range(256, 512))
     return [chr(b if b in printable else next(shifted)) for b in range(256)]
@@ -154,7 +143,6 @@ class NativeBpe:
     def __init__(self, library: Path, backend: Tokenizer, tables: dict):
         self.library, self.backend = library, backend
         style, contractions, digits, nfc, has_words = (int(v) for v in tables["settings"])
-        # Rows the normalizer would change take the stock call, so only text it leaves as is reaches the scanner.
         self.normalize = backend.normalizer.normalize_str if nfc else None
         self.lib = _load(str(library))
         self.model = None
@@ -177,8 +165,7 @@ class NativeBpe:
         return _rebuild, (self.backend, str(self.library))
 
     def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
-        """``(lengths, ids)`` for ``texts``, None marking a rejected row, or None, announced, when the caller should
-        encode the batch the stock way: texts Arrow cannot hold as one array (a lone surrogate), or any failure here."""
+        """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
         try:
             return self._encode(texts_in, cap, eos, rejection)
         except Exception as error:
@@ -317,7 +304,6 @@ def _library() -> Path | None:
 
 
 def _tables(spec: dict) -> dict | None:
-    """The flat arrays the C model is opened from, or None for a configuration the encoder does not cover."""
     settings = _grammar(spec)
     if settings is None:
         return None
@@ -368,9 +354,7 @@ def _checked(tables: dict) -> dict:
 
 
 def _saved_tables(backend: Tokenizer, library: Path) -> dict | None:
-    """The tables of ``backend``, saved beside the library under the hash of its serialized configuration, so a later
-    launch with the same tokenizer loads them instead of building them again. None when the encoder does not cover
-    it, which is saved too."""
+    """Caches tables and unsupported configurations by layout and serialized tokenizer."""
     text = backend.to_str()
     saved = library.with_name(f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz")
     if saved.exists():
