@@ -20,7 +20,7 @@ from tokenizers.pre_tokenizers import Split
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.env import env_str
 
-LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"
+LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
 _SOURCE = Path(__file__).with_suffix(".c")
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
 _INT32_MAX = 2**31 - 1
@@ -98,17 +98,15 @@ def _nfc_stop_points() -> list[int]:
 def _grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
     """Returns the exact scanner settings and NFC flag for supported tokenizers."""
     model = spec.get("model") or {}
-    added = spec.get("added_tokens", ())
+    added, normalizer = spec.get("added_tokens", ()), spec.get("normalizer")
     if any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added):
         return None
     if (
         model.get("type") != "BPE"
         or model.get("dropout") is not None
         or model.get("unk_token") is not None
-        or model.get("continuing_subword_prefix")
-        or model.get("end_of_word_suffix")
-        or model.get("byte_fallback")
-        or spec.get("normalizer") not in (None, {"type": "NFC"})
+        or any(map(model.get, ("continuing_subword_prefix", "end_of_word_suffix", "byte_fallback")))
+        or normalizer not in (None, {"type": "NFC"})
     ):
         return None
     pre = spec.get("pre_tokenizer") or {}
@@ -128,7 +126,7 @@ def _grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
     if post is not None and post.get("type") not in ("ByteLevel", "TemplateProcessing"):
         return None
     grammar = _GRAMMARS.get((split.get("pattern") or {}).get("Regex"))
-    return None if grammar is None else (grammar, spec.get("normalizer") is not None)
+    return None if grammar is None else (grammar, normalizer is not None)
 
 
 def _byte_alphabet() -> list[str]:
@@ -145,7 +143,6 @@ class NativeBpe:
         style, contractions, digits, nfc, has_words = (int(v) for v in tables["settings"])
         self.normalize = backend.normalizer.normalize_str if nfc else None
         self.lib = _load(str(library))
-        self.model = None
         self.lock = threading.Lock()
         self.tables, self.classes = tables, unicode_classes(library)
         pointers = [tables[name].ctypes.data for name in _TABLES]
@@ -162,7 +159,7 @@ class NativeBpe:
             self.lib.native_bpe_free(self.model)
 
     def __reduce__(self):
-        return _rebuild, (self.backend, str(self.library))
+        return build_native_bpe, (self.backend, str(self.library))
 
     def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
@@ -251,7 +248,7 @@ def _word_table(vocab: dict, alphabet: list[str]) -> tuple[bytes, np.ndarray, np
     values = np.where(points < 512, to_byte[np.minimum(points, 511)], -1)
     lengths = np.fromiter(map(len, tokens), dtype=np.int64, count=len(tokens))
     starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
-    keep = np.add.reduceat(values < 0, starts) == 0 if len(tokens) else np.zeros(0, dtype=bool)
+    keep = np.add.reduceat(values < 0, starts) == 0
     spelled = values[np.repeat(keep, lengths)].astype(np.uint8).tobytes()
     offsets = np.concatenate(([0], np.cumsum(lengths[keep]))).astype(np.uint32)
     ids = np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1)[keep]
@@ -291,18 +288,6 @@ def _load(path: str) -> ctypes.CDLL:
     return lib
 
 
-def _rebuild(backend: Tokenizer, library: str):
-    return build_native_bpe(backend, library)
-
-
-def _library() -> Path | None:
-    """``HALO_NATIVE_BPE_LIBRARY`` when set (``0`` turns the encoder off), else the build in the shared scratch."""
-    configured = env_str(LIBRARY_ENV)
-    if configured == "0":
-        return None
-    return Path(configured) if configured else build_native_bpe_library()
-
-
 def _tables(spec: dict) -> dict | None:
     settings = _grammar(spec)
     if settings is None:
@@ -313,13 +298,15 @@ def _tables(spec: dict) -> dict | None:
     if max([*vocab.values(), *(t["id"] for t in added)], default=0) > _INT32_MAX:
         return None
     alphabet = _byte_alphabet()
+    byte_ids = np.array([vocab[ch] for ch in alphabet], dtype=np.int32)
+    has_words = bool(model.get("ignore_merges"))
     words, word_offsets, word_ids = b"", np.zeros(1, np.uint32), np.zeros(0, np.int32)
-    if model.get("ignore_merges"):
+    if has_words:
         words, word_offsets, word_ids = _word_table(vocab, alphabet)
     added_text, added_offsets, added_ids, buckets, order, single = _added_tables(added)
     return {
-        "settings": np.array([style, contractions, digits, nfc, bool(model.get("ignore_merges"))], dtype=np.int32),
-        "byte_ids": np.array([vocab[ch] for ch in alphabet], dtype=np.int32),
+        "settings": np.array([style, contractions, digits, nfc, has_words], dtype=np.int32),
+        "byte_ids": byte_ids,
         "merges": _merge_table(vocab, model["merges"]),
         "words": np.frombuffer(words, dtype=np.uint8),
         "word_offsets": word_offsets,
@@ -377,7 +364,10 @@ def _saved_tables(backend: Tokenizer, library: Path) -> dict | None:
 def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
     try:
-        path = Path(library) if library else _library()
+        configured = library or env_str(LIBRARY_ENV)
+        if not library and configured == "0":
+            return None
+        path = Path(configured) if configured else build_native_bpe_library()
         if path is None:
             return None
         tables = _saved_tables(backend, path) if isinstance(backend.model, models.BPE) else None
