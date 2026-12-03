@@ -20,7 +20,7 @@ from halo.env import env_str
 STATUS_KEY = "HALO_COMPILED_STATUS"  # one line per library under this key on every launch, compiled or stock
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
-_MANIFEST = "sha256"  # the published files and their digests
+_MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 
 
 def build_library(
@@ -31,8 +31,8 @@ def build_library(
     it, and all are published in one rename with their digests. None, announced, means the stock path."""
     key = source.stem
     named = source.read_bytes() + " ".join(flags).encode()
-    chosen = Path(env_str("HALO_SCRATCH") or tempfile.gettempdir())
-    chosen = Path(scratch or Path(chosen if chosen.is_absolute() else tempfile.gettempdir()) / "halo-compiled")
+    configured = Path(env_str("HALO_SCRATCH") or "")
+    chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
     root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
     library, work = root / f"{key}.so", root.with_name(f"{root.name}.work-{os.getpid()}")
     if _complete(root):
@@ -80,7 +80,7 @@ def _complete(root: Path) -> bool:
     """The folder holds every file it was published with, unchanged, so other bytes under the same names rebuild."""
     try:
         listed = (root / _MANIFEST).read_text()
-        return bool(listed) and listed == _manifest([root / line[66:] for line in listed.splitlines()])
+        return bool(listed) and listed == _manifest([root / line.split("  ", 1)[1] for line in listed.splitlines()])
     except OSError:
         return False
 
