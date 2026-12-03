@@ -12,21 +12,22 @@ import numpy as np
 from tokenizers import Tokenizer
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
+CASED_WORDS, LETTER_RUNS = 0, 1  # the styles of native_bpe.c
 UPPERS = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]"
 LOWERS = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
 _LEAD = r"[^\r\n\p{L}\p{N}]?"
 _CONTRACTION = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-_TAIL = r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+_TAIL = r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"  # LETTER_RUNS drops the slash
 GRAMMARS = {
     **{
         f"{_LEAD}{UPPERS}*{LOWERS}+{suffix}|{_LEAD}{UPPERS}+{LOWERS}*{suffix}|{digits}|{_TAIL}": (
-            0,
+            CASED_WORDS,
             int(bool(suffix)),
             n,
         )
         for suffix, digits, n in ((_CONTRACTION, r"\p{N}{1,3}", 3), ("", r"\p{N}", 1))
     },
-    rf"{_CONTRACTION[:-1]}|{_LEAD}\p{{L}}+|\p{{N}}| ?[^\s\p{{L}}\p{{N}}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+": (1, 1, 1),
+    rf"{_CONTRACTION[:-1]}|{_LEAD}\p{{L}}+|\p{{N}}|{_TAIL.replace('/', '')}": (LETTER_RUNS, 1, 1),
 }
 
 
