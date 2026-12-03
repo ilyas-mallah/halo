@@ -2,6 +2,7 @@
 
 import ctypes
 import functools
+import hashlib
 import sys
 import threading
 from pathlib import Path
@@ -19,6 +20,8 @@ from halo.env import env_str
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
 _SOURCE = Path(__file__).with_suffix(".c")
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
+# The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
+SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
 
 
