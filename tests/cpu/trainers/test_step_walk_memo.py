@@ -4,6 +4,7 @@ object, still follow a replaced model and a flipped ``requires_grad``, and class
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 from torch import nn
 
@@ -75,3 +76,7 @@ def test_a_replaced_model_is_walked_again():
     assert host._classify_deferred_params(ep_cfg)[1][0] is first[0].weight
     host.model = second
     assert host._classify_deferred_params(ep_cfg)[1][0] is second[0].weight
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

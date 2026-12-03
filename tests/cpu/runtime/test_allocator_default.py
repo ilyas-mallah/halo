@@ -47,3 +47,7 @@ def test_expandable_segments_active_reads_the_name_torch_applies(monkeypatch, na
     for name, value in names.items():
         monkeypatch.setenv(name, value)
     assert expandable_segments_active() is active
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
