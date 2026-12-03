@@ -136,7 +136,7 @@ def install_recompute_scopes(model) -> int:
     return installed
 
 
-_RANDOM_FIELD = re.compile(r"dropout|jitter|noise|drop_path|layerdrop|stochastic|drop_rate")
+_RANDOM_FIELD = re.compile(r"drop|jitter|noise|stochastic")
 
 
 def _config_draws_random_numbers(value) -> bool:
