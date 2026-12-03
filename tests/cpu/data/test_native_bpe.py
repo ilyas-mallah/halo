@@ -180,6 +180,30 @@ def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, 
     assert "ZeroDivisionError" in capsys.readouterr().err
 
 
+class _ArrowInChunks:
+    """Stands in for ``pa`` in ``native_bpe``: ``array`` answers in chunks, as it does past 2 GiB of text."""
+
+    def __getattr__(self, name):
+        return (lambda *args: pa.chunked_array([pa.array(*args)])) if name == "array" else getattr(pa, name)
+
+
+def test_a_batch_arrow_answers_in_chunks_gives_the_stock_rows(library, monkeypatch, capsys):
+    """Chunks have no flat buffers for C, so the map returns the stock rows and says so."""
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
+    batch = {"text": [*_TEXTS[1:], "", None]}
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
+    stock = build_text_batch_processor(tokenizer, 16)(batch)
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, str(library))
+    native_map = build_text_batch_processor(tokenizer, 16)
+    compiled_library.report_unavailable.cache_clear()
+    capsys.readouterr()
+    monkeypatch.setattr(native_bpe, "pa", _ArrowInChunks())
+    result = native_map(batch)
+    assert result.to_pydict() == stock.to_pydict()
+    assert result.schema == stock.schema
+    assert "one string array encodes the stock way" in capsys.readouterr().err
+
+
 def test_a_partial_build_is_built_again(tmp_path):
     first = native_bpe.build_native_bpe_library(tmp_path)
     native_bpe_classes.classes_file(first).unlink()
