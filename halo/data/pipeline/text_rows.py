@@ -24,7 +24,7 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.native_bpe import NativeBpe, build_native_bpe, encoder_facts
-from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.data.pipeline.rejected_rows import RejectedRows, build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -257,6 +257,7 @@ def build_text_batch_processor(
     with_mask: bool = True,
     serialized: str | None = None,
     saved: tuple | None = None,
+    refuse_rejected: bool = False,
 ) -> Callable[[dict[str, list | pa.Array]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
@@ -267,7 +268,8 @@ def build_text_batch_processor(
     anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
     tokenizer found nothing in, and every other row of a usable document holds at least its EOS. ``serialized``
     is the backend's ``to_str()`` when the caller has it already. ``saved`` is the encoder and EOS id of
-    ``native_bpe.saved_encoder``: no tokenizer is read then, and a batch that encoder does not take raises."""
+    ``native_bpe.saved_encoder``: no tokenizer is read then, and a batch that encoder does not take raises.
+    ``refuse_rejected`` raises :class:`RejectedRows` on a batch with a rejected text, before it is encoded."""
     native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized, saved)
     encode = None if saved else build_text_encoder(tokenizer)
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
@@ -278,6 +280,8 @@ def build_text_batch_processor(
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
         texts = pc.if_else(pc.equal(texts, ""), None, texts) if (arrow := hasattr(texts, "to_pylist")) else texts
         usable = texts.is_valid().to_pylist() if arrow else [isinstance(t, str) and bool(t) for t in texts]
+        if refuse_rejected and not all(usable):
+            raise RejectedRows("a null or empty text is rejected before the pack")
         if native is not None:
             encoded = native.encode(
                 texts if arrow else [t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits

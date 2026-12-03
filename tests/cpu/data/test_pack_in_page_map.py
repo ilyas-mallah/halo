@@ -14,14 +14,15 @@ from datasets import Dataset, load_dataset
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from halo.data.pipeline import native_bpe, parquet_pages
+from halo.data.pipeline import native_bpe, parquet_pages, text_rows
 from halo.data.pipeline.coordinated_map import (
     PACK_BATCH_ROWS,
-    RejectedRows,
     coordinated_pack,
     pack_whole_windows,
     scratch_dataset_maps,
 )
+from halo.data.pipeline.rejected_rows import RejectedRows
+from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
@@ -187,6 +188,29 @@ def test_a_rejected_row_leaves_the_split_to_the_stages(workers, tmp_path, monkey
     stock = preprocess_dataset(_stock(path, tmp_path), _fast_tokenizer(), config)["train"]
     assert _rows(baked) == _rows(stock)
     assert sum(len(lengths) for lengths in stock["seq_lengths"]) == _ROWS - 1
+
+
+@pytest.mark.parametrize("rejected", ["", None])
+def test_the_fused_maps_processor_refuses_a_rejected_text_before_it_encodes(rejected, monkeypatch):
+    monkeypatch.setattr(text_rows, "build_text_encoder", lambda tokenizer: lambda texts: pytest.fail("encoded"))
+    process = build_text_batch_processor(_fast_tokenizer(), max_length=_SEQ_LENGTH, refuse_rejected=True)
+    with pytest.raises(RejectedRows):
+        process({"text": pa.array(["alpha beta", rejected, "gamma"], pa.string())})
+
+
+@pytest.mark.parametrize("rows", [1, PACK_BATCH_ROWS + 1])
+def test_a_file_of_few_rows_packs_as_the_stages(rows, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HALO_DATASET_NUM_PROC", "16")
+    config = _config("bfd", 16)
+    texts = [f"alpha beta gamma delta {_WORDS[row % 4]}" for row in range(rows)]
+    pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
+
+    packed = tokenize_packed(parquet_pages.ParquetPages(path, path), _fast_tokenizer(), config)
+    tokenized = tokenize_dataset(_stock(path, tmp_path), _fast_tokenizer(), config)
+    staged = coordinated_pack(tokenized, seq_length=_SEQ_LENGTH, strategy="bfd", num_proc=16)
+
+    assert packed is not None and _rows(packed) == _rows(staged)
 
 
 def test_a_bake_of_a_clean_file_stores_the_stock_bakes_rows(tmp_path, monkeypatch):

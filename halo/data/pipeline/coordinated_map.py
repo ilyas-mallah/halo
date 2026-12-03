@@ -38,6 +38,7 @@ from halo.data.pipeline.map_column_types import (
 )
 from halo.data.pipeline.pack_spans import gather_bfd_packs
 from halo.data.pipeline.rejected_rows import (
+    RejectedRows,
     dataset_total_size,
     has_only_valid_rows,
     is_valid_example,
@@ -560,10 +561,6 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables(
         [_pack_window(rows[start : start + PACK_BATCH_ROWS], seq_length, strategy) for start in starts]
     )
-
-
-class RejectedRows(ValueError):
-    """Rows hold one the filter before the pack drops, which moves every later pack window."""
 
 
 def pack_whole_windows(rows: pa.Table, seq_length: int, strategy: str) -> pa.Table:

@@ -20,6 +20,10 @@ _PART_TEXT_FIELDS = ("text", "thinking")
 _VALIDITY_BATCH_ROWS = 10_000  # rows per Arrow batch of :func:`has_only_valid_rows`
 
 
+class RejectedRows(ValueError):
+    """Rows hold one the filter before the pack drops, which moves every later pack window."""
+
+
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
     """The typed row a tokenizing map emits for a dropped row, each column a one-element list of the real type. Never
     ``None`` or ``[]``: a worker whose first batch is all rejected would infer a ``null`` column and fail casting the
