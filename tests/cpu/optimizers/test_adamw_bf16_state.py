@@ -30,9 +30,7 @@ def _snapshot(optimizer, params):
 def _step(optimizer, params, step, *, skip=False, missing=False):
     for index, param in enumerate(params):
         param.grad = (
-            None
-            if missing and index == 1
-            else torch.full_like(param, float("nan") if skip else (step + index) / 32)
+            None if missing and index == 1 else torch.full_like(param, float("nan") if skip else (step + index) / 32)
         )
     optimizer.defer_grad_scale(torch.tensor(0.5))
     optimizer.skip_next_step_if(torch.tensor(skip))
