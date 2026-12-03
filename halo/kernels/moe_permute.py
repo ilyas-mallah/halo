@@ -230,18 +230,22 @@ class MoEExpertBiasGather(torch.autograd.Function):
         return onehot @ grad_out, None
 
 
-def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:
+def warm_permute_kernels(
+    num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype, out_width: int | None = None
+) -> None:
     """Call with grad enabled. The operands are zeros, drawn from no generator, so a call inside a recompute region
-    leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone."""
+    leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone. ``out_width`` is the
+    wire's row width, so the padded strides the layer runs are the ones warmed."""
     sorted_token_idx = torch.arange(num_tokens, device=device).repeat_interleave(top_k)
     inv_map = build_inv_map(sorted_token_idx, num_tokens, top_k)
     n_sorted = sorted_token_idx.numel()
-    tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
+    plane = torch.zeros((num_tokens, out_width or hidden), device=device, dtype=dtype, requires_grad=True)
+    tokens = plane[:, :hidden]
     expert_out = torch.zeros((n_sorted, hidden), device=device, dtype=dtype, requires_grad=True)
     weights = torch.zeros((n_sorted,), device=device, dtype=dtype, requires_grad=True)
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
-    unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
-    torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
+    unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map, out_width)
+    torch.autograd.grad(permuted.sum() + unpermuted.sum(), (plane, expert_out, weights))
     _warm_index_select(hidden, device, dtype)
 
 

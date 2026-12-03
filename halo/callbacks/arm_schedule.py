@@ -1,6 +1,6 @@
 """An in process arm schedule: one launch walks blocks of steps, each under one arm, and times every step per arm.
 ``HALO_ARM_SCHEDULE=<first>:<block>:<arm>,...`` (off unless set); an arm is ``off`` or ``+`` joined ``o4``, ``o7``,
-``shared``, ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip,
+``shared``, ``nopad`` (W27 off), ``wire<N>``. ``HALO_ARM_TRACE=wait,warmup,active,repeat,ranks`` adds a profiler window whose steps the medians skip,
 and ``HALO_ARM_TRACE_STACK=<ranks>`` gives those ranks' window python stacks (the host timeline).
 Each rank writes ``arms-rank<N>.json`` to ``HALO_ARM_OUT``."""
 
@@ -22,6 +22,7 @@ from transformers import TrainerCallback
 from halo.callbacks.rank_ledger import ledger_callbacks
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.diagnostics.profiling import should_profile_this_rank
+from halo.distributed.expert_parallel.deepep import backends as deepep_backends
 from halo.distributed.expert_parallel.moe_layer import layer as moe_layer
 from halo.distributed.expert_parallel.moe_layer import wire_pipeline
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
@@ -40,9 +41,9 @@ def parse_schedule(text: str) -> tuple[int, int, list[str]]:
 
 def parse_arm(name: str) -> dict:
     """The switch state of one arm; a switch the arm does not name is off."""
-    state = {"o4": False, "o7": False, "shared": False, "wire": 1}
+    state = {"o4": False, "o7": False, "shared": False, "nopad": False, "wire": 1}
     for part in [] if name == "off" else name.split("+"):
-        if part in ("o4", "o7", "shared"):
+        if part in ("o4", "o7", "shared", "nopad"):
             state[part] = True
         elif part.startswith("wire") and part[4:].isdigit():
             state["wire"] = int(part[4:])
@@ -74,6 +75,7 @@ def apply_arm(state: dict, model=None, optimizer=None) -> dict:
     """Set the arm's switches in this process; the returned dict says which took effect."""
     wire_pipeline.WIRE_CHUNKS = state["wire"]
     moe_layer._SHARED_OVERLAP_ENABLED = state["shared"]
+    deepep_backends.PAD_ONCE = not state["nopad"]
     # O7 is read from the environment at every step's expert divide.
     if state["o7"]:
         os.environ[FUSED_EXPERT_DIVIDE_ENV] = "1"

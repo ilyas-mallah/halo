@@ -11,6 +11,7 @@ import halo.distributed.expert_parallel.moe_layer.layer as layer_module
 import halo.distributed.expert_parallel.moe_layer.wire_pipeline as wire_module
 from halo.callbacks.arm_schedule import (
     ArmSchedule,
+    apply_arm,
     arm_callbacks,
     parse_arm,
     parse_schedule,
@@ -18,12 +19,14 @@ from halo.callbacks.arm_schedule import (
     summarize,
 )
 from halo.callbacks.torch_profiler import TorchProfilerCallback
+from halo.distributed.expert_parallel.deepep import backends as backends_module
 
 
 @pytest.fixture(autouse=True)
 def restore_switches(monkeypatch):
     monkeypatch.setattr(wire_module, "WIRE_CHUNKS", 1)
     monkeypatch.setattr(layer_module, "_SHARED_OVERLAP_ENABLED", False)
+    monkeypatch.setattr(backends_module, "PAD_ONCE", True)
     monkeypatch.delenv("HALO_FUSED_EXPERT_DIVIDE", raising=False)
 
 
@@ -92,6 +95,13 @@ def test_nothing_is_added_without_the_schedule_env(monkeypatch):
     assert arm_callbacks() == []
     monkeypatch.setenv("HALO_ARM_SCHEDULE", "1:2:off,o4")
     assert [type(cb) for cb in arm_callbacks()] == [ArmSchedule]
+
+
+def test_the_nopad_arm_turns_pad_once_off_and_the_next_arm_back_on():
+    apply_arm(parse_arm("nopad+wire2"))
+    assert backends_module.PAD_ONCE is False and wire_module.WIRE_CHUNKS == 2
+    apply_arm(parse_arm("off"))
+    assert backends_module.PAD_ONCE is True and wire_module.WIRE_CHUNKS == 1
 
 
 def test_only_the_trace_stack_ranks_record_python_stacks(monkeypatch, tmp_path):

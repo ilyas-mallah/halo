@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import halo.kernels.moe_permute as permute_module
+from halo.distributed.expert_parallel.deepep import backends as backends_module
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPCombineFunction, DeepEPDispatchFunction
@@ -201,6 +203,32 @@ def test_the_gradient_of_a_gather_takes_its_input_row_stride():
         assert grads[name].stride() == (width, 1), f"{name}: {grads[name].stride()}"
 
     assert torch.equal(grads["wire"], grads["plain"])
+
+
+def test_the_nopad_switch_gives_the_hidden_width_and_recognises_no_plane(monkeypatch):
+    """What the arm schedule's ``nopad`` block runs: the producers keep the hidden width and every plane is copied."""
+    backend = _Backend(HIDDEN, pad_once=True)
+    plane = torch.randn(ROWS, WIRE)[:, :HIDDEN]
+    assert _ElasticBackend.wire_width.fget(backend) == WIRE
+    assert _ElasticBackend._wire_plane(backend, plane) is not None
+    monkeypatch.setattr(backends_module, "PAD_ONCE", False)
+    assert _ElasticBackend.wire_width.fget(backend) == HIDDEN
+    assert _ElasticBackend._wire_plane(backend, plane) is None
+
+
+def test_the_warm_up_runs_the_padded_stride():
+    """The warm up hands the unpermute the wire width and the gather a wire plane view, the calls a padded layer makes."""
+    seen = []
+    real = gather_reduce_rows
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("out_width"))
+        return real(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(permute_module, "gather_reduce_rows", spy)
+        permute_module.warm_permute_kernels(ROWS, HIDDEN, TOP_K, torch.device("cpu"), torch.float32, WIRE)
+    assert WIRE in seen
 
 
 def test_a_layer_without_padding_never_leaves_its_hidden_width():

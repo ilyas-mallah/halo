@@ -41,6 +41,9 @@ from halo.runtime.ranks import get_local_world_size, has_process_group, is_globa
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 
+# Producers lay rows out at the wire width, so the pad copy is skipped; the arm schedule's ``nopad`` clears it.
+PAD_ONCE = True
+
 logger = logging.getLogger(__name__)
 
 # ``warn_once`` scope of the knob warnings: every MoE layer builds its own backend.
@@ -444,7 +447,7 @@ class _ElasticBackend(DeepEPBackend):
 
     @property
     def wire_width(self) -> int:
-        return self._padded_hidden
+        return self._padded_hidden if PAD_ONCE else self._d.hidden_dim
 
     def contiguous_input(self, t: torch.Tensor) -> torch.Tensor:
         return t if self._wire_plane(t) is not None else t.contiguous()
@@ -453,7 +456,13 @@ class _ElasticBackend(DeepEPBackend):
         """The padded rows ``t`` is the leading columns of, when its producer laid them out at the wire width
         (:func:`gather_reduce_rows` with ``out_width``): a 2-D view with the wire's row stride, whole rows in storage."""
         wire = self._padded_hidden
-        if not (self._needs_pad and t.dim() == 2 and t.stride() == (wire, 1) and t.shape[1] == self._d.hidden_dim):
+        if not (
+            PAD_ONCE
+            and self._needs_pad
+            and t.dim() == 2
+            and t.stride() == (wire, 1)
+            and t.shape[1] == self._d.hidden_dim
+        ):
             return None
         end = (t.storage_offset() + t.shape[0] * wire) * t.element_size()
         if end > t.untyped_storage().nbytes():
