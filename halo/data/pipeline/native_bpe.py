@@ -218,26 +218,18 @@ class NativeBpe:
         self.model = None
         self.lock = threading.Lock()
         self.tables, self.classes = tables, unicode_classes(library)
-        t = {name: array.ctypes.data for name, array in tables.items()}
-        self.model = self.lib.native_bpe_open(
-            t["byte_ids"],
-            self.classes.ctypes.data,
-            t["merges"],
+        pointers = [tables[name].ctypes.data for name in _TABLES]
+        pointers[_TABLES.index("words")] = pointers[_TABLES.index("words")] if has_words else None
+        counts = [
             len(tables["merges"]),
-            t["words"] if has_words else None,
-            t["word_offsets"],
-            t["word_ids"],
             len(tables["word_ids"]),
-            t["added_text"],
-            t["added_offsets"],
-            t["added_ids"],
             len(tables["added_ids"]),
-            t["buckets"],
-            t["order"],
-            t["single"],
             style,
             contractions,
             digits,
+        ]
+        self.model = self.lib.native_bpe_open(
+            (ctypes.c_void_p * len(pointers))(*pointers), (ctypes.c_int64 * 6)(*counts), self.classes.ctypes.data
         )
         if not self.model:
             raise MemoryError("the native BPE tables could not be allocated")
@@ -372,26 +364,7 @@ def _added_tables(tokens) -> tuple:
 def _load(path: str) -> ctypes.CDLL:
     lib = load_library(Path(path))
     p, n, i32, i64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int64
-    lib.native_bpe_open.argtypes = [
-        p,
-        p,
-        p,
-        n,
-        p,
-        p,
-        p,
-        n,
-        p,
-        p,
-        p,
-        n,
-        p,
-        p,
-        p,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-    ]
+    lib.native_bpe_open.argtypes = [p, p, p]
     lib.native_bpe_open.restype = p
     lib.native_bpe_free.argtypes = [p]
     lib.native_bpe_free.restype = None
@@ -457,6 +430,9 @@ def _tables(spec: dict) -> dict | None:
     }
 
 
+# The tables native_bpe_open reads, in its order.
+_TABLES = ("byte_ids", "merges", "words", "word_offsets", "word_ids", "added_text", "added_offsets", "added_ids")
+_TABLES += ("buckets", "order", "single")
 _TABLES_FORMAT = "native_bpe tables 2\n"  # names the layout below in the saved file's hash
 
 
