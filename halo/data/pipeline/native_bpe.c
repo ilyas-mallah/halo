@@ -207,7 +207,6 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
     if (left->next >= 0)
         symbols[left->next].prev = at;
     symbols[gone].rank = INT32_MAX;
-    symbols[gone].id = -1;
     link(model, left, symbols);
     if (left->prev >= 0)
         link(model, &symbols[left->prev], symbols);
@@ -256,7 +255,7 @@ static int merge_symbols(Model *model, size_t n, int32_t *out) {
         while (size) {
             uint64_t top = heap_pop(model->heap, &size);
             int32_t at = (int32_t)(uint32_t)top, rank = (int32_t)(top >> 32);
-            if (symbols[at].id < 0 || symbols[at].rank != rank)
+            if (symbols[at].rank != rank)
                 continue; /* stale: the symbol merged away or its pair changed */
             int32_t prev = symbols[at].prev;
             merge_at(model, symbols, at);
@@ -264,16 +263,10 @@ static int merge_symbols(Model *model, size_t n, int32_t *out) {
                 heap_push(model->heap, &size, (uint64_t)symbols[at].rank << 32 | (uint32_t)at);
             if (prev >= 0 && symbols[prev].rank != INT32_MAX)
                 heap_push(model->heap, &size, (uint64_t)symbols[prev].rank << 32 | (uint32_t)prev);
-            if (size + 2 >= 3 * model->scratch) { /* rebuild from the live symbols so the heap stays bounded */
-                size = 0;
-                for (int32_t i = 0; i >= 0; i = symbols[i].next)
-                    if (symbols[i].rank != INT32_MAX)
-                        heap_push(model->heap, &size, (uint64_t)symbols[i].rank << 32 | (uint32_t)i);
-            }
         }
     }
     int count = 0;
-    for (int32_t i = 0; n && i >= 0; i = symbols[i].next)
+    for (int32_t i = 0; i >= 0; i = symbols[i].next)
         out[count++] = symbols[i].id;
     return count;
 }
