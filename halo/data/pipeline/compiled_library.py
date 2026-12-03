@@ -113,7 +113,7 @@ def report_unavailable(key: str, reason: str) -> None:
 
 
 def announce(key: str, record: dict) -> None:
-    # One HALO_COMPILED_STATUS line per library on every launch, compiled or stock.
+    # One HALO_COMPILED_STATUS line per library from every process that asks for it, compiled or stock.
     line = f"HALO_COMPILED_STATUS {json.dumps({'key': key, **record}, sort_keys=True)}"
     if record["mode"] != "compiled":
         line = f"WARNING {key} fell back to the STOCK path ({record['reason']}). {line}"

@@ -147,6 +147,39 @@ def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path,
     assert "fell back to the STOCK path" in capsys.readouterr().err
 
 
+def test_builds_started_ahead_leave_their_files_to_the_encoder(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
+    monkeypatch.setattr(native_bpe, "_ahead", [])
+    backend = _tokenizer(_O200K, True)
+    for _ in range(2):  # a second load of the tokenizer starts nothing
+        native_bpe.build_ahead()
+        native_bpe.build_ahead(backend)
+    native = native_bpe.build_native_bpe(backend)
+    stock = [t for row in backend.encode_batch(_TEXTS, add_special_tokens=False) for t in row.ids]
+    assert native.encode(_TEXTS, None, None, None)[1].tolist() == stock
+    lines = capfd.readouterr().err
+    assert lines.count('"reason": "built"') == 1, "the library is built once, by the first build ahead"
+    assert lines.count('"reason": "reused"') == 2, "the second build ahead and the encoder reuse it"
+    assert len(list((tmp_path / "halo-compiled").glob("native_bpe-*/tables-*.npz"))) == 1
+
+
+def test_a_build_ahead_that_fails_or_is_turned_off_leaves_the_stock_path(monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
+    monkeypatch.setattr(native_bpe, "_ahead", [])
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
+    native_bpe.build_ahead()
+    assert native_bpe._ahead == [], "a library turned off is not built"
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV)
+    monkeypatch.setenv("CC", str(tmp_path / "no-such-compiler"))
+    backend = _tokenizer(_O200K, True)
+    native_bpe.build_ahead()
+    native_bpe.build_ahead(backend)
+    assert native_bpe.build_native_bpe(backend) is None
+    assert capfd.readouterr().err.count("fell back to the STOCK path") == 3, "each process says so once"
+    assert not (tmp_path / "halo-compiled").exists() or not list((tmp_path / "halo-compiled").iterdir())
+
+
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
