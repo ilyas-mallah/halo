@@ -9,11 +9,11 @@ import json
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from subprocess import DEVNULL, PIPE, Popen
 
 from halo.env import env_str
 
@@ -45,9 +45,7 @@ def build_library(
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         command = [cc or "cc", *flags, "-o", work / library.name, source]
         # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
-        with subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True
-        ) as built:
+        with Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as built:
             try:
                 written = extras(work / library.name) if extras else []  # made while the compiler runs
                 errors = built.communicate(timeout=_BUILD_S)[1]

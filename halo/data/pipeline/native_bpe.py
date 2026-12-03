@@ -34,19 +34,13 @@ class NativeBpe:
     """Holds the C model of one tokenizer. Forked map workers inherit it; pickling rebuilds it from the backend."""
 
     def __init__(self, library: Path, backend: Tokenizer, tables: dict):
-        self.library, self.backend = library, backend
+        self.library, self.backend, self.lib = library, backend, _load(str(library))
         *settings, nfc = (int(v) for v in tables["settings"])
         self.normalize = backend.normalizer.normalize_str if nfc else None
-        self.lib = _load(str(library))
-        self.lock = threading.Lock()
-        self.tables, self.classes = tables, unicode_classes(library)
-        pointers = [tables[name].ctypes.data for name in TABLES]
-        counts = [*(len(tables[name]) for name in COUNTS), *settings]
-        self.model = self.lib.native_bpe_open(
-            (ctypes.c_void_p * len(pointers))(*pointers),
-            (ctypes.c_int64 * len(counts))(*counts),
-            self.classes.ctypes.data,
-        )
+        self.lock, self.tables, self.classes = threading.Lock(), tables, unicode_classes(library)
+        pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
+        counts = np.array([*(len(tables[name]) for name in COUNTS), *settings], dtype=np.int64)
+        self.model = self.lib.native_bpe_open(pointers.ctypes.data, counts.ctypes.data, self.classes.ctypes.data)
         if not self.model:
             raise MemoryError("the native BPE tables could not be allocated")
 
@@ -119,20 +113,14 @@ def _addresses(*buffers) -> list:
 def _load(path: str) -> ctypes.CDLL:
     lib = load_library(Path(path))
     p, n, i32, i64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int64
-    lib.native_bpe_open.argtypes = [p, p, p]
-    lib.native_bpe_open.restype = p
-    lib.native_bpe_free.argtypes = [p]
-    lib.native_bpe_free.restype = None
-    lib.native_bpe_encode.argtypes = [p, p, p, p, n, i64, i32, i32, p, p]
-    lib.native_bpe_encode.restype = i64
-    lib.native_bpe_nfc_rows.argtypes = [p, p, p, p, i64, p]
-    lib.native_bpe_nfc_rows.restype = None
+    lib.native_bpe_open.restype, lib.native_bpe_open.argtypes = p, [p, p, p]
+    lib.native_bpe_free.restype, lib.native_bpe_free.argtypes = None, [p]
+    lib.native_bpe_encode.restype, lib.native_bpe_encode.argtypes = i64, [p, p, p, p, n, i64, i32, i32, p, p]
+    lib.native_bpe_nfc_rows.restype, lib.native_bpe_nfc_rows.argtypes = None, [p, p, p, p, i64, p]
     return lib
 
 
-def build_native_bpe(
-    backend: Tokenizer, library: str | None = None, serialized: str | None = None
-) -> NativeBpe | None:
+def build_native_bpe(backend: Tokenizer, library: str | None = None, text: str | None = None) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
     try:
         configured = library or env_str(LIBRARY_ENV)
@@ -141,7 +129,7 @@ def build_native_bpe(
         path = Path(configured) if configured else build_native_bpe_library()
         if path is None:
             return None
-        tables = saved_tables(backend, path, serialized) if isinstance(backend.model, models.BPE) else None
+        tables = saved_tables(backend, path, text) if isinstance(backend.model, models.BPE) else None
         if tables is None:
             return _stock("the encoder does not cover this tokenizer configuration")
         return NativeBpe(path, backend, tables)
