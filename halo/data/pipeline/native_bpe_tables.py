@@ -170,9 +170,9 @@ def _checked(tables: dict) -> dict:
     return tables
 
 
-def saved_tables(backend: Tokenizer, library: Path) -> dict | None:
+def saved_tables(backend: Tokenizer, library: Path, serialized: str | None = None) -> dict | None:
     """Caches tables and unsupported configurations by layout and serialized tokenizer."""
-    text = backend.to_str()
+    text = backend.to_str() if serialized is None else serialized
     saved = library.with_name(f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz")
     if saved.exists():
         try:
