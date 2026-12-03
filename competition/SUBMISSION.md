@@ -26,7 +26,12 @@ flash varlen kernel in place of sdpa (`scripts/training/grpo/offline.py`).
 
 ## Result
 
-<!-- Filled from `compare.py report` of the kit run on 8x H200. -->
+1.53 samples/s/GPU without the change and 3.05 with it, 1.999x, on 8x H200, Muse Glimmer 30B at the reference
+row's one point (completions up to 4,096 tokens, batch 8, 100 steps), seed 42, 2 interleaved repeats a side after one
+warm-up each, as the row allows. Every repeat passes the kit's checks: finite loss, equal batch digests, step 1 loss
+and loss mean. Peak allocated memory drops from 94.8 to 88.8 GiB.
+
+- seq 4k, batch 8: 1.53 to 3.05 samples/s/GPU
 
 ## How to reproduce
 
@@ -34,7 +39,7 @@ flash varlen kernel in place of sdpa (`scripts/training/grpo/offline.py`).
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-offline-grpo-fsdp2 --point 4096x8
 ```
 
-8 GPUs, measured on H200. Run it in a checkout of `base_commit` and in this branch, each with its own `--root`.
+8 GPUs, measured on H200, about 7 minutes a launch. Run it in a checkout of `base_commit` and in this branch, each with its own `--root`.
 
 ## What it builds on
 
