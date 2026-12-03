@@ -443,6 +443,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         stepped = {id(p) for group in self.param_groups for p in group["params"]}
         if any(p.dtype != torch.bfloat16 or not p.is_cuda or id(p) not in stepped for p in params):
             return False
+        if any(_tensors_per_launch(p.device) == 1 for p in params):  # no divide variant is proven at launch width 1
+            return False
         self._grad_reciprocals = {id(p): 1.0 / divisor for p in params}
         return True
 

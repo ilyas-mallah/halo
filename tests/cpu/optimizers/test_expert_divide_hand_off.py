@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.adamw_bf16 import AdamWBF16, _tensors_per_launch
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
 
@@ -15,6 +15,13 @@ class _CudaParameter(nn.Parameter):
     @property
     def is_cuda(self) -> bool:
         return True
+
+
+@pytest.fixture
+def capability(monkeypatch):
+    _tensors_per_launch.cache_clear()
+    yield lambda major_minor: monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
+    _tensors_per_launch.cache_clear()
 
 
 def _host(optimizer) -> SimpleNamespace:
@@ -35,7 +42,9 @@ def _optimizer(params, **kwargs) -> AdamWBF16:
     return AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-2, **kwargs)
 
 
-def test_a_qualifying_optimizer_takes_the_divide():
+@pytest.mark.parametrize("major_minor", [(9, 0), (10, 0), (10, 3)])
+def test_a_qualifying_optimizer_takes_the_divide(capability, major_minor):
+    capability(major_minor)
     params = [_expert(), _expert()]
     optimizer = _optimizer(params)
     host = _host(optimizer)
@@ -63,6 +72,19 @@ def test_anything_else_divides_in_place(divisor, dtype, cuda, use_triton):
     host = _host(optimizer)
 
     assert host._defer_expert_grad_divide(params, divisor) is False
+    assert host._deferred_expert_divisor == 1
+    assert optimizer._grad_reciprocals == {}
+
+
+@pytest.mark.parametrize("major_minor", [(8, 9), (11, 0), (12, 0)])
+def test_a_card_launching_one_tensor_at_a_time_divides_in_place(capability, major_minor):
+    """The fused kernel at a launch width of 1 has no divide variant compiled or run anywhere."""
+    capability(major_minor)
+    params = [_expert()]
+    optimizer = _optimizer(params)
+    host = _host(optimizer)
+
+    assert host._defer_expert_grad_divide(params, 8) is False
     assert host._deferred_expert_divisor == 1
     assert optimizer._grad_reciprocals == {}
 
