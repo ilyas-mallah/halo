@@ -221,7 +221,13 @@ class GradientSyncMixin:
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        # The walk is kept per model object and dropped with the id sets; ``requires_grad`` is read every step.
+        model, named = getattr(self, "_named_params_of", (None, None))
+        if model is not self._top_level_model():
+            model = self._top_level_model()
+            named = list(model.named_parameters())
+            self._named_params_of = (model, named)
+        for name, param in named:
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
