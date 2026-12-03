@@ -2,11 +2,14 @@
 
 import os
 
-from halo.env import env_positive_int
+from halo.env import env_positive_int, torch_allocator_config
 from halo.log import configure_root_logging
 
 # Tokenizer parallelism deadlocks against dataset multiprocessing; setdefault so a user export wins.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# Expandable segments hold fragmentation flat, so the checkpointing plan keeps more layers; a set allocator name wins.
+if torch_allocator_config() is None:
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 configure_root_logging()
 
 import torch  # noqa: E402  after the logging setup above

@@ -16,7 +16,8 @@ from halo.models.introspection.unwrapping import base_transformers_model
 
 RUN_PLAN_VERSION = 2
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
-# step, so an EP group plans with more headroom than its measured step showed.
+# step, so an EP group plans with more headroom than its measured step showed, unless expandable segments hold
+# its reserved-to-allocated ratio flat after the probe.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
@@ -155,10 +156,12 @@ def predict_peak(step: StepMemory, kept_layers: frozenset[int] | set[int]) -> in
     return max(step.head_phase_peak + below, backward, step.optimizer_peak)
 
 
-def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+def plan_budget_bytes(
+    step: StepMemory, total_device_bytes: int, ep_group_size: int, *, expandable_segments: bool
+) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 and not expandable_segments else DENSE_BUDGET_FRACTION
     device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 

@@ -147,6 +147,20 @@ def env_str(name: str, default: str | None = None) -> str | None:
     return default if raw is None else raw
 
 
+# torch reads the first of these that is set, and only that one.
+TORCH_ALLOCATOR_CONFIG_NAMES = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+
+
+def torch_allocator_config() -> str | None:
+    """The caching allocator setting torch applies, ``None`` when none of its names is set."""
+    return next((os.environ[name] for name in TORCH_ALLOCATOR_CONFIG_NAMES if name in os.environ), None)
+
+
+def expandable_segments_active() -> bool:
+    """Whether :func:`torch_allocator_config` turns expandable segments on."""
+    return "expandable_segments:True" in (torch_allocator_config() or "").replace(" ", "").split(",")
+
+
 @contextmanager
 def env_pinned(name: str, value: str) -> Iterator[None]:
     """``name`` set to ``value`` for the scope, then restored, or removed if it was unset."""

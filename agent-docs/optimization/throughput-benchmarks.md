@@ -728,7 +728,7 @@ Batch is the dominant lever, so raise it with GC off while it fits. At a fixed 3
 | SMPO | 41.1 → 35.8 GB | unchanged |
 | EP8 | 1–6 GB lower | ~1.5% lower |
 
-The dense runs hold 13–14% less, so the dense SFT, DPO and SMPO examples launch with it. Under EP the saving is small and costs throughput, so the EP examples leave it off and an EP run sets it only to fit. How to set it: [Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables).
+The dense runs hold 13–14% less. `import halo` sets it when none of torch's three allocator variables (`PYTORCH_CUDA_ALLOC_CONF`, `PYTORCH_HIP_ALLOC_CONF`, `PYTORCH_ALLOC_CONF`) is set, and a set one wins. Under EP with the checkpointing plan on, the plan then fills the dense 0.85 device share instead of 0.75, since the reserved-to-allocated ratio stays flat after its probe step: Nemotron 3.5 Lightning EP8 on 8 H200 kept more layers and ran 1.2% to 4.3% faster at 8192x6, 16384x1 and 32768x1. How to set it: [Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables).
 
 ## NUMA binding
 

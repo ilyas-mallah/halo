@@ -443,11 +443,13 @@ def test_resolve_kept_layers_takes_the_most_time_per_byte_that_fits_a_reserved_a
     assert resolve_kept_layers(step, 10**9, 0)[0] == frozenset()
     # The optimizer step is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(optimizer_peak=300), ALL) == 300
-    assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
-    assert plan_budget_bytes(step, 1000, ep_group_size=8) == 750
-    assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, expandable_segments=False) == 850
+    assert plan_budget_bytes(step, 1000, ep_group_size=8, expandable_segments=False) == 750
+    # Expandable segments hold fragmentation flat, so an EP group takes the dense share.
+    assert plan_budget_bytes(step, 1000, ep_group_size=8, expandable_segments=True) == 850
+    assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1, expandable_segments=False) == 750
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
-    assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
+    assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1, expandable_segments=False) == 680
 
 
 def test_keep_order_ranks_time_saved_per_kept_byte_and_skips_what_no_longer_fits():
@@ -557,9 +559,9 @@ def _consensus_worker(rank: int, out_dir: str):
         non_torch_bytes=30 * rank,
         tokens=1000,
     )
-    naive = resolve_kept_layers(local, plan_budget_bytes(local, 4800, 8), LAYERS)[0]
+    naive = resolve_kept_layers(local, plan_budget_bytes(local, 4800, 8, expandable_segments=False), LAYERS)[0]
     world = step_memory_across_ranks(local, 1000, 1000)
-    kept = resolve_kept_layers(world, plan_budget_bytes(world, 4800, 8), LAYERS)[0]
+    kept = resolve_kept_layers(world, plan_budget_bytes(world, 4800, 8, expandable_segments=False), LAYERS)[0]
     plan = GradientCheckpointingPlan(kept_layers=tuple(sorted(kept)), fingerprint=FINGERPRINT)
     agree_plan(plan)  # passes: the inputs were world-reduced first
     try:

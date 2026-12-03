@@ -18,6 +18,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import expandable_segments_active
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -437,7 +438,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             return
         # An EP rank's expert activations grow with every rank's tokens, so it prices from the world's fewest.
         world = step_memory_across_ranks(reading, fewest if self.context.ep_group_size > 1 else reading.tokens, bound)
-        budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
+        budget = plan_budget_bytes(
+            world, self.total_device_bytes, self.context.ep_group_size, expandable_segments=expandable_segments_active()
+        )
         kept, predicted = resolve_kept_layers(world, budget, self.max_kept)
         self._settle(args, model, kept)
         if is_global_main_process():
