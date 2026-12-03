@@ -172,8 +172,9 @@ def _decode(lib, fd: int, page, optional: bool, dictionary: pa.Array | None = No
     return array
 
 
-def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words: tuple, process):
-    """The map callable: decodes a worker's run of pages, dictionaries once each, and runs ``process`` on every page."""
+def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words: tuple, process, finish=None):
+    """The map callable: decodes a worker's run of pages, dictionaries once each, and runs ``process`` on the rows of
+    every page that lie in the worker's range, then ``finish`` on the worker's table."""
 
     def run(batch: dict) -> pa.Table:
         lib, dictionaries, tables = _library(), {}, []
@@ -181,13 +182,18 @@ def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words
             fd = file.fileno()
             if _identity(fd) != identity:
                 raise PageError("the file changed after its pages were planned")
+            skip, left = batch["skip"][0], batch["rows"][0]
             for page in batch["pages"][0]:
                 which = page[-1]
                 if which >= 0 and which not in dictionaries:
                     dictionaries[which] = _decode(lib, fd, words[which], False)
                 texts = _decode(lib, fd, page, optional, dictionaries.get(which))
+                if skip or left < len(texts):  # a page the range cuts: its rows copied, so the array starts at 0
+                    texts = texts.take(pa.array(np.arange(skip, min(len(texts), skip + left))))
+                skip, left = 0, left - len(texts)
                 tables.append(process({column: texts}))
-        return pa.concat_tables(tables)
+        table = pa.concat_tables(tables)
+        return table if finish is None else finish(table)
 
     return run
 
@@ -195,11 +201,11 @@ def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words
 def _fork_workers(run, runs: list, shards: list[str]) -> int:
     """One forked worker per run of pages, each writing the shard it encodes; nonzero when any of them failed."""
     pids = []
-    for pages, shard in zip(runs, shards, strict=True):
+    for work, shard in zip(runs, shards, strict=True):
         if not (pid := os.fork()):
             status = 1
             try:
-                table = run({"pages": [pages]})
+                table = run({name: [value] for name, value in work.items()})
                 with pa.OSFile(partial := f"{shard}.{os.getpid()}", "wb") as sink:
                     with pa.ipc.new_stream(sink, table.schema) as writer:
                         writer.write_table(table)
@@ -257,29 +263,52 @@ class ParquetPages:
         return self._stock
 
     def tokenize(
-        self, process, column: str, *, desc: str, num_proc: int, cache_key_extras: dict, beside=None
+        self,
+        process,
+        column: str,
+        *,
+        desc: str,
+        num_proc: int,
+        cache_key_extras: dict,
+        beside=None,
+        window: int = 1,
+        finish=None,
     ) -> Dataset | None:
-        """Map pages in row order (:func:`_forked_map`), or return None after opening the stock dataset. With
-        ``beside``, a failure returns None and opens nothing."""
+        """Map pages in row order (:func:`_forked_map`), or return None after opening the stock dataset. Every worker
+        holds whole windows of ``window`` rows, and ``finish`` turns its table into the rows the map stores. With
+        ``beside`` or ``finish``, a failure returns None and opens nothing."""
         try:
             lib = _library()
             if lib is None:
                 raise PageError("the reader library did not build")
             optional, pages, words = _plan_pages(lib, self.path, column, self.identity)
+            if not pages:
+                raise PageError("the column holds no page")
+            ends = np.cumsum([page[3] for page in pages])
             workers = max(1, min(num_proc, len(pages)))
-            cuts = [len(pages) * rank // workers for rank in range(workers + 1)]
-            work = Dataset.from_dict({"pages": [pages[a:b] for a, b in zip(cuts, cuts[1:], strict=False)]})
-            run = _encode_pages(self.path, self.identity, column, optional, tuple(words), process)
+            # A worker's rows end with its share of the pages, moved to the nearest whole window.
+            shares = ends[[len(pages) * rank // workers - 1 for rank in range(1, workers)]]
+            cuts = np.unique([0, *np.minimum((shares + window // 2) // window * window, ends[-1]), ends[-1]])
+            first = np.searchsorted(ends, cuts[:-1], side="right")
+            last = np.searchsorted(ends, cuts[1:], side="left")
+            work = Dataset.from_dict(
+                {
+                    "pages": [pages[a : b + 1] for a, b in zip(first, last, strict=True)],
+                    "skip": [int(cut - ends[a] + pages[a][3]) for cut, a in zip(cuts, first, strict=False)],
+                    "rows": np.diff(cuts).tolist(),
+                }
+            )
+            run = _encode_pages(self.path, self.identity, column, optional, tuple(words), process, finish)
             extras = {**cache_key_extras, "parquet_pages": [self.path, *self.identity, column]}
             return coordinated_dataset_operation(
-                functools.partial(_forked_map, run, work["pages"], beside),
+                functools.partial(_forked_map, run, work.to_list(), beside),
                 dataset=work,
                 operation_name=f"map operation ({desc})",
-                num_proc=workers,
+                num_proc=len(work),
                 cache_file_name=map_cache_file_name("map", run, work, desc, {}, cache_key_extras=extras),
             )
         except (PageError, OSError, MemoryError, pa.ArrowException) as error:
-            if beside is None:
+            if beside is None and finish is None:
                 self.stock(str(error))
             return None
 

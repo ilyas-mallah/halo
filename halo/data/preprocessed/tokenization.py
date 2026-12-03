@@ -23,7 +23,14 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    PACK_BATCH_ROWS,
+    RejectedRows,
+    coordinated_filter,
+    coordinated_map,
+    pack_whole_windows,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.map_cache_key import serialized_text, tokenizer_identity
 from halo.data.pipeline.native_bpe import SEMANTICS, save_encoder_facts, saved_encoder
 from halo.data.pipeline.parquet_pages import ParquetPages
@@ -383,6 +390,37 @@ def tokenize_dataset(
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def tokenize_packed(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str = "train"
+) -> Dataset | None:
+    """The packed rows of a raw text split read by pages, each map worker packing the whole pack windows it holds: the
+    rows the tokenize and pack stages give in turn. None leaves the split to those stages: another input or mode, or
+    a rejected row, which moves every later window."""
+    plain_text = config.mode == "text" and not (config.is_vlm or config.train_on_completions_only)
+    if not (config.pack_sequences and plain_text and isinstance(dataset, ParquetPages)):
+        return None
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    serialized = serialized_text(tokenizer)
+    pack = [config.packing_strategy, config.max_length]
+    try:
+        packed = dataset.tokenize(
+            _tokenize_map(config, tokenizer, None, serialized),
+            config.text_field,
+            desc=f"tokenizing and packing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            cache_key_extras={"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer, "pack": pack},
+            window=PACK_BATCH_ROWS,
+            finish=functools.partial(
+                pack_whole_windows, seq_length=config.max_length, strategy=config.packing_strategy
+            ),
+        )
+    except RejectedRows:
+        return None
+    # The pack stage's own format: the columns named, as its restore of the input's format leaves them.
+    return None if packed is None else packed.with_format(columns=packed.column_names)
 
 
 def _vision_columns(result: Any) -> dict[str, Any]:
