@@ -166,11 +166,14 @@ class WirePipeline:
         start, end = bounds
 
         def issue() -> tuple:
-            self._exchange.select_slot(slot)
-            return self._exchange.dispatch(flat[start:end], experts[start:end], weights[start:end], owner=self._owner)
+            # Inside the call, so a span's events land on the stream that runs the dispatch.
+            with spans("ep.dispatch"):
+                self._exchange.select_slot(slot)
+                return self._exchange.dispatch(
+                    flat[start:end], experts[start:end], weights[start:end], owner=self._owner
+                )
 
-        with spans("ep.dispatch"):
-            return stream.issue(slot, issue) if stream is not None else issue()
+        return stream.issue(slot, issue) if stream is not None else issue()
 
     def _side_stream(self, flat: torch.Tensor) -> _SlotStream | None:
         """This device's side stream, or None off CUDA, where the chunks run in order and the parts still match."""

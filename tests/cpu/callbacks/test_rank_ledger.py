@@ -124,6 +124,7 @@ def test_the_report_names_the_spread_and_the_laggard(tmp_path, monkeypatch):
     assert layer0["ep.dispatch"] == {"spread_ms": 4.0, "rank": 2}
     assert layer0["ep.expert_compute"] == {"spread_ms": 5.0, "rank": 3}
     assert layer1["ep.combine"] == {"spread_ms": 7.0, "rank": 0}
+    assert len(report["per_step_ms"]) == 3 and report["per_step_ms"][0][2][0] == [1.0, 12.0, 0.0]
     json.dumps(report)
 
 

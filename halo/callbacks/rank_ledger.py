@@ -94,7 +94,8 @@ class SpanLedger(TrainerCallback):
 def summarize(steps: torch.Tensor) -> dict:
     """``steps`` is ``[steps, ranks, layers, spans]`` milliseconds. Per layer and span, the median over steps of the
     spread between the longest and shortest rank, and the rank that is shortest (``ep.dispatch``, ``ep.combine``: the
-    laggard) or longest (``ep.expert_compute``: the busiest) most often."""
+    laggard) or longest (``ep.expert_compute``: the busiest) most often, and every step's raw ``[ranks][layers][spans]``
+    so the arm rows can split them by arm."""
     spread = (steps.amax(1) - steps.amin(1)).median(0).values
     shortest, longest = steps.argmin(1), steps.argmax(1)
     layers = []
@@ -104,7 +105,8 @@ def summarize(steps: torch.Tensor) -> dict:
             ranks = (longest if label == "ep.expert_compute" else shortest)[:, layer, index]
             row[label] = {"spread_ms": round(float(spread[layer, index]), 3), "rank": int(ranks.mode().values)}
         layers.append(row)
-    return {"steps": int(steps.shape[0]), "ranks": int(steps.shape[1]), "layers": layers}
+    per_step = [[[[round(v, 3) for v in layer] for layer in rank] for rank in step] for step in steps.tolist()]
+    return {"steps": int(steps.shape[0]), "ranks": int(steps.shape[1]), "layers": layers, "per_step_ms": per_step}
 
 
 def ledger_callbacks(out_dir: str | None) -> list[TrainerCallback]:

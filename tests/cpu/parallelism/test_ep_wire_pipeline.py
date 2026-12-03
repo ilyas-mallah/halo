@@ -3,6 +3,7 @@
 whole-span path, combines it back to the same position, and issues the next chunk's dispatch before this chunk's
 combine, which is the overlap it exists for."""
 
+import contextlib
 import weakref
 from collections import defaultdict
 from types import SimpleNamespace
@@ -136,6 +137,47 @@ def test_the_chunk_count_follows_the_env_and_the_row_floor(monkeypatch):
     assert wire_chunks(3 * MIN_CHUNK_ROWS, 8) == 3
     assert wire_chunks(2 * MIN_CHUNK_ROWS - 1, 8) == 1
     assert wire_chunks(64 * MIN_CHUNK_ROWS, 1) == 1
+
+
+def test_wire2_at_1024_rows_a_rank_is_one_chunk(monkeypatch):
+    """At 1024x1 a rank holds 1,024 rows, so ``wire2`` there runs the whole span path: an A/A control, not W8."""
+    monkeypatch.setattr(wire_module, "WIRE_CHUNKS", 2)
+    assert MIN_CHUNK_ROWS == 1024
+    assert wire_chunks(1024, 8) == 1
+    assert wire_chunks(2048, 8) == 2
+
+
+def test_the_dispatch_span_opens_inside_the_side_stream(monkeypatch):
+    """A span's CUDA events record on the current stream, so the dispatch span must open inside the stream's issue."""
+    inside, seen = [False], []
+
+    class Stream:
+        def issue(self, slot, call):
+            inside[0] = True
+            try:
+                return call()
+            finally:
+                inside[0] = False
+
+        def wait(self, slot, received):
+            return received
+
+    @contextlib.contextmanager
+    def spans(label):
+        seen.append((label, inside[0]))
+        yield
+
+    monkeypatch.setattr(wire_module.WirePipeline, "_side_stream", lambda self, flat: Stream())
+    model = _model(2, [], monkeypatch)
+    for _, layer in named_ep_layers(model):
+        layer._perf = spans
+    with torch.no_grad():
+        model(input_ids=_microbatch(model))
+        seen.clear()
+        model(input_ids=_microbatch(model))
+    dispatches = [on_stream for label, on_stream in seen if label == "ep.dispatch"]
+    assert dispatches and all(dispatches)
+    assert not any(on_stream for label, on_stream in seen if label != "ep.dispatch")
 
 
 @pytest.mark.parametrize(("rows", "chunks"), [(16, 2), (16, 3), (7, 2), (49_152, 3), (49_152, 2)])
