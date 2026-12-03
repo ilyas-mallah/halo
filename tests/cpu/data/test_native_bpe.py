@@ -182,6 +182,35 @@ def test_a_partial_build_is_built_again(tmp_path):
     native_bpe_classes.classes_file(first).write_bytes(bytes(len(classes)))  # other bytes under the same name
     assert native_bpe.build_native_bpe_library(tmp_path) == first
     assert native_bpe_classes.classes_file(first).read_bytes() == classes
+    (first.parent / "manifest.sha256").write_text("truncated")
+    assert native_bpe.build_native_bpe_library(tmp_path) == first
+    built = first.read_bytes()
+    first.unlink()  # a new file, so the loaded copy stays mapped
+    first.write_bytes(built[:100])
+    assert native_bpe.build_native_bpe_library(tmp_path) == first
+    assert first.read_bytes() == built
+
+
+def test_a_reused_library_that_does_not_load_is_stock_and_says_so(monkeypatch, tmp_path, capsys):
+    native_bpe.build_native_bpe_library(tmp_path)
+    capsys.readouterr()
+
+    def unloadable(path):
+        raise OSError("wrong architecture")
+
+    monkeypatch.setattr(compiled_library, "load_library", unloadable)
+    compiled_library.report_unavailable.cache_clear()
+    assert native_bpe.build_native_bpe_library(tmp_path) is None
+    err = capsys.readouterr().err
+    assert "fell back to the STOCK path" in err and '"reused"' not in err
+
+
+def test_a_publish_that_fails_is_stock(monkeypatch, tmp_path):
+    def refused(source, target):
+        raise PermissionError("read only")
+
+    monkeypatch.setattr(compiled_library.os, "replace", refused)
+    assert native_bpe.build_native_bpe_library(tmp_path) is None
 
 
 def test_a_library_that_builds_but_does_not_load_is_stock(monkeypatch, tmp_path, capsys):
@@ -208,6 +237,21 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
             break
         time.sleep(0.1)
     assert not _running(child)
+
+
+def test_a_failed_class_table_stops_the_compiler(monkeypatch, tmp_path):
+    fake = tmp_path / "cc"
+    fake.write_text("#!/bin/sh\nsleep 30\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+
+    def failed(library):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(native_bpe, "save_classes", failed)
+    start = time.monotonic()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    assert time.monotonic() - start < 10
 
 
 def _running(pid: int) -> bool:
@@ -243,6 +287,22 @@ def test_a_damaged_saved_table_is_built_again(library, capsys):
     native = native_bpe.build_native_bpe(backend, str(library))
     assert native.encode(_TEXTS, None, None, None)[1].tolist() == expected
     assert "rebuilds the damaged table" in capsys.readouterr().err
+
+
+def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path):
+    def full(*args, **kwargs):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(native_bpe_tables.np, "savez", full)
+    assert native_bpe_tables.saved_tables(_tokenizer(_O200K, True), tmp_path / library.name) is not None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_piece_past_the_scratch_cap_encodes_the_stock_way(library, capsys):
+    compiled_library.report_unavailable.cache_clear()
+    native = native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(library))
+    assert native.encode(["a" * 70_000], None, None, None) is None
+    assert "long piece" in capsys.readouterr().err
 
 
 def test_bytes_that_are_not_utf8_stay_inside_the_row(library):

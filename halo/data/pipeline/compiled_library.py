@@ -34,10 +34,11 @@ def build_library(
     chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
     root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
     library, work = root / f"{key}.so", root.with_name(f"{root.name}.work-{os.getpid()}")
-    if _complete(root):
-        announce(key, {"mode": "compiled", "reason": "reused", "artifact": str(library)})
-        return library
     try:
+        if _complete(root):
+            load_library(library)
+            announce(key, {"mode": "compiled", "reason": "reused", "artifact": str(library)})
+            return library
         if _REPO in (root, *root.parents):
             raise ValueError("the scratch directory must be outside the repo tree")
         shutil.rmtree(work, ignore_errors=True)
@@ -48,11 +49,12 @@ def build_library(
         with subprocess.Popen(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True
         ) as built:
-            written = extras(work / library.name) if extras else []  # made while the compiler runs
             try:
+                written = extras(work / library.name) if extras else []  # made while the compiler runs
                 errors = built.communicate(timeout=_BUILD_S)[1]
-            except subprocess.TimeoutExpired:
-                os.killpg(built.pid, signal.SIGKILL)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(built.pid, signal.SIGKILL)
                 raise
         if built.returncode:
             raise OSError(f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(errors.split())[-300:]}")
@@ -72,8 +74,11 @@ def _publish(work: Path, root: Path, files: list[Path]) -> None:
     (work / _MANIFEST).write_text(_manifest(files))
     if not _complete(root):
         shutil.rmtree(root, ignore_errors=True)
-        with contextlib.suppress(OSError):  # a racing publisher renamed the same build first
+        try:
             os.replace(work, root)
+        except OSError:
+            if not _complete(root):  # else a racing publisher renamed the same build first
+                raise
 
 
 def _manifest(files: list[Path]) -> str:
@@ -85,7 +90,7 @@ def _complete(root: Path) -> bool:
     try:
         listed = (root / _MANIFEST).read_text()
         return bool(listed) and listed == _manifest([root / line.split("  ", 1)[1] for line in listed.splitlines()])
-    except OSError:
+    except (OSError, ValueError, IndexError):
         return False
 
 
