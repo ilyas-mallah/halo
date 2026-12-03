@@ -3,7 +3,6 @@ the compiled parts into the scratch and saves the tables of the named tokenizers
 builds tables. It exits 1 when any part or named tokenizer would run stock."""
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -11,6 +10,7 @@ from transformers import AutoTokenizer
 
 from halo.data.pipeline.native_bpe import build_native_bpe, build_native_bpe_library
 from halo.data.pipeline.parquet_pages import build_parquet_pages_library
+from halo.env import env_str
 
 
 def main() -> int:
@@ -18,7 +18,7 @@ def main() -> int:
     parser.add_argument("scratch", type=Path, nargs="?")
     parser.add_argument("--tokenizer", action="append", default=[], help="REPO[@REVISION] whose tables to save too")
     args = parser.parse_args()
-    if args.scratch is None and not Path(os.environ.get("HALO_SCRATCH", "")).is_absolute():
+    if args.scratch is None and not Path(env_str("HALO_SCRATCH", "")).is_absolute():
         sys.exit("prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
     library = build_native_bpe_library(args.scratch)
     stock = library is None or build_parquet_pages_library(args.scratch) is None

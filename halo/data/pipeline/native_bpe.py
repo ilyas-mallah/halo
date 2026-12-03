@@ -20,6 +20,7 @@ from tokenizers import Regex, Tokenizer, models
 from tokenizers.pre_tokenizers import Split
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
+from halo.env import env_str
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -309,7 +310,7 @@ def _rebuild(backend: Tokenizer, library: str):
 
 def _library() -> Path | None:
     """``HALO_NATIVE_BPE_LIBRARY`` when set (``0`` turns the encoder off), else the build in the shared scratch."""
-    configured = os.environ.get(LIBRARY_ENV)
+    configured = env_str(LIBRARY_ENV)
     if configured == "0":
         return None
     return Path(configured) if configured else build_native_bpe_library()
