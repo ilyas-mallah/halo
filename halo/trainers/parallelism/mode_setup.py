@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 # Accelerate's TorchDynamoPlugin default too; reduce-overhead's CUDA graphs measure slower on EP MoE.
 DEFAULT_TORCH_COMPILE_MODE = "default"
+_BATCH_ONE_LAYERS_PER_UNIT = 6
 
 
 def require_tp_mesh(mesh, tp_size: int):
@@ -276,16 +277,22 @@ class ModeSetupMixin:
     ) -> None:
         """FSDP2 for DP gradient sync, shared by every mode's DP wrap so none diverges on dtype, reduce or reshard."""
         config = self.parallelism_config
+        args = self.args
         excluded_params = list(excluded_params)
         if apply_fsdp2_for_dp(
             model,
             dp_size,
-            compute_dtype=resolve_training_dtype(self.args),
+            compute_dtype=resolve_training_dtype(args),
             fp32_reduce=config.fsdp_reduces_in_fp32,
             ignored_params=excluded_params or None,
             dp_group=dp_group,
             reshard_after_forward=config.fsdp_reshard_after_forward,
             dp_replicate_size=dp_replicate_size,
+            layers_per_unit=(
+                _BATCH_ONE_LAYERS_PER_UNIT
+                if args.per_device_train_batch_size == 1 and not config.fsdp_reshard_after_forward
+                else None
+            ),
             # No expert is distributed, so whatever the wrap leaves out is a whole copy on every DP rank.
             ignored_params_replicated=config.ep_group_size == 1,
         ):
