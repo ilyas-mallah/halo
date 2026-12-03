@@ -192,6 +192,9 @@ class StepMemoryProbe:
             self._close_window()
             self._in_backward_recompute = False
             hidden = _decoder_input(args, kwargs)
+            # Transformers binds keyword inputs into the checkpointed forward.
+            if hidden is None and isinstance(function, functools.partial):
+                hidden = _decoder_input(args, function.keywords)
             if hidden is not None:
                 tokens = hidden.numel() // hidden.shape[-1]
                 self._layer_input = hidden.untyped_storage().nbytes()
