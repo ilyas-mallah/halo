@@ -3,8 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Class bits in CLASSES order (native_bpe_classes.py), NFC_STOP last. */
 enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32, NFC_STOP = 64 };
-enum { CASED_WORDS = 0, LETTER_RUNS = 1 };
+enum { CASED_WORDS = 0, LETTER_RUNS = 1 }; /* as in native_bpe_tables.py */
 
 typedef struct {
     uint64_t key;
@@ -36,7 +37,7 @@ typedef struct {
     /* Added tokens, leftmost longest: bucket by the first two bytes, longest first, then single byte tokens. */
     uint8_t added_first[256];
     const int32_t *added_single;
-    const uint32_t *added_buckets; /* 65537 offsets into added_order */
+    const uint32_t *added_buckets; /* ADDED_BUCKETS (65537, native_bpe_tables.py) offsets into added_order */
     const uint32_t *added_order;
     const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
     const int32_t *added_ids;
@@ -90,7 +91,8 @@ void native_bpe_free(Model *model) {
     free(model);
 }
 
-/* The caller owns the arrays in TABLES order. Merges are rank ordered. */
+/* The caller owns the arrays in TABLES order (native_bpe_tables.py), the counts in COUNTS order. Merges are rank
+   ordered. */
 enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, ORDER, SINGLE };
 enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT, STYLE, CONTRACTIONS, MAX_DIGITS };
 
@@ -525,7 +527,7 @@ int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *t
                 at = stop;
             }
         }
-        if (total - start > cap)
+        if (total - start > cap) /* the ids written stay inside one per byte plus one per row */
             total = start + cap;
         if (eos >= 0)
             out[total++] = eos;
