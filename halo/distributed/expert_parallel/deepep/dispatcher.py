@@ -244,9 +244,17 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            combined = slot.get("combined")
+            if combined is None:
+                # Unread by the layer's backward: a one element stride 0 tensor of the output's shape stands in for it.
+                shape, dtype, device = slot["combined_spec"]
+                combined = torch.empty_strided(shape, (0,) * len(shape), dtype=dtype, device=device)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, combined)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot["combined"] = combined.detach()
+        if getattr(owner, "combined_output_unread", False):
+            slot.update(combined_spec=(combined.shape, combined.dtype, combined.device))
+        else:
+            slot.update(combined=combined.detach())
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

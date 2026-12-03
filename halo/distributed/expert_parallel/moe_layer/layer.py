@@ -275,6 +275,12 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    @property
+    def combined_output_unread(self) -> bool:
+        """True when nothing after the combine reads its value in a backward, so a checkpoint recompute may replay a
+        placeholder of its shape. A family declares it only where the combined tensor feeds adds alone."""
+        return False
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,

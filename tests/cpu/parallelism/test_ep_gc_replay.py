@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
@@ -19,7 +20,7 @@ from halo.models.introspection.loops import module_calls
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.ep_stubs import LoopbackBackend
 from tests.common.parallelism import single_process_ep_config
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_NEMOTRON_H_NO_LATENT_FAMILY, tiny_family_model
 
 BATCH, SEQ = 2, 8
 CHECKPOINT_MODES = {"reentrant": True, "non_reentrant": False}
@@ -35,10 +36,10 @@ def loopback_transport(monkeypatch):
     monkeypatch.setattr(ep_dispatcher, "_live_dispatchers", weakref.WeakValueDictionary())
 
 
-def _live_model(name: str, log: list, *, use_reentrant: bool | None) -> torch.nn.Module:
+def _live_model(name: str, log: list, *, use_reentrant: bool | None, family=None) -> torch.nn.Module:
     """``use_reentrant=None`` is unchecked."""
     torch.manual_seed(0)
-    model = tiny_family_model(TINY_MOE_FAMILIES[name]).train()
+    model = tiny_family_model(family or TINY_MOE_FAMILIES[name]).train()
     apply_ep_layers(model, single_process_ep_config())
     layers = named_ep_layers(model)
     assert layers, f"{name}: the EP patch wrapped no MoE block"
@@ -197,6 +198,49 @@ def test_checkpointing_without_the_ep_scopes_raises_naming_the_family(name, mode
     (family_class,) = {type(layer).__name__ for _, layer in named_ep_layers(model)}
     with pytest.raises(RuntimeError, match=re.escape(f"{family_class}: training forward inside backward")):
         _loss(model, _microbatch(model, seed=1)).backward()
+
+
+def _trained_step(mode: str, latent: bool, replay_unread: bool, monkeypatch) -> tuple[dict, dict, list[int]]:
+    """Two microbatches in flight, then one SGD step: the parameter gradients, the stepped weights, and the bytes of the
+    combined tensor each combine replay was handed. ``replay_unread=False`` is the layer caching every combine."""
+    family = TINY_MOE_FAMILIES["nemotron_h"] if latent else TINY_NEMOTRON_H_NO_LATENT_FAMILY
+    replayed_bytes = []
+    replay = ep_dispatcher.ReplayCombineFunction.apply
+
+    def spy(x, topk_weights, handle, dispatcher, combined):
+        replayed_bytes.append(combined.untyped_storage().nbytes())
+        return replay(x, topk_weights, handle, dispatcher, combined)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ep_dispatcher.ReplayCombineFunction, "apply", staticmethod(spy))
+        if not replay_unread:
+            patched.setattr(EPNemotronHMoELayer, "combined_output_unread", property(lambda self: False))
+        model = _live_model("nemotron_h", [], use_reentrant=CHECKPOINT_MODES[mode], family=family)
+        assert {layer.combined_output_unread for _, layer in named_ep_layers(model)} == {replay_unread and not latent}
+        microbatches = [_microbatch(model, seed) for seed in (1, 2)]
+        for loss in [_loss(model, input_ids) for input_ids in microbatches]:
+            loss.backward()
+        grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        torch.optim.SGD(model.parameters(), lr=0.1).step()
+    return grads, {name: p.detach().clone() for name, p in model.named_parameters()}, replayed_bytes
+
+
+@pytest.mark.parametrize("mode", CHECKPOINT_MODES)
+@pytest.mark.parametrize("latent", [False, True], ids=["no_latent", "latent"])
+def test_dropping_the_replayed_combine_output_changes_no_gradient_or_weight_bit(mode, latent, monkeypatch):
+    """Without a latent nothing reads the combine's value in the backward, so its replay hands back a one element
+    placeholder where the old code cached the whole tensor. With a latent ``fc2_latent_proj`` reads it, so it stays."""
+    old_grads, old_weights, old_bytes = _trained_step(mode, latent, False, monkeypatch)
+    new_grads, new_weights, new_bytes = _trained_step(mode, latent, True, monkeypatch)
+
+    assert old_grads.keys() == new_grads.keys() and old_grads
+    assert all(torch.equal(new_grads[name], old_grads[name]) for name in old_grads)
+    assert all(torch.equal(new_weights[name], old_weights[name]) for name in old_weights)
+    assert len(new_bytes) == len(old_bytes) > 0 and min(old_bytes) > 4 * 4
+    if latent:
+        assert new_bytes == old_bytes
+    else:
+        assert max(new_bytes) == 4  # one fp32 element, where the old replay held [BATCH * SEQ, hidden]
 
 
 if __name__ == "__main__":
