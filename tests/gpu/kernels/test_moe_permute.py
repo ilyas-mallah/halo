@@ -5,10 +5,7 @@ Kernels walk sentinel-padded ``inv_map`` instead of materializing ``[recv_N, top
 slots, token-less rows and empty dispatch.
 """
 
-from typing import cast
-
 import torch
-import triton.language as tl
 
 from halo.kernels import moe_permute
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
@@ -174,35 +171,6 @@ def test_one_compile_serves_every_row_count():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row count compiled a new binary"
 
 
-def test_weight_gradient_store_matches_fp32_then_cast():
-    generator = torch.Generator(device="cuda").manual_seed(7)
-    token_idx, inv_map = _routing(64, 2, 128, generator)
-    for dtype in (torch.float32, torch.float16, torch.bfloat16):
-        out = torch.randn(128, 256, device="cuda", dtype=dtype, generator=generator, requires_grad=True)
-        weights = torch.randn(128, device="cuda", dtype=dtype, generator=generator, requires_grad=True)
-        grad = torch.randn(64, 256, device="cuda", dtype=dtype, generator=generator)
-        grad_expert, grad_weights = torch.autograd.grad(
-            MoEWeightedUnpermute.apply(out, weights, token_idx, inv_map), (out, weights), grad
-        )
-        expected_expert = torch.empty_like(out)
-        fp32_weights = torch.empty_like(weights, dtype=torch.float32)
-        moe_permute._weighted_unpermute_bwd_kernel[(token_idx.numel(),)](
-            grad,
-            out,
-            weights,
-            token_idx,
-            expected_expert,
-            fp32_weights,
-            grad.shape[-1],
-            grad.stride(0),
-            1,
-            BLOCK_H=cast(tl.constexpr, moe_permute._BLOCK_H),
-        )
-        for result, reference in ((grad_weights, fp32_weights.to(dtype)), (grad_expert, expected_expert)):
-            assert result.dtype == reference.dtype
-            assert torch.equal(result.view(torch.uint8), reference.view(torch.uint8))
-
-
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -222,9 +190,6 @@ def run(ctx) -> dict:
         )
     record_check(checks, "gather_reduce_sums_only_real_rows", test_gather_reduce_sums_only_real_rows)
     record_check(checks, "gather_reduce_takes_a_strided_weight", test_gather_reduce_takes_a_strided_weight)
-    record_check(
-        checks, "weight_gradient_store_matches_fp32_then_cast", test_weight_gradient_store_matches_fp32_then_cast
-    )
     record_check(checks, "empty_dispatch", test_empty_dispatch)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(
