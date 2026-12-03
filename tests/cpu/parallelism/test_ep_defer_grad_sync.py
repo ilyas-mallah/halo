@@ -359,6 +359,7 @@ def test_each_run_sweeps_its_own_first_step():
         _get_sharded_expert_param_ids=lambda: {id(expert)},
         _get_ep_param_ids=lambda: {id(expert)},
         _top_level_model=lambda: model,
+        _defer_expert_grad_divide=lambda params, divisor: False,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
     expert.grad = torch.full((2,), 8.0)
