@@ -1,6 +1,8 @@
 """The atomic-free MoE permute (halo/kernels/moe_permute.py) against the index_select / weighted index_add
 reference, in float64, forward and backward. CPU pins the eager forms."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -152,11 +154,12 @@ def test_full_width_token_all_experts():
 
 
 class _GroupedPathLayer(StubEPLayerBase):
-    def __init__(self, ep_size: int, experts_per_rank: int):
+    def __init__(self, ep_size: int, experts_per_rank: int, wire_width: int = 5):
         super().__init__()
         self.ep_size = ep_size
         self.experts_per_rank = experts_per_rank
         self._use_grouped_mm = True
+        self.dispatcher = SimpleNamespace(wire_width=wire_width)
         self.expert_scale = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
 
     def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype):
@@ -166,7 +169,8 @@ class _GroupedPathLayer(StubEPLayerBase):
 @pytest.mark.parametrize(
     ("top_k", "ep_size"), ((4, 8), (2, 2), (1, 2)), ids=("top_k_below_ep_size", "top_k_at_ep_size", "top_1")
 )
-def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkeypatch, top_k, ep_size):
+@pytest.mark.parametrize("wire_width", (5, 8), ids=("unpadded", "padded_wire"))
+def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkeypatch, top_k, ep_size, wire_width):
     """gpt-oss's top-4 at EP8 included; dispatch padding (``-1``) and other ranks' ids are dropped."""
     calls = []
     for cls in (MoEGatherPermute, MoEWeightedUnpermute):
@@ -174,7 +178,7 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         monkeypatch.setattr(
             cls, "apply", lambda *args, _apply=apply, _name=cls.__name__: calls.append(_name) or _apply(*args)
         )
-    layer = _GroupedPathLayer(ep_size, experts_per_rank=3)
+    layer = _GroupedPathLayer(ep_size, experts_per_rank=3, wire_width=wire_width)
     scale = layer.expert_scale
     g = torch.Generator().manual_seed(top_k * 10 + ep_size)
     recv_n, hidden = 11, 5
@@ -194,6 +198,7 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
+    assert out.shape == (recv_n, hidden) and out.stride() == (wire_width, 1)
 
 
 if __name__ == "__main__":

@@ -94,7 +94,9 @@ def _layer(backend: _Backend, x, weights, cotangent, routing):
     d = backend.dispatcher
     recv_x, *_ = DeepEPDispatchFunction.apply(x, topk_idx, topk_w, d)
     sorted_tokens = MoEGatherPermute.apply(recv_x, sorted_idx, inv_map)
-    out = MoEWeightedUnpermute.apply(torch.tanh(sorted_tokens) * 1.5, weights, sorted_idx, inv_map, d.backend.wire_width)
+    out = MoEWeightedUnpermute.apply(
+        torch.tanh(sorted_tokens) * 1.5, weights, sorted_idx, inv_map, d.backend.wire_width
+    )
     combined = DeepEPCombineFunction.apply(out, topk_w, _Handle(), d)
     (combined * cotangent).sum().backward()
     return recv_x, out, combined
@@ -136,7 +138,9 @@ def test_a_recognised_plane_is_sent_without_a_copy():
     backend, *_ = _run(True, torch.float32)
     combine_plane, dispatch_grad_plane = backend.buffer_log.sent[1], backend.buffer_log.sent[3]
     for plane in (combine_plane, dispatch_grad_plane):
-        assert plane.shape == (ROWS, WIRE), f"a plane has {plane.shape[0]} rows of {plane.shape[1]}, not {ROWS} of {WIRE}"
+        assert plane.shape == (ROWS, WIRE), (
+            f"a plane has {plane.shape[0]} rows of {plane.shape[1]}, not {ROWS} of {WIRE}"
+        )
         assert torch.count_nonzero(plane[:, HIDDEN:]) == 0, "the padding columns are not zero"
 
 
@@ -182,19 +186,21 @@ def test_a_view_that_is_not_a_plane_takes_the_pad_copy():
 
 
 def test_the_gradient_of_a_gather_takes_its_input_row_stride():
+    """Read where autograd hands it on: a leaf's accumulated gradient is restrided to the leaf, a wire plane is not."""
     sorted_idx, inv_map = _routing()
-    plain = torch.randn(ROWS, HIDDEN, requires_grad=True)
-    # A view of a wire plane, as the dispatch hands it on; a leaf's .grad would be re-laid out by AccumulateGrad.
-    wire = torch.randn(ROWS, WIRE, requires_grad=True)[:, :HIDDEN]
-    seen = []
-    wire.register_hook(seen.append)
     cotangent = torch.randn(ROWS * TOP_K, HIDDEN)
+    data = torch.randn(ROWS, HIDDEN)
+    wire_base = torch.zeros(ROWS, WIRE)
+    wire_base[:, :HIDDEN] = data
+    grads = {}
+    for name, base, width in (("plain", data.clone(), HIDDEN), ("wire", wire_base, WIRE)):
+        base.requires_grad_()
+        tokens = base[:, :HIDDEN]
+        tokens.register_hook(lambda g, name=name: grads.setdefault(name, g.detach()))
+        MoEGatherPermute.apply(tokens, sorted_idx, inv_map).backward(cotangent)
+        assert grads[name].stride() == (width, 1), f"{name}: {grads[name].stride()}"
 
-    MoEGatherPermute.apply(plain, sorted_idx, inv_map).backward(cotangent)
-    MoEGatherPermute.apply(wire, sorted_idx, inv_map).backward(cotangent)
-
-    assert plain.grad.is_contiguous() and seen[0].stride() == (WIRE, 1)
-    assert torch.equal(seen[0], plain.grad)
+    assert torch.equal(grads["wire"], grads["plain"])
 
 
 def test_a_layer_without_padding_never_leaves_its_hidden_width():
