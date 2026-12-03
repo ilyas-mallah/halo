@@ -371,6 +371,19 @@ def test_saved_tables_give_the_same_ids(library):
     ]
 
 
+def test_a_merge_pair_listed_twice_keeps_its_last_rank(library):
+    """The stock BPE ranks a repeated pair where it stands last. A tokenizer saves each pair once, so the encoder reads
+    the file as written, the way a launch does."""
+    plain = _tokenizer(_O200K, False)
+    spec = json.loads(plain.to_str())
+    spec["model"]["merges"] += spec["model"]["merges"][:20]
+    backend = Tokenizer.from_str(json.dumps(spec))
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    assert stock != [encoding.ids for encoding in plain.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    native = native_bpe.build_native_bpe(backend, str(library), json.dumps(spec))
+    assert native.encode(_TEXTS, cap=None, eos=None, rejection=None)[1].tolist() == sum(stock, [])
+
+
 def test_a_pickled_encoder_rebuilds_with_the_same_ids(library):
     native = native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True), str(library))
     copy = pickle.loads(pickle.dumps(native))
