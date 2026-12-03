@@ -2,6 +2,7 @@
 stock split runs on, and the NFC stop bit."""
 
 import functools
+import hashlib
 import unicodedata
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from halo.data.pipeline.native_bpe_tables import LOWERS, UPPERS
 # Class bits of native_bpe.c, each read from the regex engine the stock pre-tokenizer runs on.
 CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
 NFC_STOP_BIT = 1 << len(CLASSES)  # a code point after which NFC may differ from its input
+_SOURCE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]  # a generator edit builds a new table
 
 
 def save_classes(library: Path) -> list[Path]:
@@ -23,7 +25,7 @@ def save_classes(library: Path) -> list[Path]:
 
 
 def classes_file(library: Path) -> Path:
-    return library.with_name(f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}.bin")
+    return library.with_name(f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}-{_SOURCE}.bin")
 
 
 @functools.lru_cache(maxsize=2)
