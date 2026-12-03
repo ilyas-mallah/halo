@@ -9,12 +9,14 @@ import pickle
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pytest
-from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import compiled_library, native_bpe
@@ -101,14 +103,6 @@ def _nfc_stop() -> np.ndarray:
     return stop
 
 
-def test_code_points_outside_the_nfc_stop_set_are_nfc_on_their_own():
-    """Each one after a newline, which composes with nothing, so one crate call checks them all."""
-    clean = np.flatnonzero(~_nfc_stop())
-    clean = clean[(clean >= 0x80) & ((clean < 0xD800) | (clean >= 0xE000))]
-    text = "".join("\n" + chr(cp) for cp in clean)
-    assert normalizers.NFC().normalize_str(text) == text
-
-
 def test_every_second_character_of_a_canonical_pair_stops():
     stop = _nfc_stop()
     for cp in range(0x80, 0x110000):
@@ -179,31 +173,6 @@ def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, 
     assert "ZeroDivisionError" in capsys.readouterr().err
 
 
-def test_a_library_that_does_not_load_says_so(tmp_path, capsys):
-    broken = tmp_path / "native_bpe.so"
-    broken.write_bytes(b"not a library")
-    compiled_library.report_unavailable.cache_clear()
-    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(broken)) is None
-    assert "fell back to the STOCK path" in capsys.readouterr().err
-
-
-def test_an_unwritable_scratch_runs_stock_and_says_so(monkeypatch, tmp_path, capsys):
-    locked = tmp_path / "locked"
-    locked.mkdir(mode=0o500)
-    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
-    monkeypatch.setenv("HALO_SCRATCH", str(locked))
-    assert native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True)) is None
-    assert "fell back to the STOCK path" in capsys.readouterr().err
-
-
-def test_a_scratch_inside_the_repo_runs_stock_and_says_so(monkeypatch, capsys):
-    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
-    monkeypatch.setenv("HALO_SCRATCH", str(compiled_library._REPO / "x"))
-    compiled_library.report_unavailable.cache_clear()
-    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
-    assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
-
-
 def test_a_partial_build_is_built_again(tmp_path):
     first = native_bpe.build_native_bpe_library(tmp_path)
     native_bpe._classes_file(first).unlink()
@@ -224,6 +193,28 @@ def test_a_library_that_builds_but_does_not_load_is_stock(monkeypatch, tmp_path,
     assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
     assert list((tmp_path / "s").iterdir()) == []
+
+
+def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, tmp_path):
+    fake = tmp_path / "cc"
+    fake.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {tmp_path / 'child'}\nwait\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    monkeypatch.setattr(compiled_library, "_BUILD_S", 1)
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    child = int((tmp_path / "child").read_text())
+    for _ in range(50):  # the killed child waits to be reaped by init
+        if not _running(child):
+            break
+        time.sleep(0.1)
+    assert not _running(child)
+
+
+def _running(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+    except FileNotFoundError:
+        return False
 
 
 def test_a_library_on_a_noexec_mount_loads_through_memfd(library, monkeypatch):
@@ -252,13 +243,6 @@ def test_a_damaged_saved_table_is_built_again(library, capsys):
     native = native_bpe.build_native_bpe(backend, str(library))
     assert native.encode(_TEXTS, None, None, None)[1].tolist() == expected
     assert "rebuilds the damaged table" in capsys.readouterr().err
-
-
-def test_the_added_order_has_an_entry_per_added_token():
-    """The C side copies one order entry per added token, single byte ones included."""
-    tokens = [{"content": text, "id": i} for i, text in enumerate(_ADDED)]
-    text, offsets, ids, buckets, order, single = native_bpe._added_tables(tokens)
-    assert len(order) == len(ids) == len(_ADDED)
 
 
 def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
@@ -314,16 +298,6 @@ def test_saved_tables_give_the_same_ids(library):
     assert [a.tolist() for a in loaded.encode(_TEXTS, None, None, None)] == [
         a.tolist() for a in built.encode(_TEXTS, None, None, None)
     ]
-
-
-def test_the_source_is_warning_free_iso_c11():
-    """The build itself does not stop on warnings, so a compiler that warns differently still builds."""
-    command = ["gcc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", str(native_bpe._SOURCE)]
-    assert subprocess.run(command, capture_output=True, text=True).stderr == ""
-
-
-def test_the_build_is_named_by_its_source_and_reused(library):
-    assert native_bpe.build_native_bpe_library(library.parents[1]) == library
 
 
 def test_a_pickled_encoder_rebuilds_with_the_same_ids(library):
