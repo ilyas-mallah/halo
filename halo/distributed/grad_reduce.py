@@ -147,18 +147,21 @@ def reduce_grads_bucketed(
     divisor: float | None = None,
     group: dist.ProcessGroup | None = None,
     fp32: bool = False,
+    max_bucket_bytes: int | None = None,
 ) -> None:
     """Reduce many gradients in few collectives per dtype, numerically identical to :func:`reduce_grad` per tensor.
-    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up."""
+    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up.
+    ``max_bucket_bytes`` replaces ``HALO_GRAD_BUCKET_MB`` as the flat-buffer cap (in source dtype bytes)."""
     if not grads:
         return
+    bucket_bytes = BUCKET_MAX_BYTES if max_bucket_bytes is None else max_bucket_bytes
     by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
     for grad in grads:
         by_dtype[grad.dtype].append(grad)
     chunks: list[list[torch.Tensor]] = []
     for dtype in sorted(by_dtype, key=str):
         itemsize = torch.empty(0, dtype=dtype).element_size()
-        max_numel = max(1, BUCKET_MAX_BYTES // itemsize)
+        max_numel = max(1, bucket_bytes // itemsize)
         chunk: list[torch.Tensor] = []
         chunk_numel = 0
         for grad in by_dtype[dtype]:
