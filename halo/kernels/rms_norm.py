@@ -1,15 +1,7 @@
-"""Fused RMS norm for Inkling 2's eager float32 chains: one Triton kernel pair does the cast to fp32, the squared
-mean, the reciprocal root and the weight scale of ``Inkling2RMSNorm`` and its looped copies, with the weight optional
-for ``Inkling2UnweightedRMSNorm``. Each row is one program with a masked tail, so a run is repeatable and one compile
-per input and weight dtype serves every row count. The backward is our own, as upstream's runs as an eager chain of a
-cast, a square, a mean, a reciprocal root, two multiplies and another cast per call.
-
-The forward matches the eager form ``(x * rsqrt(mean(x^2) + eps) * weight)`` computed in fp32 and stored in ``x``'s
-dtype, with ``weight`` read at its own dtype (bf16 under the 1gpu run, up-cast to fp32 exactly) and None for the
-unweighted form. The analytic gradient is ``dx = rstd * grad * weight - x * rstd^3 * mean(grad * weight * x)`` and
-``dweight = sum_rows(grad * x * rstd)``; the kernels keep ``grad``, ``x`` and ``weight`` at their stored dtypes and do
-the arithmetic in fp32, which is how upstream's autograd rounds them too.
-"""
+"""Fused RMS norm for Inkling 2's ``Inkling2RMSNorm`` and ``Inkling2UnweightedRMSNorm`` (and their looped copies): each
+eager fp32 chain (cast, square, mean, reciprocal root, weight scale, cast) as one Triton kernel pair with our own
+analytic backward. Each row is one program with a masked tail; a run is repeatable and one compile per dtype serves
+every row count."""
 
 from __future__ import annotations
 
@@ -163,7 +155,10 @@ def supports_fused_rms_norm(x: torch.Tensor) -> bool:
 
 
 def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """``(x * rsqrt(mean(x^2) + eps) * weight)`` in fp32, stored in ``x``'s dtype, one launch per row."""
+    """``(x * rsqrt(mean(x^2) + eps) * weight)`` in fp32, stored in ``x``'s dtype, one launch per row; ``weight`` is
+    read at its own dtype (bf16 under the 1gpu run, up-cast to fp32 exactly). The analytic gradient is
+    ``dx = rstd * grad * weight - x * rstd^3 * mean(grad * weight * x)`` and ``dweight = sum_rows(grad * x * rstd)``,
+    computed in fp32, which is how upstream's autograd rounds them too."""
     return _FusedRMSNorm.apply(x, weight, eps)
 
 
