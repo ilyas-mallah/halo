@@ -402,32 +402,5 @@ def test_the_text_map_gives_the_stock_rows(library, monkeypatch, truncate, with_
     assert str(native_error.value) == str(stock_error.value)
 
 
-def _arrow_shapes(texts: list):
-    half = len(texts) // 2
-    return {
-        "array": pa.array(texts, pa.string()),
-        "sliced": pa.array(["x", *texts, "y"], pa.string())[1:-1],
-        "chunked": pa.chunked_array([pa.array(texts[:half], pa.string()), pa.array(texts[half:], pa.string())]),
-        "large": pa.array(texts, pa.large_string()),
-    }
-
-
-@pytest.mark.parametrize("shape", ["array", "sliced", "chunked", "large"])
-@pytest.mark.parametrize("normalizer", [None, _NFC], ids=["raw", "nfc"])
-def test_an_arrow_batch_gives_the_rows_of_the_list(library, monkeypatch, capsys, shape, normalizer):
-    """The page reader hands the map a string array. Nulls, empty strings and a slice or a chunk boundary give the rows
-    of the same strings as a list, with no stock fallback announced."""
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True, normalizer), eos_token="</s>")
-    texts = [*_TEXTS, None, "", "é ́abc"]
-    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
-    stock = build_text_batch_processor(tokenizer, 16)({"text": texts}).to_pydict()
-    monkeypatch.setenv(native_bpe.LIBRARY_ENV, str(library))
-    process = build_text_batch_processor(tokenizer, 16)
-    capsys.readouterr()
-    assert process({"text": _arrow_shapes(texts)[shape]}).to_pydict() == stock
-    assert process({"text": texts}).to_pydict() == stock
-    assert "STOCK" not in capsys.readouterr().err
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

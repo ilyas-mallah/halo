@@ -55,17 +55,16 @@ class NativeBpe:
     def __reduce__(self):
         return build_native_bpe, (self.backend, str(self.library))
 
-    def encode(self, texts_in: list | pa.StringArray, cap: int | None, eos: int | None, rejection: int | None):
+    def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
         try:
-            changed = []
+            texts, changed = texts_in, []
             try:
-                array = texts_in if isinstance(texts_in, pa.StringArray) else pa.array(texts_in, pa.string())
-                if self.normalize is not None and isinstance(array, pa.StringArray) and not array.offset:
-                    changed = [i for i in self._nfc_candidates(array) if self.normalize(s := array[i].as_py()) != s]
+                array = pa.array(texts, pa.string())
+                if self.normalize is not None and isinstance(array, pa.StringArray):
+                    changed = [i for i in self._nfc_candidates(array) if self.normalize(texts[i]) != texts[i]]
                     if changed:
-                        texts_in = array.to_pylist()
-                        texts = list(texts_in)
+                        texts = list(texts)
                         for i in changed:
                             texts[i] = None
                         array = pa.array(texts, pa.string())
@@ -75,11 +74,11 @@ class NativeBpe:
                 _stock("a batch Arrow cannot hold as one string array encodes the stock way")
                 return None
             validity, offsets, data = array.buffers()
-            lengths = np.empty(len(array), dtype=np.int32)
-            ids = np.empty((data.size if data is not None else 0) + len(array), dtype=np.int32)
+            lengths = np.empty(len(texts), dtype=np.int32)
+            ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
             with self.lock:
                 total = self.lib.native_bpe_encode(
-                    self.model, *_addresses(offsets, data, validity), len(array),
+                    self.model, *_addresses(offsets, data, validity), len(texts),
                     _INT32_MAX if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
