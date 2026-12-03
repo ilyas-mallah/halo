@@ -259,6 +259,16 @@ class DeepEPBackend(ABC):
         """The buffer set the next dispatch and combine write, which a backward of theirs must run on too."""
         return self._slot
 
+    @property
+    def wire_width(self) -> int:
+        """The columns of a row on the wire. A producer that lays its rows out at this stride hands the transport the
+        plane it sends, with no pad copy."""
+        return self._d.hidden_dim
+
+    def contiguous_input(self, t: torch.Tensor) -> torch.Tensor:
+        """``t`` as the transport reads it."""
+        return t.contiguous()
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -432,10 +442,31 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    @property
+    def wire_width(self) -> int:
+        return self._padded_hidden
+
+    def contiguous_input(self, t: torch.Tensor) -> torch.Tensor:
+        return t if self._wire_plane(t) is not None else t.contiguous()
+
+    def _wire_plane(self, t: torch.Tensor) -> torch.Tensor | None:
+        """The padded rows ``t`` is the leading columns of, when its producer laid them out at the wire width
+        (:func:`gather_reduce_rows` with ``out_width``): a 2-D view with the wire's row stride, whole rows in storage."""
+        wire = self._padded_hidden
+        if not (self._needs_pad and t.dim() == 2 and t.stride() == (wire, 1) and t.shape[1] == self._d.hidden_dim):
+            return None
+        end = (t.storage_offset() + t.shape[0] * wire) * t.element_size()
+        if end > t.untyped_storage().nbytes():
+            return None
+        return t.as_strided((t.shape[0], wire), (wire, 1), t.storage_offset())
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two). A plane its producer already
+        laid out at that width is sent as it is."""
         if not self._needs_pad:
             return t
+        if (plane := self._wire_plane(t)) is not None:
+            return plane
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)
