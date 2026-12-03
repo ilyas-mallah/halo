@@ -413,9 +413,7 @@ class _ElasticBackend(DeepEPBackend):
         """The padded rows ``t`` is the leading columns of, when its producer laid them out at the wire width
         (:func:`gather_reduce_rows` with ``out_width``): a 2-D view with the wire's row stride, whole rows in storage."""
         wire = self._padded_hidden
-        if not (
-            self._needs_pad and t.dim() == 2 and t.stride() == (wire, 1) and t.shape[1] == self._d.hidden_dim
-        ):
+        if not (self._needs_pad and t.dim() == 2 and t.stride() == (wire, 1) and t.shape[1] == self._d.hidden_dim):
             return None
         end = (t.storage_offset() + t.shape[0] * wire) * t.element_size()
         if end > t.untyped_storage().nbytes():

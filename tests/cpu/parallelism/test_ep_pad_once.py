@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import halo.kernels.moe_permute as permute_module
-from halo.distributed.expert_parallel.deepep import backends as backends_module
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPCombineFunction, DeepEPDispatchFunction
