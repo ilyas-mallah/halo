@@ -23,7 +23,6 @@ from halo.data.completion_spans import (
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.map_cache_key import serialized_text, tokenizer_identity
-from halo.data.pipeline.parquet_pages import ParquetPages
 from halo.data.pipeline.rejected_rows import has_only_valid_rows, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -227,18 +226,10 @@ def _bake_labels(
 
 
 def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
-    """Dispatch a local Parquet text map or use the stock map."""
+    """``process`` over every row."""
     num_proc = resolve_map_num_proc(config.num_proc)
     # The encoder closure hides the tokenizer, so key the map from the encoder's serialization.
     extras = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer} if config.mode == "text" else None
-    if isinstance(dataset, ParquetPages):
-        if extras is not None:
-            tokenized = dataset.tokenize(
-                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras
-            )
-            if tokenized is not None:
-                return tokenized
-        dataset = dataset.stock(f"a {config.mode} mode map")
     return coordinated_map(
         dataset,
         process,
