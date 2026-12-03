@@ -15,7 +15,8 @@ _BF16_GRAD = 2e-2
 
 
 def _eager(forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    return (1.0 - forget) * hidden + gain * message
+    mixed = (1.0 - forget.float()) * hidden.float() + gain.float() * message.float()
+    return mixed.to(hidden.dtype)
 
 
 def _inputs(rows: int, width: int, dtype: torch.dtype, device: torch.device, seed: int) -> tuple:
