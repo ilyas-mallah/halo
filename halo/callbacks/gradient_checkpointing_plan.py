@@ -98,10 +98,10 @@ CUDA_MEMORY = MemoryReader(
 )
 
 
-def _decoder_tokens(args: tuple, kwargs: dict) -> int | None:
-    """Tokens of a decoder layer's hidden states (``[..., hidden]``), positional first."""
+def _decoder_input(args: tuple, kwargs: dict) -> torch.Tensor | None:
+    """A decoder layer's hidden states (``[..., hidden]``), positional first."""
     hidden = args[0] if args and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states")
-    return hidden.numel() // hidden.shape[-1] if isinstance(hidden, torch.Tensor) else None
+    return hidden if isinstance(hidden, torch.Tensor) else None
 
 
 class StepMemoryProbe:
@@ -191,9 +191,13 @@ class StepMemoryProbe:
             # The next micro-step's forward ends the last one's backward.
             self._close_window()
             self._in_backward_recompute = False
-            tokens = _decoder_tokens(args, kwargs)
-            if tokens is not None:
-                self._layer_input = args[0].untyped_storage().nbytes()
+            hidden = _decoder_input(args, kwargs)
+            # Transformers binds keyword inputs into the checkpointed forward.
+            if hidden is None and isinstance(function, functools.partial):
+                hidden = _decoder_input(args, function.keywords)
+            if hidden is not None:
+                tokens = hidden.numel() // hidden.shape[-1]
+                self._layer_input = hidden.untyped_storage().nbytes()
                 self._tokens = tokens if self._tokens is None else min(self._tokens, tokens)
             return function(*args, **kwargs)
         if self._in_backward_recompute:
@@ -260,8 +264,11 @@ def install_token_bound_guard(model, token_bound: int) -> torch.utils.hooks.Remo
     layers would outgrow the budget the plan fits them in."""
 
     def guard(_module, args, kwargs):
-        tokens = _decoder_tokens(args, kwargs)
-        if torch.is_grad_enabled() and tokens is not None and tokens > token_bound:
+        hidden = _decoder_input(args, kwargs)
+        if not torch.is_grad_enabled() or hidden is None:
+            return
+        tokens = hidden.numel() // hidden.shape[-1]
+        if tokens > token_bound:
             raise RuntimeError(
                 f"A micro-batch fed the decoder {tokens} tokens, past the {token_bound} the checkpointing plan priced "
                 f"its kept layers at, so it may run out of memory. The rows outgrew per_device_train_batch_size "
