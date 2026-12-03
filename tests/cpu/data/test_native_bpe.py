@@ -148,6 +148,21 @@ def test_the_prebuild_exits_nonzero_on_a_stock_fallback(tmp_path):
     env = {**os.environ, "CC": str(tmp_path / "no-such-compiler")}
     assert subprocess.run(command, env=env, capture_output=True, cwd=native_bpe._REPO).returncode == 1
     assert subprocess.run(command, capture_output=True, cwd=native_bpe._REPO).returncode == 0
+    unset = {k: v for k, v in os.environ.items() if k != "HALO_SCRATCH"}
+    assert subprocess.run(command[:-1], env=unset, capture_output=True, cwd=native_bpe._REPO).returncode != 0
+
+
+def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, capsys):
+    """A chunked array (Arrow splits a batch over 2 GiB), a negative cap and any failure inside the call."""
+    native = native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(library))
+    assert native.encode(_TEXTS, cap=-1, eos=None, rejection=None)[0].tolist() == [0] * len(_TEXTS)
+    with monkeypatch.context() as patch:
+        patch.setattr(native_bpe.pa, "array", lambda texts, kind: pa.chunked_array([pa.array(texts, kind)]))
+        assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
+    native_bpe._report_unavailable.cache_clear()
+    monkeypatch.setattr(native, "_encode", lambda *args: 1 / 0)
+    assert native.encode(_TEXTS, cap=None, eos=None, rejection=None) is None
+    assert "ZeroDivisionError" in capsys.readouterr().err
 
 
 def test_a_library_that_does_not_load_says_so(tmp_path, capsys):

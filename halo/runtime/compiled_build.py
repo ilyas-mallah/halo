@@ -100,6 +100,8 @@ def _reusable(root: Path) -> dict | None:
         old = json.loads((root / STATUS_FILE).read_text())
     except (OSError, ValueError):
         return None
+    if not isinstance(old, dict):
+        return None
     ok = old.get("mode") == COMPILED and old.get("artifact") and Path(old["artifact"]).is_file()
     return old if ok else None
 
@@ -147,7 +149,7 @@ def ensure(
         raise ValueError("the scratch directory must be outside the repo tree")
     old = _reusable(root)
     if old:
-        res = Result(COMPILED, old["reason"], Path(old["artifact"]), 0.0, True)
+        res = Result(COMPILED, old.get("reason", "built"), Path(old["artifact"]), 0.0, True)
         _record(root, res, key, stream)
         return res
     start, budget = clock(), Budget(budget_s, clock)
@@ -166,7 +168,7 @@ def ensure(
         old = _reusable(root)  # another process may have published the same key meanwhile
         if old:
             shutil.rmtree(work, ignore_errors=True)
-            res = Result(COMPILED, old["reason"], Path(old["artifact"]), clock() - start, True)
+            res = Result(COMPILED, old.get("reason", "built"), Path(old["artifact"]), clock() - start, True)
         else:
             shutil.rmtree(root, ignore_errors=True)
             os.replace(work, root)
