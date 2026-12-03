@@ -37,8 +37,7 @@ typedef struct {
     /* Added tokens, leftmost longest: bucket by the first two bytes, longest first, then single byte tokens. */
     uint8_t added_first[256];
     const int32_t *added_single;
-    const uint32_t *added_buckets; /* ADDED_BUCKETS (65537, native_bpe_tables.py) offsets into added_order */
-    const uint32_t *added_order;
+    const uint32_t *added_buckets; /* ADDED_BUCKETS (65537, native_bpe_tables.py) spelling indices */
     const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
     const int32_t *added_ids;
     const uint8_t *added_text;
@@ -93,7 +92,7 @@ void native_bpe_free(Model *model) {
 
 /* The caller owns the arrays in TABLES order (native_bpe_tables.py), the counts in COUNTS order. Merges are rank
    ordered. */
-enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, ORDER, SINGLE };
+enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, SINGLE };
 enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT, STYLE, CONTRACTIONS, MAX_DIGITS };
 
 Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *classes) {
@@ -104,7 +103,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
     const uint32_t *word_offsets = t[WORD_OFFSETS];
     *model = (Model){.classes = classes, .style = (int)n[STYLE], .contractions = (int)n[CONTRACTIONS],
                      .max_digits = (int)n[MAX_DIGITS], .spellings = t[SPELLINGS], .added_single = t[SINGLE],
-                     .added_buckets = t[BUCKETS], .added_order = t[ORDER], .added_offsets = t[ADDED_OFFSETS],
+                     .added_buckets = t[BUCKETS], .added_offsets = t[ADDED_OFFSETS],
                      .added_ids = t[ADDED_IDS], .added_text = t[ADDED_TEXT]};
     memcpy(model->byte_ids, t[BYTE_IDS], sizeof(model->byte_ids));
     size_t merge_size = table_size((size_t)n[MERGE_COUNT]);
@@ -234,10 +233,13 @@ static int reserve(Model *model, size_t n) {
     return 0;
 }
 
-/* Merges the n symbols in scratch, linked in order. Short runs scan for the lowest rank, long ones use the heap. */
-static int merge_symbols(Model *model, size_t n, int32_t *out) {
+/* One symbol per byte. Short runs scan for the lowest rank, long ones use the heap. */
+static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+    if (reserve(model, n))
+        return -1;
     Symbol *symbols = model->symbols;
     for (size_t i = 0; i < n; ++i) {
+        symbols[i].id = model->byte_ids[text[i]];
         symbols[i].prev = (int32_t)i - 1;
         symbols[i].next = i + 1 < n ? (int32_t)i + 1 : -1;
     }
@@ -275,15 +277,6 @@ static int merge_symbols(Model *model, size_t n, int32_t *out) {
     for (int32_t i = 0; i >= 0; i = symbols[i].next)
         out[count++] = symbols[i].id;
     return count;
-}
-
-/* Byte level: one symbol per byte of a piece of n >= 2 bytes. */
-static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
-    if (reserve(model, n))
-        return -1;
-    for (size_t i = 0; i < n; ++i)
-        model->symbols[i].id = model->byte_ids[text[i]];
-    return merge_symbols(model, n, out);
 }
 
 static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
@@ -326,20 +319,19 @@ static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *e
         return model->classes[first];
     }
     size_t width = first >= 0xc2 && first < 0xe0 ? 2 : first >= 0xe0 && first < 0xf0 ? 3 : first >= 0xf0 && first < 0xf5 ? 4 : 0;
-    if (!width || (size_t)(end - at) < width) { /* not UTF-8: one byte, no class */
-        *next = at + 1;
-        return 0;
-    }
+    if (!width || (size_t)(end - at) < width)
+        goto invalid;
     uint32_t cp = first & (0x7f >> width);
     for (size_t i = 1; i < width; ++i) {
-        if ((at[i] & 0xc0) != 0x80) {
-            *next = at + 1;
-            return 0;
-        }
+        if ((at[i] & 0xc0) != 0x80)
+            goto invalid;
         cp = cp << 6 | (at[i] & 0x3f);
     }
     *next = at + width;
     return cp < 0x110000 ? model->classes[cp] : 0;
+invalid:
+    *next = at + 1;
+    return 0;
 }
 
 static int is_lead(unsigned cls) { return !(cls & (LETTER | NUMBER | NEWLINE)); }
@@ -405,21 +397,14 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
             return at;
         }
     } else if (lead || (first & LETTER)) {
-        Letters led = {after, after}, bare = {start, start};
-        if (lead) {
-            led = letters(model, after, end);
-            if (led.lower > after)
-                return contraction(model, led.lower, end);
+        Letters led = lead ? letters(model, after, end) : (Letters){after, after};
+        const uint8_t *at = led.lower;
+        if (at == after) {
+            Letters bare = first & (UPPERS | LOWERS) ? letters(model, start, end) : (Letters){start, start};
+            at = bare.lower > start ? bare.lower : (led.upper > after ? led.upper : bare.upper);
         }
-        if (first & (UPPERS | LOWERS)) {
-            bare = letters(model, start, end);
-            if (bare.lower > start)
-                return contraction(model, bare.lower, end);
-        }
-        if (led.upper > after)
-            return contraction(model, led.upper, end);
-        if (bare.upper > start)
-            return contraction(model, bare.upper, end);
+        if (at > start)
+            return contraction(model, at, end);
     }
     if (first & NUMBER) {
         const uint8_t *at = after, *next;
@@ -448,7 +433,7 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
     return at == end || last == start ? at : last;
 }
 
-/* Leftmost longest added token at or after at, NULL when none starts before end. */
+/* Leftmost longest added token at or after at, end when none starts before it. */
 static const uint8_t *next_added(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **stop,
                                  int32_t *id) {
     for (; at < end; ++at) {
@@ -456,8 +441,8 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
             continue;
         if (end - at >= 2) {
             unsigned bucket = at[0] << 8 | at[1];
-            for (uint32_t k = model->added_buckets[bucket]; k < model->added_buckets[bucket + 1]; ++k) {
-                uint32_t token = model->added_order[k];
+            uint32_t limit = model->added_buckets[bucket + 1];
+            for (uint32_t token = model->added_buckets[bucket]; token < limit; ++token) {
                 uint32_t offset = model->added_offsets[token], length = model->added_offsets[token + 1] - offset;
                 if ((size_t)(end - at) >= length && !memcmp(model->added_text + offset, at, length)) {
                     *stop = at + length;
@@ -472,7 +457,7 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
             return at;
         }
     }
-    return NULL;
+    return end;
 }
 
 int64_t native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
@@ -516,8 +501,7 @@ int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *t
         while (at < end && total - start < cap) {
             const uint8_t *stop = end;
             int32_t id = -1;
-            const uint8_t *found = next_added(model, at, end, &stop, &id);
-            const uint8_t *until = found ? found : end;
+            const uint8_t *until = next_added(model, at, end, &stop, &id);
             while (at < until && total - start < cap) {
                 const uint8_t *next = piece_end(model, at, until);
                 int n = encode_piece(model, at, (size_t)(next - at), out + total);
@@ -526,7 +510,7 @@ int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *t
                 total += n;
                 at = next;
             }
-            if (found && total - start < cap) {
+            if (until < end && total - start < cap) {
                 out[total++] = id;
                 at = stop;
             }
