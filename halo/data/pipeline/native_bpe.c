@@ -354,18 +354,21 @@ static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *e
         *next = at + 1;
         return model->classes[first];
     }
-    uint32_t cp;
-    if (first < 0xe0) {
-        cp = (first & 0x1f) << 6 | (at[1] & 0x3f);
-        *next = at + 2;
-    } else if (first < 0xf0) {
-        cp = (first & 0x0f) << 12 | (at[1] & 0x3f) << 6 | (at[2] & 0x3f);
-        *next = at + 3;
-    } else {
-        cp = (first & 0x07) << 18 | (at[1] & 0x3f) << 12 | (at[2] & 0x3f) << 6 | (at[3] & 0x3f);
-        *next = at + 4;
+    size_t width = first >= 0xc2 && first < 0xe0 ? 2 : first >= 0xe0 && first < 0xf0 ? 3 : first >= 0xf0 && first < 0xf5 ? 4 : 0;
+    if (!width || (size_t)(end - at) < width) { /* not UTF-8: one byte, no class */
+        *next = at + 1;
+        return 0;
     }
-    return model->classes[cp];
+    uint32_t cp = first & (0x7f >> width);
+    for (size_t i = 1; i < width; ++i) {
+        if ((at[i] & 0xc0) != 0x80) {
+            *next = at + 1;
+            return 0;
+        }
+        cp = cp << 6 | (at[i] & 0x3f);
+    }
+    *next = at + width;
+    return cp < 0x110000 ? model->classes[cp] : 0;
 }
 
 /* Not a newline, letter or number: the optional lead character of a word. */

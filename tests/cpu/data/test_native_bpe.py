@@ -2,11 +2,13 @@
 """The compiled byte level encoder gives the stock tokenizer's ids on both split grammars it covers, with and without
 the whole word lookup, around added tokens, and leaves every other configuration to the stock path."""
 
+import ctypes
 import json
 import pickle
 import shutil
 import subprocess
 
+import numpy as np
 import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
@@ -119,6 +121,84 @@ def test_an_unwritable_scratch_runs_stock_and_says_so(monkeypatch, tmp_path, cap
     monkeypatch.setenv("HALO_SCRATCH", str(locked))
     assert native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True)) is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
+
+
+def test_a_scratch_inside_the_repo_runs_stock_and_says_so(monkeypatch, capsys):
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(native_bpe._REPO / "x"))
+    native_bpe._report_unavailable.cache_clear()
+    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
+    assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
+
+
+def test_a_stock_record_is_retried_by_the_next_build(tmp_path):
+    first = native_bpe.build_native_bpe_library(tmp_path)
+    status = first.parent / "status.json"
+    status.write_text(json.dumps({"mode": "stock fallback", "reason": "earlier failure", "artifact": None}))
+    assert native_bpe.build_native_bpe_library(tmp_path) == first
+    assert json.loads(status.read_text())["mode"] == "compiled"
+
+
+def test_a_damaged_saved_table_is_built_again(library, capsys):
+    backend = _tokenizer(_TEKKEN, False)
+    expected = native_bpe.build_native_bpe(backend, str(library)).encode(_TEXTS, None, None, None)[1].tolist()
+    for saved in library.parent.glob("tables-*.npz"):
+        saved.write_bytes(b"")
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native.encode(_TEXTS, None, None, None)[1].tolist() == expected
+    assert "rebuilds the damaged table" in capsys.readouterr().err
+
+
+def test_the_added_order_has_an_entry_per_added_token():
+    """The C side copies one order entry per added token, single byte ones included."""
+    tokens = [{"content": text, "id": i} for i, text in enumerate(_ADDED)]
+    text, offsets, ids, buckets, order, single = native_bpe._added_tables(tokens)
+    assert len(order) == len(ids) == len(_ADDED)
+
+
+def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
+    """A truncated or invalid sequence at the end of an exactly sized buffer is read as one byte."""
+    native = native_bpe.build_native_bpe(_tokenizer(_QWEN, True), str(library))
+    for raw in (b"a\xf0", b"a\xff", b"a\xe2\x96", b"\xc0\x80x"):
+        text = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        offsets = (ctypes.c_int32 * 2)(0, len(raw))
+        lengths = np.empty(1, dtype=np.int32)
+        out = np.empty(len(raw) + 1, dtype=np.int32)
+        total = native.lib.native_bpe_encode(
+            native.model,
+            ctypes.addressof(offsets),
+            ctypes.addressof(text),
+            None,
+            1,
+            1 << 30,
+            -1,
+            -1,
+            lengths.ctypes.data,
+            out.ctypes.data,
+        )
+        assert 0 < total == lengths[0] <= len(raw)
+
+
+def test_a_failed_scratch_allocation_encodes_the_batch_the_stock_way(library, monkeypatch):
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
+    batch = {"text": list(_TEXTS[1:])}
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
+    stock = build_text_batch_processor(tokenizer, 16, truncate=True, with_mask=True)(batch)
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, str(library))
+    real = native_bpe._load(str(library))
+
+    class NoMemory:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def native_bpe_encode(self, *args):
+            return -1
+
+    monkeypatch.setattr(native_bpe, "_load", lambda path: NoMemory())
+    assert (
+        build_text_batch_processor(tokenizer, 16, truncate=True, with_mask=True)(batch).to_pydict()
+        == stock.to_pydict()
+    )
 
 
 def test_saved_tables_give_the_same_ids(library):

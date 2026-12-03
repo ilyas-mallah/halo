@@ -20,7 +20,7 @@ import tokenizers
 from tokenizers import Regex, Tokenizer, models
 from tokenizers.pre_tokenizers import Split
 
-from halo.runtime import compiled_fetch
+from halo.runtime import compiled_build
 
 logger = logging.getLogger(__name__)
 
@@ -54,17 +54,18 @@ _CLASSES = (r"\p{L}", r"\p{N}", r"\s", _UPPERS, _LOWERS, r"[\r\n]")
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
-    """The one build call: the shared helper compiles the encoder with the system C compiler (no download) into
+    """The one build call: compiled_build compiles the encoder with the system C compiler (no download) into
     ``scratch``, keyed by the source hash so a later call reuses it, and saves the class table beside it. None means
     the stock path, which the helper has announced on stderr with its reason."""
 
-    def build(work: Path, files: list, budget: compiled_fetch.Budget) -> Path:
-        library = compiled_fetch.compile_c([_SOURCE], work / "native_bpe.so", budget, flags=_FLAGS)
+    def build(work: Path, budget: compiled_build.Budget) -> Path:
+        library = compiled_build.compile_c([_SOURCE], work / "native_bpe.so", budget, flags=_FLAGS)
         unicode_classes(None).tofile(_classes_file(library))
         return library
 
-    key = f"native_bpe-{hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]}"
-    built = compiled_fetch.ensure(scratch or compiled_fetch.default_scratch(), key, build, repo=_REPO)
+    named = _SOURCE.read_bytes() + " ".join(_FLAGS).encode()
+    key = f"native_bpe-{hashlib.sha256(named).hexdigest()[:16]}"
+    built = compiled_build.ensure(scratch or compiled_build.default_scratch(), key, build, repo=_REPO)
     return built.artifact if built.compiled else None
 
 
@@ -79,7 +80,9 @@ def unicode_classes(library: Path | None) -> np.ndarray:
     table the build saved next to ``library`` for this engine version, else computed (about a second)."""
     saved = _classes_file(library) if library is not None else None
     if saved is not None and saved.exists():
-        return np.fromfile(saved, dtype=np.uint8)
+        classes = np.fromfile(saved, dtype=np.uint8)
+        if classes.size == 0x110000:
+            return classes
     classes = np.zeros(0x110000, dtype=np.uint8)
     chunk = 1 << 16
     for bit, pattern in enumerate(_CLASSES):
@@ -210,8 +213,9 @@ class NativeBpe:
                 lengths.ctypes.data,
                 ids.ctypes.data,
             )
-        if total < 0:
-            raise MemoryError("native BPE scratch memory")
+        if total < 0:  # the scratch for a very long piece could not be allocated
+            _report_unavailable("scratch memory for a long piece, this batch encodes the stock way")
+            return None
         ids = ids[:total]
         if changed:
             lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
@@ -261,7 +265,8 @@ def _added_tables(tokens) -> tuple:
     offsets = np.concatenate(([0], np.cumsum([len(s) for s, _ in spelled]))).astype(np.uint32)
     ids = np.array([i for _, i in spelled], dtype=np.int32)
     long = sorted((s[0] << 8 | s[1], -len(s), k) for k, (s, _) in enumerate(spelled) if len(s) >= 2)
-    order = np.array([k for _, _, k in long], dtype=np.uint32)
+    order = np.zeros(len(spelled), dtype=np.uint32)  # entries past the long tokens are never read
+    order[: len(long)] = [k for _, _, k in long]
     keys = np.array([key for key, _, _ in long], dtype=np.int64)
     buckets = np.searchsorted(keys, np.arange(65537), side="left").astype(np.uint32)
     single = np.full(256, -1, dtype=np.int32)
@@ -273,7 +278,7 @@ def _added_tables(tokens) -> tuple:
 
 @functools.lru_cache(maxsize=2)
 def _load(path: str) -> ctypes.CDLL:
-    lib = ctypes.CDLL(path)
+    lib = compiled_build.load_library(Path(path))
     p, n, i32, i64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int64
     lib.native_bpe_open.argtypes = [
         p,
@@ -309,9 +314,9 @@ def _rebuild(backend: Tokenizer, library: str):
 
 @functools.lru_cache(maxsize=1)
 def _report_unavailable(reason: str) -> None:
-    record = {"mode": compiled_fetch.STOCK, "reason": reason, "key": "native_bpe"}
+    record = {"mode": compiled_build.STOCK, "reason": reason, "key": "native_bpe"}
     line = (
-        f"WARNING native_bpe fell back to the STOCK path ({reason}). {compiled_fetch.STATUS_KEY} {json.dumps(record)}"
+        f"WARNING native_bpe fell back to the STOCK path ({reason}). {compiled_build.STATUS_KEY} {json.dumps(record)}"
     )
     logger.warning(line)
     sys.stderr.write(line + "\n")
@@ -356,20 +361,48 @@ def _tables(spec: dict) -> dict | None:
     }
 
 
+_TABLES_FORMAT = "native_bpe tables 2\n"  # names the layout below in the saved file's hash
+
+
+def _checked(tables: dict) -> dict:
+    """``tables`` when every array has the size the C side reads, else ValueError."""
+    t, words, added = tables, len(tables["word_ids"]), len(tables["added_ids"])
+    sizes = {
+        "settings": 5,
+        "byte_ids": 256,
+        "word_offsets": words + 1,
+        "added_offsets": added + 1,
+        "order": added,
+        "buckets": 65537,
+        "single": 256,
+    }
+    wrong = [name for name, size in sizes.items() if t[name].size != size]
+    if t["merges"].ndim != 2 or t["merges"].shape[1] != 3:
+        wrong.append("merges")
+    if int(t["word_offsets"][-1]) != t["words"].size or int(t["added_offsets"][-1]) != t["added_text"].size:
+        wrong.append("spellings")
+    if wrong:
+        raise ValueError(f"native BPE tables of the wrong size: {', '.join(wrong)}")
+    return tables
+
+
 def _saved_tables(backend: Tokenizer, library: Path) -> dict | None:
     """The tables of ``backend``, saved beside the library under the hash of its serialized configuration, so a later
     launch with the same tokenizer loads them instead of building them again. None when the encoder does not cover
     it, which is saved too."""
     text = backend.to_str()
-    saved = library.with_name(f"tables-{hashlib.sha256(text.encode()).hexdigest()[:16]}.npz")
+    saved = library.with_name(f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz")
     if saved.exists():
-        with np.load(saved) as stored:
-            tables = {name: stored[name] for name in stored.files}
-        return tables if tables else None
+        try:
+            with np.load(saved) as stored:
+                tables = {name: stored[name] for name in stored.files}
+            return _checked(tables) if tables else None
+        except Exception as error:  # a damaged file costs one build, never the run
+            sys.stderr.write(f"WARNING native_bpe rebuilds the damaged table {saved.name}: {error!r}\n")
     tables = _tables(json.loads(text))
     try:
         partial = saved.with_suffix(f".{os.getpid()}.npz")
-        np.savez(partial, **(tables or {}))
+        np.savez(partial, **(_checked(tables) if tables else {}))
         partial.replace(saved)
     except OSError:
         pass  # a read only scratch only costs the next launch this build
@@ -380,16 +413,16 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
     if not isinstance(backend.model, models.BPE):
         return None
-    path = Path(library) if library else _library()
-    if path is None:
-        return None
     try:
+        path = Path(library) if library else _library()
+        if path is None:
+            return None
         tables = _saved_tables(backend, path)
         if tables is None:
             logger.info("native BPE does not cover this tokenizer configuration, the stock tokenizer encodes")
             return None
         return NativeBpe(path, backend, tables)
-    except (KeyError, ValueError, OSError, MemoryError, UnicodeError) as error:
+    except Exception as error:  # anything at all ends in the stock path
         _report_unavailable(f"{type(error).__name__}: {error}")
         return None
 
