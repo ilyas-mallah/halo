@@ -22,16 +22,12 @@ from tests.common.parallelism import stubbed_rank_ep_config
 
 class LoopbackBackend(DeepEPBackend):
     """Every token returns to the rank that sent it, so each op is the identity; each is logged as ``(op,
-    dispatcher, handle)`` and each buffer set it is asked for as ``slots``."""
+    dispatcher, handle)``."""
 
     def __init__(self, dispatcher, log: list):
         super().__init__(dispatcher)
         self._log = log
         self.counts: list[tuple[int, ...]] = []
-        self.slots: list[int] = []
-
-    def select_slot(self, slot: int) -> None:
-        self.slots.append(slot)
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         pass
@@ -43,7 +39,7 @@ class LoopbackBackend(DeepEPBackend):
         self.counts.append(counts)
         return x.clone(), topk_idx.clone(), topk_weights.clone(), handle, counts
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         self._log.append(("dispatch_backward", self._d, handle))
         grad_topk_weights = None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()
         return grad_recv_x.clone(), grad_topk_weights
@@ -52,7 +48,7 @@ class LoopbackBackend(DeepEPBackend):
         self._log.append(("combine_forward", self._d, handle))
         return x.clone()
 
-    def combine_backward(self, grad_combined_x, handle, buffer_set):
+    def combine_backward(self, grad_combined_x, handle):
         self._log.append(("combine_backward", self._d, handle))
         return grad_combined_x.clone()
 

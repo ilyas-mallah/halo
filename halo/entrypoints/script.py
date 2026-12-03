@@ -16,7 +16,7 @@ from transformers import TrainingArguments
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
-from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback, resolve_plan_mode
+from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
     parallelism_config_from_args,
@@ -238,7 +238,7 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if resolve_plan_mode(args.gradient_checkpointing_plan) == "auto":
+    if args.gradient_checkpointing_plan == "auto":
         plan = build_gradient_checkpointing_plan_callback(
             training_config,
             model,

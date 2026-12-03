@@ -20,7 +20,6 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
-from halo.distributed.expert_parallel.moe_layer.wire_pipeline import WirePipeline, on_wire_stream, wire_chunks
 from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
@@ -200,9 +199,6 @@ class EPMoELayerBase(
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
-        # Buffer sets a chunked forward has dispatched from; the overlap waits for both, since each set's first
-        # dispatch builds its arena.
-        self._wire_warm: set[int] = set()
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -353,14 +349,9 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        chunks = wire_chunks(flat.shape[0], self.ep_size)
-        if chunks > 1:
-            return self._pipelined_dispatch_compute_combine(flat, experts, weights, input_dtype, chunks)
-
-        warm = getattr(self, "_priority_warm", False)
         with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = on_wire_stream(
-                flat, lambda: self.dispatcher.dispatch(flat, experts, weights, owner=self), warm
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
+                flat, experts, weights, owner=self
             )
 
         with self._perf("ep.expert_compute"):
@@ -369,10 +360,7 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            combined = on_wire_stream(
-                flat, lambda: self.dispatcher.combine(output, recv_topk_weights, handle, owner=self), warm
-            )
-        self._priority_warm = True
+            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the
@@ -380,22 +368,6 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
-
-    def _pipelined_dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype, chunks: int
-    ) -> torch.Tensor:
-        """The chunked path behind ``HALO_EP_WIRE_CHUNKS``: the layer's own dispatcher is the exchange, so DeepEP's
-        dispatch and combine plug in unchanged and a stub satisfies the same three calls."""
-        return WirePipeline(self.dispatcher, self, self._wire_warm).run(
-            flat,
-            experts,
-            weights,
-            lambda recv_x, recv_idx, recv_w, counts: self._compute_experts(
-                recv_x, recv_idx, recv_w, input_dtype, recv_counts=counts
-            ),
-            chunks,
-            self._perf,
-        )
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

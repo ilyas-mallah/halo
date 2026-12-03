@@ -6,7 +6,6 @@ import logging
 
 from transformers import TrainerCallback
 
-from halo.callbacks.arm_schedule import arm_callbacks
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.layer_graphs import LayerGraphsCallback
@@ -105,7 +104,7 @@ def build_run_callbacks(
                 memory_snapshot=args.profiler_record_memory_snapshot,
             )
         )
-    return callbacks + arm_callbacks(args.profiler_output_dir)
+    return callbacks
 
 
 def reorder_integration_callbacks_last(trainer) -> None:

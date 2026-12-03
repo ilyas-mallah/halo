@@ -13,9 +13,6 @@ DEEPEP_DEFAULT_GPU_TIMEOUT_S = 100
 DEEPEP_GPU_TIMEOUT_S = env_positive_int("HALO_DEEPEP_GPU_TIMEOUT_SECONDS", DEEPEP_DEFAULT_GPU_TIMEOUT_S)
 # Dispatch/combine SM count (0 = auto), honoured by both backends.
 DEEPEP_NUM_SMS = env_non_negative_int("HALO_DEEPEP_NUM_SMS", 0)
-# Rows one dispatch/combine SM is pinned for (0 = off, the estimator's count for every step). With a value,
-# the pin follows the rows this forward carries between 8 SMs and the estimator's count (halo/.../sms.py).
-DEEPEP_NUM_SMS_TOKENS_PER_SM = env_non_negative_int("HALO_DEEPEP_NUM_SMS_TOKENS_PER_SM", 0)
 # RDMA queue-pair count (0 = auto); more QPs help the latency-bound all-to-all on EFA Gin. The
 # elastic backend only: V1 takes no per-call QP count, so the legacy backend warns instead.
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)

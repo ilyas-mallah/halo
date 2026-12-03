@@ -30,19 +30,14 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
-    DEEPEP_NUM_SMS_TOKENS_PER_SM,
     EP_CAPACITY_DEDUP,
 )
-from halo.distributed.expert_parallel.deepep.sms import pin_num_sms
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
 
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
-
-# Producers lay rows out at the wire width, so the pad copy is skipped; the arm schedule's ``nopad`` clears it.
-PAD_ONCE = True
 
 logger = logging.getLogger(__name__)
 
@@ -96,9 +91,8 @@ class _Arena:
         return True
 
     @classmethod
-    def acquire(cls, group, *shape, slot: int = 0) -> Self:
-        # The buffer set the wire pipeline's chunk writes is part of the identity: two chunks in flight need two.
-        key = (cls.__name__, id(group), *shape, slot)
+    def acquire(cls, group, *shape) -> Self:
+        key = (cls.__name__, id(group), *shape)
         arena = _Arena._registry.get(key) if cls.is_shared() else None
         # The key carries the class name, so anything filed under it is of this class.
         if not isinstance(arena, cls):
@@ -232,35 +226,15 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 
 
 class DeepEPBackend(ABC):
-    """A dispatcher's transport: its claim on its arenas and the four dispatch/combine ops."""
+    """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
-        # One arena per buffer set, which the chunked dispatch alternates over; a transport with one set keeps one.
-        self._arenas: dict[int, _Arena] = {}
-        self._slot = 0
-
-    @property
-    def _arena(self) -> _Arena | None:
-        """The arena of the buffer set the next dispatch and combine write."""
-        return self._arenas.get(self._slot)
-
-    @_arena.setter
-    def _arena(self, arena: _Arena | None) -> None:
-        """Adopt ``arena`` as the selected set's, or drop this layer's claim on that set with None."""
-        if arena is None:
-            self._arenas.pop(self._slot, None)
-        else:
-            self._arenas[self._slot] = arena
+        self._arena: _Arena | None = None
 
     @property
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
-
-    @property
-    def buffer_set(self) -> int:
-        """The buffer set the next dispatch and combine write, which a backward of theirs must run on too."""
-        return self._slot
 
     @property
     def wire_width(self) -> int:
@@ -282,36 +256,28 @@ class DeepEPBackend(ABC):
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
 
     @abstractmethod
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set: int):
-        """A dispatch's backward, a combine on the dispatch's ``buffer_set`` → ``(grad_x, grad_topk_weights)``."""
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
 
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
 
     @abstractmethod
-    def combine_backward(self, grad_combined_x, handle, buffer_set: int):
-        """A combine's backward, a dispatch on the combine's ``buffer_set`` reusing the layout ``handle`` carries →
-        ``grad_x``."""
-
-    def select_slot(self, slot: int) -> None:
-        """Point the next dispatch and combine at buffer set ``slot``. A transport holding one buffer set refuses,
-        since ignoring the slot would report an overlap it does not run."""
-        raise NotImplementedError(
-            f"{type(self).__name__} holds one dispatch buffer set, so it cannot overlap two chunks; unset "
-            f"HALO_EP_WIRE_CHUNKS to dispatch a layer's whole token block at once."
-        )
+    def combine_backward(self, grad_combined_x, handle):
+        """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
     def destroy(self, *, free_buffer: bool) -> None:
-        """Drop this layer's claim on every buffer set it holds, not only the selected one."""
-        arenas, self._arenas = list(self._arenas.values()), {}
-        for arena in arenas:
+        arena, self._arena = self._arena, None
+        if arena is not None:
             arena.release(free_buffer=free_buffer)
 
 
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
+
+    _arena: _ElasticArena | None
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
@@ -320,9 +286,6 @@ class _ElasticBackend(DeepEPBackend):
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
-    def select_slot(self, slot: int) -> None:
-        self._slot = slot
-
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
@@ -330,28 +293,26 @@ class _ElasticBackend(DeepEPBackend):
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        arena = self._arena
-        mode_changed = arena is not None and arena.deterministic != deterministic
+        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
         new_kind = num_topk != self._num_topk or mode_changed
-        if arena is not None and needed <= arena.capacity and not new_kind:
+        if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
             return
 
         _configure_deepep_env(d.spans_domains)
-        if arena is not None and new_kind:
-            arena.release(free_buffer=True)
-            arena = None
-        if arena is None:
-            arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic, slot=self._slot
+        if self._arena is not None and new_kind:
+            self._arena.release(free_buffer=True)
+            self._arena = None
+        if self._arena is None:
+            self._arena = _ElasticArena.acquire(
+                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
             )
-            self._arenas[self._slot] = arena
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
-        if needed > arena.capacity:
+        if needed > self._arena.capacity:
             target = arena_capacity(needed, spans_domains=d.spans_domains)
-        built = arena.ensure(target)
+        built = self._arena.ensure(target)
         self._num_topk = num_topk
-        self._resolved_num_sms = self._resolve_num_sms(num_topk, needed)
+        self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
             self._log_built(self._arena.capacity, deterministic)
 
@@ -379,21 +340,18 @@ class _ElasticBackend(DeepEPBackend):
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
 
-    def _resolve_num_sms(self, num_topk: int, rows: int) -> int:
-        """The pin a forward carrying ``rows`` rows a rank dispatches with. ``rows`` is the capacity the forward
-        resolved, one all-reduce for every rank, so the pin is uniform without a collective of its own."""
+    def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            theoretical = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
                 "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; "
                 f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
             )
-            theoretical = DEEPEP_DEFAULT_INTERNODE_NUM_SMS
-        return pin_num_sms(theoretical, rows, DEEPEP_NUM_SMS_TOKENS_PER_SM)
+            return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
@@ -425,9 +383,8 @@ class _ElasticBackend(DeepEPBackend):
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set: int):
-        # The handle's capacity is its set's: another set may be smaller, which DeepEP's size assert rejects.
-        grad_x, grad_w, _ = self._arenas[buffer_set].buffer.combine(
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+        grad_x, grad_w, _ = self.buffer.combine(
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
@@ -438,16 +395,16 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
-    def combine_backward(self, grad_combined_x, handle, buffer_set: int):
+    def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
-        grad_x, _, _, _, _ = self._arenas[buffer_set].buffer.dispatch(
+        grad_x, _, _, _, _ = self.buffer.dispatch(
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
 
     @property
     def wire_width(self) -> int:
-        return self._padded_hidden if PAD_ONCE else self._d.hidden_dim
+        return self._padded_hidden
 
     def contiguous_input(self, t: torch.Tensor) -> torch.Tensor:
         return t if self._wire_plane(t) is not None else t.contiguous()
@@ -457,11 +414,7 @@ class _ElasticBackend(DeepEPBackend):
         (:func:`gather_reduce_rows` with ``out_width``): a 2-D view with the wire's row stride, whole rows in storage."""
         wire = self._padded_hidden
         if not (
-            PAD_ONCE
-            and self._needs_pad
-            and t.dim() == 2
-            and t.stride() == (wire, 1)
-            and t.shape[1] == self._d.hidden_dim
+            self._needs_pad and t.dim() == 2 and t.stride() == (wire, 1) and t.shape[1] == self._d.hidden_dim
         ):
             return None
         end = (t.storage_offset() + t.shape[0] * wire) * t.element_size()
@@ -564,7 +517,7 @@ class _LegacyBackend(DeepEPBackend):
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set: int):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
 
@@ -572,7 +525,7 @@ class _LegacyBackend(DeepEPBackend):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
         return combined_x
 
-    def combine_backward(self, grad_combined_x, handle, buffer_set: int):
+    def combine_backward(self, grad_combined_x, handle):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
 

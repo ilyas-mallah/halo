@@ -7,7 +7,6 @@ import logging
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from functools import partial
 from typing import Any, NamedTuple
 
 import torch
@@ -25,7 +24,6 @@ from halo.optimizers.stochastic_rounding import (
     sr_seed_pair,
     stochastic_round_to_bf16,
 )
-from halo.optimizers.update_overlap import UpdateOverlap
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 
@@ -64,8 +62,6 @@ _MAX_TENSORS_PER_LAUNCH = 256
 # Hopper, B200 and B300. Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone tensor's
 # per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
-# The arm schedule's ``nomulti`` block clears it to price the multi-tensor launch inside one run.
-MULTI_TENSOR_LAUNCH = True
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -340,12 +336,8 @@ def _launch_fused(
     )
 
 
-def _tensors_per_launch(device: torch.device) -> int:
-    return _device_tensors_per_launch(device) if MULTI_TENSOR_LAUNCH else 1
-
-
 @functools.cache
-def _device_tensors_per_launch(device: torch.device) -> int:
+def _tensors_per_launch(device: torch.device) -> int:
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
@@ -433,37 +425,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
-        self._overlap: UpdateOverlap | None = None
         self._grad_reciprocals: dict[int, float] = {}
-
-    def overlap_updates(self, readers: Sequence[tuple[torch.nn.Module, Sequence[Tensor]]]) -> None:
-        """Step these parameters on a side stream that ends under the next forward. ``readers`` are ``(module,
-        parameters)`` in forward order: each module's forward waits for its own parameters' update, and anything
-        else that reads them calls :meth:`join_updates` first."""
-        if self._overlap is not None:
-            self._overlap.close()
-        device = next(p.device for _, params in readers for p in params)
-        self._overlap = UpdateOverlap(readers, device)
-
-    def join_updates(self) -> None:
-        """The current stream waits for every update still running on the side stream."""
-        if self._overlap is not None:
-            self._overlap.join()
-
-    def stop_overlap(self) -> None:
-        """Step every parameter inside :meth:`step` again, once the side stream's updates have finished."""
-        self.join_updates()
-        if self._overlap is not None:
-            self._overlap.close()
-            self._overlap = None
-
-    def state_dict(self) -> dict[str, Any]:
-        self.join_updates()
-        return super().state_dict()
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        self.join_updates()
-        super().load_state_dict(state_dict)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -488,8 +450,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
         self._grad_reciprocals = {}
-        if not set_to_none:
-            self.join_updates()  # zeroing in place would race the side stream's reads
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -502,44 +462,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         grad_scale, self._grad_scale = self._grad_scale, None
         reciprocals, self._grad_reciprocals = self._grad_reciprocals, {}
         skip = self._take_step_skip(self.param_groups)
-        now, overlapped = self._split_by_reader()
-        self._update(now, grad_scale, skip, reciprocals)
-        if overlapped:
-            grads = (to_local(p.grad) for groups in overlapped.values() for _, named in groups for p, _ in named)
-            held = [t for t in (grad_scale, skip, *grads) if t is not None]
-            updates = [
-                (i, partial(self._update, groups, grad_scale, skip, reciprocals)) for i, groups in overlapped.items()
-            ]
-            self._overlap.launch(updates, held)
-        return loss
-
-    def _split_by_reader(self) -> tuple[list, dict[int, list]]:
-        """``(group, [(param, name)])`` for what the step updates now, and by reader, in forward order, for what the
-        side stream updates."""
-        reader_of = {} if self._overlap is None else self._overlap.reader_of
-        now, overlapped = [], defaultdict(list)
-        for group in self.param_groups:
-            by_reader = defaultdict(list)
-            for p, name in zip(group["params"], group["param_names"], strict=True):
-                by_reader[reader_of.get(id(p))].append((p, name))
-            for reader, named in by_reader.items():
-                (now if reader is None else overlapped[reader]).append((group, named))
-        return now, dict(sorted(overlapped.items()))
-
-    def _update(
-        self,
-        groups: Iterable[tuple[dict, Sequence[tuple[Tensor, str]]]],
-        grad_scale,
-        skip,
-        reciprocals: dict[int, float],
-    ) -> None:
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
-        for group, named in groups:
+        for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
-            for p, name in named:
+            for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
                 if not state:
@@ -607,6 +536,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 _fused_adam_bf16_step(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
+        return loss
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):

@@ -66,7 +66,7 @@ class _Backend(_ElasticBackend):
         super().__init__(dispatcher)
         dispatcher.backend = self
         self.pad_once, self.buffer_log, self.plane_hits = pad_once, _LoopbackBuffer(), []
-        self._arenas[0] = SimpleNamespace(buffer=self.buffer_log, capacity=ROWS)
+        self._arena = SimpleNamespace(buffer=self.buffer_log, capacity=ROWS)
         self.dispatcher = dispatcher
 
     @property
@@ -203,17 +203,6 @@ def test_the_gradient_of_a_gather_takes_its_input_row_stride():
         assert grads[name].stride() == (width, 1), f"{name}: {grads[name].stride()}"
 
     assert torch.equal(grads["wire"], grads["plain"])
-
-
-def test_the_nopad_switch_gives_the_hidden_width_and_recognises_no_plane(monkeypatch):
-    """What the arm schedule's ``nopad`` block runs: the producers keep the hidden width and every plane is copied."""
-    backend = _Backend(HIDDEN, pad_once=True)
-    plane = torch.randn(ROWS, WIRE)[:, :HIDDEN]
-    assert _ElasticBackend.wire_width.fget(backend) == WIRE
-    assert _ElasticBackend._wire_plane(backend, plane) is not None
-    monkeypatch.setattr(backends_module, "PAD_ONCE", False)
-    assert _ElasticBackend.wire_width.fget(backend) == HIDDEN
-    assert _ElasticBackend._wire_plane(backend, plane) is None
 
 
 def test_the_warm_up_runs_the_padded_stride():

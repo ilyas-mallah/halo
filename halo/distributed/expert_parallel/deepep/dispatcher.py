@@ -51,7 +51,7 @@ def _release_uninitialized_memory_fill() -> None:
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        ctx.dispatcher.backend.contiguous_input(grad_recv_x), grad_recv_topk_weights, ctx.handle, ctx.buffer_set
+        ctx.dispatcher.backend.contiguous_input(grad_recv_x), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -60,7 +60,7 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle, ctx.buffer_set)
+    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -80,7 +80,6 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
-        ctx.buffer_set = dispatcher.backend.buffer_set
         ctx.input_dtype = x.dtype
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
@@ -100,7 +99,6 @@ class DeepEPCombineFunction(torch.autograd.Function):
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
-        ctx.buffer_set = dispatcher.backend.buffer_set
         ctx.input_dtype = x.dtype
         return combined_x
 
@@ -123,34 +121,31 @@ class ReplayDispatchFunction(torch.autograd.Function):
         cached_recv_topk_idx,
         cached_recv_topk_weights,
         cached_handle,
-        buffer_set,
     ):
         ctx.dispatcher = dispatcher
         ctx.handle = cached_handle
-        ctx.buffer_set = buffer_set
         ctx.input_dtype = x.dtype
         return cached_recv_x, cached_recv_topk_idx, cached_recv_topk_weights, cached_handle
 
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None, None, None, None
+        return grad_x, None, grad_topk_weights, None, None, None, None, None
 
 
 class ReplayCombineFunction(torch.autograd.Function):
     """A combine replayed from its cached result during the GC recompute; its backward is the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, buffer_set):
+    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
-        ctx.buffer_set = buffer_set
         ctx.input_dtype = x.dtype
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
+        return _combine_backward(ctx, grad_combined_x), None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -206,7 +201,6 @@ class DeepEPDispatcher:
                 slot["recv_topk_idx"],
                 slot["recv_topk_weights"],
                 slot["handle"],
-                slot["buffer_set"],
             )
             return (*replayed, slot["recv_counts"])
         self._ensure_buffer(x.shape[0], topk_idx.shape[1])
@@ -222,7 +216,6 @@ class DeepEPDispatcher:
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,
                 recv_counts=recv_counts,
-                buffer_set=self.backend.buffer_set,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
@@ -230,12 +223,6 @@ class DeepEPDispatcher:
     def wire_width(self) -> int:
         """The columns a row has on the wire, which an expert output laid out at that stride sends without a copy."""
         return self.hidden_dim if self.backend is None else self.backend.wire_width
-
-    def select_slot(self, slot: int) -> None:
-        """Point the next dispatch and combine at buffer set ``slot``, which the wire pipeline alternates over its
-        chunks. A no-op transport (all experts local) has one buffer set and nothing to alternate."""
-        if self.backend is not None:
-            self.backend.select_slot(slot)
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
@@ -257,9 +244,9 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], slot["buffer_set"])
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot.update(combined=combined.detach(), buffer_set=self.backend.buffer_set)
+        slot["combined"] = combined.detach()
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

@@ -568,7 +568,7 @@ class _RankZeroOfTwo(DeepEPBackend):
         counts = tuple(torch.bincount(local[local >= 0], minlength=self._local).tolist())
         return x.clone(), local, topk_weights.clone(), "handle", counts
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, buffer_set):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         self._log.append("dispatch_backward")
         if self._receives:
             return grad_recv_x.clone(), None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()
@@ -578,7 +578,7 @@ class _RankZeroOfTwo(DeepEPBackend):
     def combine_forward(self, x, topk_weights, handle):
         return x.clone() if self._receives else x.new_zeros(self._sent[0], x.shape[-1])
 
-    def combine_backward(self, grad_combined_x, handle, buffer_set):
+    def combine_backward(self, grad_combined_x, handle):
         self._log.append("combine_backward")
         return grad_combined_x.clone() if self._receives else grad_combined_x[:0].clone()
 

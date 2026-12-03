@@ -32,7 +32,6 @@ from halo.callbacks.gradient_checkpointing_plan import (
     build_plan_context,
     build_plan_fingerprint,
     install_token_bound_guard,
-    resolve_plan_mode,
     restore_kept_cap,
     save_gradient_checkpointing_plan,
     step_memory_across_ranks,
@@ -1195,18 +1194,6 @@ def test_context_parallelism_splits_a_rows_bound_over_its_ranks():
     # Padded to the CP multiple, 1,004, then a quarter of the two rows on each rank.
     assert module._row_token_bound(sft_config, cp) == 2 * 1004 // 4
     assert module._row_token_bound(sft_config, SimpleNamespace(is_cp_mode=False, cp_size=1)) == 2 * 1001
-
-
-def test_the_plan_env_overrides_the_configured_mode_for_one_launch(monkeypatch):
-    monkeypatch.delenv("HALO_GRADIENT_CHECKPOINTING_PLAN", raising=False)
-    assert resolve_plan_mode("auto") == "auto"
-    monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "off")
-    assert resolve_plan_mode("auto") == "off"
-    monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "auto")
-    assert resolve_plan_mode("off") == "auto"
-    monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "on")
-    with pytest.raises(ValueError, match="expected off or auto"):
-        resolve_plan_mode("auto")
 
 
 if __name__ == "__main__":

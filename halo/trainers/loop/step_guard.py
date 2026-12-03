@@ -101,12 +101,6 @@ class NonFiniteStepGuardMixin:
         self._tr_loss.copy_(self._tr_loss_before_step)
         return True
 
-    def _join_optimizer_updates(self) -> None:
-        """For what reads the weights outside a forward: a save, a finite check, the end of training."""
-        optimizer = _stepped_optimizer(self.optimizer)
-        if hasattr(optimizer, "join_updates"):
-            optimizer.join_updates()
-
     def _get_grad_norm(self, model, grad_norm=None):
         """HF's pre-step gradient norm, plus the verdict the step reads. A loss scaler on accelerate's wrapper (fp16)
         owns overflow steps, skipping them and lowering its scale, so no verdict is taken."""
@@ -180,7 +174,6 @@ class NonFiniteStepGuardMixin:
         """COLLECTIVE. Raise on every rank when any rank holds a non-finite parameter; runs only on a non-finite
         step."""
         reshard_fsdp2_modules(self.model)
-        self._join_optimizer_updates()
         named = [(name, to_local(param.detach())) for name, param in self.model.named_parameters()]
         finite = torch.stack([torch.isfinite(shard).all() for _, shard in named]).tolist() if named else []
         bad = [name for (name, _), ok in zip(named, finite, strict=True) if not ok]
@@ -215,8 +208,6 @@ class NonFiniteStepGuardMixin:
         control = self.control
         if control.should_log or control.should_evaluate or control.should_save:
             self._settle_device_verdict()
-        if control.should_evaluate or control.should_save:
-            self._join_optimizer_updates()
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
@@ -236,7 +227,6 @@ class NonFiniteStepGuardMixin:
         """Read the last step's verdict, so a final non-finite step is reported; ``train_loss`` is over applied steps,
         NaN at none."""
         self._settle_device_verdict()
-        self._join_optimizer_updates()
         if self._run_steps_skipped:
             steps = self.state.global_step - self._initial_global_step
             applied = steps - self._run_steps_skipped

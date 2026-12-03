@@ -17,7 +17,6 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.integrations.accelerate import force_accelerate_hooks
 
-from halo.env import env_flag
 from halo.kernels.mamba2_mixer import MixerShape, mamba2_mixer
 from halo.kernels.mamba2_scan import mamba2_scan, scan_layout
 from halo.models.attention.tensor_memo import TensorMemo
@@ -265,20 +264,13 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
-    # The memory story arms need Nemotron-H on its stock kernels next to the planner: this leaves the scan and the
-    # mixer as upstream ships them, so the arm's step and peak measure the stock path and the plan alone.
-    stock_kernels = env_flag("HALO_NEMOTRON_STOCK_KERNELS")
-    if not stock_kernels:
-        nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
-        nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
-        _patch_mamba_mixer()
+    nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
+    nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
+    _patch_mamba_mixer()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Nemotron-H stays on its stock kernels (HALO_NEMOTRON_STOCK_KERNELS), with Radio's lambda1 and PEFT's "
-            "Mamba target check patched"
-            if stock_kernels
-            else "Patched Nemotron-H's Mamba scan onto the Triton scan, its time-step limit, Radio's lambda1, and PEFT's "
+            "Patched Nemotron-H's Mamba scan onto the Triton scan, its time-step limit, Radio's lambda1, and PEFT's "
             "Mamba target check to admit out_proj"
         )
