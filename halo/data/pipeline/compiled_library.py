@@ -70,13 +70,13 @@ def build_library(
 
 def _publish(work: Path, root: Path, files: list[Path]) -> None:
     (work / _MANIFEST).write_text(_manifest(files))
-    if not _complete(root):
-        shutil.rmtree(root, ignore_errors=True)
-        try:
-            os.replace(work, root)
-        except OSError:
-            if not _complete(root):  # else a racing publisher renamed the same build first
-                raise
+    try:
+        os.replace(work, root)  # one rename; an existing folder refuses it
+    except OSError:
+        if _complete(root):  # a racing publisher renamed the same build first
+            return
+        shutil.rmtree(root, ignore_errors=True)  # a damaged folder is replaced
+        os.replace(work, root)
 
 
 def _manifest(files: list[Path]) -> str:
