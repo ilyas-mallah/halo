@@ -122,11 +122,14 @@ def test_the_nfc_scan_marks_rows_with_a_stop_code_point(library):
     assert native.encode(rows, cap=None, eos=None, rejection=None)[1].tolist() == [t for row in stock for t in row]
 
 
-def test_other_configurations_stay_on_the_stock_path(library, monkeypatch):
+def test_other_configurations_stay_on_the_stock_path(library, monkeypatch, capsys):
+    compiled_library.report_unavailable.cache_clear()
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True, normalizer={"type": "NFKC"}), str(library)) is None
+    assert "fell back to the STOCK path" in capsys.readouterr().err
     assert native_bpe.build_native_bpe(_tokenizer(r"\p{L}+|\s+|[^\s\p{L}]+", True), str(library)) is None
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
+    assert capsys.readouterr().err == "", "turned off on purpose, so no line"
 
 
 def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path, capsys):
@@ -137,25 +140,22 @@ def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path,
     assert "fell back to the STOCK path" in capsys.readouterr().err
 
 
-def test_the_prebuild_exits_nonzero_on_a_stock_fallback(tmp_path):
-    command = [sys.executable, "-m", "halo.data.pipeline.prebuild", str(tmp_path)]
-    env = {**os.environ, "CC": str(tmp_path / "no-such-compiler")}
-    assert subprocess.run(command, env=env, capture_output=True, cwd=compiled_library._REPO).returncode == 1
-    assert subprocess.run(command, capture_output=True, cwd=compiled_library._REPO).returncode == 0
-    unset = {k: v for k, v in os.environ.items() if k != "HALO_SCRATCH"}
-    assert subprocess.run(command[:-1], env=unset, capture_output=True, cwd=compiled_library._REPO).returncode != 0
-
-
-def test_the_prebuild_saves_the_tables_a_launch_looks_up(tmp_path):
+def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
-    command = [sys.executable, "-m", "halo.data.pipeline.prebuild", str(tmp_path / "s"), "--tokenizer", str(folder)]
+    module = [sys.executable, "-m", "halo.data.pipeline.prebuild"]
+    command = [*module, str(tmp_path / "s"), "--tokenizer", str(folder)]
     assert subprocess.run(command, capture_output=True, cwd=compiled_library._REPO).returncode == 0
     (saved,) = (tmp_path / "s").glob("native_bpe-*/tables-*.npz")
     library = next(saved.parent.glob("*.so"))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     assert native_bpe_tables.saved_tables(backend, library) is not None
     assert list(saved.parent.glob("tables-*.npz")) == [saved]
+    env = {**os.environ, "CC": str(tmp_path / "no-such-compiler")}
+    failed = subprocess.run([*module, str(tmp_path / "t")], env=env, capture_output=True, cwd=compiled_library._REPO)
+    assert failed.returncode == 1
+    unset = {k: v for k, v in os.environ.items() if k != "HALO_SCRATCH"}
+    assert subprocess.run(module, env=unset, capture_output=True, cwd=compiled_library._REPO).returncode != 0
 
 
 def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, capsys):
