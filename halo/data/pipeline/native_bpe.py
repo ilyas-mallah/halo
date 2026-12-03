@@ -220,14 +220,7 @@ class NativeBpe:
         self.tables, self.classes = tables, unicode_classes(library)
         pointers = [tables[name].ctypes.data for name in _TABLES]
         pointers[_TABLES.index("words")] = pointers[_TABLES.index("words")] if has_words else None
-        counts = [
-            len(tables["merges"]),
-            len(tables["word_ids"]),
-            len(tables["added_ids"]),
-            style,
-            contractions,
-            digits,
-        ]
+        counts = [*(len(tables[name]) for name in ("merges", "word_ids", "added_ids")), style, contractions, digits]
         self.model = self.lib.native_bpe_open(
             (ctypes.c_void_p * len(pointers))(*pointers), (ctypes.c_int64 * 6)(*counts), self.classes.ctypes.data
         )
@@ -270,17 +263,9 @@ class NativeBpe:
         ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
         with self.lock:
             total = self.lib.native_bpe_encode(
-                self.model,
-                offsets.address,
-                data.address if data is not None else None,
-                validity.address if validity is not None else None,
-                len(texts),
-                _INT32_MAX if cap is None else cap,
-                -1 if eos is None else eos,
-                -1 if rejection is None else rejection,
-                lengths.ctypes.data,
-                ids.ctypes.data,
-            )
+                self.model, *_addresses(offsets, data, validity), len(texts), _INT32_MAX if cap is None else cap,
+                -1 if eos is None else eos, -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data
+            )  # fmt: skip
         if total < 0:  # the scratch for a very long piece could not be allocated
             _report_unavailable("scratch memory for a long piece, this batch encodes the stock way")
             return None
@@ -296,12 +281,7 @@ class NativeBpe:
             return []
         marks = np.empty(len(array), dtype=np.uint8)
         marked = self.lib.native_bpe_nfc_rows(
-            self.model,
-            offsets.address,
-            data.address,
-            validity.address if validity is not None else None,
-            len(array),
-            marks.ctypes.data,
+            self.model, *_addresses(offsets, data, validity), len(array), marks.ctypes.data
         )
         return np.flatnonzero(marks).tolist() if marked else []
 
@@ -313,6 +293,10 @@ class NativeBpe:
             pieces[row] = np.array([*row_ids, *([] if eos is None else [eos])], dtype=np.int32)
             lengths[row] = len(pieces[row])
         return lengths, np.concatenate(pieces) if pieces else ids
+
+
+def _addresses(*buffers) -> list:
+    return [None if buffer is None else buffer.address for buffer in buffers]
 
 
 def _merge_table(vocab: dict, merges: list) -> np.ndarray:
@@ -439,16 +423,8 @@ _TABLES_FORMAT = "native_bpe tables 2\n"  # names the layout below in the saved 
 def _checked(tables: dict) -> dict:
     """``tables`` when every array has the size the C side reads, else ValueError."""
     t, words, added = tables, len(tables["word_ids"]), len(tables["added_ids"])
-    sizes = {
-        "settings": 5,
-        "byte_ids": 256,
-        "word_offsets": words + 1,
-        "added_offsets": added + 1,
-        "order": added,
-        "buckets": 65537,
-        "single": 256,
-    }
-    wrong = [name for name, size in sizes.items() if t[name].size != size]
+    sizes = {"settings": 5, "byte_ids": 256, "word_offsets": words + 1, "added_offsets": added + 1, "order": added}
+    wrong = [name for name, size in {**sizes, "buckets": 65537, "single": 256}.items() if t[name].size != size]
     if t["merges"].ndim != 2 or t["merges"].shape[1] != 3:
         wrong.append("merges")
     if int(t["word_offsets"][-1]) != t["words"].size or int(t["added_offsets"][-1]) != t["added_text"].size:
@@ -500,8 +476,7 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
 
 
 if __name__ == "__main__":
-    # The prebuild before the kit, so no measured launch compiles. It exits 1 on a stock fallback, so a run that
-    # would score the stock path stops instead.
+    # The prebuild before the kit, so no measured launch compiles or builds tables. It exits 1 on a stock fallback.
     parser = argparse.ArgumentParser(description=build_native_bpe_library.__doc__)
     parser.add_argument("scratch", type=Path, nargs="?")
     parser.add_argument("--tokenizer", action="append", default=[], help="REPO[@REVISION] whose tables to save too")
@@ -511,7 +486,6 @@ if __name__ == "__main__":
     library = build_native_bpe_library(args.scratch)
     for name in args.tokenizer if library else ():
         repo, _, revision = name.partition("@")
-        build_native_bpe(
-            AutoTokenizer.from_pretrained(repo, revision=revision or None).backend_tokenizer, str(library)
-        )
+        tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision or None)
+        build_native_bpe(tokenizer.backend_tokenizer, str(library))
     raise SystemExit(0 if library else 1)
