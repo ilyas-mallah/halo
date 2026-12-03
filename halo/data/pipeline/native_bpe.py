@@ -3,6 +3,7 @@ the encode runs in ``native_bpe.c``, built with the system C compiler into a scr
 does not recognise leaves the stock encoder in place, and so does a failed build, with one line on stderr."""
 
 import argparse
+import contextlib
 import ctypes
 import functools
 import hashlib
@@ -35,6 +36,7 @@ _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,def
 _INT32_MAX = 2**31 - 1
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 STATUS_KEY = "HALO_COMPILED_STATUS"  # every launch prints one line under this key, compiled or stock
+_DIGEST = "sha256"
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
 # Style 0 cuts words by case runs with an optional contraction suffix, style 1 takes contractions first, then letter runs.
@@ -86,9 +88,11 @@ def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
             )
         load_library(work / library.name)
         unicode_classes(None).tofile(_classes_file(work / library.name))
+        (work / _DIGEST).write_text(_digest(work / library.name))
         if not _complete(library):  # another process may have published the same build meanwhile
             shutil.rmtree(root, ignore_errors=True)
-            os.replace(work, root)
+            with contextlib.suppress(OSError):  # a racing publisher renamed the same build first
+                os.replace(work, root)
     except Exception as error:  # anything at all ends in the stock path
         _report_unavailable(f"{type(error).__name__}: {error}")
         return None
@@ -99,7 +103,15 @@ def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
 
 
 def _complete(library: Path) -> bool:
-    return library.is_file() and _classes_file(library).is_file()
+    """The library and its class table as published: their digest matches the one saved beside them."""
+    try:
+        return library.with_name(_DIGEST).read_text() == _digest(library)
+    except OSError:
+        return False
+
+
+def _digest(library: Path) -> str:
+    return hashlib.sha256(library.read_bytes() + _classes_file(library).read_bytes()).hexdigest()
 
 
 def load_library(path: Path) -> ctypes.CDLL:
@@ -235,8 +247,8 @@ class NativeBpe:
         return _rebuild, (self.backend, str(self.library))
 
     def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None):
-        """``(lengths, ids)`` for ``texts``, None marking a rejected row, or None when the caller should encode the
-        batch the stock way: texts Arrow cannot hold (a lone surrogate), or any failure here, which is announced."""
+        """``(lengths, ids)`` for ``texts``, None marking a rejected row, or None, announced, when the caller should
+        encode the batch the stock way: texts Arrow cannot hold as one array (a lone surrogate), or any failure here."""
         try:
             return self._encode(texts_in, cap, eos, rejection)
         except Exception as error:
@@ -247,7 +259,7 @@ class NativeBpe:
         texts, changed = texts_in, []
         try:
             array = pa.array(texts, pa.string())
-            if self.normalize is not None:
+            if self.normalize is not None and isinstance(array, pa.StringArray):
                 changed = [i for i in self._nfc_candidates(array) if self.normalize(texts[i]) != texts[i]]
                 if changed:
                     texts = list(texts)
@@ -255,8 +267,9 @@ class NativeBpe:
                         texts[i] = None
                     array = pa.array(texts, pa.string())
         except (pa.ArrowException, UnicodeError, TypeError):
-            return None
-        if not isinstance(array, pa.StringArray) or array.offset:  # over 2 GiB Arrow splits it into chunks
+            array = None
+        if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
+            _report_unavailable("a batch Arrow cannot hold as one string array encodes the stock way")
             return None
         validity, offsets, data = array.buffers()
         lengths = np.empty(len(texts), dtype=np.int32)
@@ -459,15 +472,13 @@ def _saved_tables(backend: Tokenizer, library: Path) -> dict | None:
 
 def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
-    if not isinstance(backend.model, models.BPE):
-        return None
     try:
         path = Path(library) if library else _library()
         if path is None:
             return None
-        tables = _saved_tables(backend, path)
+        tables = _saved_tables(backend, path) if isinstance(backend.model, models.BPE) else None
         if tables is None:
-            logger.info("native BPE does not cover this tokenizer configuration, the stock tokenizer encodes")
+            _report_unavailable("the encoder does not cover this tokenizer configuration")
             return None
         return NativeBpe(path, backend, tables)
     except Exception as error:  # anything at all ends in the stock path
@@ -476,7 +487,8 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
 
 
 if __name__ == "__main__":
-    # The prebuild before the kit, so no measured launch compiles or builds tables. It exits 1 on a stock fallback.
+    # The prebuild before the kit, so no measured launch compiles or builds tables. It exits 1 when any named
+    # tokenizer would run stock.
     parser = argparse.ArgumentParser(description=build_native_bpe_library.__doc__)
     parser.add_argument("scratch", type=Path, nargs="?")
     parser.add_argument("--tokenizer", action="append", default=[], help="REPO[@REVISION] whose tables to save too")
@@ -484,8 +496,9 @@ if __name__ == "__main__":
     if args.scratch is None and not Path(os.environ.get("HALO_SCRATCH", "")).is_absolute():
         sys.exit("native_bpe prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
     library = build_native_bpe_library(args.scratch)
+    stock = library is None
     for name in args.tokenizer if library else ():
         repo, _, revision = name.partition("@")
         tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision or None)
-        build_native_bpe(tokenizer.backend_tokenizer, str(library))
-    raise SystemExit(0 if library else 1)
+        stock |= build_native_bpe(tokenizer.backend_tokenizer, str(library)) is None
+    raise SystemExit(1 if stock else 0)
