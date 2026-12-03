@@ -20,7 +20,6 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.pipeline.parquet_pages import open_parquet_pages
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -112,8 +111,7 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    # A local Parquet file is read inside its text map, page by page; a test split takes the stock read.
-    dataset = (None if args.test_size else open_parquet_pages(args.input)) or load_dataset_from_source(args.input)
+    dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
