@@ -33,6 +33,8 @@ from halo.data.pipeline.map_cache_key import (
     function_cache_id,
     kwargs_fingerprint,
     map_cache_file_name,
+    serialized_text,
+    tokenizer_identity,
 )
 from halo.data.pipeline.tree_rows import build_tree_row_processor
 from halo.data.tree_layout import serialize_tree
@@ -337,6 +339,12 @@ def test_tokenizer_content_sig_ignores_per_call_padding_and_truncation():
     assert kwargs_fingerprint({"tokenizer": tokenizer}) == kwargs_fingerprint(
         {"tokenizer": load_cached_tokenizer(QWEN3_0_6B)}
     ), "a used tokenizer keyed a different cache than a freshly loaded one"
+
+
+def test_a_passed_serialization_keys_as_reading_it():
+    """``tokenize_dataset`` serializes once and hands the text to the map key: the key must not move."""
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    assert tokenizer_identity(tokenizer, serialized_text(tokenizer)) == tokenizer_identity(tokenizer)
 
 
 def test_tokenizer_content_sig_still_separates_different_vocabs():

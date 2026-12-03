@@ -215,6 +215,7 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
     with_mask: bool = True,
+    serialized: str | None = None,
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
@@ -223,7 +224,8 @@ def build_text_batch_processor(
 
     ``with_mask=False`` builds no ``attention_mask`` column, for a caller that packs the rows and drops that column
     anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
-    tokenizer found nothing in, and every other row of a usable document holds at least its EOS."""
+    tokenizer found nothing in, and every other row of a usable document holds at least its EOS. ``serialized``
+    is the backend's ``to_str()`` when the caller has it already."""
     eos_id = tokenizer.eos_token_id
     encode = build_text_encoder(tokenizer)
     add_eos = append_eos and eos_id is not None
@@ -231,7 +233,7 @@ def build_text_batch_processor(
     cap = max_length - 1 if add_eos else max_length
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
     backend = _default_backend(tokenizer)
-    native = build_native_bpe(backend) if backend is not None and cap >= 0 else None
+    native = build_native_bpe(backend, serialized=serialized) if backend is not None and cap >= 0 else None
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.

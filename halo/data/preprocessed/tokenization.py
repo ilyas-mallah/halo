@@ -22,6 +22,7 @@ from halo.data.completion_spans import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.map_cache_key import serialized_text, tokenizer_identity
 from halo.data.pipeline.parquet_pages import ParquetPages
 from halo.data.pipeline.rejected_rows import has_only_valid_rows, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
@@ -160,6 +161,7 @@ def _tokenize_map(
     config: PreprocessingConfig,
     tokenizer: PreTrainedTokenizer,
     eos_token_ids: frozenset[int] | None,
+    serialized: str | None = None,
 ) -> Callable:
     """The map callable. A raw-text map runs batched, one Rust call per batch, and a packed artifact leaves the
     overflow to the strategy. A packed artifact carries no mask column either, since the pack drops it: the map
@@ -172,6 +174,7 @@ def _tokenize_map(
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
             with_mask=not config.pack_sequences,
+            serialized=serialized,
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -223,13 +226,15 @@ def _bake_labels(
     )
 
 
-def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, desc: str) -> Dataset:
+def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
     """``process`` over every row. A local Parquet file decodes its pages inside the text map's workers; any other input
     or mode, or a file the reader refuses, takes the stock read and map."""
     num_proc = resolve_map_num_proc(config.num_proc)
+    # A raw-text map runs batched, one Rust call per batch, and its encoder closure hides the tokenizer from the
+    # cache key, so the key gets the tokenizer's identity from the serialization the encoder tables used.
+    extras = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer} if config.mode == "text" else None
     if isinstance(dataset, ParquetPages):
-        if config.mode == "text":
-            extras = {"tokenizer": tokenizer}
+        if extras is not None:
             tokenized = dataset.tokenize(
                 process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras
             )
@@ -243,9 +248,7 @@ def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, des
         num_proc=num_proc,
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
-        # A raw-text map runs batched, so one Rust call covers a whole batch; a chat map stays row by row. Its encoder
-        # closure hides the tokenizer from the cache key, so the key is handed the tokenizer itself.
-        **({"batched": True, "cache_key_extras": {"tokenizer": tokenizer}} if config.mode == "text" else {}),
+        **({"batched": True, "cache_key_extras": extras} if extras is not None else {}),
     )
 
 
@@ -266,8 +269,9 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    process = _tokenize_map(config, tokenizer, eos_token_ids)
-    tokenized = _map_tokenized(dataset, process, config, tokenizer, f"tokenizing {split_name}")
+    serialized = serialized_text(tokenizer) if config.mode == "text" else None
+    process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
+    tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, f"tokenizing {split_name}")
     tokenized = _drop_rejected_rows(
         tokenized,
         config,

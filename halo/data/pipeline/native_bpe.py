@@ -132,7 +132,9 @@ def _load(path: str) -> ctypes.CDLL:
     return lib
 
 
-def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBpe | None:
+def build_native_bpe(
+    backend: Tokenizer, library: str | None = None, serialized: str | None = None
+) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
     try:
         configured = library or env_str(LIBRARY_ENV)
@@ -141,7 +143,7 @@ def build_native_bpe(backend: Tokenizer, library: str | None = None) -> NativeBp
         path = Path(configured) if configured else build_native_bpe_library()
         if path is None:
             return None
-        tables = saved_tables(backend, path) if isinstance(backend.model, models.BPE) else None
+        tables = saved_tables(backend, path, serialized) if isinstance(backend.model, models.BPE) else None
         if tables is None:
             _stock("the encoder does not cover this tokenizer configuration")
             return None
