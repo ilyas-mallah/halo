@@ -5,6 +5,8 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -90,6 +92,17 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet":
+                stat = os.stat(key)
+                name = hashlib.md5(f"{key}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+                os.makedirs(datasets_cache_dir(), exist_ok=True)
+                cache = os.path.join(datasets_cache_dir(), f"{name}.arrow")
+                if not os.path.exists(cache):
+                    table, part = pq.read_table(key), f"{cache}.{os.getpid()}"
+                    with pa.OSFile(part, "wb") as sink, pa.ipc.new_stream(sink, table.schema) as writer:
+                        writer.write_table(table)
+                    os.replace(part, cache)
+                return DatasetDict({"train": Dataset.from_file(cache)})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
