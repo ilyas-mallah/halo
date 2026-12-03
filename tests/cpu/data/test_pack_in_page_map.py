@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """The pack inside the page map gives the rows of the tokenize and pack stages in turn: every worker holds whole pack
-windows, a page a range cuts gives only its rows, and a rejected row leaves the split to the stages."""
+windows, a page a range cuts gives only its rows, and a rejected row leaves the split to the stages. It also runs
+on a saved encoder beside the tokenizer's load."""
 
 import shutil
 from typing import get_args
@@ -13,7 +14,7 @@ from datasets import Dataset, load_dataset
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from halo.data.pipeline import parquet_pages
+from halo.data.pipeline import native_bpe, parquet_pages
 from halo.data.pipeline.coordinated_map import (
     PACK_BATCH_ROWS,
     RejectedRows,
@@ -23,7 +24,9 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_packed
+from tests.cpu.data.test_native_bpe import _O200K, _TEXTS, _tokenizer
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
@@ -52,11 +55,11 @@ def _fast_tokenizer() -> PreTrainedTokenizerFast:
     return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", eos_token="<unk>")
 
 
-def _config(strategy: str, workers: int) -> PreprocessingConfig:
+def _config(strategy: str, workers: int, length: int = _SEQ_LENGTH) -> PreprocessingConfig:
     return PreprocessingConfig(
         model_name_or_path="local",
         mode="text",
-        max_length=_SEQ_LENGTH,
+        max_length=length,
         append_eos=False,
         pack_sequences=True,
         packing_strategy=strategy,
@@ -125,6 +128,50 @@ def test_the_packed_rows_are_those_of_the_tokenize_and_pack_stages(strategy, wor
     assert _rows(packed) == _rows(staged)
     assert packed.features == staged.features
     assert packed.format == staged.format
+
+
+def test_the_strategy_and_the_length_key_the_map(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = _write(tmp_path / "in.parquet")
+    packed = {}
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        for strategy, length in (("bfd", _SEQ_LENGTH), ("wrapped", _SEQ_LENGTH), ("bfd", 2 * _SEQ_LENGTH)):
+            config = _config(strategy, 2, length)
+            rows = tokenize_packed(parquet_pages.ParquetPages(path, path), _fast_tokenizer(), config)
+            packed[strategy, length] = _rows(rows)["input_ids"]
+    assert len({len(rows) for rows in packed.values()}) == 3  # no map read another one's rows back
+
+
+def test_the_pack_inside_the_map_runs_beside_the_tokenizers_load(tmp_path, monkeypatch):
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    folder = tmp_path / "tokenizer"
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="<|end|>").save_pretrained(folder)
+    texts = [text for text in _TEXTS if text]
+    texts *= 2 * PACK_BATCH_ROWS // len(texts) + 1
+    pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
+    config = PreprocessingConfig(
+        model_name_or_path=str(folder), mode="text", pack_sequences=True, max_length=64, num_proc=2
+    )
+    beside, tokenize = [], parquet_pages.ParquetPages.tokenize
+
+    def traced(self, *args, **kwargs):
+        beside.append("beside" in kwargs)
+        return tokenize(self, *args, **kwargs)
+
+    monkeypatch.setattr(parquet_pages.ParquetPages, "tokenize", traced)
+
+    def run():
+        with scratch_dataset_maps(str(tmp_path / f"maps-{len(beside)}")):
+            return _rows(tokenize_packed(parquet_pages.ParquetPages(path, path), load_tokenizer(config), config))
+
+    first, second = run(), run()
+    assert beside == [False, True]  # nothing saved at first, then the map starts before the tokenizer loads
+    tokenized = tokenize_dataset(_stock(path, tmp_path), load_tokenizer(config), config)
+    staged = coordinated_pack(tokenized, seq_length=64, strategy=config.packing_strategy, num_proc=2)
+    assert len(staged) != len(tokenized) > 2 * PACK_BATCH_ROWS, "control: the pack changes the rows"
+    assert first == second == _rows(staged)
 
 
 @pytest.mark.parametrize("workers", [1, 3])

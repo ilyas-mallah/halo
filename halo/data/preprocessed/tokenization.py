@@ -25,7 +25,6 @@ from halo.data.completion_spans import (
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import (
     PACK_BATCH_ROWS,
-    RejectedRows,
     coordinated_filter,
     coordinated_map,
     pack_whole_windows,
@@ -305,7 +304,7 @@ def _tokenizer_source(config: PreprocessingConfig) -> tuple[Path, tuple]:
     return Path(config.model_name_or_path, "tokenizer.json"), (*overrides, bool(config.trust_remote_code))
 
 
-def _map_beside_load(dataset, tokenizer, config: PreprocessingConfig, desc: str) -> Dataset | None:
+def _map_beside_load(dataset, tokenizer, config: PreprocessingConfig, desc: str, **page_map) -> Dataset | None:
     """A local Parquet text map run on the encoder an earlier load of this tokenizer saved, while the tokenizer loads
     in this process beside the workers. Its rows are kept only when the loaded tokenizer gives the saved facts (table
     file and EOS id), else None: the map then runs again with the tokenizer."""
@@ -322,11 +321,30 @@ def _map_beside_load(dataset, tokenizer, config: PreprocessingConfig, desc: str)
         num_proc=resolve_map_num_proc(config.num_proc),
         cache_key_extras={"tokenizer": facts},
         beside=lambda: text_encoder_facts(tokenizer, serialized_text(tokenizer)) == facts,
+        **page_map,
     )
 
 
-def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
-    """Dispatch a local Parquet text map or use the stock map."""
+def _map_split(
+    dataset, tokenizer, config: PreprocessingConfig, eos_token_ids, desc: str, **page_map
+) -> Dataset | None:
+    """The map of one split: on a saved encoder beside the tokenizer's load, else after that load."""
+    tokenized = _map_beside_load(dataset, tokenizer, config, desc, **page_map)
+    if tokenized is None:
+        serialized = serialized_text(tokenizer) if config.mode == "text" else None
+        process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
+        if serialized is not None:
+            source, overrides = _tokenizer_source(config)
+            save_encoder_facts(source, text_encoder_facts(tokenizer, serialized), overrides)
+        tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, desc, **page_map)
+    return tokenized
+
+
+def _map_tokenized(
+    dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str, **page_map
+) -> Dataset | None:
+    """Dispatch a local Parquet text map or use the stock map. With ``page_map`` arguments only the page map can
+    give the rows, and None says it did not."""
     num_proc = resolve_map_num_proc(config.num_proc)
     # The encoder closure hides the tokenizer and the encoder, so key the map from the serialization and the sources.
     identity = tokenizer_identity(tokenizer, serialized) or tokenizer
@@ -334,9 +352,9 @@ def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, ser
     if isinstance(dataset, ParquetPages):
         if extras is not None:
             tokenized = dataset.tokenize(
-                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras
+                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras, **page_map
             )
-            if tokenized is not None:
+            if tokenized is not None or page_map:
                 return tokenized
         dataset = dataset.stock(f"a {config.mode} mode map")
     return coordinated_map(
@@ -376,14 +394,7 @@ def tokenize_dataset(
     if tokenized is not None:
         _check_rejected_rows(len(dataset), len(tokenized), config, split_name, "tokenization", cause, context)
     else:
-        tokenized = _map_beside_load(dataset, tokenizer, config, f"tokenizing {split_name}")
-        if tokenized is None:
-            serialized = serialized_text(tokenizer) if config.mode == "text" else None
-            process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
-            if serialized is not None:
-                source, overrides = _tokenizer_source(config)
-                save_encoder_facts(source, text_encoder_facts(tokenizer, serialized), overrides)
-            tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, f"tokenizing {split_name}")
+        tokenized = _map_split(dataset, tokenizer, config, eos_token_ids, f"tokenizing {split_name}")
         tokenized = _drop_rejected_rows(
             tokenized, config, split_name, stage="tokenization", cause=cause, context=context
         )
@@ -403,22 +414,9 @@ def tokenize_packed(
         return None
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
-    serialized = serialized_text(tokenizer)
-    pack = [config.packing_strategy, config.max_length]
-    try:
-        packed = dataset.tokenize(
-            _tokenize_map(config, tokenizer, None, serialized),
-            config.text_field,
-            desc=f"tokenizing and packing {split_name}",
-            num_proc=resolve_map_num_proc(config.num_proc),
-            cache_key_extras={"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer, "pack": pack},
-            window=PACK_BATCH_ROWS,
-            finish=functools.partial(
-                pack_whole_windows, seq_length=config.max_length, strategy=config.packing_strategy
-            ),
-        )
-    except RejectedRows:
-        return None
+    finish = functools.partial(pack_whole_windows, seq_length=config.max_length, strategy=config.packing_strategy)
+    desc = f"tokenizing and packing {split_name}"
+    packed = _map_split(dataset, tokenizer, config, None, desc, window=PACK_BATCH_ROWS, finish=finish)
     # The pack stage's own format: the columns named, as its restore of the input's format leaves them.
     return None if packed is None else packed.with_format(columns=packed.column_names)
 
