@@ -1,0 +1,108 @@
+#!/usr/bin/env python
+"""A text map over saved encoder facts starts before its tokenizer has loaded and gives the rows of the map that
+loads first; facts the loaded tokenizer does not give are refused and the map runs again with the tokenizer."""
+
+import copy
+import json
+import pickle
+import shutil
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from transformers import PreTrainedTokenizerFast
+
+from halo.data.pipeline import native_bpe, native_bpe_tables, parquet_pages
+from halo.data.pipeline.coordinated_map import scratch_dataset_maps
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.model_loading.tokenizer_backend import DeferredTokenizer
+from tests.cpu.data.test_native_bpe import _O200K, _TEXTS, _tokenizer
+
+pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
+
+
+def test_a_deferred_tokenizer_loads_at_first_use_and_is_that_tokenizer(tmp_path):
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(tmp_path)
+    loads = []
+    tokenizer = DeferredTokenizer(lambda: loads.append(1) or PreTrainedTokenizerFast.from_pretrained(tmp_path))
+    assert type(tokenizer) is DeferredTokenizer and not loads
+    assert len(tokenizer) > 256 and loads == [1]
+    assert type(tokenizer) is PreTrainedTokenizerFast and (ids := tokenizer("ab cd")["input_ids"])
+    for use in (lambda t: t, lambda t: pickle.loads(pickle.dumps(t)), copy.deepcopy):
+        fresh = DeferredTokenizer(lambda: PreTrainedTokenizerFast.from_pretrained(tmp_path))
+        assert use(fresh)("ab cd")["input_ids"] == ids and type(fresh) is PreTrainedTokenizerFast
+    asked = DeferredTokenizer(lambda: PreTrainedTokenizerFast.from_pretrained(tmp_path))
+    assert isinstance(asked, PreTrainedTokenizerFast) and not isinstance(asked, str)
+    assert asked("ab cd")["input_ids"] == ids and type(asked) is PreTrainedTokenizerFast and loads == [1]
+
+
+@pytest.fixture
+def bake(tmp_path, monkeypatch):
+    """(run, calls): ``run()`` tokenizes one Parquet file with a tokenizer loaded as the tool loads it, and ``calls``
+    lists for each page map whether it ran beside the load and whether its rows were kept."""
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    folder = tmp_path / "tokenizer"
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="<|end|>").save_pretrained(folder)
+    texts = _TEXTS * 40
+    pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
+    config = PreprocessingConfig(model_name_or_path=str(folder), mode="text", pack_sequences=True, max_length=64)
+    calls, tokenize = [], parquet_pages.ParquetPages.tokenize
+
+    def traced(self, *args, beside=None, **kwargs):
+        rows = tokenize(self, *args, beside=beside, **kwargs)
+        calls.append((beside is not None, rows is not None))
+        return rows
+
+    monkeypatch.setattr(parquet_pages.ParquetPages, "tokenize", traced)
+    runs = iter(range(100))
+
+    def run():
+        with scratch_dataset_maps(str(tmp_path / f"maps-{next(runs)}")):
+            tokenizer = load_tokenizer(config)
+            rows = tokenize_dataset(parquet_pages.open_parquet_pages(path)["train"], tokenizer, config)
+            return rows["input_ids"], tokenizer
+
+    return run, calls
+
+
+def test_the_map_beside_the_load_gives_the_rows_of_the_map_that_loads_first(bake):
+    run, calls = bake
+    first, _ = run()
+    assert calls == [(False, True)]  # nothing saved yet: the tokenizer loads, then the map runs
+    second, tokenizer = run()
+    assert calls[1:] == [(True, True)] and second == first
+    assert isinstance(tokenizer, PreTrainedTokenizerFast)  # loaded beside the map, to check the saved facts
+
+
+def test_saved_facts_the_loaded_tokenizer_does_not_give_are_refused(bake, tmp_path):
+    run, calls = bake
+    first, _ = run()
+    (saved,) = (tmp_path / "scratch").glob("halo-compiled/native_bpe-*/tokenizer-*.json")
+    facts = json.loads(saved.read_text())
+    saved.write_text(json.dumps({**facts, "eos": facts["eos"] + 1}))
+    second, _ = run()
+    assert calls[1:] == [(True, False), (False, True)] and second == first
+    assert json.loads(saved.read_text()) == facts  # the map that loaded first saved the facts again
+
+
+def test_a_batch_the_saved_encoder_does_not_take_runs_again_with_the_tokenizer(bake, monkeypatch):
+    run, calls = bake
+    first, _ = run()
+    monkeypatch.setattr(native_bpe.NativeBpe, "encode", lambda self, *args, **kwargs: None)
+    second, _ = run()
+    assert calls[1:] == [(True, False), (False, True)] and second == first
+
+
+def test_an_nfc_tokenizer_loads_first(tmp_path, monkeypatch):
+    monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
+    backend = _tokenizer(_O200K, True, {"type": "NFC"})
+    PreTrainedTokenizerFast(tokenizer_object=backend).save_pretrained(tmp_path / "t")
+    assert native_bpe.build_native_bpe(backend) is not None
+    facts = {"tables": native_bpe_tables.tables_name(backend.to_str()), "eos": None}
+    native_bpe.save_encoder_facts(tmp_path / "t" / "tokenizer.json", facts)
+    assert list(tmp_path.glob("halo-compiled/native_bpe-*/tokenizer-*.json"))
+    assert native_bpe.saved_encoder(tmp_path / "t" / "tokenizer.json") is None

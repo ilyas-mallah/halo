@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import functools
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -18,11 +19,20 @@ import numpy as np
 import pyarrow as pa
 from tokenizers import Tokenizer, models
 from transformers import AutoTokenizer
+from transformers.utils import cached_file
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
 from halo.data.pipeline.native_bpe_json import configure_reader, read_spec
-from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, load_tables, read_tables, save_tables, saved_tables
+from halo.data.pipeline.native_bpe_tables import (
+    COUNTS,
+    TABLES,
+    load_tables,
+    read_tables,
+    save_tables,
+    saved_tables,
+    tables_name,
+)
 from halo.env import env_str
 
 logger = logging.getLogger(__name__)
@@ -390,15 +400,65 @@ def _load(path: str) -> ctypes.CDLL:
     return lib
 
 
+def _library_path(library: str | None = None) -> Path | None:
+    """The library ``library`` names, else the configured or shared one, after the build ahead finished or 300 seconds
+    (per child); None when off."""
+    for build in _ahead:
+        connection.wait([build.sentinel], 300)
+    return _library(library)
+
+
+def _facts_file(library: Path, source: Path, overrides: list) -> Path:
+    named = hashlib.sha256(source.read_bytes() + repr(overrides).encode()).hexdigest()[:16]
+    return library.with_name(f"tokenizer-{named}.json")
+
+
+def encoder_facts(backend: Tokenizer | None, serialized: str | None, eos: int | None) -> dict | None:
+    """What a text map reads from a loaded tokenizer whose batches the encoder takes: its table file and EOS id."""
+    if backend is None or serialized is None:
+        return None
+    return {"tables": tables_name(serialized), "eos": eos}
+
+
+def save_encoder_facts(
+    source: Path, facts: dict | None, overrides: tuple = (None, None, None, False), library: Path | None = None
+) -> None:
+    """Saves ``facts`` under the bytes of the tokenizer file ``source`` and the load's ``overrides``, beside tables
+    that exist, so a later launch can start its map before its tokenizer has loaded."""
+    try:
+        library = library or _library_path()
+        if facts is None or library is None or not library.with_name(facts["tables"]).exists():
+            return
+        saved, text = _facts_file(library, source, list(overrides)), json.dumps(facts)
+        if not saved.exists() or saved.read_text() != text:
+            (partial := saved.with_suffix(f".{os.getpid()}.json")).write_text(text)
+            partial.replace(saved)
+    except (OSError, ValueError):
+        pass  # the next launch loads its tokenizer first
+
+
+def saved_encoder(source: Path, overrides: tuple = (None, None, None, False)) -> tuple[NativeBpe, dict] | None:
+    """The encoder and facts an earlier load of the tokenizer file ``source`` saved, with no tokenizer behind them, or
+    None. The caller keeps no row before the loaded tokenizer gives the same facts."""
+    try:
+        library = _library_path()
+        facts = json.loads(_facts_file(library, source, list(overrides)).read_text())
+        tables = load_tables(library.with_name(facts["tables"]))
+        if not tables or tables["settings"][3]:  # an NFC tokenizer normalizes rows through its backend
+            return None
+        # No backend stands behind it, so the tables file name takes the place of the serialization the first encode checks.
+        return NativeBpe(library, None, tables, facts["tables"]), facts
+    except Exception:  # no saved facts, or anything else: the tokenizer loads first
+        return None
+
+
 def build_native_bpe(
     backend: Tokenizer, library: str | None = None, text: str | None = None, source: str | None = None
 ) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path. Tables a
     build ahead read from ``source``'s tokenizer.json are taken unchecked, and the first encode checks them."""
     try:
-        for build in _ahead:  # wait up to 300 seconds per child before loading the files
-            connection.wait([build.sentinel], 300)
-        path = _library(library)
+        path = _library_path(library)
         if path is None:
             return None
         file = _tokenizer_file(source) if text is None and library is None else None
@@ -422,5 +482,10 @@ if __name__ == "__main__":  # the prebuild before a run: python -m halo.data.pip
     stock = library is None  # exit 1 when the library or a named tokenizer would run stock
     for repo, _, revision in (name.partition("@") for name in sys.argv[1:] if library):
         tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision or None)
-        stock |= build_native_bpe(tokenizer.backend_tokenizer, str(library)) is None
+        backend = tokenizer.backend_tokenizer
+        built = build_native_bpe(backend, str(library)) is not None
+        stock |= not built
+        source = Path(cached_file(repo, "tokenizer.json", revision=revision or None))
+        facts = encoder_facts(backend if built else None, backend.to_str(), tokenizer.eos_token_id)
+        save_encoder_facts(source, facts, library=library)
     sys.exit(int(stock))

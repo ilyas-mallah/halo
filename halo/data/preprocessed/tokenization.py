@@ -3,6 +3,7 @@
 import functools
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -24,12 +25,13 @@ from halo.data.completion_spans import (
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.map_cache_key import serialized_text, tokenizer_identity
-from halo.data.pipeline.native_bpe import SEMANTICS
+from halo.data.pipeline.native_bpe import SEMANTICS, save_encoder_facts, saved_encoder
 from halo.data.pipeline.parquet_pages import ParquetPages
 from halo.data.pipeline.rejected_rows import has_only_valid_rows, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
     build_text_batch_processor,
+    text_encoder_facts,
     text_render_kwargs,
     tokenize_text_arrow,
 )
@@ -45,7 +47,11 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    DeferredTokenizer,
+    install_processor_backend,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -179,6 +185,7 @@ def _tokenize_map(
     tokenizer: PreTrainedTokenizer,
     eos_token_ids: frozenset[int] | None,
     serialized: str | None = None,
+    saved: tuple | None = None,
 ) -> Callable:
     """The map callable. A raw-text map runs batched, one Rust call per batch, and a packed artifact leaves the
     overflow to the strategy. A packed artifact carries no mask column either, since the pack drops it: the map
@@ -192,6 +199,7 @@ def _tokenize_map(
             truncate=not config.pack_sequences,
             with_mask=not config.pack_sequences,
             serialized=serialized,
+            saved=saved,
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -284,6 +292,32 @@ def _tokenize_arrow_dataset(
     return Dataset(table, split=dataset.split, fingerprint=fingerprint)
 
 
+def _tokenizer_source(config: PreprocessingConfig) -> tuple[Path, tuple]:
+    """The tokenizer file and load overrides the saved encoder facts are named by."""
+    overrides = (config.pad_token or None, config.eos_token or None, config.bos_token or None)
+    return Path(config.model_name_or_path, "tokenizer.json"), (*overrides, bool(config.trust_remote_code))
+
+
+def _map_beside_load(dataset, tokenizer, config: PreprocessingConfig, desc: str) -> Dataset | None:
+    """A local Parquet text map run on the encoder an earlier load of this tokenizer saved, while the tokenizer loads
+    in this process beside the workers. Its rows are kept only when the loaded tokenizer gives the saved facts (table
+    file and EOS id), else None: the map then runs again with the tokenizer."""
+    source, overrides = _tokenizer_source(config)
+    ready = config.mode == "text" and type(tokenizer) is DeferredTokenizer and isinstance(dataset, ParquetPages)
+    saved = saved_encoder(source, overrides) if ready and source.is_file() else None
+    if saved is None:
+        return None
+    encoder, facts = saved
+    return dataset.tokenize(
+        _tokenize_map(config, None, None, saved=(encoder, facts["eos"])),
+        config.text_field,
+        desc=desc,
+        num_proc=resolve_map_num_proc(config.num_proc),
+        cache_key_extras={"tokenizer": facts},
+        beside=lambda: text_encoder_facts(tokenizer, serialized_text(tokenizer)) == facts,
+    )
+
+
 def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
     """Dispatch a local Parquet text map or use the stock map."""
     num_proc = resolve_map_num_proc(config.num_proc)
@@ -332,15 +366,20 @@ def tokenize_dataset(
         "assistant_message_template that does not match the rendered assistant turn"
     )
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
-    if tokenized is None:
-        serialized = serialized_text(tokenizer) if config.mode == "text" else None
-        process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
-        tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, f"tokenizing {split_name}")
+    if tokenized is not None:
+        _check_rejected_rows(len(dataset), len(tokenized), config, split_name, "tokenization", cause, context)
+    else:
+        tokenized = _map_beside_load(dataset, tokenizer, config, f"tokenizing {split_name}")
+        if tokenized is None:
+            serialized = serialized_text(tokenizer) if config.mode == "text" else None
+            process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
+            if serialized is not None:
+                source, overrides = _tokenizer_source(config)
+                save_encoder_facts(source, text_encoder_facts(tokenizer, serialized), overrides)
+            tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, f"tokenizing {split_name}")
         tokenized = _drop_rejected_rows(
             tokenized, config, split_name, stage="tokenization", cause=cause, context=context
         )
-    else:
-        _check_rejected_rows(len(dataset), len(tokenized), config, split_name, "tokenization", cause, context)
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized

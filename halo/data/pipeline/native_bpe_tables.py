@@ -155,6 +155,11 @@ def _checked(tables: dict) -> dict:
     return tables
 
 
+def tables_name(text: str) -> str:
+    """The file name the tables of the serialized tokenizer ``text`` are saved under, beside the library."""
+    return f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz"
+
+
 def read_tables(text: str | bytes, read: Callable[[str | bytes], dict | None] | None = None) -> dict | None:
     """The tables of a tokenizer.json text, None for a configuration the encoder skips. ``read`` parses the text
     faster than json.loads when it can, and returns None when it cannot."""
@@ -206,7 +211,7 @@ def saved_tables(
 ) -> dict | None:
     """Caches tables and unsupported configurations by layout and serialized tokenizer (:func:`read_tables`)."""
     text = backend.to_str() if serialized is None else serialized
-    saved = library.with_name(f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz")
+    saved = library.with_name(tables_name(text))
     if (tables := load_tables(saved)) is not None:
         return tables or None
     tables = read_tables(text, read)
