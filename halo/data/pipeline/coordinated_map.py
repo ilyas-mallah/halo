@@ -433,6 +433,8 @@ def coordinated_dataset_operation(
     else:
         operation_kwargs["cache_file_name"] = os.path.join(cache_dir, cache_file_name)
 
+    # Idle Arrow arena pages the load left would make the map pool's fork copy memory it never touches.
+    pa.default_memory_pool().release_unused()
     result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
 
     # HF's _fingerprint/cache_files diverge between writer and loader ranks, so stamp a rank-stable key.
