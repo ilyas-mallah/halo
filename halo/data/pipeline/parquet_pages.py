@@ -237,7 +237,7 @@ class ParquetPages:
                 remove_columns=["pages"],
                 cache_key_extras={**cache_key_extras, "parquet_pages": [self.path, *self.identity, column]},
             )
-        except (PageError, OSError, pa.ArrowException) as error:
+        except (PageError, OSError, MemoryError, pa.ArrowException) as error:
             self.stock(str(error))
             return None
 
