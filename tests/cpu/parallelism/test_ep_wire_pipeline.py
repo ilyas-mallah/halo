@@ -199,7 +199,9 @@ class _SizedBuffer:
                 f"num_buffer_bytes of a buffer built for {self.capacity} tokens/rank"
             )
 
-    def dispatch(self, x, *, handle=None, topk_idx=None, topk_weights=None, num_experts=0, num_max_tokens_per_rank=0, **_):
+    def dispatch(
+        self, x, *, handle=None, topk_idx=None, topk_weights=None, num_experts=0, num_max_tokens_per_rank=0, **_
+    ):
         if handle is not None:
             self._fits(handle)
             return x.clone(), None, None, handle, None
