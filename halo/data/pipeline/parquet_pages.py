@@ -19,6 +19,7 @@ from halo.data.pipeline.compiled_library import build_library, load_library, rep
 from halo.data.pipeline.coordinated_map import coordinated_map
 from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
+from halo.env import env_str
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +245,7 @@ class ParquetPages:
 def open_parquet_pages(source: str) -> DatasetDict | None:
     """A local ``.parquet`` file as split train for the page reader, or None for the stock read."""
     source_type, _bucket, key = parse_dataset_source(source)
-    if source_type != "local" or data_file_builder(key) != "parquet" or os.environ.get(ENABLE_ENV) == "0":
+    if source_type != "local" or data_file_builder(key) != "parquet" or env_str(ENABLE_ENV) == "0":
         return None
     try:
         return DatasetDict({"train": ParquetPages(source, key)})
