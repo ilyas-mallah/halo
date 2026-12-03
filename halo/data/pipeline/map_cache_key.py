@@ -262,7 +262,7 @@ def function_cache_id(func: Callable, _seen: set | None = None) -> str:
     return f"{module}.{qualname}".replace("<", "").replace(">", "")
 
 
-def _closure_fingerprint(func: Callable) -> str:
+def _closure_fingerprint(func: Callable, _seen: frozenset = frozenset()) -> str:
     """The output-affecting values ``func`` captures, which neither source nor arguments show; others warn."""
     closure = getattr(func, "__closure__", None)
     if not closure:
@@ -288,7 +288,8 @@ def _closure_fingerprint(func: Callable) -> str:
             parts.append(tok_sig)
             continue
         if isinstance(val, (types.FunctionType, functools.partial)):
-            parts.append(function_cache_id(val))
+            # What a captured function captured keys the map too (the page reader wraps the text map's process).
+            parts.append(function_cache_id(val) + ("" if val in _seen else _closure_fingerprint(val, _seen | {func})))
             continue
         _warn_unfingerprintable(getattr(func, "__qualname__", repr(func)), type(val).__name__)
     if not parts:
