@@ -30,7 +30,7 @@ _CORPUS = [
     "中文字符 日本語のテキスト 한국어 ไทย हिन्दी العربية 😀👍🏽 \t\n\r\n  spaces   and\ttabs",
     "é ä ½ Ⅻ ٣٤٥ x² H₂O http://example.com/a?b=c <html></div> ===== ----- ____",
 ] * 20
-_ADDED = ["<|start|>", "<|end|>", "[INST]", "<s>", "</s>", "<|im|>", "<"]
+_ADDED = ["<|start|>", "<|end|>", "[INST]", "<s>", "</s>", "<|im|>", "<", "<|endoftext|>", "<|im_start|>"]
 _TEXTS = [
     "",
     " ",
@@ -46,6 +46,10 @@ _TEXTS = [
     "?!\n/ ...// \r\n/ <html></div> A.B.C. e.g.",
     "<|start|>user<|end|> [INST] hi [/INST] <s>x</s> <|start <|im|><<",
     "<|start|>\u0301x <s>e\u0301 \u212b \u1100\u1161 'tis 'S 'Re don'T",
+    "<|start|> \t <|end|><s>\n\n\n<|end|>a\r\n<s>  </s>",
+    "<|endoftext <|ENDOFTEXT|> <|im_start|>> <|endoftext|>< <|im_start|",
+    "don't<|end|>'s<s>12345<|end|>678 we'll<s>9<s>",
+    "a@@xb @@x@@x é@@x\u0301 @@",
     "x" * 3000,
     "ab" * 700 + " " * 300 + "=" * 600,
     "日" * 400 + "\n" * 60,
@@ -75,6 +79,8 @@ def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None) -> Tokenizer:
     spec = json.loads(backend.to_str())
     spec["model"]["ignore_merges"] = ignore_merges
     spec["normalizer"] = normalizer
+    plain = {"content": "@@x", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False}
+    spec["added_tokens"].append({"id": backend.get_vocab_size(), **plain, "special": False})
     return Tokenizer.from_str(json.dumps(spec))
 
 
