@@ -17,14 +17,6 @@ typedef struct {
     int32_t id;
 } Word;
 
-enum { CACHE_BYTES = 30, CACHE_IDS = 8, CACHE_SLOTS = 1 << 16 };
-typedef struct {
-    uint32_t hash;
-    uint8_t length, count;
-    uint8_t bytes[CACHE_BYTES];
-    int32_t ids[CACHE_IDS];
-} Cached;
-
 typedef struct {
     int32_t byte_ids[256];
     const uint8_t *classes;
@@ -41,7 +33,6 @@ typedef struct {
     const int32_t *added_ids;
     const uint8_t *added_text;
     int style, contractions, max_digits;
-    Cached *cache;
     struct Symbol *symbols;
     uint64_t *heap;
     size_t scratch;
@@ -77,7 +68,6 @@ static size_t mix(uint64_t key) {
 void native_bpe_free(Model *model) {
     free(model->merges);
     free(model->words);
-    free(model->cache);
     free(model->symbols);
     free(model->heap);
     free(model);
@@ -102,8 +92,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
     size_t merge_size = table_size((size_t)n[MERGE_COUNT]);
     model->merge_mask = merge_size - 1;
     model->merges = malloc(merge_size * sizeof(Merge));
-    model->cache = calloc(CACHE_SLOTS, sizeof(Cached));
-    if (!model->merges || !model->cache)
+    if (!model->merges)
         goto fail;
     for (int64_t i = 0; i < n[ADDED_COUNT]; ++i)
         model->added_first[model->added_text[model->added_offsets[i]]] = 1;
@@ -269,23 +258,9 @@ static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *ou
         out[0] = model->byte_ids[text[0]];
         return 1;
     }
-    uint32_t hash = hash_bytes(text, n);
-    Cached *cached = &model->cache[(hash ^ hash >> 16) & (CACHE_SLOTS - 1)];
-    if (n <= CACHE_BYTES && cached->length == n && cached->hash == hash && !memcmp(cached->bytes, text, n)) {
-        memcpy(out, cached->ids, cached->count * sizeof(int32_t));
-        return cached->count;
-    }
-    int count = 1; /* a known word is its one id */
-    if (!model->words || (out[0] = whole_word(model, text, n, hash)) < 0)
-        count = merge_piece(model, text, n, out);
-    if (n <= CACHE_BYTES && count > 0 && count <= CACHE_IDS) {
-        cached->hash = hash;
-        cached->length = (uint8_t)n;
-        cached->count = (uint8_t)count;
-        memcpy(cached->bytes, text, n);
-        memcpy(cached->ids, out, count * sizeof(int32_t));
-    }
-    return count;
+    if (model->words && (out[0] = whole_word(model, text, n, hash_bytes(text, n))) >= 0)
+        return 1; /* a known word is its one id */
+    return merge_piece(model, text, n, out);
 }
 
 static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **next) {
