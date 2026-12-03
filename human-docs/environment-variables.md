@@ -81,6 +81,10 @@ the default.
 - **Dataset map and packing workers:** `HALO_DATASET_NUM_PROC` overrides the default (three
   quarters of the CPUs the process may use, at most 64; all but two in
   `prepare_dataset.py`), for example on a memory-tight host.
+- **Compiled raw text map:** the byte level BPE encoder and the Parquet page reader build with the system C compiler
+  into `HALO_SCRATCH` (an absolute path, else the temp dir), or run the stock way with one `WARNING` line.
+  `python -m halo.data.pipeline.prebuild --tokenizer REPO@REVISION` builds them ahead of a run;
+  `HALO_NATIVE_BPE_LIBRARY=0` and `HALO_PARQUET_PAGES=0` turn each off.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
