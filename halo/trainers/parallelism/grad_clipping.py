@@ -4,7 +4,6 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable
 
 import torch
@@ -15,9 +14,6 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
-
-# "1" lets the optimizer's fused step divide the expert gradients; unset divides them in place.
-FUSED_EXPERT_DIVIDE_ENV = "HALO_FUSED_EXPERT_DIVIDE"
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -151,12 +147,9 @@ class GradientClippingMixin:
         return clip_grad_norm_
 
     def _defer_expert_grad_divide(self, expert_params: list[nn.Parameter], divisor: int) -> bool:
-        """Hand the expert divide to the optimizer's fused step when :data:`FUSED_EXPERT_DIVIDE_ENV` is
-        set and the optimizer accepts it, recording the divisor so the clip norm of the undivided grads is scaled to
-        the divided ones. Otherwise the caller divides in place."""
+        """Hand the expert divide to the optimizer's fused step when the optimizer accepts it, recording the divisor so
+        the clip norm of the undivided grads is scaled to the divided ones. Otherwise the caller divides in place."""
         self._deferred_expert_divisor = 1
-        if os.environ.get(FUSED_EXPERT_DIVIDE_ENV) != "1":
-            return False
         optimizer = getattr(self, "optimizer", None)
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if not hasattr(optimizer, "defer_grad_divisor"):

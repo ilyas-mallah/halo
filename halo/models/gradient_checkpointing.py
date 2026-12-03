@@ -17,8 +17,6 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag
-
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -210,9 +208,9 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
 
     kwargs, every_n_layers, offload = _split_enable_kwargs(gradient_checkpointing_kwargs)
     # PyTorch saves and restores the CUDA generator around every checkpointed block. A model that draws no random
-    # number in its forward needs neither. HALO_CHECKPOINT_RNG=0 drops it there; unset keeps PyTorch's default.
+    # number in its forward needs neither, so it drops both unless the caller chose.
     explicit = "preserve_rng_state" in (kwargs or {})
-    if not (explicit or env_flag("HALO_CHECKPOINT_RNG", default=True) or draws_random_numbers(model)):
+    if not (explicit or draws_random_numbers(model)):
         kwargs = {**(kwargs or {}), "preserve_rng_state": False}
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload

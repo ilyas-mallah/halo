@@ -1,6 +1,5 @@
-"""The expert divide rides AdamWBF16's fused step only when ``HALO_FUSED_EXPERT_DIVIDE=1``, the optimizer qualifies and
-the divisor is a power of two; every other case divides in place as before, and a divide handed over scales the clip
-norm's expert bucket by its square."""
+"""The expert divide rides AdamWBF16's fused step when the optimizer qualifies and the divisor is a power of two;
+every other case divides in place, and a divide handed over scales the clip norm's expert bucket by its square."""
 
 from types import SimpleNamespace
 
@@ -9,7 +8,7 @@ import torch
 import torch.nn as nn
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
-from halo.trainers.parallelism.grad_clipping import FUSED_EXPERT_DIVIDE_ENV, GradientClippingMixin
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
 
 class _CudaParameter(nn.Parameter):
@@ -36,19 +35,7 @@ def _optimizer(params, **kwargs) -> AdamWBF16:
     return AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-2, **kwargs)
 
 
-def test_unset_the_divide_stays_in_place(monkeypatch):
-    monkeypatch.delenv(FUSED_EXPERT_DIVIDE_ENV, raising=False)
-    params = [_expert()]
-    optimizer = _optimizer(params)
-    host = _host(optimizer)
-
-    assert host._defer_expert_grad_divide(params, 8) is False
-    assert host._deferred_expert_divisor == 1
-    assert optimizer._grad_reciprocals == {}
-
-
-def test_set_a_qualifying_optimizer_takes_the_divide(monkeypatch):
-    monkeypatch.setenv(FUSED_EXPERT_DIVIDE_ENV, "1")
+def test_a_qualifying_optimizer_takes_the_divide():
     params = [_expert(), _expert()]
     optimizer = _optimizer(params)
     host = _host(optimizer)
@@ -70,8 +57,7 @@ def test_set_a_qualifying_optimizer_takes_the_divide(monkeypatch):
     ],
     ids=["non_power_of_two", "fp32", "off_cuda", "eager_optimizer"],
 )
-def test_anything_else_divides_in_place(monkeypatch, divisor, dtype, cuda, use_triton):
-    monkeypatch.setenv(FUSED_EXPERT_DIVIDE_ENV, "1")
+def test_anything_else_divides_in_place(divisor, dtype, cuda, use_triton):
     params = [_expert(dtype, cuda)]
     optimizer = _optimizer(params, use_triton=use_triton)
     host = _host(optimizer)
@@ -81,16 +67,14 @@ def test_anything_else_divides_in_place(monkeypatch, divisor, dtype, cuda, use_t
     assert optimizer._grad_reciprocals == {}
 
 
-def test_a_param_the_optimizer_does_not_step_divides_in_place(monkeypatch):
-    monkeypatch.setenv(FUSED_EXPERT_DIVIDE_ENV, "1")
+def test_a_param_the_optimizer_does_not_step_divides_in_place():
     stepped, stray = _expert(), _expert()
     host = _host(_optimizer([stepped]))
 
     assert host._defer_expert_grad_divide([stepped, stray], 8) is False
 
 
-def test_another_optimizer_divides_in_place(monkeypatch):
-    monkeypatch.setenv(FUSED_EXPERT_DIVIDE_ENV, "1")
+def test_another_optimizer_divides_in_place():
     params = [_expert(torch.float32, cuda=False)]
     host = _host(torch.optim.SGD(params, lr=1e-2))
 
