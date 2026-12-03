@@ -31,15 +31,13 @@ class NativeBpe:
 
     def __init__(self, library: Path, backend: Tokenizer, tables: dict):
         self.library, self.backend = library, backend
-        style, contractions, digits, nfc, has_words = (int(v) for v in tables["settings"])
+        *settings, nfc = (int(v) for v in tables["settings"])
         self.normalize = backend.normalizer.normalize_str if nfc else None
         self.lib = _load(str(library))
         self.lock = threading.Lock()
         self.tables, self.classes = tables, unicode_classes(library)
         pointers = [tables[name].ctypes.data for name in TABLES]
-        if not has_words:
-            pointers[TABLES.index("words")] = None
-        counts = [*(len(tables[name]) for name in COUNTS), style, contractions, digits]
+        counts = [*(len(tables[name]) for name in COUNTS), *settings]
         self.model = self.lib.native_bpe_open(
             (ctypes.c_void_p * len(pointers))(*pointers),
             (ctypes.c_int64 * len(counts))(*counts),
