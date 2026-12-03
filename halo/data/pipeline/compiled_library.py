@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,13 +44,18 @@ def build_library(
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        built = subprocess.run(
-            [cc or "cc", *flags, "-o", work / library.name, source], capture_output=True, text=True, timeout=_BUILD_S
-        )
+        command = [cc or "cc", *flags, "-o", work / library.name, source]
+        # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
+        with subprocess.Popen(
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True
+        ) as built:
+            try:
+                errors = built.communicate(timeout=_BUILD_S)[1]
+            except subprocess.TimeoutExpired:
+                os.killpg(built.pid, signal.SIGKILL)
+                raise
         if built.returncode:
-            raise OSError(
-                f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(built.stderr.split())[-300:]}"
-            )
+            raise OSError(f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(errors.split())[-300:]}")
         load_library(work / library.name)
         files = [work / library.name, *(extras(work / library.name) if extras else ())]
         (work / _MANIFEST).write_text(_manifest(files))
