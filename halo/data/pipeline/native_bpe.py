@@ -168,6 +168,8 @@ class NativeBpe:
         special: bool = False,
     ):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
+        if special and self.backend is None:
+            return _stock("special tokens are the tokenizer's to add, which a saved encoder does not hold")
         if special and (post := self.backend.post_processor) and post.num_special_tokens_to_add(False):
             return _stock("special tokens a post-processor adds come from the stock way")
         try:

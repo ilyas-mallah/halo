@@ -176,4 +176,5 @@ def test_a_saved_nfc_encoder_takes_the_rows_nfc_keeps(tmp_path, monkeypatch):
     stock = backend.encode_batch(kept, add_special_tokens=False)
     assert [len(e.ids) for e in stock] == lengths.tolist() and [i for e in stock for i in e.ids] == ids.tolist()
     assert saved.encode([*kept, _DECOMPOSED], None, None, None) is None
+    assert saved.encode(kept, None, None, None, special=True) is None
     assert loaded.encode([*kept, _DECOMPOSED], None, None, None) is not None
