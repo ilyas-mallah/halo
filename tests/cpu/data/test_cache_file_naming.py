@@ -36,6 +36,8 @@ from halo.data.pipeline.map_cache_key import (
     serialized_text,
     tokenizer_identity,
 )
+from halo.data.pipeline.parquet_pages import _encode_pages
+from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.pipeline.tree_rows import build_tree_row_processor
 from halo.data.tree_layout import serialize_tree
 from tests.common.models import QWEN3_0_6B
@@ -345,6 +347,29 @@ def test_a_passed_serialization_keys_as_reading_it():
     """``tokenize_dataset`` serializes once and hands the text to the map key: the key must not move."""
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     assert tokenizer_identity(tokenizer, serialized_text(tokenizer)) == tokenizer_identity(tokenizer)
+
+
+def test_the_page_reader_keys_by_the_text_map_flags(monkeypatch):
+    """The reader maps a function that captures the text map's ``process``, so the flags that process captured key it."""
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+
+    def key(**flags):
+        process = build_text_batch_processor(tokenizer, **{"max_length": 64, **flags})
+        return _closure_fingerprint(_encode_pages("file", (), "text", False, (), process))
+
+    keys = [key(), key(append_eos=False), key(max_length=32), key(truncate=False), key(with_mask=False)]
+    assert len(set(keys)) == len(keys) and key() == keys[0]
+
+
+def test_a_function_that_captures_itself_keys_once():
+    def outer():
+        def again(n):
+            return again(n - 1) if n else 0
+
+        return lambda: again(3)
+
+    assert _closure_fingerprint(outer()) == _closure_fingerprint(outer())
 
 
 def test_tokenizer_content_sig_still_separates_different_vocabs():
