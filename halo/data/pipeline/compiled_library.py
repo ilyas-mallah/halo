@@ -14,6 +14,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from halo.env import env_str
+
 STATUS_KEY = "HALO_COMPILED_STATUS"  # one line per library under this key on every launch, compiled or stock
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
@@ -28,7 +30,7 @@ def build_library(
     it, and all are published in one rename with their digests. None, announced, means the stock path."""
     key = source.stem
     named = source.read_bytes() + " ".join(flags).encode()
-    chosen = Path(os.environ.get("HALO_SCRATCH") or tempfile.gettempdir())
+    chosen = Path(env_str("HALO_SCRATCH") or tempfile.gettempdir())
     chosen = Path(scratch or Path(chosen if chosen.is_absolute() else tempfile.gettempdir()) / "halo-compiled")
     root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
     library, work = root / f"{key}.so", root.with_name(f"{root.name}.work-{os.getpid()}")
