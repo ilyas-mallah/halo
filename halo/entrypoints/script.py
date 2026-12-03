@@ -31,6 +31,7 @@ from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reje
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
 from halo.env import nccl_timeout
 from halo.log import configure_training_logging
+from halo.model_loading.liger import cross_entropy as liger_cross_entropy
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -40,6 +41,7 @@ from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
 from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process
+from halo.trainers.parallelism import grad_sync
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +231,10 @@ def configure_balancing_and_build_callbacks(
     )
     if teacher_is_student_checkpoint:
         warn_bias_update_against_teacher_copy(balancing_mode)
+    # Arm switches for paired launches: process wide, read where each lever runs.
+    if not args.fused_loss_head_chunk_floor:
+        liger_cross_entropy.HEAD_CHUNK_ROWS = 0
+    grad_sync.STEP_WALK_MEMO = args.step_walk_memo
     callbacks = build_run_callbacks(
         args,
         training_config,

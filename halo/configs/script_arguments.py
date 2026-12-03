@@ -324,7 +324,9 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
     )
     step_walk_memo: bool = field(
         default=True,
-        metadata={"help": "Arm switch for paired launches: False walks the module tree in the clip and sweep each step."},
+        metadata={
+            "help": "Arm switch for paired launches: False walks the module tree in the clip and sweep each step."
+        },
     )
     enable_efficiency_metrics: bool = field(
         default=False,

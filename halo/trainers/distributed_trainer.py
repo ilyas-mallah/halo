@@ -85,6 +85,7 @@ from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
+from halo.trainers.parallelism import grad_sync
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
     reject_lora_under_tp,
@@ -578,7 +579,7 @@ class DistributedTrainerMixin(
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
         Memoized per model object: the unwrap walks every module, and the clip and the sweep ask every step."""
         model, unwrapped = getattr(self, "_top_level_of", (None, None))
-        if model is not self.model or not self.memoize_step_walks:
+        if model is not self.model or not grad_sync.STEP_WALK_MEMO:
             unwrapped = unwrap_framework_wrappers(self.model)
             self._top_level_of = (self.model, unwrapped)
         return unwrapped

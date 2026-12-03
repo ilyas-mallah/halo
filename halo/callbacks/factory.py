@@ -13,10 +13,8 @@ from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.model_loading.liger import cross_entropy as liger_cross_entropy
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
-from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +89,6 @@ def build_run_callbacks(
                 log_every_n_steps=_metric_log_period(training_config),
             )
         )
-
-    # Arm switches for paired launches: process wide, read where each lever runs.
-    if not args.fused_loss_head_chunk_floor:
-        liger_cross_entropy.HEAD_CHUNK_ROWS = 0
-    GradientSyncMixin.memoize_step_walks = args.step_walk_memo
 
     if args.cuda_graph_layers:
         callbacks.append(LayerGraphsCallback(args.cuda_graph_max_shapes, args.cuda_graph_max_tokens))
