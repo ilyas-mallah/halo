@@ -78,8 +78,9 @@ class NativeBpe:
             ids = np.empty((data.size if data is not None else 0) + len(texts), dtype=np.int32)
             with self.lock:
                 total = self.lib.native_bpe_encode(
-                    self.model, *_addresses(offsets, data, validity), len(texts), _INT32_MAX if cap is None else cap,
-                    -1 if eos is None else eos, -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data
+                    self.model, *_addresses(offsets, data, validity), len(texts),
+                    _INT32_MAX if cap is None else cap, -1 if eos is None else eos,
+                    -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
             if total < 0:  # the scratch for a very long piece could not be allocated
                 _stock("scratch memory for a long piece, this batch encodes the stock way")
