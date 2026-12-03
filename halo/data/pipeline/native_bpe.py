@@ -18,7 +18,6 @@ LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the e
 _SOURCE = Path(__file__).with_suffix(".c")
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
-_INT32_MAX = 2**31 - 1
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
@@ -77,7 +76,7 @@ class NativeBpe:
             with self.lock:
                 total = self.lib.native_bpe_encode(
                     self.model, *_addresses(offsets, data, validity), len(texts),
-                    _INT32_MAX if cap is None else cap, -1 if eos is None else eos,
+                    2**31 - 1 if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
             if total < 0:  # the scratch for a very long piece could not be allocated
