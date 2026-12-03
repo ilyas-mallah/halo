@@ -56,10 +56,11 @@ base_commit: ""
 run:
   command: >-       # ONE command that reproduces your result
     sh -c 'set -e; export HALO_SCRATCH=/tmp/halo-scratch;
-    if [ -f halo/data/pipeline/native_bpe.py ]; then python -m halo.data.pipeline.native_bpe; fi;
+    if [ -f halo/data/pipeline/native_bpe.py ]; then python -m halo.data.pipeline.native_bpe
+    || echo "WARNING native_bpe prebuild failed, the launches run stock" >&2; fi;
     exec python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16'
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
+  gpus: 0           # a CPU row: the map runs on pinned CPUs and needs no GPU
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
