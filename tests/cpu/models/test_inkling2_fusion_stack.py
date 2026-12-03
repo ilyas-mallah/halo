@@ -15,7 +15,9 @@ _SUPPORTS = ("supports_fused_l2_clip", "supports_fused_softcapped_swiglu", "supp
 
 def _eager_swiglu(gate, up, gate_softcap, up_softcap):
     gate, up = gate.float(), up.float()
-    out = torch.tanh(gate / gate_softcap) * gate_softcap * torch.sigmoid(gate) * torch.tanh(up / up_softcap) * up_softcap
+    out = (
+        torch.tanh(gate / gate_softcap) * gate_softcap * torch.sigmoid(gate) * torch.tanh(up / up_softcap) * up_softcap
+    )
     return out.to(gate.dtype)
 
 

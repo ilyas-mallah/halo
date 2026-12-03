@@ -5,8 +5,8 @@ comparison catches a dropped ``(1 - forget)`` factor and a dropped sign."""
 
 import pytest
 
-from tests.common.repo import probe_findings
 from tests.common.gate_lerp_reference import SHAPES
+from tests.common.repo import probe_findings
 
 _MARKER = "GATE_LERP_INTERPRETED:"
 _PROBE = """\

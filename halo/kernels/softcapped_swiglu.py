@@ -34,9 +34,7 @@ def _tanh(x):
 
 
 @triton.jit
-def _softcapped_swiglu_fwd_kernel(
-    gate_ptr, up_ptr, out_ptr, width, gate_softcap, up_softcap, BLOCK: tl.constexpr
-):
+def _softcapped_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, width, gate_softcap, up_softcap, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < width
@@ -65,7 +63,9 @@ def _softcapped_swiglu_bwd_kernel(
     softcapped_gate = gate_tanh * gate_softcap
     softcapped_up = up_tanh * up_softcap
     sigmoid_gate = tl.sigmoid(gate)
-    dgate = grad * softcapped_up * sigmoid_gate * ((1.0 - gate_tanh * gate_tanh) + softcapped_gate * (1.0 - sigmoid_gate))
+    dgate = (
+        grad * softcapped_up * sigmoid_gate * ((1.0 - gate_tanh * gate_tanh) + softcapped_gate * (1.0 - sigmoid_gate))
+    )
     dup = grad * softcapped_gate * sigmoid_gate * (1.0 - up_tanh * up_tanh)
     tl.store(dgate_ptr + base + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
     tl.store(dup_ptr + base + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
@@ -84,9 +84,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         rows = gate.numel() // width
         out = torch.empty_like(gate)
         grid, block = _grid(rows, width)
-        _softcapped_swiglu_fwd_kernel[grid](
-            gate, up, out, width, gate_softcap, up_softcap, BLOCK=block
-        )
+        _softcapped_swiglu_fwd_kernel[grid](gate, up, out, width, gate_softcap, up_softcap, BLOCK=block)
         ctx.save_for_backward(gate, up)
         ctx.gate_softcap = float(gate_softcap)
         ctx.up_softcap = float(up_softcap)
@@ -112,7 +110,9 @@ def supports_fused_softcapped_swiglu(x: torch.Tensor) -> bool:
     return x.is_cuda
 
 
-def fused_softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
+def fused_softcapped_swiglu(
+    gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float
+) -> torch.Tensor:
     """``tanh(gate/gc)*gc * sigmoid(gate) * tanh(up/uc)*uc`` in fp32, stored in ``gate``'s dtype, one launch per
     row-column tile. ``gc`` and ``uc`` are the softcaps; the analytic backward is the chain rule through the softcaps
     and the sigmoid, in fp32, which is how upstream's autograd rounds its gradients too."""

@@ -38,9 +38,11 @@ def _eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     input_dtype = gate.dtype
     gate, up = gate.float(), up.float()
     return (
-        torch.tanh(gate / _GATE_SOFTCAP) * _GATE_SOFTCAP
+        torch.tanh(gate / _GATE_SOFTCAP)
+        * _GATE_SOFTCAP
         * torch.sigmoid(gate)
-        * torch.tanh(up / _UP_SOFTCAP) * _UP_SOFTCAP
+        * torch.tanh(up / _UP_SOFTCAP)
+        * _UP_SOFTCAP
     ).to(input_dtype)
 
 
@@ -74,7 +76,9 @@ def swiglu_findings(rows: int, width: int) -> list[str]:
     )
 
 
-def _kernel_math(gate: torch.Tensor, up: torch.Tensor, dout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _kernel_math(
+    gate: torch.Tensor, up: torch.Tensor, dout: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The kernel body in fp64, deliberately written with the clamped tanh the kernel uses rather than the eager form."""
     gate, up, dout = gate.double(), up.double(), dout.double()
 
@@ -89,7 +93,9 @@ def _kernel_math(gate: torch.Tensor, up: torch.Tensor, dout: torch.Tensor) -> tu
     softcapped_up = up_tanh * _UP_SOFTCAP
     sigmoid_gate = torch.sigmoid(gate)
     out = softcapped_gate * sigmoid_gate * softcapped_up
-    dgate = dout * softcapped_up * sigmoid_gate * ((1.0 - gate_tanh * gate_tanh) + softcapped_gate * (1.0 - sigmoid_gate))
+    dgate = (
+        dout * softcapped_up * sigmoid_gate * ((1.0 - gate_tanh * gate_tanh) + softcapped_gate * (1.0 - sigmoid_gate))
+    )
     dup = dout * softcapped_gate * sigmoid_gate * (1.0 - up_tanh * up_tanh)
     return out, dgate, dup
 
@@ -108,7 +114,9 @@ def exact_findings() -> list[str]:
 
     eager_out = _softcap(gate, _GATE_SOFTCAP) * torch.sigmoid(gate) * _softcap(up, _UP_SOFTCAP)
     eager_gate, eager_up = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
-    (_softcap(eager_gate, _GATE_SOFTCAP) * torch.sigmoid(eager_gate) * _softcap(eager_up, _UP_SOFTCAP) * dout).sum().backward()
+    (
+        _softcap(eager_gate, _GATE_SOFTCAP) * torch.sigmoid(eager_gate) * _softcap(eager_up, _UP_SOFTCAP) * dout
+    ).sum().backward()
     findings: list[str] = []
     for name, actual, reference in (
         ("forward", out, eager_out),

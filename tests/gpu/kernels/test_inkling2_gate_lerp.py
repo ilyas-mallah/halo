@@ -35,7 +35,9 @@ def _inputs(rows: int, width: int, dtype: torch.dtype, device: torch.device, see
 
 
 def _grad(rows: int, width: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.randn(rows, width, generator=torch.Generator(device=device).manual_seed(3), device=device, dtype=dtype)
+    return torch.randn(
+        rows, width, generator=torch.Generator(device=device).manual_seed(3), device=device, dtype=dtype
+    )
 
 
 def _bounds(dtype: torch.dtype) -> tuple[float, float]:

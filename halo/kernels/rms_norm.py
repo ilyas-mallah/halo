@@ -82,7 +82,9 @@ def _rms_norm_bwd_kernel(
         tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
 
 
-def _weight_gradient(grad_out: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _weight_gradient(
+    grad_out: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
     """``sum_rows(grad * x * rstd)`` accumulated in chunks, so the peak fp32 transients stay bounded at any row count."""
     rows = x.shape[0]
     dweight = torch.zeros_like(weight, dtype=torch.float32)
@@ -103,9 +105,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         hidden = weight.numel()
         out = torch.empty_like(x)
         rstd = torch.empty(x.numel() // hidden, device=x.device, dtype=torch.float32)
-        _rms_norm_fwd_kernel[(rstd.numel(),)](
-            x, weight, out, rstd, hidden, eps, HAS_WEIGHT=True, BLOCK=_block(hidden)
-        )
+        _rms_norm_fwd_kernel[(rstd.numel(),)](x, weight, out, rstd, hidden, eps, HAS_WEIGHT=True, BLOCK=_block(hidden))
         ctx.save_for_backward(x, weight, rstd)
         return out
 
@@ -143,9 +143,7 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         hidden = x.shape[-1]
         grad_out = grad_out.contiguous()
         dx = torch.empty_like(x)
-        _rms_norm_bwd_kernel[(rstd.numel(),)](
-            grad_out, x, x, rstd, dx, hidden, HAS_WEIGHT=False, BLOCK=_block(hidden)
-        )
+        _rms_norm_bwd_kernel[(rstd.numel(),)](grad_out, x, x, rstd, dx, hidden, HAS_WEIGHT=False, BLOCK=_block(hidden))
         return dx, None
 
 
@@ -167,7 +165,9 @@ def fused_rms_norm_unweighted(x: torch.Tensor, eps: float) -> torch.Tensor:
     return _FusedUnweightedRMSNorm.apply(x, eps)
 
 
-def warm_fused_rms_norm_kernels(device: torch.device, dtype: torch.dtype, weight_dtype: torch.dtype, hidden: int, eps: float) -> None:
+def warm_fused_rms_norm_kernels(
+    device: torch.device, dtype: torch.dtype, weight_dtype: torch.dtype, hidden: int, eps: float
+) -> None:
     """Compile the weighted and unweighted norm kernels, forward and backward, at one row's width and dtypes."""
     options = {"device": device, "requires_grad": True}
     x = torch.zeros(2, hidden, dtype=dtype, **options)

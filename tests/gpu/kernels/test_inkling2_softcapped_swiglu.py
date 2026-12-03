@@ -24,13 +24,17 @@ def _eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     input_dtype = gate.dtype
     gate, up = gate.float(), up.float()
     return (
-        torch.tanh(gate / _GATE_SOFTCAP) * _GATE_SOFTCAP
+        torch.tanh(gate / _GATE_SOFTCAP)
+        * _GATE_SOFTCAP
         * torch.sigmoid(gate)
-        * torch.tanh(up / _UP_SOFTCAP) * _UP_SOFTCAP
+        * torch.tanh(up / _UP_SOFTCAP)
+        * _UP_SOFTCAP
     ).to(input_dtype)
 
 
-def _inputs(rows: int, width: int, dtype: torch.dtype, device: torch.device, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _inputs(
+    rows: int, width: int, dtype: torch.dtype, device: torch.device, seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     gen = torch.Generator(device=device).manual_seed(seed)
     gate = torch.randn(rows, width, generator=gen, device=device, dtype=dtype)
     up = torch.randn(rows, width, generator=gen, device=device, dtype=dtype)
@@ -45,7 +49,9 @@ def _inputs(rows: int, width: int, dtype: torch.dtype, device: torch.device, see
 
 
 def _grad(rows: int, width: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.randn(rows, width, generator=torch.Generator(device=device).manual_seed(3), device=device, dtype=dtype)
+    return torch.randn(
+        rows, width, generator=torch.Generator(device=device).manual_seed(3), device=device, dtype=dtype
+    )
 
 
 def _bounds(dtype: torch.dtype) -> tuple[float, float]:

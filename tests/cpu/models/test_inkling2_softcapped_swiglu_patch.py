@@ -35,7 +35,9 @@ def _pristine(module):
 def _eager(gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
     input_dtype = gate.dtype
     gate, up = gate.float(), up.float()
-    return (torch.tanh(gate / gate_softcap) * gate_softcap * torch.sigmoid(gate) * torch.tanh(up / up_softcap) * up_softcap).to(input_dtype)
+    return (
+        torch.tanh(gate / gate_softcap) * gate_softcap * torch.sigmoid(gate) * torch.tanh(up / up_softcap) * up_softcap
+    ).to(input_dtype)
 
 
 @pytest.mark.parametrize(("modeling", "config", "prefix"), [(m, c, p) for m, c, p, _t, _tc in _MODULES], ids=_IDS)
@@ -52,7 +54,11 @@ def test_supports_fused_softcapped_swiglu_holds_cuda_only():
     assert not supports_fused_softcapped_swiglu(torch.zeros(1, 8, dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize(("modeling", "config", "prefix", "tiny", "text_config"), [(m, c, p, t, tc) for m, c, p, t, tc in _MODULES], ids=_IDS)
+@pytest.mark.parametrize(
+    ("modeling", "config", "prefix", "tiny", "text_config"),
+    [(m, c, p, t, tc) for m, c, p, t, tc in _MODULES],
+    ids=_IDS,
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_the_eager_fallback_is_bitwise(modeling, config, prefix, tiny, text_config, dtype):
     apply_inkling2_patches()
@@ -67,14 +73,14 @@ def test_the_eager_fallback_is_bitwise(modeling, config, prefix, tiny, text_conf
 
 
 @pytest.mark.parametrize(("modeling", "config", "prefix", "tiny", "text_config"), _MODULES, ids=_IDS)
-def test_a_training_step_dispatches_every_swiglu_to_the_fused_kernel(modeling, config, prefix, tiny, text_config, monkeypatch):
+def test_a_training_step_dispatches_every_swiglu_to_the_fused_kernel(
+    modeling, config, prefix, tiny, text_config, monkeypatch
+):
     apply_inkling2_patches()
     model = tiny_family_model(TINY_MOE_FAMILIES[tiny])
 
     swiglus = {
-        name: module
-        for name, module in model.named_modules()
-        if type(module).__name__ == prefix + "SoftcappedSwiGLU"
+        name: module for name, module in model.named_modules() if type(module).__name__ == prefix + "SoftcappedSwiGLU"
     }
     assert swiglus, "the tiny model has no softcapped SwiGLU"
 
@@ -84,7 +90,8 @@ def test_a_training_step_dispatches_every_swiglu_to_the_fused_kernel(modeling, c
     for name, module in swiglus.items():
         forward = module.forward
         module.forward = lambda *args, _name=name, _forward=forward, **kwargs: (
-            reached.__setitem__(_name, reached[_name] + 1), _forward(*args, **kwargs)
+            reached.__setitem__(_name, reached[_name] + 1),
+            _forward(*args, **kwargs),
         )[1]
 
     model.train()

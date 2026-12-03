@@ -67,7 +67,16 @@ def _l2_clip_fwd_kernel(
 
 @triton.jit
 def _l2_clip_bwd_kernel(
-    grad_ptr, x_ptr, scale_ptr, norm_ptr, h_grad_ptr, dim, heads, threshold, HAS_SCALE: tl.constexpr, BLOCK: tl.constexpr
+    grad_ptr,
+    x_ptr,
+    scale_ptr,
+    norm_ptr,
+    h_grad_ptr,
+    dim,
+    heads,
+    threshold,
+    HAS_SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     base = row * dim

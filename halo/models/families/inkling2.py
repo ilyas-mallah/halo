@@ -387,7 +387,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(upstream["rms_norm"], ("self", "hidden_states"), "_rms_norm_forward")
-    verify_upstream_parameters(upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward")
+    verify_upstream_parameters(
+        upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward"
+    )
     verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
     verify_upstream_parameters(
         upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
@@ -469,7 +471,6 @@ def _l2_clip_layouts(model) -> set[tuple]:
         if isinstance(module, _LOG_SCALED_CLASSES)
     }
     return scaled | inner
-
 
 
 def _warm_inkling2_l2_clips(model) -> None:

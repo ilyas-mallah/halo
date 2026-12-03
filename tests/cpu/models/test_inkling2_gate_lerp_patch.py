@@ -60,9 +60,7 @@ def test_a_training_step_dispatches_every_message_gate_to_the_fused_kernel(monke
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
 
     gates = {
-        name: module
-        for name, module in model.named_modules()
-        if type(module).__name__ == "Inkling2LoopMessageGate"
+        name: module for name, module in model.named_modules() if type(module).__name__ == "Inkling2LoopMessageGate"
     }
     assert gates, "the tiny loop model has no message gate"
 
@@ -72,7 +70,8 @@ def test_a_training_step_dispatches_every_message_gate_to_the_fused_kernel(monke
     for name, module in gates.items():
         forward = module.forward
         module.forward = lambda *args, _name=name, _forward=forward, **kwargs: (
-            reached.__setitem__(_name, reached[_name] + 1), _forward(*args, **kwargs)
+            reached.__setitem__(_name, reached[_name] + 1),
+            _forward(*args, **kwargs),
         )[1]
 
     model.train()

@@ -18,15 +18,18 @@ def _block(width: int) -> int:
 
 
 def _require_shape(forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor) -> None:
-    for name, tensor in (("forget_gate", forget), ("message_gate", gain), ("hidden_states", hidden), ("message", message)):
+    for name, tensor in (
+        ("forget_gate", forget),
+        ("message_gate", gain),
+        ("hidden_states", hidden),
+        ("message", message),
+    ):
         if tensor.shape != forget.shape:
             raise ValueError(f"{name}'s {tuple(tensor.shape)} does not match forget_gate's {tuple(forget.shape)}")
 
 
 @triton.jit
-def _gate_lerp_fwd_kernel(
-    forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, width, BLOCK: tl.constexpr
-):
+def _gate_lerp_fwd_kernel(forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, width, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < width
@@ -74,9 +77,16 @@ def _grid(rows: int, width: int) -> tuple[tuple[int, int], int]:
 
 class _FusedGateLerp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+    def forward(
+        ctx, forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor
+    ) -> torch.Tensor:
         _require_shape(forget, gain, hidden, message)
-        forget, gain, hidden, message = forget.contiguous(), gain.contiguous(), hidden.contiguous(), message.contiguous()
+        forget, gain, hidden, message = (
+            forget.contiguous(),
+            gain.contiguous(),
+            hidden.contiguous(),
+            message.contiguous(),
+        )
         width = forget.shape[-1]
         rows = forget.numel() // width
         out = torch.empty_like(hidden)
