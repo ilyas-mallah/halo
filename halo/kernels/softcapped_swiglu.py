@@ -13,8 +13,6 @@ from torch.autograd.function import once_differentiable
 
 # One program's columns, a power of two as ``tl.arange`` takes.
 _MAX_BLOCK = 512
-# tanh rounds to +-1 in fp32 past this, so the clamp both keeps exp(2x) finite and reproduces the saturation.
-_TANH_SATURATION = 9.0
 
 
 def _block(width: int) -> int:
@@ -28,7 +26,8 @@ def _require_shape(gate: torch.Tensor, up: torch.Tensor) -> None:
 
 @triton.jit
 def _tanh(x):
-    x = tl.minimum(tl.maximum(x, -_TANH_SATURATION), _TANH_SATURATION)
+    saturation = 9.0  # tanh rounds to ±1 in fp32 past this.
+    x = tl.minimum(tl.maximum(x, -saturation), saturation)
     e2 = tl.exp(2.0 * x)
     return (e2 - 1.0) / (e2 + 1.0)
 
