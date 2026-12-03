@@ -657,6 +657,8 @@ MANIFEST: dict[str, TestSpec] = {
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_inkling2_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
     "kernels/test_inkling2_l2_clip.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
+    "kernels/test_inkling2_softcapped_swiglu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
+    "kernels/test_inkling2_gate_lerp.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
