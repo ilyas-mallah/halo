@@ -17,8 +17,7 @@ logger = logging.getLogger(__name__)
 _HIGH_REJECTION_WARN_FRACTION = 0.5
 # The fields of a content part that hold what a template writes as text.
 _PART_TEXT_FIELDS = ("text", "thinking")
-# Rows per Arrow batch of :func:`has_only_valid_rows`.
-_VALIDITY_BATCH_ROWS = 10_000
+_VALIDITY_BATCH_ROWS = 10_000  # rows per Arrow batch of :func:`has_only_valid_rows`
 
 
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:

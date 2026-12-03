@@ -111,8 +111,7 @@ def _tables(spec: dict) -> dict | None:
     model, added, vocab = spec["model"], spec.get("added_tokens", ()), spec["model"]["vocab"]
     if max([*vocab.values(), *(t["id"] for t in added)], default=0) > np.iinfo(np.int32).max:
         return None
-    alphabet = _byte_alphabet()
-    no_words = np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32)
+    alphabet, no_words = _byte_alphabet(), (np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32))
     arrays = (
         np.array([style, contractions, digits, nfc], dtype=np.int32),
         np.array([vocab[ch] for ch in alphabet], dtype=np.int32),
