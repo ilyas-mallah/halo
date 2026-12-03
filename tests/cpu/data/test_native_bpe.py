@@ -19,7 +19,7 @@ import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
-from halo.data.pipeline import compiled_library, native_bpe
+from halo.data.pipeline import compiled_library, native_bpe, native_bpe_classes, native_bpe_tables
 from halo.data.pipeline.text_rows import build_text_batch_processor
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
@@ -52,7 +52,7 @@ _TEXTS = [
     "\U0010ffff￿\U000e0001͸\x00\x7f",
 ]
 _O200K, _TEKKEN, _QWEN = (
-    next(p for p, settings in native_bpe._GRAMMARS.items() if settings == wanted)
+    next(p for p, settings in native_bpe_tables.GRAMMARS.items() if settings == wanted)
     for wanted in ((0, 1, 3), (0, 0, 1), (1, 1, 1))
 )
 _NFC = {"type": "NFC"}
@@ -98,7 +98,7 @@ def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, n
 
 
 def _nfc_stop() -> np.ndarray:
-    stop = native_bpe.unicode_classes(None) & native_bpe._NFC_STOP_BIT != 0
+    stop = native_bpe_classes.unicode_classes(None) & native_bpe_classes.NFC_STOP_BIT != 0
     stop[0xD800:0xE000] = False
     return stop
 
@@ -154,7 +154,7 @@ def test_the_prebuild_saves_the_tables_a_launch_looks_up(tmp_path):
     (saved,) = (tmp_path / "s").glob("native_bpe-*/tables-*.npz")
     library = next(saved.parent.glob("*.so"))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
-    assert native_bpe._saved_tables(backend, library) is not None
+    assert native_bpe_tables.saved_tables(backend, library) is not None
     assert list(saved.parent.glob("tables-*.npz")) == [saved]
 
 
@@ -175,13 +175,13 @@ def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, 
 
 def test_a_partial_build_is_built_again(tmp_path):
     first = native_bpe.build_native_bpe_library(tmp_path)
-    native_bpe._classes_file(first).unlink()
+    native_bpe_classes.classes_file(first).unlink()
     assert native_bpe.build_native_bpe_library(tmp_path) == first
-    assert native_bpe._classes_file(first).is_file()
-    classes = native_bpe._classes_file(first).read_bytes()
-    native_bpe._classes_file(first).write_bytes(bytes(len(classes)))  # other bytes under the same name
+    assert native_bpe_classes.classes_file(first).is_file()
+    classes = native_bpe_classes.classes_file(first).read_bytes()
+    native_bpe_classes.classes_file(first).write_bytes(bytes(len(classes)))  # other bytes under the same name
     assert native_bpe.build_native_bpe_library(tmp_path) == first
-    assert native_bpe._classes_file(first).read_bytes() == classes
+    assert native_bpe_classes.classes_file(first).read_bytes() == classes
 
 
 def test_a_library_that_builds_but_does_not_load_is_stock(monkeypatch, tmp_path, capsys):
@@ -213,7 +213,7 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
 def _running(pid: int) -> bool:
     try:
         return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except FileNotFoundError:
+    except OSError:  # gone, possibly while being read
         return False
 
 
