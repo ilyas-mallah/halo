@@ -164,9 +164,7 @@ def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], 
     from ``split_special_tokens`` before each encode, and a subclass that overrides ``__call__``."""
     backend = _default_backend(tokenizer)
     if backend is None:
-        return lambda texts: [
-            tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
-        ]
+        return lambda texts: [tokenizer(t, add_special_tokens=False, truncation=False)["input_ids"] for t in texts]
     return lambda texts: [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
 
@@ -201,8 +199,7 @@ def _token_columns(lengths: np.ndarray, ids: np.ndarray, usable: list[bool], wit
     offsets = pa.array(np.concatenate(([0], np.cumsum(lengths)))).cast(pa.int32())
     columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids))}
     if with_mask:
-        total = len(ids)
-        mask = np.ones(total, dtype=np.int8)
+        mask = np.ones(len(ids), dtype=np.int8)
         mask[np.repeat(~np.asarray(usable, dtype=bool), lengths)] = 0
         columns["attention_mask"] = pa.ListArray.from_arrays(offsets, pa.array(mask))
     return pa.table(columns)
@@ -233,19 +230,15 @@ def build_text_batch_processor(
     cap = max_length - 1 if add_eos else max_length
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
     backend = _default_backend(tokenizer)
-    native = build_native_bpe(backend, serialized=serialized) if backend is not None and cap >= 0 else None
+    native = build_native_bpe(backend, text=serialized) if backend is not None and cap >= 0 else None
+    limits = cap if truncate else None, eos_id if add_eos else None, rejection_ids[0] if rejection_ids else None
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
         usable = [isinstance(text, str) and bool(text) for text in texts]
         if native is not None:
-            encoded = native.encode(
-                [text if keep else None for text, keep in zip(texts, usable, strict=True)],
-                cap=cap if truncate else None,
-                eos=eos_id if add_eos else None,
-                rejection=rejection_ids[0] if rejection_ids else None,
-            )
+            encoded = native.encode([t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits)
             if encoded is not None:
                 return _token_columns(*encoded, usable, with_mask)
         encoded = iter(encode([text for text, keep in zip(texts, usable, strict=True) if keep]))
