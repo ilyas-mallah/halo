@@ -186,15 +186,11 @@ def _default_backend(tokenizer: PreTrainedTokenizer):
 
 
 def _build_token_columns(rows: list[list[int]], usable: list[bool], *, with_mask: bool = True) -> pa.Table:
-    """``input_ids`` of ``rows`` as an Arrow list built from one flat array, without a Python list per row, and an
-    all-ones ``attention_mask`` (zeros on the ``usable`` rows that are off) unless ``with_mask`` is off. The mask is stored a byte a
-    value, since every reader only asks whether a value is zero. The ids keep the 32 bit width the base's row dicts
-    stored, which is the width the artifact is read back at."""
+    """``input_ids`` of ``rows`` as an Arrow list from one flat array. The ids keep the 32 bit width the base's row
+    dicts stored, and a vocabulary that needs the wide type keeps it."""
     lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
-    total = int(lengths.sum())
-    ids = np.fromiter(itertools.chain.from_iterable(rows), dtype=np.int64, count=total)
-    # A vocabulary that needs the wide type keeps it; every ordinary one stores the narrow ids of the base.
-    narrow = not total or ids.max() < 2**31
+    ids = np.fromiter(itertools.chain.from_iterable(rows), dtype=np.int64, count=int(lengths.sum()))
+    narrow = not len(ids) or ids.max() < 2**31  # a vocabulary that needs the wide type keeps it
     return _token_columns(lengths, ids.astype(np.int32) if narrow else ids, usable, with_mask)
 
 
@@ -237,7 +233,6 @@ def build_text_batch_processor(
     limits = cap if truncate else None, eos_id if add_eos else None, rejection_ids[0] if rejection_ids else None
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
-        # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
         usable = [isinstance(text, str) and bool(text) for text in texts]
         if native is not None:
