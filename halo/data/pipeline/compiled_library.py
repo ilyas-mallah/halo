@@ -27,8 +27,7 @@ def build_library(
 ) -> Path | None:
     """``source`` built once per source and flags into ``scratch``, else an absolute ``HALO_SCRATCH``, else the temp dir,
     load tested and published with the files ``extras`` writes. None, announced, means the stock path."""
-    key = source.stem
-    named = source.read_bytes() + " ".join(flags).encode()
+    key, named = source.stem, source.read_bytes() + " ".join(flags).encode()
     configured = Path(env_str("HALO_SCRATCH") or "")
     chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
     root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"

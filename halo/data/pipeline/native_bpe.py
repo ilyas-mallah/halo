@@ -1,5 +1,7 @@
 """Builds a native byte level BPE encoder from the active tokenizer configuration."""
 
+import atexit
+import contextlib
 import ctypes
 import functools
 import hashlib
@@ -36,9 +38,12 @@ def build_ahead(*backend: Tokenizer) -> None:
     """Runs a build in a forked process beside what a cold launch loads next: the library, or with a backend all."""
     if len(_ahead) > len(backend) or not backend and env_str(LIBRARY_ENV):  # once a process, no named or off library
         return
-    build = get_context("fork").Process(target=build_native_bpe if backend else build_native_bpe_library, args=backend)
-    build.start()
-    _ahead.append(build)
+    with contextlib.suppress(Exception):  # a process that may not start one builds in build_native_bpe
+        target = build_native_bpe if backend else build_native_bpe_library
+        job = get_context("fork").Process(target=target, args=backend)
+        job.start()
+        atexit.register(job.terminate)  # the end of the launch stops a build still running, and joins none for long
+        _ahead.append(job)
 
 
 class NativeBpe:
