@@ -79,8 +79,8 @@ class NativeBpe:
                     2**31 - 1 if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
-            if total < 0:  # the scratch for a very long piece could not be allocated
-                _stock("scratch memory for a long piece, this batch encodes the stock way")
+            if total < 0:  # a piece over MAX_PIECE bytes
+                _stock("a long piece (over 1 KiB), this batch encodes the stock way")
                 return None
             ids = ids[:total]
             if changed:
