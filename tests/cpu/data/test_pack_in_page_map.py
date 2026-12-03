@@ -23,6 +23,7 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.rejected_rows import RejectedRows
 from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
@@ -211,6 +212,18 @@ def test_a_file_of_few_rows_packs_as_the_stages(rows, tmp_path, monkeypatch):
     staged = coordinated_pack(tokenized, seq_length=_SEQ_LENGTH, strategy="bfd", num_proc=16)
 
     assert packed is not None and _rows(packed) == _rows(staged)
+
+
+def test_the_encoder_sources_key_the_packed_map(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path, config = _write(tmp_path / "in.parquet"), _config("bfd", 2)
+    names, name = [], parquet_pages.map_cache_file_name
+    monkeypatch.setattr(parquet_pages, "map_cache_file_name", lambda *a, **k: names.append(name(*a, **k)) or names[-1])
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        for sources in (tokenization.SEMANTICS, tokenization.SEMANTICS, "an edited encoder"):
+            monkeypatch.setattr(tokenization, "SEMANTICS", sources)
+            assert tokenize_packed(parquet_pages.ParquetPages(path, path), _fast_tokenizer(), config) is not None
+    assert names[0] == names[1] != names[2]
 
 
 def test_a_bake_of_a_clean_file_stores_the_stock_bakes_rows(tmp_path, monkeypatch):

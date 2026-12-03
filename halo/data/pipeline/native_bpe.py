@@ -414,7 +414,7 @@ def _library_path(library: str | None = None) -> Path | None:
 
 
 def _facts_file(library: Path, source: Path, overrides: list) -> Path:
-    named = hashlib.sha256(source.read_bytes() + repr(overrides).encode()).hexdigest()[:16]
+    named = hashlib.sha256(source.read_bytes() + repr(overrides).encode() + SEMANTICS.encode()).hexdigest()[:16]
     return library.with_name(f"tokenizer-{named}.json")
 
 
@@ -428,8 +428,8 @@ def encoder_facts(backend: Tokenizer | None, serialized: str | None, eos: int | 
 def save_encoder_facts(
     source: Path, facts: dict | None, overrides: tuple = (None, None, None, False), library: Path | None = None
 ) -> None:
-    """Saves ``facts`` under the bytes of the tokenizer file ``source`` and the load's ``overrides``, beside tables
-    that exist, so a later launch can start its map before its tokenizer has loaded."""
+    """Saves ``facts`` under the bytes of the tokenizer file ``source``, the load's ``overrides`` and the encoder's
+    sources, beside tables that exist, so a later launch can start its map before its tokenizer has loaded."""
     try:
         library = library or _library_path()
         if facts is None or library is None or not library.with_name(facts["tables"]).exists():

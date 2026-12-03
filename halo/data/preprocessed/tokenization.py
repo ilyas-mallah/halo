@@ -323,7 +323,7 @@ def _map_beside_load(
         config.text_field,
         desc=desc,
         num_proc=resolve_map_num_proc(config.num_proc),
-        cache_key_extras={"tokenizer": facts},
+        cache_key_extras={"tokenizer": facts, "encoder": SEMANTICS},
         beside=lambda: text_encoder_facts(tokenizer, serialized_text(tokenizer)) == facts,
         **page_map,
     )

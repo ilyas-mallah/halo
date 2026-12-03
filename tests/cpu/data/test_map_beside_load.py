@@ -7,6 +7,7 @@ import copy
 import json
 import pickle
 import shutil
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,6 +18,7 @@ from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import native_bpe, native_bpe_tables, parquet_pages
 from halo.data.pipeline.coordinated_map import scratch_dataset_maps
+from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -93,6 +95,22 @@ def test_the_map_beside_the_load_gives_the_rows_of_the_map_that_loads_first(bake
     second, tokenizer = run()
     assert calls[1:] == [(True, True)] and second == first
     assert isinstance(tokenizer, PreTrainedTokenizerFast)  # loaded beside the map, to check the saved facts
+
+
+def test_the_encoder_sources_key_the_map_beside_the_load_and_the_saved_facts(bake, monkeypatch):
+    run, calls = bake
+    names, name = [], parquet_pages.map_cache_file_name
+    monkeypatch.setattr(parquet_pages, "map_cache_file_name", lambda *a, **k: names.append(name(*a, **k)) or names[-1])
+    for _ in range(3):
+        run()
+    monkeypatch.setattr(tokenization, "SEMANTICS", "an edited encoder")
+    run()
+    assert calls == [(False, True), (True, True), (True, True), (True, True)]
+    beside = [Path(name).name for name in names[1:]]
+    assert beside[0] == beside[1] != beside[2]
+    monkeypatch.setattr(native_bpe, "SEMANTICS", "an edited encoder")
+    run()
+    assert calls[4:] == [(False, True)]  # facts saved under other sources are not read
 
 
 def test_saved_facts_the_loaded_tokenizer_does_not_give_are_refused(bake, tmp_path):
