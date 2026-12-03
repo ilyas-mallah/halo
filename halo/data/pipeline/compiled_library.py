@@ -26,9 +26,8 @@ _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sh
 def build_library(
     source: Path, flags: tuple, scratch: Path | None = None, extras: Callable[[Path], list[Path]] | None = None
 ) -> Path | None:
-    """``source`` built into ``scratch`` (``HALO_SCRATCH`` when it is absolute, else the temp dir), keyed by the source
-    and flags so later calls reuse it. The library is loaded once as a test, ``extras`` writes the files that go with
-    it, and all are published in one rename with their digests. None, announced, means the stock path."""
+    """``source`` built once per source and flags into ``scratch``, else an absolute ``HALO_SCRATCH``, else the temp dir,
+    load tested and published with the files ``extras`` writes. None, announced, means the stock path."""
     key = source.stem
     named = source.read_bytes() + " ".join(flags).encode()
     configured = Path(env_str("HALO_SCRATCH") or "")
@@ -57,12 +56,7 @@ def build_library(
         if built.returncode:
             raise OSError(f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(errors.split())[-300:]}")
         load_library(work / library.name)
-        files = [work / library.name, *(extras(work / library.name) if extras else ())]
-        (work / _MANIFEST).write_text(_manifest(files))
-        if not _complete(root):  # another process may have published the same build meanwhile
-            shutil.rmtree(root, ignore_errors=True)
-            with contextlib.suppress(OSError):  # a racing publisher renamed the same build first
-                os.replace(work, root)
+        _publish(work, root, [work / library.name, *(extras(work / library.name) if extras else ())])
     except Exception as error:  # anything at all ends in the stock path
         report_unavailable(key, f"{type(error).__name__}: {error}")
         return None
@@ -70,6 +64,15 @@ def build_library(
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
+
+
+def _publish(work: Path, root: Path, files: list[Path]) -> None:
+    """``work`` renamed to ``root`` with the digests of ``files``, unless an equal build is published there already."""
+    (work / _MANIFEST).write_text(_manifest(files))
+    if not _complete(root):
+        shutil.rmtree(root, ignore_errors=True)
+        with contextlib.suppress(OSError):  # a racing publisher renamed the same build first
+            os.replace(work, root)
 
 
 def _manifest(files: list[Path]) -> str:
