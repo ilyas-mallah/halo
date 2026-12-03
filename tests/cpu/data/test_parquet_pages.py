@@ -77,11 +77,7 @@ def test_each_layout_reads_as_the_stock_column_or_is_refused(name, tmp_path):
 
 
 def _utf8_ids(batch):
-    texts = batch["text"]
-    if isinstance(texts, pa.Array):
-        assert isinstance(texts, pa.StringArray) and texts.offset == 0
-        texts = texts.to_pylist()
-    return pa.table({"input_ids": [list(t.encode()) if t else [] for t in texts]})
+    return pa.table({"input_ids": [list(t.encode()) if t else [] for t in batch["text"]]})
 
 
 @pytest.mark.parametrize("name", ["default", "groups-and-small-pages", "nulls"])
