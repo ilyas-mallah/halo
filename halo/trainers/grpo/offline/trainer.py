@@ -77,7 +77,12 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
-from halo.trainers.grpo.offline.unpadded_rows import unpadded_batch, unpadded_min_share, unpadded_refusal
+from halo.trainers.grpo.offline.unpadded_rows import (
+    packs_unpadded_rows,
+    unpadded_batch,
+    unpadded_min_share,
+    unpadded_refusal,
+)
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -172,6 +177,8 @@ class OfflineGRPOTrainer(
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )
+        # The unpadded step runs inside the chunked scorer, so a run it would pack scores through it.
+        self._use_chunked_grpo_logprobs |= packs_unpadded_rows(args, parallelism_config, model)
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
