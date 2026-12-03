@@ -39,7 +39,7 @@ and loss mean. Peak allocated memory drops from 94.8 to 88.8 GiB.
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-offline-grpo-fsdp2 --point 4096x8
 ```
 
-8 GPUs, measured on H200, about 7 minutes a launch. Run it in a checkout of `base_commit` and in this branch, each with its own `--root`.
+8 GPUs, measured on H200, 6.3 minutes a launch on this branch and 10.6 on the base. Run it in a checkout of `base_commit` and in this branch, each with its own `--root`.
 
 ## What it builds on
 

@@ -66,7 +66,7 @@ run:
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-offline-grpo-fsdp2.yaml"
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 7        # how long the command takes on that hardware
+  minutes: 11       # how long the command takes on that hardware: 6.3 on this branch, 10.6 on the base
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -173,7 +173,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+notes: "The result block comes from competition/relaxed_repeats.py (upstream 2e91de0e, 2 repeats a side for this row), run from this branch against the base. Launch seconds, base then head: 635.5 and 376.5."  # free form: anything else the judges should know
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Blackwell loads FA4, whose rows already forward one by one, so the gate refuses there and the step runs padded.
   Batch 1 has no pads to drop and is refused. The chunked scorer replaces the full logits head where the unpadded
