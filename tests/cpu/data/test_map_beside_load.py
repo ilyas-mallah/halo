@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """A text map over saved encoder facts starts before its tokenizer has loaded and gives the rows of the map that
-loads first; facts the loaded tokenizer does not give are refused and the map runs again with the tokenizer."""
+loads first; facts the loaded tokenizer does not give are refused and the map runs again with the tokenizer, as it
+does for a row NFC changes."""
 
 import copy
 import json
@@ -10,6 +11,7 @@ import shutil
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from tokenizers import normalizers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import native_bpe, native_bpe_tables, parquet_pages
@@ -38,15 +40,23 @@ def test_a_deferred_tokenizer_loads_at_first_use_and_is_that_tokenizer(tmp_path)
     assert asked("ab cd")["input_ids"] == ids and type(asked) is PreTrainedTokenizerFast and loads == [1]
 
 
+_NFC = {"type": "NFC"}
+_DECOMPOSED = "cafe" + chr(0x301) + " au lait"
+
+
 @pytest.fixture
-def bake(tmp_path, monkeypatch):
+def bake(request, tmp_path, monkeypatch):
     """(run, calls): ``run()`` tokenizes one Parquet file with a tokenizer loaded as the tool loads it, and ``calls``
-    lists for each page map whether it ran beside the load and whether its rows were kept."""
+    lists for each page map whether it ran beside the load and whether its rows were kept. A parameter gives the
+    tokenizer's normalizer and whether the file keeps the rows NFC changes."""
+    normalizer, changed = getattr(request, "param", (None, True))
+    nfc = normalizers.NFC().normalize_str
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="<|end|>").save_pretrained(folder)
-    texts = _TEXTS * 40
+    backend = _tokenizer(_O200K, True, normalizer)
+    PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|end|>").save_pretrained(folder)
+    texts = [text for text in [*_TEXTS, _DECOMPOSED] if changed or nfc(text) == text] * 40
     pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
     config = PreprocessingConfig(model_name_or_path=str(folder), mode="text", pack_sequences=True, max_length=64)
     calls, tokenize = [], parquet_pages.ParquetPages.tokenize
@@ -96,13 +106,35 @@ def test_a_batch_the_saved_encoder_does_not_take_runs_again_with_the_tokenizer(b
     assert calls[1:] == [(True, False), (False, True)] and second == first
 
 
-def test_an_nfc_tokenizer_loads_first(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bake", [(_NFC, False)], indirect=True)
+def test_an_nfc_tokenizer_maps_beside_its_load(bake):
+    run, calls = bake
+    first, _ = run()
+    second, _ = run()
+    assert calls == [(False, True), (True, True)] and second == first
+
+
+@pytest.mark.parametrize("bake", [(_NFC, True)], indirect=True)
+def test_a_row_nfc_changes_runs_again_with_the_tokenizer(bake):
+    run, calls = bake
+    first, _ = run()
+    second, _ = run()
+    assert normalizers.NFC().normalize_str(_DECOMPOSED) != _DECOMPOSED, "control: NFC changes the row"
+    assert calls[1:] == [(True, False), (False, True)] and second == first
+
+
+def test_a_saved_nfc_encoder_takes_the_rows_nfc_keeps(tmp_path, monkeypatch):
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
-    backend = _tokenizer(_O200K, True, {"type": "NFC"})
+    backend = _tokenizer(_O200K, True, _NFC)
     PreTrainedTokenizerFast(tokenizer_object=backend).save_pretrained(tmp_path / "t")
-    assert native_bpe.build_native_bpe(backend) is not None
+    loaded = native_bpe.build_native_bpe(backend)
     facts = {"tables": native_bpe_tables.tables_name(backend.to_str()), "eos": None}
     native_bpe.save_encoder_facts(tmp_path / "t" / "tokenizer.json", facts)
-    assert list(tmp_path.glob("halo-compiled/native_bpe-*/tokenizer-*.json"))
-    assert native_bpe.saved_encoder(tmp_path / "t" / "tokenizer.json") is None
+    saved, _ = native_bpe.saved_encoder(tmp_path / "t" / "tokenizer.json")
+    kept = ["plain words", "caf" + chr(0xE9) + " composed"]
+    lengths, ids = saved.encode(kept, None, None, None)
+    stock = backend.encode_batch(kept, add_special_tokens=False)
+    assert [len(e.ids) for e in stock] == lengths.tolist() and [i for e in stock for i in e.ids] == ids.tolist()
+    assert saved.encode([*kept, _DECOMPOSED], None, None, None) is None
+    assert loaded.encode([*kept, _DECOMPOSED], None, None, None) is not None

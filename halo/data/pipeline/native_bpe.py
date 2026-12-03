@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-from tokenizers import Tokenizer, models
+from tokenizers import Tokenizer, models, normalizers
 from transformers import AutoTokenizer
 from transformers.utils import cached_file
 
@@ -112,7 +112,7 @@ class NativeBpe:
     ``serialized`` is the backend serialization the tables were built from. None marks tables read ahead from the
     tokenizer's file, which the first encode checks against the backend's own before any id leaves it."""
 
-    def __init__(self, library: Path, backend: Tokenizer, tables: dict, serialized: str | None):
+    def __init__(self, library: Path, backend: Tokenizer | None, tables: dict, serialized: str | None):
         self.library, self.backend, self.lib = library, backend, _load(str(library))
         self.serialized, self.model, self.lock = serialized, None, threading.Lock()
         self._open(tables)
@@ -122,8 +122,11 @@ class NativeBpe:
             self.lib.native_bpe_free(self.model)
             self.model = None
         backend = self.backend
-        self.normalize = backend.normalizer.normalize_str
-        self.nfc_literals = tuple(token.content for token in backend.get_added_tokens_decoder().values())
+        # NFC is the one normalizer the tables accept, so a saved encoder checks its rows with no backend.
+        self.normalize = (normalizers.NFC() if backend is None else backend.normalizer).normalize_str
+        self.nfc_literals = (
+            tuple(token.content for token in backend.get_added_tokens_decoder().values()) if backend is not None else ()
+        )
         self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
         counts = np.array([len(tables[name]) for name in COUNTS], dtype=np.int64)
@@ -188,6 +191,8 @@ class NativeBpe:
                             edits[i] = None
                         else:
                             edits[i] = normalized
+                    if edits and self.backend is None:
+                        return _stock("a row NFC changes, which a saved encoder leaves to the tokenizer")
                     if edits:
                         texts = array.to_pylist()
                         for i, text in edits.items():
@@ -444,7 +449,7 @@ def saved_encoder(source: Path, overrides: tuple = (None, None, None, False)) ->
         library = _library_path()
         facts = json.loads(_facts_file(library, source, list(overrides)).read_text())
         tables = load_tables(library.with_name(facts["tables"]))
-        if not tables or tables["settings"][3]:  # an NFC tokenizer normalizes rows through its backend
+        if not tables:
             return None
         # No backend stands behind it, so the tables file name takes the place of the serialization the first encode checks.
         return NativeBpe(library, None, tables, facts["tables"]), facts
