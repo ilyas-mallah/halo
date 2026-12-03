@@ -573,7 +573,9 @@ def pack_whole_windows(rows: pa.Table, seq_length: int, strategy: str) -> pa.Tab
     if not has_only_valid_rows(Dataset(InMemoryTable(rows))):
         raise RejectedRows("a row is rejected before the pack")
     starts = range(0, len(rows), PACK_BATCH_ROWS)
-    return pa.concat_tables([_pack_window(rows.slice(start, PACK_BATCH_ROWS), seq_length, strategy) for start in starts])
+    return pa.concat_tables(
+        [_pack_window(rows.slice(start, PACK_BATCH_ROWS), seq_length, strategy) for start in starts]
+    )
 
 
 def coordinated_pack(
