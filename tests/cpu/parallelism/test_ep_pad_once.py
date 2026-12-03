@@ -262,5 +262,6 @@ def test_the_kernel_writes_the_same_real_columns_and_a_zero_tail():
     )
     assert done.returncode == 0 and "kernel ok" in done.stdout, done.stdout + done.stderr
 
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
