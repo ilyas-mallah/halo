@@ -4,6 +4,7 @@ The reference enforces the kernel's matching-dtype and int32-offsets contracts, 
 import pytest
 import torch
 import torch.nn.functional
+from torch.profiler import profile
 
 from halo.kernels.grouped_mm import grouped_mm
 
@@ -44,6 +45,17 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     out.float().sum().backward()
     assert mat_a.grad is not None and mat_a.grad.dtype == torch.bfloat16
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
+
+
+def test_native_offsets_preserve_result_and_skip_to():
+    mat_a, mat_b, offs = _inputs()
+    native_offs = offs.to(torch.int32)
+    expected = grouped_mm(mat_a, mat_b, offs=offs)
+    with profile() as trace:
+        actual = grouped_mm(mat_a, mat_b, offs=native_offs)
+    assert actual.dtype == expected.dtype
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert "aten::to" not in {event.key for event in trace.key_averages()}
 
 
 if __name__ == "__main__":
