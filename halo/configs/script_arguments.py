@@ -159,6 +159,12 @@ class TorchProfilerArguments(ValidatedConfig):
             "Use 'all' to capture every rank when diagnosing rank skew or stragglers."
         },
     )
+    profiler_with_stack: bool = field(
+        default=True, metadata={"help": "torch.profiler with_stack, and the collapsed stack files it allows."}
+    )
+    profiler_profile_memory: bool = field(
+        default=True, metadata={"help": "torch.profiler profile_memory, and the memory timeline it allows."}
+    )
     profiler_record_memory_snapshot: bool = field(
         default=False,
         metadata={
@@ -182,6 +188,8 @@ class TorchProfilerArguments(ValidatedConfig):
                 "profiler_warmup",
                 "profiler_active",
                 "profiler_ranks",
+                "profiler_with_stack",
+                "profiler_profile_memory",
                 "profiler_record_memory_snapshot",
             )
 
@@ -309,6 +317,14 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "Rows of more tokens than this run eagerly under cuda_graph_layers, since a graph keeps its "
             "activations for good: about 1.7 GiB per 8 layers at 1,024 to 2,048 tokens, growing with the tokens."
         },
+    )
+    fused_loss_head_chunk_floor: bool = field(
+        default=True,
+        metadata={"help": "Arm switch for paired launches: False gives the fused loss Liger's own chunk size."},
+    )
+    step_walk_memo: bool = field(
+        default=True,
+        metadata={"help": "Arm switch for paired launches: False walks the module tree in the clip and sweep each step."},
     )
     enable_efficiency_metrics: bool = field(
         default=False,

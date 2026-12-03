@@ -154,6 +154,7 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 # Rows of logits a chunk of the fused loss holds at least where the batch has them: Liger's chunk at 32,768 tokens.
+# 0 keeps Liger's own chunk.
 HEAD_CHUNK_ROWS = 1024
 
 
@@ -184,7 +185,11 @@ def _fused_causal_lm_loss(
         hidden_size=hidden,
         # Liger sizes a chunk to the hidden states' bytes, 32 rows of 1,024, and each chunk reads the head's weight
         # twice and rewrites its gradient: short rows keep about HEAD_CHUNK_ROWS, long ones Liger's own chunk.
-        chunk_mem_const=max(1, vocab * HEAD_CHUNK_ROWS // max(1, fused_hidden_states.numel())),
+        **(
+            {"chunk_mem_const": max(1, vocab * HEAD_CHUNK_ROWS // max(1, fused_hidden_states.numel()))}
+            if HEAD_CHUNK_ROWS
+            else {}
+        ),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)

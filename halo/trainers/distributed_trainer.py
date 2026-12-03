@@ -578,7 +578,7 @@ class DistributedTrainerMixin(
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
         Memoized per model object: the unwrap walks every module, and the clip and the sweep ask every step."""
         model, unwrapped = getattr(self, "_top_level_of", (None, None))
-        if model is not self.model:
+        if model is not self.model or not self.memoize_step_walks:
             unwrapped = unwrap_framework_wrappers(self.model)
             self._top_level_of = (self.model, unwrapped)
         return unwrapped

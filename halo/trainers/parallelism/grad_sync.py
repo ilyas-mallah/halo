@@ -61,6 +61,8 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
+    # Arm switch (step_walk_memo): False walks the module tree in the clip and the sweep every step.
+    memoize_step_walks: bool = True
 
     def _install_grad_accum_window(self) -> None:
         """Cache the FSDP2 modules :meth:`_set_window_end` toggles: empty unless ``fsdp_reshard_after_backward=False``
@@ -223,7 +225,7 @@ class GradientSyncMixin:
         replica_params: list[nn.Parameter] = []
         # The walk is kept per model object and dropped with the id sets; ``requires_grad`` is read every step.
         model, named = getattr(self, "_named_params_of", (None, None))
-        if model is not self._top_level_model():
+        if model is not self._top_level_model() or not self.memoize_step_walks:
             model = self._top_level_model()
             named = list(model.named_parameters())
             self._named_params_of = (model, named)
