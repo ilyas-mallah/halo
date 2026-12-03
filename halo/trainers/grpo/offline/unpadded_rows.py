@@ -63,3 +63,10 @@ def unpadded_refusal(model, batch_size: int) -> str | None:
     except ValueError as error:
         return str(error)
     return None
+
+
+def packs_unpadded_rows(args, parallelism_config, model) -> bool:
+    """Whether a training run takes the unpadded step: the toggle on, no pipeline, and no :func:`unpadded_refusal`."""
+    if unpadded_min_share() is None or (parallelism_config is not None and parallelism_config.is_pp_mode):
+        return False
+    return unpadded_refusal(model, args.per_device_train_batch_size) is None

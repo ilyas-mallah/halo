@@ -12,6 +12,7 @@ from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.offline.unpadded_rows import (
     MIN_SHARE_ENV,
     UNPADDED_ENV,
+    packs_unpadded_rows,
     padded_share,
     unpadded_batch,
     unpadded_refusal,
@@ -138,3 +139,19 @@ def test_a_dense_batch_and_the_off_switch_keep_the_padded_path(monkeypatch):
     assert unpadded_batch(dense, 4, 0.10) is None
     _, _, calls = _step(torch.float32, "dapo", monkeypatch, unpadded=False)
     assert calls == []
+
+
+def test_a_run_the_gate_accepts_scores_through_the_chunked_path(monkeypatch):
+    """A row config that leaves use_chunked_grpo_logprobs unset still takes the unpadded step on a varlen backend."""
+    model = _model(torch.float32)
+    args = SimpleNamespace(per_device_train_batch_size=len(ROWS))
+    monkeypatch.setenv(UNPADDED_ENV, "1")
+    model.config._attn_implementation = "flash_attention_3"
+    assert packs_unpadded_rows(args, None, model)
+    assert not packs_unpadded_rows(args, SimpleNamespace(is_pp_mode=True), model)
+    assert not packs_unpadded_rows(SimpleNamespace(per_device_train_batch_size=1), None, model)
+    model.config._attn_implementation = "sdpa"
+    assert not packs_unpadded_rows(args, None, model)
+    monkeypatch.setenv(UNPADDED_ENV, "0")
+    model.config._attn_implementation = "flash_attention_3"
+    assert not packs_unpadded_rows(args, None, model)
