@@ -142,8 +142,13 @@ def _reader(tracker: _LiveBytes) -> MemoryReader:
 
 
 def _tiny(kind: str, layers: int = LAYERS):
-    """``hybrid`` interleaves dense MLP layers with MoE layers, so layers keep different activation sets."""
+    """``hybrid`` interleaves dense MLP layers with MoE layers, so layers keep different activation sets.
+    ``nemotron_h`` is the family's own six layer Mamba, MoE and attention mix, with no dropout and no cache, as the SFT
+    trainer runs it: a cache sends an unchecked Mamba layer down the decoding path."""
     torch.manual_seed(0)
+    if kind == "nemotron_h":
+        overrides = {"vocab_size": VOCAB, "hidden_dropout": 0.0, "attention_dropout": 0.0, "use_cache": False}
+        return tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"], overrides=overrides).train()
     common = {
         "vocab_size": VOCAB,
         "hidden_size": 128,
@@ -891,6 +896,51 @@ def test_the_callback_keeps_every_layer_on_short_rows_whose_peak_is_the_optimize
     )
     trace, _ = _drive(callback, "dense", tracker, str(tmp_path), 3, seq=seq)
     assert callback.plan.kept_layers == tuple(ALL) and trace[2][0] <= predicted
+
+
+def _trained(kind: str, steps: int, seq: int, callback=None, output_dir: str = "") -> dict[str, torch.Tensor]:
+    """The weights after ``steps`` optimizer steps, through ``callback``'s hooks when given, fully checkpointed else."""
+    gc.collect()
+    model, tracker = _enabled(kind), _LiveBytes()
+    if callback is not None:
+        callback.reader = _reader(tracker)
+    optimizer = _optimizer(model)
+    args, state = _Args(output_dir), _State()
+    for _ in range(steps):
+        before_optimizer = None
+        if callback is not None:
+            callback.on_step_begin(args, state, None, model=model)
+            before_optimizer = functools.partial(callback.on_pre_optimizer_step, args, state, None)
+        _train_step(model, optimizer, tracker, before_optimizer, seed=state.global_step, seq=seq)
+        state.global_step += 1
+        if callback is not None:
+            callback.on_step_end(args, state, None, model=model)
+    if callback is not None:
+        callback.on_train_end(args, state, None)
+    return {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+
+
+@pytest.mark.parametrize("budget_case", ["roomy", "tight"])
+def test_nemotron_h_under_the_plan_trains_bitwise_and_a_budget_under_full_checkpointing_keeps_nothing(
+    tmp_path, budget_case
+):
+    """With no dropout a kept layer holds the values its recompute would rebuild, so steps 3 and 4 at the plan end on
+    the fully checkpointed run's weights bit for bit. A budget below the fully checkpointed peak keeps no layer."""
+    seq, steps = 64, 4
+    reading = _measured("nemotron_h", _LiveBytes(), seq=seq)[2]
+    layers = len(reading.layer_recompute_bytes)
+    if budget_case == "roomy":
+        total_device_bytes = 2**40
+    else:
+        total_device_bytes = int(0.9 * predict_peak(reading, frozenset()) / DENSE_BUDGET_FRACTION)
+    callback = GradientCheckpointingPlanCallback(
+        dataclasses.replace(_CLEAN, num_layers=layers, row_token_bound=seq), total_device_bytes=total_device_bytes
+    )
+    planned = _trained("nemotron_h", steps, seq, callback, str(tmp_path))
+    assert callback.plan.kept_layers == (tuple(range(layers)) if budget_case == "roomy" else ())
+    reference = _trained("nemotron_h", steps, seq)
+    assert planned.keys() == reference.keys()
+    assert all(torch.equal(planned[name], reference[name]) for name in reference)
 
 
 def test_a_measured_step_past_the_rows_bound_keeps_every_layer_checkpointed(tmp_path, caplog):
