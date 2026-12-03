@@ -226,23 +226,6 @@ def _bake_labels(
     )
 
 
-def _map_tokenized(dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str) -> Dataset:
-    """``process`` over every row."""
-    num_proc = resolve_map_num_proc(config.num_proc)
-    # The encoder closure hides the tokenizer and the encoder, so key the map from the serialization and the sources.
-    identity = tokenizer_identity(tokenizer, serialized) or tokenizer
-    extras = {"tokenizer": identity, "encoder": SEMANTICS} if config.mode == "text" else None
-    return coordinated_map(
-        dataset,
-        process,
-        desc=desc,
-        num_proc=num_proc,
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        **({"batched": True, "cache_key_extras": extras} if extras is not None else {}),
-    )
-
-
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -262,7 +245,17 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     serialized = serialized_text(tokenizer) if config.mode == "text" else None
     process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
-    tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, f"tokenizing {split_name}")
+    # The encoder closure hides the tokenizer and the encoder, so key the map from the serialization and the sources.
+    key = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer, "encoder": SEMANTICS}
+    tokenized = coordinated_map(
+        dataset,
+        process,
+        desc=f"tokenizing {split_name}",
+        num_proc=resolve_map_num_proc(config.num_proc),
+        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+        remove_columns=list(dataset.column_names),
+        **({"batched": True, "cache_key_extras": key} if config.mode == "text" else {}),
+    )
     tokenized = _drop_rejected_rows(
         tokenized,
         config,
