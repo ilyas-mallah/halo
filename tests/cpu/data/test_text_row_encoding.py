@@ -36,6 +36,25 @@ class _BetaFirst(PreTrainedTokenizerFast):
         return super().__call__(f"beta {text}", **kwargs)
 
 
+class _BetaInside(PreTrainedTokenizerFast):
+    """Inherits ``__call__`` and changes the text in the steps it goes through."""
+
+    def _encode_plus(self, text, *args, **kwargs):
+        return super()._encode_plus(f"beta {text}", *args, **kwargs)
+
+    def _batch_encode_plus(self, texts, *args, **kwargs):
+        return super()._batch_encode_plus([f"beta {text}" for text in texts], *args, **kwargs)
+
+
+def test_a_subclass_that_changes_a_step_of_its_call_is_called_text_by_text():
+    """The encoder and the text map must give what the wrapper's own call gives, not what its backend gives."""
+    inside = _BetaInside(tokenizer_object=_fast_tokenizer().backend_tokenizer, unk_token="<unk>", eos_token="<unk>")
+    assert inside("alpha", add_special_tokens=False)["input_ids"] == [1, 0], "the override is on the call's way"
+    assert build_text_encoder(inside)(["alpha", "gamma"]) == [[1, 0], [1, 2]]
+    rows = build_text_batch_processor(inside, 8, append_eos=False)({"text": ["alpha", "gamma"]})
+    assert rows.to_pydict()["input_ids"] == [[1, 0], [1, 2]]
+
+
 def test_text_encoder_leaves_a_setting_or_an_override_to_the_tokenizer_call():
     """A preset truncation, a ``split_special_tokens`` the wrapper syncs into the backend before each encode, and an
     overridden ``__call__`` all change what the direct call would return."""
