@@ -267,7 +267,8 @@ def _head_backward_kernel(
     d_into = _dot(b, tl.trans(grad.to(b.dtype))) * into[:, None]
     d_state = tl.sum(d_into * x32, axis=1) * dt
     d_running -= d_state
-    edge = tl.sum(d_state, axis=0) + tl.sum(
+    # sm_100: Triton 3.6 aborts on a scalar sum of a dot derived 1D tensor, a sum from a 2D parent compiles
+    edge = tl.sum(d_state[:, None], axis=0) + tl.sum(
         tl.load(edges_ptr + (chunk * heads + head) * TILES + tl.arange(0, TILES)), axis=0
     )
     d_running += tl.where(rows == BQ - 1, edge, 0.0)
