@@ -16,6 +16,7 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.env import env_flag
+from halo.optimizers.compact_expert_grad import CompactExpertGradient, compact_expert_gradient
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -251,7 +252,7 @@ def _adam_fp32_kernel(
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         p = tl.load(p_base + p_off + offsets, mask=mask)
-        grad = tl.load(grad_base + grad_off + offsets, mask=mask)
+        grad = tl.load(grad_base + grad_off + offsets, mask=mask).to(tl.float32)
         if HAS_GRAD_SCALE:
             grad = grad * tl.load(grad_scale_ptr)
         ea = tl.load(ea_base + ea_off + offsets, mask=mask)
@@ -320,8 +321,9 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _local_shards(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    grad = p.grad
+def _local_shards(p: Tensor, state: dict, grad: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    if grad is None:
+        grad = p.grad
     assert grad is not None
     return to_local(p), to_local(grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"])
 
@@ -502,6 +504,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._use_triton = use_triton
         self._fused_fp32 = use_triton and env_flag("HALO_FUSED_FP32_ADAMW", default=True)
         self._grad_scale: Tensor | None = None
+        self._compact_expert_gradients: list[CompactExpertGradient] = []
+
+    def store_compact_expert_gradients(self, params: Sequence[Tensor], divisor: int) -> None:
+        """Register fp32 masters whose one bf16 dW is consumed directly by clipping and the optimizer."""
+        if self._compact_expert_gradients:
+            return
+        stepped = {id(p) for group in self.param_groups for p in group["params"]}
+        if not (0 < divisor <= 2**16 and divisor.bit_count() == 1) or any(
+            id(p) not in stepped or p.dtype != torch.float32 for p in params
+        ):
+            raise ValueError("Compact expert gradients require fp32 AdamWBF16 masters and a power-of-two EP divisor.")
+        for p in params:
+            storage = CompactExpertGradient(divisor)
+            vars(p)["_halo_compact_expert_gradient"] = storage
+            self._compact_expert_gradients.append(storage)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -512,6 +529,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        for storage in self._compact_expert_gradients:
+            storage.grad = None
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -526,6 +545,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        scales = {1: grad_scale}
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -537,18 +557,38 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
                 state["step"] += 1
-                if p.grad is None:
+                grad = p.grad
+                divisor = 1
+                is_compact = False
+                storage = compact_expert_gradient(p)
+                if storage is not None and storage.grad is not None:
+                    if grad is not None:
+                        raise RuntimeError("A compact expert master received both a native and a compact gradient.")
+                    grad, storage.grad = storage.grad, None
+                    is_compact = True
+                    divisor = storage.divisor
+                    if divisor not in scales:
+                        # Both power-of-two divisions are exact before the clipped fp32 product rounds.
+                        scales[divisor] = (
+                            grad_scale.div(divisor)
+                            if grad_scale is not None
+                            else torch.full((), 1.0 / divisor, device=grad.device, dtype=torch.float32)
+                        )
+                if grad is None:
                     continue
 
                 tensors = None
                 if p.is_cuda and (
                     (p.dtype == torch.bfloat16 and self._use_triton) or (p.dtype == torch.float32 and self._fused_fp32)
                 ):
-                    tensors = _local_shards(p, state)
+                    tensors = _local_shards(p, state, grad)
                     local_shape = tensors[0].shape
                     if p.dtype == torch.float32 and not all(
-                        t.dtype == p.dtype and t.device == p.device and t.shape == local_shape and t.is_contiguous()
-                        for t in tensors
+                        t.dtype == (torch.bfloat16 if i == 1 and is_compact else p.dtype)
+                        and t.device == p.device
+                        and t.shape == local_shape
+                        and t.is_contiguous()
+                        for i, t in enumerate(tensors)
                     ):
                         tensors = None
                 if tensors is not None:
@@ -556,17 +596,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     update = _fused_update(p, name, state, group, tensors)
                     if not update.tensors[0].numel():
                         continue
-                    launch = pending[update.group_key]
+                    launch = pending[(divisor, update.group_key)]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        _fused_adam_bf16_step(launch, scales[divisor], skip)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
                         p,
-                        p.grad,
+                        grad,
                         state["exp_avg"],
                         state["exp_avg_sq"],
                         step_size,
@@ -586,7 +626,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 p_data = to_local(p).detach()
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
+                grad_local = to_local(grad)
+                if is_compact:
+                    grad_local = grad_local.float()
+                grad_fp32 = _scaled_grad(grad_local, scales[divisor]).float()
                 ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
                 if skip is not None:
                     if p_data.dtype not in flagged_operands:
@@ -603,9 +646,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        for launch in pending.values():
+        for (divisor, _key), launch in pending.items():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                _fused_adam_bf16_step(launch, scales[divisor], skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

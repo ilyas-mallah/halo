@@ -128,10 +128,11 @@ class EPLayersMixin:
         use_reentrant = resolve_use_reentrant(config, model_config, gc_kwargs.get("use_reentrant"))
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
+        model = self.model
         budget_mib = env_non_negative_int("HALO_MISTRAL_SPLIT_CHECKPOINT_MIB", 0)
         if budget_mib and use_reentrant and not (config.is_cp_mode or config.is_pp_mode or config.is_tp_mode):
-            install_mistral4_split_checkpoint(self.model, budget_mib * 2**20)
-        enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs)
+            install_mistral4_split_checkpoint(model, budget_mib * 2**20)
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs=gc_kwargs)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().
         apply_checkpointing_args(self.args, gc_kwargs, enabled=False)
