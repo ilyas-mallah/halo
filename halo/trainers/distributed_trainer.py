@@ -635,9 +635,10 @@ class DistributedTrainerMixin(
         self._set_window_end(self.accelerator.sync_gradients)
         ep_config = getattr(self, "_ep_config", None)
         if ep_config is not None and ep_config.warmup_placement_steps > 0 and not self._ep_placement_finalized:
+            step = self.state.global_step
             if self._ep_placement_fit_at is None:
-                self._ep_placement_fit_at = self.state.global_step + ep_config.warmup_placement_steps
-            if self.state.global_step == self._ep_placement_fit_at:
+                self._ep_placement_fit_at = step + ep_config.warmup_placement_steps
+            if step == self._ep_placement_fit_at:
                 finalize_expert_placement(self._ep_layers(), self.optimizer)
                 self._ep_placement_finalized = True
         try:
