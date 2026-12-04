@@ -31,10 +31,22 @@ track: "opt-mistral"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Offline GRPO scores a ragged Mistral 4 batch in one variable-length FlashAttention 4 forward"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  The base trims each prompt and completion row of an offline GRPO batch to its real tokens and then scores the
+  eight rows in eight separate dense FlashAttention 4 backbone forwards, with one checkpoint recompute per row.
+  This branch packs the real tokens of the batch into one variable-length forward and gathers each row's
+  completion prediction positions, so the backbone runs once per microbatch and the recompute runs once with it.
+  Per-row positions restart at zero for YaRN and Mistral's stepped query scale, and the scorer passes explicit
+  cumulative sequence lengths and a maximum row length, so attention never crosses a row boundary. The gate in
+  halo/trainers/grpo/offline/offline_rules.py takes the packed path only on a Mistral4 text tower with
+  FlashAttention 4, batch size above one, dropout off and a supported RoPE, and refuses context parallelism,
+  pipeline parallelism and RDMA paths. halo/trainers/grpo/logprob_scoring.py builds the segment markers, runs the
+  backbone and gathers the completion outputs, the offline trainer routes the training policy loss through it,
+  and evaluation and reference scoring keep their existing paths. Measured 5.30306x at the row's single point,
+  6144x8, with peak allocated memory down from 240.81 to 233.20 GiB.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -68,18 +80,35 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: samples per second per GPU, geometric mean over the reference row's points  # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: samples/s/GPU
+  baseline: 1.55    # headline number WITHOUT your change (base commit, or the base model)
+  value: 8.23       # the same WITH it
+  repeats: 3        # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: 'reference row mistral-small-4-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one
+    discarded warm-up launch per side per point, 3 interleaved repeats per side, base
+    db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.3031 (+430.31%): the geometric mean of the speedups of the 1 points
+    both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
+    finite_loss, batch_digests, step1_loss, loss_mean. Peak allocated GiB, base/head: seq 6k, batch 8 240.8/233.2. Median
+    seconds from launch to the end of step 1, base/head: seq 6k, batch 8 162.7/162.4. Median seconds from launch to the
+    start of the measured window, base/head: not recorded; the measured window ran 487.91 to 491.84 s base and 91.67 to
+    92.64 s head across repeats. Step-1 gradient norm, the base median and range and the head median, printed and not
+    judged: seq 6k, batch 8 2.4490 (no range recorded)/2.8622. The update record, printed and not judged: the fewest
+    parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat matched the
+    first base repeat: seq 6k, batch 8 543/543, the match across repeats not recorded. Whole launch seconds, base/head:
+    652.6/254.6, the median launch to the end of step 1 added to the measured window, which the result records as a
+    range across repeats, so model load, process startup, steps 2 to 5 and teardown are 162.7/162.4 s of those
+    seconds. Load, tokenization and the dataset build are inside those 162.7/162.4 s and are not recorded separately,
+    and the weight download and the one time bf16 conversion sit outside the command clock.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+  - label: seq 6k, batch 8
+    baseline: 1.55
+    value: 8.23
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +118,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "async-rl"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "openbmb/UltraFeedback"
+  subset: "train"
+  dataset_reason: "The reference row mistral-small-4-offline-grpo-ep8 trains on its pinned UltraFeedback rollout set, so base and head score the same completions, and FineWeb raw text cannot replace a rollout set."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -157,9 +186,15 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. The commits this branch adds above the measured entry change the head's operand dtype log, the fp32 master weight optimizer step and the checkpoint plan pricing; their evidence is CPU parity, the offline PTX check and the plan suite, not a GPU launch."  # free form: anything else the judges should know
+limitations: >-     # free form: where it does not help, what it costs, what you did not test
+  Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
+  with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
+  under context parallelism, pipeline parallelism or an RDMA path. The eight dense forwards it replaces are why the
+  win is large at this batch layout and small when a batch holds few rows. No GPU launch exists for the optimizer
+  step or the checkpoint plan pricing that this branch adds above the measured entry, and the head dtype log costs a
+  line per process.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-offline-grpo-ep8"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
