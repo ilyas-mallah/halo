@@ -29,6 +29,17 @@ GRAMMARS = {
 }
 
 
+def _splits_a_merge(merges: list) -> bool:
+    """A merge joining a symbol to a marker led token crosses a split the scanner inserts, but the "> </" one."""
+    mark = "\u2581"
+    return any(
+        right.startswith(mark)
+        and not left.endswith(mark)
+        and not (left.endswith(">") and right.startswith(mark + "</"))
+        for left, right in _pairs(merges)
+    )
+
+
 def _sentencepiece(spec: dict) -> bool:
     """The SentencePiece BPE signature: a Replace space normalizer, a bare Split pre tokenizer, byte fallback."""
     model, pre, normalizer, post = (
@@ -56,6 +67,8 @@ def _sentencepiece(spec: dict) -> bool:
         and pre.get("behavior") == "MergedWithPrevious"
         and not pre.get("invert")
         and single == ["A"]
+        and "\u2581" in model["vocab"]
+        and not _splits_a_merge(model["merges"])
     )
 
 
@@ -100,12 +113,15 @@ def _byte_alphabet() -> list[str]:
     return [chr(b if b in printable else next(shifted)) for b in range(256)]
 
 
+def _pairs(merges: list) -> list:
+    return [m.split(" ", 1) for m in merges] if merges and isinstance(merges[0], str) else merges
+
+
 def _merge_table(vocab: dict, merges: list) -> np.ndarray:
     """Rank ordered (left, right, joined) ids, looked up in bulk."""
     if not merges:
         return np.zeros((0, 3), dtype=np.int32)
-    pairs = [m.split(" ", 1) for m in merges] if isinstance(merges[0], str) else merges
-    lefts, rights = zip(*pairs, strict=True)
+    lefts, rights = zip(*_pairs(merges), strict=True)
     joined = list(map(str.__add__, lefts, rights))
     ids = [operator.itemgetter(*side)(vocab) for side in (lefts, rights, joined)]
     return np.array(ids, dtype=np.int32).reshape(3, -1).T.copy()
