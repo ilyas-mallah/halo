@@ -143,9 +143,11 @@ to reduce. HF re-applies Liger at `train()` and upstream's applier would bind it
 install, so a run whose head the toolkit installed hands that re-application a config claiming no fused loss,
 and upstream's class-level patches still run.
 
-The request comes from `liger_kernel_config: {fused_linear_cross_entropy: true}`, or from
-`HALO_LIGER_FUSED_HEAD=1` for a run whose config cannot carry the key, a reference row's config being a kit file
-whose fingerprint a new key voids and whose `measure` takes no override ([Configuration](../reference/configuration-reference.md#environment-variables)).
+The request comes from `liger_kernel_config: {fused_linear_cross_entropy: true}`. `HALO_LIGER_FUSED_HEAD=1` asks
+for the same thing from the environment, for a run whose config cannot carry the key, and stays off by default: the
+head it installs measured 6.7 percent slower a step for 5.4 GiB less peak, so no submitted command sets it, and a
+reference row's config, a kit file the fingerprint covers and the kit's `measure` takes no override for, runs
+without it ([Configuration](../reference/configuration-reference.md#environment-variables)).
 
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. Elsewhere, for the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only
