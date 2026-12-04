@@ -25,13 +25,16 @@ GRAMMARS = {
     _WORDS % (_CONTRACTION, _CONTRACTION, r"\p{N}{1,3}"): (CASED_WORDS, 1, 3),
     _WORDS % ("", "", r"\p{N}"): (CASED_WORDS, 0, 1),
     rf"{_CONTRACTION[:-1]}|{_LEAD}\p{{L}}+|\p{{N}}|{_TAIL.replace('/', '')}": (LETTER_RUNS, 1, 1),
+    rf"{_CONTRACTION[:-1]}|{_LEAD}\p{{L}}+|\p{{N}}{{1,3}}|{_TAIL.replace('/', '')}": (LETTER_RUNS, 1, 3),
 }
 
 
 def grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
     """Returns the exact scanner settings and NFC flag for supported tokenizers."""
     model, pre = spec.get("model") or {}, spec.get("pre_tokenizer") or {}
-    added, normalizer, post = spec.get("added_tokens", ()), spec.get("normalizer"), spec.get("post_processor")
+    added, normalizer = spec.get("added_tokens", ()), spec.get("normalizer")
+    post: dict = spec.get("post_processor") or {"type": "ByteLevel"}
+    processors: list[dict] = post["processors"] if post["type"] == "Sequence" else [post]
     split, byte_level = pre["pretokenizers"] if len(pre.get("pretokenizers", ())) == 2 else ({}, {})
     refused = (
         any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added)
@@ -42,15 +45,20 @@ def grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
         or normalizer not in (None, {"type": "NFC"})
         or pre.get("type") != "Sequence"
         or split.get("type") != "Split"
-        or split.get("behavior") != "Isolated"
-        or split.get("invert")
+        or (split.get("behavior"), split.get("invert", False)) not in (("Isolated", False), ("Removed", True))
         or byte_level.get("type") != "ByteLevel"
         or byte_level.get("use_regex")
         or byte_level.get("add_prefix_space")
-        or (post or {}).get("type", "ByteLevel") != "ByteLevel"  # a template must emit the input once, unchanged
-        and [p["Sequence"]["id"] for p in post.get("single", ()) if "Sequence" in p] != ["A"]
+        or any(
+            p["type"] != "ByteLevel"
+            and (
+                p["type"] != "TemplateProcessing"
+                or [t["Sequence"]["id"] for t in p["single"] if "Sequence" in t] != ["A"]
+            )
+            for p in processors
+        )
     )
-    grammar = None if refused else GRAMMARS.get((split.get("pattern") or {}).get("Regex"))
+    grammar = None if refused else GRAMMARS.get((split.get("pattern") or {}).get("Regex", ""))
     return None if grammar is None else (grammar, normalizer is not None)
 
 
@@ -124,7 +132,7 @@ def _tables(spec: dict) -> dict | None:
 # The tables native_bpe_open reads, in its order, then its counts.
 TABLES = "byte_ids merges words word_offsets word_ids added_text added_offsets added_ids buckets single".split()
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
-_TABLES_FORMAT = "native_bpe tables 4\n"  # names the layout below in the saved file's hash
+_TABLES_FORMAT = "native_bpe tables 5\n"  # names the layout below in the saved file's hash
 
 
 def _checked(tables: dict) -> dict:
