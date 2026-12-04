@@ -355,7 +355,8 @@ void native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8
     }
 }
 
-/* Output holds one id per byte plus one per row. Returns total ids, or -1 at a piece over MAX_PIECE bytes. */
+/* Output holds one id per byte plus one per row. Returns total ids; a row holding a piece over MAX_PIECE bytes writes
+ * none and gets -1 in lengths, for the caller to encode the stock way. */
 int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
     int64_t total = 0;
@@ -370,22 +371,30 @@ int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *t
             continue;
         }
         const uint8_t *at = text + offsets[row], *end = text + offsets[row + 1];
-        while (at < end && total - start < cap) {
+        int over = 0; /* a piece over MAX_PIECE, so this row alone goes the stock way and the rest stay here */
+        while (at < end && !over && total - start < cap) {
             const uint8_t *stop = end;
             int32_t id = -1;
             const uint8_t *until = next_added(model, at, end, &stop, &id);
             while (at < until && total - start < cap) {
                 const uint8_t *next = piece_end(model, at, until);
                 int n = encode_piece(model, at, (size_t)(next - at), out + total);
-                if (n < 0)
-                    return -1;
+                if (n < 0) {
+                    over = 1;
+                    break;
+                }
                 total += n;
                 at = next;
             }
-            if (until < end && total - start < cap) {
+            if (!over && until < end && total - start < cap) {
                 out[total++] = id;
                 at = stop;
             }
+        }
+        if (over) {
+            total = start;
+            lengths[row] = -1;
+            continue;
         }
         if (total - start > cap) /* the ids written stay inside one per byte plus one per row */
             total = start + cap;
