@@ -13,6 +13,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo.kernels.unfused_kernels import resolve_unfused_kernels
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
@@ -212,6 +213,20 @@ def test_the_epilogue_hands_the_fused_rescale_the_share_and_one_row_each(monkeyp
     assert (batch, length) == (2, LENGTH) and len(rows) == 2
     assert all(row[0] == 1 and row[1] == heads and row[2] > length for row in rows), rows
     assert _gap(flex, eager) < TOLERANCE
+
+
+def test_an_unfused_sink_rescale_keeps_the_eager_epilogue(monkeypatch):
+    model = _model()
+    input_ids = _ids(model, 2, LENGTH)
+    monkeypatch.setenv("HALO_UNFUSED_KERNELS", "sink_rescale")
+    resolve_unfused_kernels.cache_clear()
+    monkeypatch.setattr(kernel, "supports_fused_sink_rescale", lambda x: True)
+    monkeypatch.setattr(kernel, "fused_sink_rescale", lambda share, rows: pytest.fail("sink_rescale is unfused"))
+    try:
+        with kernel_on_cpu():
+            _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
+    finally:
+        resolve_unfused_kernels.cache_clear()
 
 
 def test_an_uncached_forward_builds_no_dense_relative_distance():

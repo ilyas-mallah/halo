@@ -1,12 +1,14 @@
 """One Inkling 2 training step reaches the family kernels and Liger's fused loss in the loader's patch order."""
 
 import importlib
+from typing import get_args
 
 import pytest
 import torch
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.kernels.block_residual import _shape_supported
+from halo.kernels.unfused_kernels import FusedKernel, resolve_unfused_kernels
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -36,6 +38,18 @@ _COMMON_KERNELS = {
     "read_3",
 }
 _LOOP_KERNELS = _COMMON_KERNELS | {"gate", "read_4"}
+# The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel.
+_UNFUSED_REACH = {
+    "block_residual": {"read_1", "read_3"},
+    "gate_lerp": {"gate"},
+    "gated_output": {"gated_output"},
+    "l2_clip": {"l2", "scaled_l2"},
+    "message_residual": {"read_4"},
+    "residual_add": {"residual", "downcast"},
+    "rms_norm": {"rms"},
+    "sink_rescale": set(),
+    "softcapped_swiglu": {"swiglu"},
+}
 
 
 def _eager_swiglu(gate, up, gate_softcap, up_softcap):
@@ -124,7 +138,23 @@ def _reached_kernels(tiny, monkeypatch) -> set[str]:
     ("tiny", "expected"), [("inkling2_text", _COMMON_KERNELS), ("inkling2_loop_text", _LOOP_KERNELS)]
 )
 def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, monkeypatch):
+    monkeypatch.delenv("HALO_UNFUSED_KERNELS", raising=False)
+    resolve_unfused_kernels.cache_clear()
     assert _reached_kernels(tiny, monkeypatch) == expected
+
+
+def test_every_unfused_name_names_its_reach():
+    assert set(_UNFUSED_REACH) == set(get_args(FusedKernel))
+
+
+@pytest.mark.parametrize("name", sorted(_UNFUSED_REACH))
+def test_an_unfused_kernel_leaves_only_its_own_path_eager(name, monkeypatch):
+    monkeypatch.setenv("HALO_UNFUSED_KERNELS", name)
+    resolve_unfused_kernels.cache_clear()
+    try:
+        assert _reached_kernels("inkling2_loop_text", monkeypatch) == _LOOP_KERNELS - _UNFUSED_REACH[name]
+    finally:
+        resolve_unfused_kernels.cache_clear()
 
 
 @pytest.mark.parametrize("tiny", ("inkling2_text", "inkling2_loop_text"))

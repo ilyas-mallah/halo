@@ -54,6 +54,7 @@ from halo.kernels.softcapped_swiglu import (
     supports_fused_softcapped_swiglu,
     warm_fused_softcapped_swiglu_kernels,
 )
+from halo.kernels.unfused_kernels import FusedKernel, is_kernel_fused, resolve_unfused_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -82,7 +83,7 @@ def _rms_norm_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if not supports_fused_rms_norm(hidden_states):
+        if not (supports_fused_rms_norm(hidden_states) and is_kernel_fused("rms_norm")):
             return upstream(self, hidden_states)
         return fused_rms_norm(hidden_states, self.weight, self.variance_epsilon)
 
@@ -94,7 +95,7 @@ def _unweighted_rms_norm_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if not supports_fused_rms_norm(hidden_states):
+        if not (supports_fused_rms_norm(hidden_states) and is_kernel_fused("rms_norm")):
             return upstream(self, hidden_states)
         return fused_rms_norm_unweighted(hidden_states, self.eps)
 
@@ -107,7 +108,7 @@ def _l2_clip_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if not supports_fused_l2_clip(hidden_states):
+        if not (supports_fused_l2_clip(hidden_states) and is_kernel_fused("l2_clip")):
             return upstream(self, hidden_states)
         return fused_l2_clip(hidden_states, self.threshold)
 
@@ -119,7 +120,7 @@ def _scaled_l2_clip_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
-        if not supports_fused_l2_clip(hidden_states):
+        if not (supports_fused_l2_clip(hidden_states) and is_kernel_fused("l2_clip")):
             return upstream(self, hidden_states, position_ids)
         return fused_scaled_l2_clip(hidden_states, self.scale, self.threshold)
 
@@ -132,7 +133,7 @@ def _swiglu_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if not supports_fused_softcapped_swiglu(gate):
+        if not (supports_fused_softcapped_swiglu(gate) and is_kernel_fused("softcapped_swiglu")):
             return upstream(self, gate, up)
         return fused_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
 
@@ -145,7 +146,7 @@ def _gated_output_projection_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if not supports_fused_gated_output(attn_output):
+        if not (supports_fused_gated_output(attn_output) and is_kernel_fused("gated_output")):
             return upstream(self, attn_output, hidden_states)
         return self.linear(fused_gated_output(attn_output, self.gate_proj(hidden_states)))
 
@@ -159,7 +160,7 @@ def _decoder_residual(self, block_residual: torch.Tensor, block_states: torch.Te
     if self.is_block_boundary:
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
         return block_states, hidden_states.float()
-    if supports_fused_residual_add(hidden_states):
+    if supports_fused_residual_add(hidden_states) and is_kernel_fused("residual_add"):
         return block_states, fused_residual_add(block_residual, hidden_states)
     return block_states, block_residual.float() + hidden_states.float()
 
@@ -167,7 +168,7 @@ def _decoder_residual(self, block_residual: torch.Tensor, block_states: torch.Te
 def _decoder_residual_return(residual: torch.Tensor, hidden_states: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """The closing ``(residual + post-mlp conv output).to(dtype)`` summed in fp32: one fused launch on CUDA, the eager
     add and cast elsewhere."""
-    if supports_fused_residual_add(hidden_states):
+    if supports_fused_residual_add(hidden_states) and is_kernel_fused("residual_add"):
         return fused_residual_downcast(residual, hidden_states, dtype)
     return (residual + hidden_states).to(dtype)
 
@@ -362,10 +363,12 @@ def _warn_eager_residual_read(name: str, refusal: str) -> None:
 
 
 def _fuses_residual_read(
-    name: str, block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor
+    name: FusedKernel, block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor
 ) -> bool:
     """Whether a residual read takes the fused kernel; a CUDA read the kernel's tiles refuse warns once per reason, so
     the eager chain never stands in for it unseen."""
+    if not is_kernel_fused(name):
+        return False
     if supports_fused_block_attention_residual(block_states, partial_block_states, query):
         return True
     if block_states.is_cuda:
@@ -408,7 +411,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
-    if supports_fused_gate_lerp(hidden_states):
+    if supports_fused_gate_lerp(hidden_states) and is_kernel_fused("gate_lerp"):
         return fused_gate_lerp(forget_gate, message_gate, hidden_states, message)
     return (1 - forget_gate) * hidden_states + message_gate * message
 
@@ -844,7 +847,8 @@ def _warm_inkling2_kernels(model) -> None:
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once; a misspelled ``HALO_UNFUSED_KERNELS`` raises here."""
+    resolve_unfused_kernels()
     register_kernel_warmup(_warm_inkling2_kernels)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
