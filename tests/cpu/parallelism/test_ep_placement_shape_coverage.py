@@ -14,7 +14,9 @@ import torch
 import torch.distributed as dist
 from torch.multiprocessing.spawn import spawn
 
+from halo.distributed.expert_parallel import placement
 from halo.distributed.expert_parallel.placement import (
+    _FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS,
     _HEAD_FIXED_GIB,
     _HEAD_GIB_PER_1K_TOKENS,
     _RESERVE_SHARE_PERCENT,
@@ -44,8 +46,8 @@ _JUDGED = (
 )
 
 
-def _plan(width, rows, card_gib, peak_reserved=0, external=0, exchange=0):
-    return placement_memory_plan(width, rows, card_gib * GIB, peak_reserved, external, exchange)
+def _plan(width, rows, card_gib, peak_reserved=0, external=0, exchange=0, fused_head=False):
+    return placement_memory_plan(width, rows, card_gib * GIB, peak_reserved, external, exchange, fused_head=fused_head)
 
 
 @pytest.mark.parametrize("card_gib", _CARDS)
@@ -171,6 +173,60 @@ def test_the_grid_never_prices_a_point_below_a_smaller_one():
     ordered = sorted(seen.items())
     for index in range(1, len(ordered)):
         assert ordered[index][1] >= ordered[index - 1][1], (ordered[index - 1], ordered[index])
+
+
+# Job 6b12eaf8, the head at 8192x2 on an 8x H200 node, logged ``predicted device peak=146508310118 bytes,
+# limit=142604386304 bytes`` and refused. The card reads 142604386304 / 0.95 bytes there, and the memory outside the
+# allocator plus the exchange the gate added were 3.78 GiB.
+_JOB_TOTAL = 142604386304 * 100 // 95
+_JOB_PREDICTED = 146508310118
+_JOB_OUTSIDE = _JOB_PREDICTED - placement._head_reserved_bytes(16384, _JOB_TOTAL, False)
+
+
+def test_the_unfused_line_reproduces_the_logged_refusal():
+    """The line as it stood, with the outside memory the job's gate read, gives the job's own prediction to the byte:
+    136.45 GiB against 132.81, over by 3.64 GiB at every shape holding 16,384 tokens a rank."""
+    for width, rows in ((1024, 16), (2048, 8), (8192, 2), (16384, 1)):
+        ok, predicted, limit = placement_memory_plan(width, rows, _JOB_TOTAL, 0, _JOB_OUTSIDE, 0)
+        assert (ok, predicted, limit) == (False, _JOB_PREDICTED, 142604386304), (width, rows)
+
+
+@pytest.mark.parametrize("card", (_JOB_TOTAL, CARD))
+def test_the_fused_head_admits_the_16384_token_points_with_room(card):
+    """With the fused head the four points holding 16,384 tokens a rank admit with over 10 GiB to the limit on the
+    job's own outside memory, where the unfused line refused them; 4096x5 and 32768x1 still refuse."""
+    for width, rows in ((1024, 16), (2048, 8), (8192, 2), (16384, 1)):
+        ok, predicted, limit = placement_memory_plan(width, rows, card, 0, _JOB_OUTSIDE, 0, fused_head=True)
+        assert ok and limit - predicted > 10 * GIB, (width, rows, (limit - predicted) / GIB)
+    for width, rows in ((4096, 5), (32768, 1)):
+        assert not placement_memory_plan(width, rows, card, 0, _JOB_OUTSIDE, 0, fused_head=True)[0], (width, rows)
+
+
+@pytest.mark.parametrize("card", (_JOB_TOTAL, CARD))
+def test_the_judged_verdicts_hold_with_the_fused_head_and_the_outside_memory(card):
+    for width, rows, admitted in _JUDGED:
+        ok = placement_memory_plan(width, rows, card, 0, _JOB_OUTSIDE, 0, fused_head=True)[0]
+        assert ok is admitted, (width, rows)
+
+
+def test_the_fused_line_stands_at_the_measured_head_peaks():
+    """The fused line is never under what the submitted head measured contiguous plus placement's own cost, 11.23 GiB
+    (109.82 placed against 98.59 contiguous at 8192x2): 82.18 GiB at 16,384 tokens a rank and 98.1 at 20,480, and it
+    is the unfused line less the fused head's 1.0 GiB a 1,024 tokens."""
+    for tokens, contiguous in ((16384, 82.18), (20480, 98.1)):
+        line = placement._head_reserved_bytes(tokens, 0, True) / GIB
+        assert contiguous + 11.23 <= line, (tokens, line)
+        unfused = placement._head_reserved_bytes(tokens, 0, False) / GIB
+        assert abs(unfused - line - _FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS * tokens / 1024) < 1e-9
+
+
+@pytest.mark.parametrize("card_gib", _CARDS)
+def test_the_fused_head_never_prices_a_point_above_the_unfused_line(card_gib):
+    for width in _WIDTHS:
+        for rows in _ROWS:
+            fused = _plan(width, rows, card_gib, fused_head=True)
+            unfused = _plan(width, rows, card_gib)
+            assert fused[1] <= unfused[1] and fused[0] >= unfused[0], (width, rows)
 
 
 # (width, rows, card GiB, engaged): the fit at off block widths and odd batches, the reference point, the refused

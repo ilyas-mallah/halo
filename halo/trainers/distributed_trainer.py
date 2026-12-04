@@ -27,6 +27,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.model_loading.liger.dispatch import (
+    fused_loss_applied,
     sanitize_liger_config,
     trl_reapplication_config,
     warn_if_flce_unreachable,
@@ -708,6 +709,7 @@ class DistributedTrainerMixin(
             torch.cuda.max_memory_reserved(device),
             max(0, total - free - torch.cuda.memory_reserved(device)),
             4 * bank,
+            fused_head=fused_loss_applied(self.model.config),
         )
 
     def _finish_expert_placement_warmup(self, ep_config: EPConfig) -> None:

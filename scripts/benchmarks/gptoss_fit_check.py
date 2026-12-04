@@ -155,7 +155,7 @@ def main() -> int:
     for width, rows in JUDGED_POINTS:
         tokens = width * rows
         record = points.get((width, rows))
-        admitted, predicted, limit = placement.placement_memory_plan(width, rows, CARD, 0, 0, 0)
+        admitted, predicted, limit = placement.placement_memory_plan(width, rows, CARD, 0, 0, 0, fused_head=True)
         # Which measured side the fused head starts from: an admitted shape still runs placement, a refused one falls
         # back to the contiguous layout, so the gate's refusal is what picks the reading.
         start = None

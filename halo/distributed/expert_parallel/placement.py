@@ -22,32 +22,40 @@ _GIB = 1024**3
 # unchanged for every policy and adds nothing the line does not already carry.
 _HEAD_FIXED_GIB = 18.3
 _HEAD_GIB_PER_1K_TOKENS = 5.75
+# What the fused head takes off that line. The line was fit on the scoped cross entropy, which holds the bf16 logits
+# plane and its fp32 upcast (6 bytes a logit over 201,088 of them, 1.15 GiB a 1,024 tokens). The fused head holds one
+# chunk of it instead: the same row's contiguous layout peaked 16.4 GiB lower at 16,384 tokens a rank (82.18 against
+# 98.59) and 20.6 lower at 20,480 (98.1 against 118.7, one job), 1.0 GiB a 1,024 tokens at both.
+_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS = 1.0
 # The share of the card the allocator reserves above the head's allocated peak: the widest gap a reserved reading
 # showed beside its own allocated peak is 22.3 GiB at 2,048x8 (132.6 reserved over 110.25 allocated), 16 percent of
 # the 140.4 GiB H200. A share of the card, not of the point, so nothing here is keyed on a shape.
 _RESERVE_SHARE_PERCENT = 16
 
 
-def _head_reserved_bytes(tokens: int, total: int) -> int:
+def _head_reserved_bytes(tokens: int, total: int, fused_head: bool) -> int:
     """The head reserved peak a point holding ``tokens`` per rank is held to, in bytes: the line above for its
-    allocated peak, plus the allocator's share of ``total`` above it. Every shape at the same tokens per rank gets
-    the same number, which is what makes the fit a function of the point rather than a lookup of the judged one."""
-    allocated = (_HEAD_FIXED_GIB + _HEAD_GIB_PER_1K_TOKENS * tokens / 1024) * _GIB
+    allocated peak (less the fused head's saving when the run scores through it), plus the allocator's share of
+    ``total`` above it. Every shape at the same tokens per rank gets the same number, which is what makes the fit a
+    function of the point rather than a lookup of the judged one."""
+    per_1k = _HEAD_GIB_PER_1K_TOKENS - (_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS if fused_head else 0.0)
+    allocated = (_HEAD_FIXED_GIB + per_1k * tokens / 1024) * _GIB
     return int(allocated) + total * _RESERVE_SHARE_PERCENT // 100
 
 
 def placement_memory_plan(
-    width: int, rows: int, total: int, peak_reserved: int, external: int, exchange: int
+    width: int, rows: int, total: int, peak_reserved: int, external: int, exchange: int, *, fused_head: bool = False
 ) -> tuple[bool, int, int]:
-    """Return admission, predicted device pressure and its limit in bytes for GPT-OSS 20B EP8."""
+    """Return admission, predicted device pressure and its limit in bytes for GPT-OSS 20B EP8. ``fused_head`` says
+    the run scores through Liger's fused linear cross entropy."""
     limit = total * 95 // 100
     if min(width, rows, total) <= 0:
         return False, 0, limit
     # Head term: the reserved peak the line prices this point's tokens per rank at. A past reserved peak lifts it from
     # below; reserve slack reached 22.3 GiB. A point the line prices at or over the 95 percent limit refuses, which on
-    # the 8x H200 row is every point past about 16,500 tokens a rank, 4096x5 and 32768x1 among them. A refusal keeps
+    # the 8x H200 row with the fused head is every point past about 19,000 tokens a rank, 4096x5 and 32768x1 among them. A refusal keeps
     # the contiguous layout, so it costs the placement's gain and never the launch.
-    bound = _head_reserved_bytes(width * rows, total)
+    bound = _head_reserved_bytes(width * rows, total, fused_head)
     predicted = max(bound, peak_reserved) + external + exchange
     return predicted < limit, predicted, limit
 

@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.placement import placement_memory_plan
 from halo.kernels.lowp.quantization import cached_fake_quant, fake_quant
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
 from halo.models.moe.family_specs import GPT_OSS
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.collectives import all_gather_cat
@@ -315,14 +316,17 @@ def test_runtime_memory_plan_uses_card_capacity_and_optimizer_transient():
     args = SimpleNamespace(
         max_length=8191, pad_to_multiple_of=8, per_device_train_batch_size=2, eval_strategy="no", eval_on_start=False
     )
+    liger = SimpleNamespace()
     trainer = SimpleNamespace(
         args=args,
+        model=SimpleNamespace(config=liger),
         optimizer=SimpleNamespace(state={param: {"moment": moment}}),
         FORWARD_ROWS_PER_EXAMPLE=1,
         declared_row_length=DistributedTrainerMixin.declared_row_length,
     )
     config = SimpleNamespace(ep_size=8, stage_world_size=8, expert_tp_size=1)
-    for total in (80 * gib, 141 * gib, 180 * gib):
+    for total, fused in ((80 * gib, False), (141 * gib, True), (180 * gib, False), (141 * gib, False)):
+        setattr(liger, LIGER_APPLIED_CONFIG_ATTR, {"fused_linear_cross_entropy": fused})
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "current_device", return_value=3),
@@ -337,7 +341,7 @@ def test_runtime_memory_plan_uses_card_capacity_and_optimizer_transient():
                 cast(DistributedTrainerMixin, trainer), cast(EPConfig, config), [cast(EPMoELayerBase, layer)] * 24
             )
         props.assert_called_once_with(3)
-        assert actual == placement_memory_plan(8192, 2, total, 24 * gib, 2 * gib, 4 * moment.nbytes)
+        assert actual == placement_memory_plan(8192, 2, total, 24 * gib, 2 * gib, 4 * moment.nbytes, fused_head=fused)
 
 
 @pytest.mark.parametrize(
