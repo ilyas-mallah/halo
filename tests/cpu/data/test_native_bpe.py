@@ -144,6 +144,47 @@ def test_letter_runs_with_three_digits(library, behavior, invert, add_bos):
         assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
 
 
+MARKER = "\u2581"
+
+
+def _sentencepiece_backend(tokens, merges) -> Tokenizer:
+    vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
+    vocab.update({token: i for i, token in enumerate(("<unk>", *tokens), 256)})
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True))
+    backend.normalizer = normalizers.Replace(" ", MARKER)
+    backend.pre_tokenizer = pre_tokenizers.Split(" ", "merged_with_previous")
+    backend.post_processor = processors.TemplateProcessing(single="$A")
+    return backend
+
+
+def _assert_ids_equal_stock(backend, native, texts) -> None:
+    encoded = native.encode(texts, cap=None, eos=None, rejection=None)
+    assert encoded is not None
+    lengths, ids = encoded
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    assert lengths.tolist() == [len(row) for row in stock]
+    assert ids.tolist() == [token for row in stock for token in row]
+
+
+def test_sentencepiece_literal_space_markers_match_stock(library):
+    tokens = ("a", "b", MARKER, MARKER * 2, MARKER * 3, MARKER + "b")
+    backend = _sentencepiece_backend(tokens, [(MARKER, MARKER), (MARKER * 2, MARKER), (MARKER, "b")])
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native is not None
+    texts = ["a \u2581 b", "a\u2581 b", "\u2581 b", "a \u2581", "a\u2581\u2581 b", "\u2581\t", "\u2581\n", "\u2581"]
+    _assert_ids_equal_stock(backend, native, texts)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "merges"),
+    [(("a", "b", "ab"), [("a", "b")]), (("a", "b", MARKER, "a" + MARKER), [("a", MARKER)])],
+    ids=["no marker in the vocabulary", "merge across an inserted split"],
+)
+def test_sentencepiece_without_a_proven_split_takes_the_stock_path(library, tokens, merges):
+    backend = _sentencepiece_backend(tokens, merges)
+    assert native_bpe.build_native_bpe(backend, str(library)) is None
+
+
 def _nfc_stop() -> np.ndarray:
     stop = native_bpe_classes.unicode_classes(None) & native_bpe_classes.NFC_STOP_BIT != 0
     stop[0xD800:0xE000] = False
@@ -424,7 +465,7 @@ def test_a_saved_table_with_a_stale_digest_is_rebuilt(tmp_path, capsys):
     backend = _tokenizer(_TEKKEN, False)
     library = tmp_path / "encoder.so"
     expected = native_bpe_tables.saved_tables(backend, library)
-    saved, = tmp_path.glob("tables-*.npz")
+    (saved,) = tmp_path.glob("tables-*.npz")
     with np.load(saved) as stored:
         arrays = dict(stored)
     arrays["byte_ids"] = arrays["byte_ids"][::-1]
@@ -792,7 +833,6 @@ def test_the_class_table_is_the_one_a_whole_range_scan_gives():
     assert np.array_equal(union, direct)
 
 
-
 def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, caplog):
     monkeypatch.setattr(native_bpe, "_ARROW_WINDOW_IDS", 8192)
     backend = _tokenizer(_O200K, True)
@@ -804,7 +844,6 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     assert table["input_ids"].to_pylist() == expected
     assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
     assert "stock fallback" not in caplog.text
-
 
 
 def test_nfc_normalizes_rows_without_changing_literal_added_tokens(library, monkeypatch):
