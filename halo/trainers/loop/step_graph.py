@@ -34,7 +34,7 @@ def unreplayable_reason(trainer) -> str | None:
         )
     if getattr(trainer, "_pp_runner", None) is not None or trainer._ep_layers():
         return "a pipeline or expert-parallel step runs over stages and buffers a graph cannot hold"
-    if trainer._device_mesh is not None or trainer._fsdp_wrapped or trainer.args.context_parallel_size > 1:
+    if trainer._device_mesh is not None or trainer._fsdp_wrapped or trainer.parallelism_config.cp_size > 1:
         return "a sharded or context-parallel step reduces across ranks inside its backward"
     mixed = [p.dtype for group in optimizer.param_groups for p in group["params"] if p.dtype != torch.bfloat16]
     if mixed or not optimizer._use_triton:
@@ -158,7 +158,7 @@ class StepGraphMixin:
                 super().training_step(model, self._step_graph_inputs, self._step_graph_num_items).detach()
             )
             self._step_graph_norm = (
-                self._clip_grad_norm(model)
+                self.accelerator.clip_grad_norm_(model.parameters(), self.args.max_grad_norm)
                 if self.args.max_grad_norm > 0
                 else self.accelerator.clip_grad_norm_(model.parameters(), float("inf"))
             )

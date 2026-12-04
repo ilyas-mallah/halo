@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch import nn
 
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.loop import step_graph
 from halo.trainers.loop.step_graph import EAGER_STEPS, StepGraphMixin, unreplayable_reason
@@ -28,9 +29,6 @@ class _Eager:
     def training_step(self, model, inputs, num_items_in_batch=None):
         self.eager_steps += 1
         return inputs["x"].sum()
-
-    def _clip_grad_norm(self, model):
-        return self.accelerator.clip_grad_norm_(self.model.parameters(), 1.0)
 
     def _get_grad_norm(self, model, grad_norm=None):
         self.norms += 1
@@ -65,7 +63,9 @@ class _Eager:
 
 class _Trainer(StepGraphMixin, _Eager):
     def __init__(self, **overrides):
-        self.args = types.SimpleNamespace(gradient_accumulation_steps=1, context_parallel_size=1, max_grad_norm=1.0)
+        # The training args, as a real SFTConfig has them: no context-parallel field, which is a parallelism one.
+        self.args = types.SimpleNamespace(gradient_accumulation_steps=1, max_grad_norm=1.0)
+        self.parallelism_config = ParallelismConfig()
         self.state = types.SimpleNamespace(global_step=10)
         self.optimizer = types.SimpleNamespace(step=lambda: None)
         self.accelerator = types.SimpleNamespace(clip_grad_norm_=self._eager_clip)
@@ -117,7 +117,7 @@ def test_a_capturable_step_has_no_reason(cuda):
         ({"args": types.SimpleNamespace(gradient_accumulation_steps=4)}, "4 micro-batches"),
         ({"_pp_runner": object()}, "pipeline or expert-parallel"),
         ({"_fsdp_wrapped": True}, "sharded or context-parallel"),
-        ({"args": types.SimpleNamespace(gradient_accumulation_steps=1, context_parallel_size=2)}, "sharded"),
+        ({"parallelism_config": ParallelismConfig(cp_size=2, gpus_per_node=8, world_size=8)}, "sharded"),
     ],
     ids=["optimizer", "accumulation", "pipeline", "sharded", "context_parallel"],
 )
