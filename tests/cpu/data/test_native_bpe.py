@@ -420,8 +420,23 @@ def test_a_damaged_saved_table_is_built_again(library, capsys):
     assert "rebuilds the damaged table" in capsys.readouterr().err
 
 
+def test_a_saved_table_with_a_stale_digest_is_rebuilt(tmp_path, capsys):
+    backend = _tokenizer(_TEKKEN, False)
+    library = tmp_path / "encoder.so"
+    expected = native_bpe_tables.saved_tables(backend, library)
+    saved, = tmp_path.glob("tables-*.npz")
+    with np.load(saved) as stored:
+        arrays = dict(stored)
+    arrays["byte_ids"] = arrays["byte_ids"][::-1]
+    np.savez(saved, **arrays)
+    rebuilt = native_bpe_tables.saved_tables(backend, library)
+    assert np.array_equal(rebuilt["byte_ids"], expected["byte_ids"])
+    assert "does not match its saved digest" in capsys.readouterr().err
+
+
 def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path):
-    def full(*args, **kwargs):
+    def full(path, **arrays):
+        path.write_bytes(b"partial")
         raise OSError("no space left")
 
     monkeypatch.setattr(native_bpe_tables.np, "savez", full)
