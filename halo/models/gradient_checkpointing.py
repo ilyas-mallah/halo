@@ -146,6 +146,55 @@ def _split_enable_kwargs(
     return kwargs or None, every_n_layers, offload
 
 
+# Text towers whose decoder forward draws nothing from the global generator: no dropout above zero, no stochastic depth,
+# no sampled op. ``torch.utils.checkpoint`` copies the CPU generator and every device generator into a closure around
+# each checkpointed call, and restores them in the recompute, only so a draw the original pass made is made again. A
+# tower that draws none pays that copy and restore for nothing, so it turns the stash off from here, which no row config
+# can express because the row config is shared between the two sides. A dropout above zero, a stochastic-depth module or
+# a ``*dropout`` config value takes a tower off this list at enable time (:func:`_preserve_rng_state`).
+RNG_FREE_TEXT_TYPES = frozenset({"inkling2_text", "inkling2"})
+
+
+def _config_draws_random(config: object) -> bool:
+    """``True`` when a ``*dropout`` setting above zero sits on ``config`` or its ``text_config``."""
+    for held in (config, getattr(config, "text_config", None)):
+        if held is None:
+            continue
+        values = held.to_dict() if hasattr(held, "to_dict") else vars(held)
+        for name, value in values.items():
+            if "dropout" in name and isinstance(value, (int, float)) and value > 0:
+                return True
+    return False
+
+
+def _modules_draw_random(model: nn.Module) -> bool:
+    """``True`` when a dropout above zero, or a stochastic-depth module, sits anywhere in ``model``."""
+    for module in model.modules():
+        name = type(module).__name__
+        if name in ("DropPath", "StochasticDepth"):
+            return True
+        if "Dropout" in name and float(getattr(module, "p", 0.0) or 0.0) > 0:
+            return True
+    return False
+
+
+def _preserve_rng_state(model: nn.Module) -> bool:
+    """Whether a checkpoint has to stash the generator states around every call. ``True`` unless the tower is one
+    :data:`RNG_FREE_TEXT_TYPES` names and neither its modules nor its config ask for a draw."""
+    config = getattr(model, "config", None)
+    if getattr(config, "model_type", None) not in RNG_FREE_TEXT_TYPES:
+        return True
+    return _config_draws_random(config) or _modules_draw_random(model)
+
+
+def _stash_free_kwargs(model: nn.Module, kwargs: dict | None) -> dict | None:
+    """``kwargs`` with the generator stash turned off where the tower cannot draw from it: a run that names
+    ``preserve_rng_state`` itself keeps its own value."""
+    if kwargs and "preserve_rng_state" in kwargs:
+        return kwargs
+    return {**(kwargs or {}), "preserve_rng_state": _preserve_rng_state(model)}
+
+
 def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Callable:
     """``enable`` followed by the scope install, taking the checkpoint kwargs first or as ``kwargs_name``."""
 
@@ -153,6 +202,7 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Call
     def enable_with_scopes(checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False, **named):
         checkpointing_kwargs = named.pop(kwargs_name, checkpointing_kwargs)
         kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
+        kwargs = _stash_free_kwargs(model, kwargs)
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
         install_recompute_scopes(model)
         return result
@@ -185,6 +235,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
         )
 
     kwargs, every_n_layers, offload = _split_enable_kwargs(gradient_checkpointing_kwargs)
+    kwargs = _stash_free_kwargs(model, kwargs)
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
