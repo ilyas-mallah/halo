@@ -2,6 +2,7 @@
 """The chunked exact backward for Gemma 4's wide-head global layers: forward and backward parity against a math
 reference at head width 512, and the shape gate that keeps every other shape on its stock path."""
 
+import pytest
 import torch
 
 from halo.models.attention import sdpa_flex_sliding
@@ -127,8 +128,4 @@ def test_the_stock_path_is_unchanged_when_the_gate_is_off():
 
 
 if __name__ == "__main__":
-    import sys
-
-    import pytest
-
-    raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -279,3 +279,7 @@ def test_cuda_accumulation_supports_meta(monkeypatch):
     out = apply(*data, 1.0)
     grads = torch.autograd.grad(out, data, torch.empty_like(out))
     assert [(t.shape, t.dtype) for t in grads] == [(t.shape, t.dtype) for t in data]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
