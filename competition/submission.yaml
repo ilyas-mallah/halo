@@ -31,10 +31,35 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Expert placement fitted from four warm-up steps, supervised rows gathered before the fused head, and the expert bias folded into the MoE kernels"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  The stock 8 GPU row splits gpt-oss-20b's 32 experts into contiguous blocks of four by expert id, so the
+  busiest experts can share a rank and every rank pays for its busiest block. With
+  HALO_EP_PLACEMENT_WARMUP set, this branch counts routed tokens per expert per layer over the first four
+  steps, fits an equal size permutation of the expert to slot map per layer by sending the busiest remaining
+  expert to the least loaded rank, and moves the expert weights and optimizer rows once. The router's expert
+  ids stay stable behind the map, so the routing code is untouched. A memory gate holds each shape to its
+  measured head reserve and refuses the shapes past it, which leaves the contiguous layout in place instead of
+  failing the launch.
+
+  gpt-oss scores its loss inside Liger's own training forward, so the supervised row gather is bound there:
+  halo/model_loading/liger/cross_entropy.py wraps the delegated loss and hands it only the rows that carry a
+  label, called from halo/model_loading/liger/dispatch.py, so the rows by vocabulary projection is built for
+  the supervised rows alone and its chunk shrinks with them. The gpt-oss spec now sets the fused linear cross entropy as
+  its default in halo/model_loading/liger/family_specs.py, which the applier reads, so the row reaches the
+  fused head with no recipe key and the recipe file stays byte identical to the base commit's own copy.
+
+  The expert bias cost a rows by hidden broadcast and its own add per projection. HALO_EP_FOLD_EXPERT_BIAS=1
+  has the packed GLU add the gate and up biases inside its kernels and the weighted unpermute add the down
+  bias inside its gather, and each sum keeps the bf16 rounding the eager add rounds to, so outputs and
+  gradients are bit for bit the unfolded ones while three broadcast planes and three adds leave each layer
+  call.
+
+  Shipped defaults: expert placement off until HALO_EP_PLACEMENT_WARMUP names a window, the bias fold off
+  until HALO_EP_FOLD_EXPERT_BIAS is set, and the fused head on by default. The command below names only the
+  placement window, because that is the one lever of the three with a row measurement to reproduce.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,16 +79,11 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: >-       # ONE command that reproduces your result
-    sh -c 'set -e; export HALO_SCRATCH=/tmp/halo-scratch;
-    if [ -f halo/data/pipeline/native_bpe.py ]; then python -m halo.data.pipeline.native_bpe
-    openai/gpt-oss-20b@6cee5e81ee83917806bbde320786a8fb61efebee
-    || echo "WARNING the prebuild failed: each launch builds again and runs stock if that fails" >&2; fi;
-    exec python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16'
-  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
-  gpus: 0           # a CPU row: the map runs on pinned CPUs and needs no GPU
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "HALO_EP_PLACEMENT_WARMUP=4 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2"  # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep8.yaml"
+  gpus: 8           # the row's EP8 layout: one node, one GPU per rank
+  hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 1.4      # one execution of the slower side, an estimate: 79 to 82 s of launch is recorded at 8192x2, which includes the model load, and the whole ten point row is about 5,610 s of launch across its 92 launches
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -73,18 +93,34 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "tokens per second per GPU, geometric mean over the reference row's points"  # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "tokens/s/GPU"
+  baseline: null    # TODO no measurement yet: the headline goes here from the gptoss-ep8-placement-final pair planned for 2026-12-10
+  value: null       # TODO the same, with this branch's levers on
+  repeats: 3        # the planned count, three a side plus one discarded warm-up a side. Nothing is measured yet.
+  seed: 42          # the row's own seed and data_seed, fixed by scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep8.yaml
+  conditions: 'TODO not yet measured: baseline, value and points stay empty until a judged pair exists. Reference row
+    gpt-oss-20b-sft-ep8 (scripts/benchmarks/reference/rows.yaml), EP8 on one node, 25 steps a launch, seed 42 and
+    data_seed 42 from the row config, sequential sampling, gradient checkpointing off, and the batch resolved by the
+    row (8192x2 at 8,192 tokens per rank). The one pair this row has seen is gptoss-ep8-placement-p1-20261204-004634,
+    head ba79da640bbdda6ef7030fd352cdbe6c14ab668a against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, three
+    repeats a side, HALO_EP_PLACEMENT_WARMUP=4 on both launches, and the kit withheld its block, so it is not a
+    result and it is not a headline here. The planned replacement, which fills these fields, is the
+    gptoss-ep8-placement-final row on 2026-12-10, launched from  once its reserve releases, three repeats a
+    side plus one discarded warm-up a side, priced at $98 to $105 with a $140 cap, and gated on a CPU fit check at
+    every judged point first. Checks that passed on every P1 repeat: finite_loss, batch_digests, step1_loss,
+    loss_mean. Peak allocated GiB, base/head: seq 8k, batch 2 98.59/109.82. Median seconds from launch to the start
+    of the measured window, base/head: not recorded. Whole launch seconds, base/head: 79 to 82 a side at 8192x2, the
+    shape''s recorded range, and subtracting the measured window of 29.2/26.2 s leaves 49.8 to 52.8 s base and 52.8
+    to 55.8 s head of process start, model load, steps 1 to 5 and teardown: that split is derived from the two
+    figures, not read per launch. Seconds from launch to the end of step 1: not recorded. The row loads gpt-oss-20b
+    lazily, documented at about 5 s a rank, so the load sits inside those seconds; the one time download of the
+    41.3 GB release sits outside them.'  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points: []        # TODO no point is measured yet, so none is listed. The planned run takes the row's ten judged points: 1024x1, 1024x16, 2048x1, 2048x8, 4096x1, 4096x5, 8192x1, 8192x2, 16384x1 and 32768x1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,12 +130,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "tokenization"
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "sample-10BT"
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row gpt-oss-20b-sft-ep8 trains on its own pinned UltraChat split (revision 8049631c405ae6576f93f445c6b8166f76f5505a), so base and head score the same rows, and FineWeb raw text cannot stand in for a chat SFT set."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -160,11 +196,60 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["gpt-oss-shard-bias/REPORT.md", "gptoss-ep8-placement-cpu.txt"]       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: >-          # free form: anything else the judges should know
+  Section 3 is empty on purpose. The only pair this row has seen is gptoss-ep8-placement-p1-20261204-004634,
+  head ba79da640bbdda6ef7030fd352cdbe6c14ab668a against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 on 8x
+  H200, three repeats a side, and the kit withheld the whole block on one failed check: seq 4k, batch 5, where
+  the base fit in 1 repeat of 3 at 118.74 GiB allocated and the head fitted in 0 of 3 (judging.py:514-518 turns
+  a partial fit into a fit problem and judging.py:591 fails a point the base fits and the head does not). Its
+  geometric mean was 1.084989275x over the eight stable points, and that number is not reported as a result
+  here, because no block exists for it and because the head it measured carries neither the fused head default
+  nor the bias fold this branch ships. The 4096x5 void is base side and is open as admin question 1: the base
+  is the side that ran out of repeat to repeat room, 118.74 GiB allocated against a 140.40 GiB card whose limit
+  is 133.38 GiB with a reserve that reached over it, and no head side lever reaches that. The planned run is
+  the gptoss-ep8-placement-final row on 2026-12-10 from  once its reserve releases, $98 to $105 with a
+  $140 cap, three repeats a side, after a CPU fit check at every judged point.
+
+  Levers on this branch, with the numbers that exist. Expert placement behind HALO_EP_PLACEMENT_WARMUP: the row
+  result above, withheld; earlier A/Bs on the same shape gave 1.114x at 11,235 to 12,515 tokens/s/GPU and
+  1.120x at 11,271.9 to 12,624.9. Supervised row gather in the delegated fused head: head level only, 0.783x
+  the time of the same fused head without it on the stack mini probe, 21.7 percent less, 19.5 ms of head time
+  at 16,384 rows, not a step measurement. The fused linear cross entropy is the gpt-oss default, and the recipe
+  file is byte identical to the base commit's own copy (blob 8214d2ccc in both trees), so no kit file differs.
+  Expert bias fold behind HALO_EP_FOLD_EXPERT_BIAS, off by default: bit for bit against the eager sum on CPU at
+  bf16 and fp32 for outputs and gradients, plus a two rank Gloo run, and it lowers predict_peak at all ten
+  judged points by 0.01 to 0.18 GiB. It has no device number, so no gain is claimed for it. The ZeRO-2 shard
+  group behind HALO_FSDP2_LAYERS_PER_UNIT is on the branch, off by default and not set in the recipe, and it is
+  closed as a lever because it raises the peak at every point by 1.09 to 2.18 GiB and 4096x5 already sits at
+  the line.
+
+  Documented only, not built here: a producer that pads into the wire buffer instead of copying, priced on one
+  H200 at 11.8 to 13.3 ms a step of net saving on a torch proxy that errs against it, and the DeepEP wire SM
+  share, measured inert at one rank where auto already sits on the issue plateau at 861 GB/s against the eight
+  rank combine's 83 GB/s.
+
+  Shipped on: the fused head only. The command in section 2 sets HALO_EP_PLACEMENT_WARMUP=4 and nothing else,
+  so the fold and the shard group measure nothing in a rerun. Adding HALO_EP_FOLD_EXPERT_BIAS=1 is where the
+  planned run would price the fold.
+
+  Two provenance notes. The measured pairs used db5cca3f2 as their base, which is 56 commits behind this
+  manifest's base_commit in the same competition branch, and the row config's blob is 8214d2ccc in all three
+  trees, so the judged rerun measures the same row. The diff against base_commit also carries the entry's
+  tokenization code, which came with its base and is not claimed here.
+limitations: >-     # free form: where it does not help, what it costs, what you did not test
+  The judged row cannot produce a result block today: 4096x5 is a base side void, the base fitting 1 repeat of
+  3 at 118.74 GiB and the head 0 of 3, and 32768x1 fits on neither side, so section 3 stays empty until an
+  administrator answer or an idle node changes that. Placement is calibrated on one row and one model: it
+  refuses every shape past 16,384 tokens a rank, and it prices pressure against 95 percent of the H200 card,
+  so a larger card buys nothing unless the anchors are remeasured. The four warm-up steps it counts cost launch
+  time that was never timed and that sits outside the measured window. The bias fold has no device number and
+  its GPU parity test has not been run, so its bit for bit claim rests on the CPU interpreter and on three
+  layouts of layer level equality. The shard group lever is in the code and off. Measured on H200 at 8 GPUs
+  only, and the launch range is a recorded figure at one shape rather than a per launch reading, with the
+  model load inside it.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
