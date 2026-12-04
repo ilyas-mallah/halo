@@ -43,7 +43,11 @@ def _unsupported(error: RuntimeError) -> bool:
 
 
 def _scaled(a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor) -> torch.Tensor:
-    """``a @ b`` in FP8 with tensor scales, fast accumulated: ``a`` row major, ``b`` either layout of its matrix."""
+    """``a @ b`` in FP8 with tensor scales, fast accumulated.
+
+    cuBLASLt takes only a row major first operand and a column major second one, so ``a`` is the contiguous FP8 tensor
+    and ``b`` is a transposed view of one, which is why each cast writes its tensor in both orientations.
+    """
     return torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
         a, b, scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=True
     )
@@ -136,7 +140,7 @@ class _FP8LinearFunction(torch.autograd.Function):
         w8, w8t, sw = _weight_operands(state, weight)
         x8, x8t, sx = state.activation.cast(flat, extended=fp8_backward)
         try:
-            out = _scaled(x8, w8t, sx, sw)
+            out = _scaled(x8, w8.t(), sx, sw)
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
@@ -149,7 +153,7 @@ class _FP8LinearFunction(torch.autograd.Function):
             )
             ctx.save_for_backward(flat, weight)
             return (flat @ weight.t()).reshape(*x.shape[:-1], weight.shape[0])
-        ctx.save_for_backward(flat, weight, x8, x8t if x8t is not None else x8, w8, sx, sw)
+        ctx.save_for_backward(flat, weight, x8t, w8t, sx, sw)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
@@ -159,11 +163,12 @@ class _FP8LinearFunction(torch.autograd.Function):
         needs = [ctx.needs_input_grad[0], ctx.needs_input_grad[1]]
         if not ctx.fp8 or not ctx.fp8_backward:
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
-        _, _, x8, x8t, w8, sx, sw = ctx.saved_tensors
+        _, _, x8t, w8t, sx, sw = ctx.saved_tensors
         g8, g8t, sg = ctx.state.gradient.cast(grad, extended=True)
         try:
-            grad_x = _scaled(g8, w8, sg, sw) if needs[0] else None
-            grad_weight = _scaled(g8t if isinstance(g8t, torch.Tensor) else g8, x8, sg, sx) if needs[1] else None
+            # g @ W takes W column major, which is the transposed copy's own transpose; the same for x in g.T @ x.
+            grad_x = _scaled(g8, w8t.t(), sg, sw) if needs[0] else None
+            grad_weight = _scaled(g8t, x8t.t(), sg, sx) if needs[1] else None
         except RuntimeError as error:
             if not _unsupported(error):
                 raise

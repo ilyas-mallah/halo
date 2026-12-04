@@ -11,8 +11,14 @@ def _state(x):
 
 
 def _scaled_mm(a, b, scale_a, scale_b, *, out_dtype, use_fast_accum):
+    """What ``torch._scaled_mm`` accepts: a row major first operand and a column major second one, nothing else.
+
+    cuBLASLt refuses any other pair with "Only multiplication of row-major and column-major matrices is supported",
+    so the second operand is checked for the transposed view's strides and not for contiguity.
+    """
     assert a.dtype == b.dtype == torch.float8_e4m3fn
-    assert a.is_contiguous() and b.is_contiguous()
+    assert a.is_contiguous(), f"the first operand must be row major, got strides {a.stride()}"
+    assert b.stride() == (1, b.shape[0]), f"the second operand must be column major, got strides {b.stride()}"
     assert scale_a.ndim == 0 and scale_b.ndim == 0
     assert out_dtype == torch.bfloat16 and use_fast_accum
     _scaled_mm.calls.append((a.shape[0], b.shape[1], a.shape[1]))
