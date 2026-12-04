@@ -3,6 +3,7 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -82,11 +83,32 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _tokenizer_load_kwargs(model_name_or_path: str, trust_remote_code: bool) -> dict:
+    """``AutoTokenizer.from_pretrained``'s keywords, with the legacy added-token read of ``tokenizer.json`` skipped.
+
+    A saved ``tokenizer_config.json`` that carries no ``added_tokens_decoder`` sends ``from_pretrained`` down a branch
+    that parses the whole ``tokenizer.json`` in Python only to rebuild that map: 0.22 s of Mistral's 17 MB, and 0.3 s
+    of Gemma 4's 32 MB, on top of the Rust load of the same file. The fast backend built from that file already holds
+    those tokens, so the empty map the branch would have filled leaves every id, the vocabulary, the special tokens and
+    the backend's serialization unchanged. A config that does carry the map is passed nothing: its tokens are not the
+    ones the file alone would give.
+    """
+    kwargs = {"trust_remote_code": trust_remote_code}
+    saved_config = os.path.join(model_name_or_path, "tokenizer_config.json")
+    if os.path.isfile(os.path.join(model_name_or_path, "tokenizer.json")) and os.path.isfile(saved_config):
+        with open(saved_config, encoding="utf-8") as handle:
+            if not json.load(handle).get("added_tokens_decoder"):
+                kwargs["added_tokens_decoder"] = {}
+    return kwargs
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     if config.mode == "text":  # overlap the library build and the encoder tables with loading the tokenizer
         build_ahead(config.model_name_or_path)
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.model_name_or_path, **_tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code)
+    )
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
