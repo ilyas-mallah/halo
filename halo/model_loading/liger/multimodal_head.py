@@ -37,10 +37,13 @@ _FUSED_LOSS_ARGS = frozenset(
 @dataclass(frozen=True)
 class WrapperHeadRoute:
     """What a wrapper's own head needs: the attribute holding its backbone, the output class the loss-only forward
-    assembles, and the inputs whose forwards keep the stock head."""
+    assembles and the family module that declares it, and the inputs whose forwards keep the stock head."""
 
     backbone: str
     output_class: str
+    # The module the wrapper's class is defined in, which is where `output_class` is looked up: a run that shards the
+    # model builds it in a class of FSDP's own, so the built instance's module is not the family's.
+    family_module: str
     media_inputs: tuple[str, ...] = ("pixel_values", "pixel_values_videos", "input_features", "input_features_mask")
 
 
@@ -56,7 +59,11 @@ class HeadTerms:
 # A wrapper that projects `lm_head` itself after its backbone, so the text tower's fused loss never reaches the head.
 WRAPPER_FUSED_HEAD_ROUTES: dict[str, WrapperHeadRoute] = {
     # Gemma 4 caps its logits at `final_logit_softcapping` in the logit dtype, so its rounded cap chain is the mode.
-    "gemma4": WrapperHeadRoute(backbone="model", output_class="Gemma4CausalLMOutputWithPast"),
+    "gemma4": WrapperHeadRoute(
+        backbone="model",
+        output_class="Gemma4CausalLMOutputWithPast",
+        family_module="transformers.models.gemma4.modeling_gemma4",
+    ),
 }
 
 
@@ -113,22 +120,22 @@ def _keeps_the_stock_head(route: WrapperHeadRoute, kwargs: dict) -> bool:
     return any(kwargs.get(name) is not None for name in route.media_inputs)
 
 
-def _output_class(model: nn.Module, route: WrapperHeadRoute) -> Callable[..., object]:
-    """The wrapper's own output class, which keeps the fields its callers read."""
-    module = importlib.import_module(type(model).__module__)
+def _output_class(route: WrapperHeadRoute) -> Callable[..., object]:
+    """The wrapper's own output class, which keeps the fields its callers read, from the module the family declares."""
+    module = importlib.import_module(route.family_module)
     output_class = getattr(module, route.output_class, None)
     if not isinstance(output_class, type):
         raise TypeError(
-            f"Liger fused loss: {type(model).__module__} declares no {route.output_class}, the output class its "
+            f"Liger fused loss: {route.family_module} declares no {route.output_class}, the output class its "
             f"loss-only forward assembles. The family's WrapperHeadRoute is stale."
         )
     return output_class
 
 
-def _loss_output(model: nn.Module, route: WrapperHeadRoute, outputs, terms: HeadTerms):
+def _loss_output(route: WrapperHeadRoute, outputs, terms: HeadTerms):
     """The wrapper's output object for a forward that scored no logits: every field the backbone returned, the loss,
     the accuracy and the entropy moment."""
-    output_class = _output_class(model, route)
+    output_class = _output_class(route)
     output = output_class(**{name: getattr(outputs, name, None) for name in output_class.__dataclass_fields__})
     output.loss = terms.loss
     output.logits = None
@@ -153,7 +160,7 @@ def wrapper_head_forward(self, *args, **kwargs):
         labels,
         num_items_in_batch=kwargs.get("num_items_in_batch"),
     )
-    return _loss_output(self, route, outputs, terms)
+    return _loss_output(route, outputs, terms)
 
 
 def _install_refusal(model: nn.Module, carried: str | None, sharded_axes: tuple[str, ...]) -> str | None:

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from liger_kernel.transformers import apply_liger_kernel_to_gemma4
+from torch.distributed.fsdp._fully_shard import _fsdp_init
 from transformers.models.gemma4.modeling_gemma4 import Gemma4CausalLMOutputWithPast
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -224,6 +225,23 @@ def test_the_fused_forward_scores_the_stock_loss_without_a_logits_plane():
     entropy = (-(log_probabilities * log_probabilities.exp()).sum(-1) * mask).sum()
     # A difference of large terms: a last-bit difference between the two projections' GEMMs lands here magnified.
     assert float(getattr(fused, ENTROPY_SUM_ATTR)) == pytest.approx(float(entropy.detach()), rel=1e-2)
+
+
+def test_the_output_class_comes_from_the_family_module_not_the_sharded_instance():
+    """FSDP2's ``fully_shard`` re-parents the built composite into a class of its own, which declares no output class:
+    the forward has to take it from the module the family declares, not from the instance's own module."""
+    model = _carried(_wrapper())
+    assert _install(model, dict(SCOPED))
+    sharded = type(type(model).__name__, (type(model),), {})
+    sharded.__module__ = _fsdp_init.__name__
+    model.__class__ = sharded
+    assert type(model).__module__ == _fsdp_init.__name__
+    assert not hasattr(_fsdp_init, "Gemma4CausalLMOutputWithPast")
+
+    fused = model(**INPUTS, labels=_labels())
+
+    assert type(fused) is Gemma4CausalLMOutputWithPast
+    assert float(fused.loss.detach()) > 0.0
 
 
 def test_the_tied_head_gradient_matches_the_stock_forward():
