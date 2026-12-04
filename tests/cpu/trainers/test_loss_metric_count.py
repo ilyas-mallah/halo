@@ -92,7 +92,15 @@ def test_the_count_survives_the_model_output_the_loss_cannot_add_a_field_to():
     sum stands in for the kernel here, which keeps this test off the Triton interpreter."""
     count = torch.tensor(3.0)
 
-    def _stub(logits, targets, num_items_in_batch, *, return_token_accuracy=False):
+    def _stub(
+        logits,
+        targets,
+        num_items_in_batch,
+        *,
+        keep_logits=True,
+        unit_upstream_scale=False,
+        return_token_accuracy=False,
+    ):
         assert return_token_accuracy, "the loss must ask the kernel to count"
         return logits.float().sum() / num_items_in_batch, count
 
