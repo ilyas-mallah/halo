@@ -4,14 +4,13 @@ shapes its tiles hold, so any unseen shape falls back to the eager chain instead
 backward against the eager chain are proven on GPU (``tests/gpu/kernels/test_inkling2_block_residual.py``) and under
 Triton's interpreter on CPU (``tests/cpu/kernels/test_inkling2_block_residual.py``)."""
 
-import importlib.util
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 
 from halo.kernels.block_residual import _shape_supported, supports_fused_block_attention_residual
 from halo.models.families import inkling2 as family
@@ -20,15 +19,6 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 _HIDDEN = 32
 _MODULES = [(inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop")]
 _IDS = ["inkling2", "inkling2_loop"]
-
-
-def _pristine(module):
-    """A second execution of the modeling module: patching replaces the imported class's forward process-wide, so an
-    earlier test in the session may have installed ours."""
-    spec = importlib.util.find_spec(module.__name__)
-    pristine = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pristine)
-    return pristine
 
 
 def _eager(module, block_states, partial):
@@ -61,7 +51,7 @@ def test_supports_fused_block_attention_residual_holds_cuda_only():
 @pytest.mark.parametrize("num_queries", [1, 3], ids=["one_query", "three_queries"])
 @pytest.mark.parametrize("blocks", [0, 1, 8])
 def test_the_cpu_fallback_is_the_eager_chain_bit_for_bit(num_queries, blocks):
-    config = SimpleNamespace(hidden_size=_HIDDEN, _attn_implementation="eager")
+    config = Inkling2TextConfig(hidden_size=_HIDDEN)
     module = inkling2_modeling.Inkling2BlockAttentionResidual(config, num_queries=num_queries)
     torch.nn.init.normal_(module.query, std=1.0)
     block_states = torch.randn(2, 5, blocks, _HIDDEN)
@@ -105,7 +95,9 @@ def test_the_cpu_fallback_is_the_eager_chain_bit_for_bit(num_queries, blocks):
     ],
 )
 def test_the_shape_gate_decides_each_unseen_shape(block_shape, partial_shape, query_shape, supported):
-    assert _shape_supported(torch.empty(block_shape), torch.empty(partial_shape), torch.empty(query_shape)) is supported
+    assert (
+        _shape_supported(torch.empty(block_shape), torch.empty(partial_shape), torch.empty(query_shape)) is supported
+    )
 
 
 @pytest.mark.parametrize(
@@ -114,7 +106,7 @@ def test_the_shape_gate_decides_each_unseen_shape(block_shape, partial_shape, qu
     ids=["two_queries", "four_queries", "odd_hidden", "odd_hidden_three_queries"],
 )
 def test_the_eager_fallback_holds_at_unseen_shapes(num_queries, hidden, blocks):
-    config = SimpleNamespace(hidden_size=hidden, _attn_implementation="eager")
+    config = Inkling2TextConfig(hidden_size=hidden)
     module = inkling2_modeling.Inkling2BlockAttentionResidual(config, num_queries=num_queries)
     torch.nn.init.normal_(module.query, std=1.0)
     block_states = torch.randn(2, 5, blocks, hidden)
@@ -129,7 +121,7 @@ def test_the_eager_fallback_holds_at_unseen_shapes(num_queries, hidden, blocks):
 
 
 def test_the_forward_dispatches_to_the_fused_kernel_only_when_supported(monkeypatch):
-    config = SimpleNamespace(hidden_size=_HIDDEN, _attn_implementation="eager")
+    config = Inkling2TextConfig(hidden_size=_HIDDEN)
     module = inkling2_modeling.Inkling2BlockAttentionResidual(config, num_queries=1)
     torch.nn.init.normal_(module.query, std=1.0)
     block_states = torch.randn(2, 5, 3, _HIDDEN)
