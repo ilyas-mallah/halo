@@ -139,7 +139,13 @@ embedding that is not a plain unbiased `Linear`, PEFT-wrapped embeddings, a run 
 axis all run the stock head, which is why `cross_entropy` stays on for them. The fusion is recorded on the applied
 config only after it lands, and the loader stamps the copy the model carries so TRL's flag reconciliation keeps
 `use_liger_kernel` on; the trainer reads the fused forward's detached entropy sum where the logits path had a plane
-to reduce.
+to reduce. HF re-applies Liger at `train()` and upstream's applier would bind its own multimodal forward over the
+install, so a run whose head the toolkit installed hands that re-application a config claiming no fused loss,
+and upstream's class-level patches still run.
+
+The request comes from `liger_kernel_config: {fused_linear_cross_entropy: true}`, or from
+`HALO_LIGER_FUSED_HEAD=1` for a run whose config cannot carry the key, a reference row's config being a kit file
+whose fingerprint a new key voids and whose `measure` takes no override ([Configuration](../reference/configuration-reference.md#environment-variables)).
 
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. Elsewhere, for the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only

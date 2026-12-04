@@ -12,11 +12,16 @@ import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
+from halo.env import env_flag
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-from halo.model_loading.liger.multimodal_head import LIGER_WRAPPER_HEAD_ATTR, wrapper_head_route
+from halo.model_loading.liger.multimodal_head import (
+    LIGER_WRAPPER_HEAD_ATTR,
+    wrapper_head_installed,
+    wrapper_head_route,
+)
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -71,6 +76,12 @@ _LIGER_DEFAULTS = {
     "geglu": True,
 }
 LIGER_FLAGS = tuple(_LIGER_DEFAULTS)
+
+
+# The switch a run takes when its config cannot: a reference row's config is a kit file, whose fingerprint a change
+# would void, and the kit takes no override, so the fused loss on a wrapper's own head is asked for from the
+# environment and set in front of ``run.command`` for the whole run.
+WRAPPER_FUSED_HEAD_ENV = "HALO_LIGER_FUSED_HEAD"
 
 
 def fused_loss_applied(model_config) -> bool:
@@ -280,6 +291,25 @@ def _carried_wrapper_head(model_type: str | None, fallback_type: str | None, use
     return model_type if resolved_type is not None and resolved_type != model_type else None
 
 
+def _with_fused_head_switch(model_type: str | None, liger_kernel_config: dict | None) -> dict:
+    """``liger_kernel_config`` with the fused loss requested when ``HALO_LIGER_FUSED_HEAD`` asks for it. A reference
+    row's config is a kit file whose fingerprint a new key would void, and the kit takes no override, so the request a
+    config cannot carry is read from the environment. A model whose own head has no route keeps the scoped
+    cross-entropy and warns, since the switch would otherwise read as an applied kernel."""
+    patch_config = dict(liger_kernel_config or {})
+    if patch_config.get("fused_linear_cross_entropy") or not env_flag(WRAPPER_FUSED_HEAD_ENV, False):
+        return patch_config
+    if wrapper_head_route(model_type) is None:
+        if is_global_main_process():
+            logger.warning(
+                f"{WRAPPER_FUSED_HEAD_ENV} asks for the fused loss on the head of model_type={model_type}, which "
+                f"declares no WrapperHeadRoute: nothing knows how that head is called, so the run keeps the scoped "
+                f"cross-entropy."
+            )
+        return patch_config
+    return {**patch_config, "fused_linear_cross_entropy": True}
+
+
 def _build_liger_config(
     apply_fn: Callable,
     model_type: str,
@@ -454,7 +484,7 @@ def apply_liger_kernel(
     """Apply Liger before model loading; returns the applied config or ``None`` and records it run-scoped on
     ``model_config``, under CP also whether the wrapper runs the fused loss."""
     model_type, fallback_type = _liger_model_types(model_config)
-    patch_config = liger_kernel_config or {}
+    patch_config = _with_fused_head_switch(model_type, liger_kernel_config)
     if cp_size > 1:
         cp_fused_loss = _resolves_fused_loss(model_type, fallback_type, patch_config)
         set_config_field_run_scoped(model_config, LIGER_CP_FUSED_LOSS_ATTR, cp_fused_loss)
@@ -498,8 +528,12 @@ def finalize_liger_after_direct_load(training_config, original_use_liger: bool, 
         return
     if fused_loss_applied(model.config):
         training_config.use_liger_kernel = True
-        training_config.liger_kernel_config = trl_reapplication_config(
-            model.config, getattr(model.config, LIGER_APPLIED_CONFIG_ATTR)
-        )
+        reapplied = trl_reapplication_config(model.config, getattr(model.config, LIGER_APPLIED_CONFIG_ATTR))
+        if wrapper_head_installed(model):
+            # HF re-applies Liger at `train()` and upstream's applier rebinds `forward` on the composite, which would
+            # put its own multimodal forward over the head installed here. A loss the toolkit took is the toolkit's,
+            # so the re-application is handed a config that claims none, and its class-level patches still run.
+            reapplied = {**reapplied, "fused_linear_cross_entropy": False}
+        training_config.liger_kernel_config = reapplied
     else:
         training_config.use_liger_kernel = False

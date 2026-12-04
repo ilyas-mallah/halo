@@ -5,10 +5,12 @@ forward holds against the stock head's logits plane."""
 
 import copy
 import logging
+import os
 from unittest.mock import patch
 
 import pytest
 import torch
+from liger_kernel.transformers import apply_liger_kernel_to_gemma4
 from transformers.models.gemma4.modeling_gemma4 import Gemma4CausalLMOutputWithPast
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -278,6 +280,92 @@ def test_the_trainers_loss_metrics_read_the_fused_moment():
 
     assert fused["mean_token_accuracy"] == pytest.approx(stock["mean_token_accuracy"])
     assert fused["entropy"] == pytest.approx(stock["entropy"], rel=1e-2)
+
+
+def test_the_env_switch_asks_for_the_head_a_row_config_cannot(monkeypatch):
+    """A reference row's config is a kit file the fingerprint covers, so the request it cannot carry is read from the
+    environment for the whole run: the same flags the config key produces, and nothing else changes."""
+    applier = _recording_applier(monkeypatch, "gemma4_text")
+    config = _config("gemma4")
+    with patch.dict(os.environ, {dispatch.WRAPPER_FUSED_HEAD_ENV: "1"}):
+        applied = dispatch.apply_liger_kernel(config, {})
+
+    assert applier.calls == [applied]
+    assert _loss_flags(applied) == SCOPED, "the tower keeps the scoped CE until the head installs"
+    assert getattr(config, LIGER_WRAPPER_HEAD_ATTR) == "gemma4"
+
+
+def test_the_env_switch_asks_for_nothing_unless_it_is_set(monkeypatch):
+    """Unset is off: a run that did not ask keeps the logits plane the stock head builds."""
+    applier = _recording_applier(monkeypatch, "gemma4_text")
+    config = _config("gemma4")
+    monkeypatch.delenv(dispatch.WRAPPER_FUSED_HEAD_ENV, raising=False)
+    applied = dispatch.apply_liger_kernel(config, {})
+
+    assert applier.calls == [applied]
+    assert getattr(config, LIGER_WRAPPER_HEAD_ATTR, None) is None
+
+
+def test_the_env_switch_on_a_model_with_no_route_warns_and_keeps_the_scoped_loss(monkeypatch, caplog):
+    """A composite whose own head has no route cannot be scored, and the switch must not read as an applied kernel."""
+    applier = _recording_applier(monkeypatch, "qwen4_exp_text")
+    config = _config("qwen4_exp")
+    with patch.dict(os.environ, {dispatch.WRAPPER_FUSED_HEAD_ENV: "1"}), caplog.at_level(logging.WARNING):
+        applied = dispatch.apply_liger_kernel(config, {})
+
+    assert applier.calls == [applied]
+    assert _loss_flags(applied) == SCOPED
+    assert getattr(config, LIGER_WRAPPER_HEAD_ATTR, None) is None
+    assert any(dispatch.WRAPPER_FUSED_HEAD_ENV in record.getMessage() for record in caplog.records)
+
+
+class _TrainingConfig:
+    """The two fields TRL's flag reconciliation writes, and nothing else the run reads at that point."""
+
+    use_liger_kernel = True
+    liger_kernel_config = None
+
+
+def _installed():
+    """A composite running the fused head, with the applied config stamped on the copy the model carries."""
+    model = _carried(_wrapper())
+    applied = dict(SCOPED)
+    assert _install(model, applied)
+    dispatch.set_config_field_run_scoped(model.config, dispatch.LIGER_APPLIED_CONFIG_ATTR, dict(applied))
+    return model, applied
+
+
+def test_the_config_hf_reapplies_with_cannot_rebind_the_installed_head():
+    """HF re-applies Liger at `train()`, and upstream's applier rebinds `forward` on the composite over the install: the
+    config the trainer is handed claims no fused loss, and the same call with the request left in takes the head."""
+    model, applied = _installed()
+    training_config = _TrainingConfig()
+    dispatch.finalize_liger_after_direct_load(training_config, True, model)
+
+    assert training_config.use_liger_kernel is True, "TRL slices logits off while the fused loss is the model's"
+    assert applied["fused_linear_cross_entropy"] is True, "the run's own record of the kernel stays"
+    assert training_config.liger_kernel_config["fused_linear_cross_entropy"] is False, (
+        "the re-application must not be asked for a head the toolkit installed"
+    )
+
+    apply_liger_kernel_to_gemma4(model=model, **training_config.liger_kernel_config)
+    assert model.forward.__func__ is wrapper_head_forward, "upstream bound its own forward over the fused head"
+
+    apply_liger_kernel_to_gemma4(
+        model=model, **{**training_config.liger_kernel_config, "fused_linear_cross_entropy": True}
+    )
+    assert model.forward.__func__ is not wrapper_head_forward, "the check does not see the swap it guards against"
+
+
+def test_a_stock_head_leaves_the_reapplication_its_fused_loss():
+    """Without an install there is no head of ours to protect, so the config is handed on as it was."""
+    model = _wrapper()
+    dispatch.set_config_field_run_scoped(model.config, dispatch.LIGER_APPLIED_CONFIG_ATTR, dict(FUSED))
+    training_config = _TrainingConfig()
+    dispatch.finalize_liger_after_direct_load(training_config, True, model)
+
+    assert training_config.use_liger_kernel is True
+    assert training_config.liger_kernel_config["fused_linear_cross_entropy"] is True
 
 
 if __name__ == "__main__":

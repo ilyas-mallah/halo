@@ -65,6 +65,11 @@ def wrapper_head_route(model_type: str | None) -> WrapperHeadRoute | None:
     return WRAPPER_FUSED_HEAD_ROUTES.get(model_type) if model_type else None
 
 
+def wrapper_head_installed(model: nn.Module) -> bool:
+    """Whether this instance's forward is the fused head, rather than the wrapper's own stock forward."""
+    return getattr(model, _ROUTE_ATTR, None) is not None
+
+
 def wrapper_head_loss(
     head: nn.Linear,
     transform: HeadTransform,
