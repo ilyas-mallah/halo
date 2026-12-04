@@ -1,3 +1,5 @@
+import weakref
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -83,6 +85,7 @@ def test_the_activation_scale_is_the_abs_max_of_the_previous_call(monkeypatch):
 
 def test_a_weight_quantizes_once_per_optimizer_step(monkeypatch):
     monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    monkeypatch.setattr(fp8_linear, "_holds", lambda tokens: True)
     _scaled_mm.calls = []
     cast_calls = []
     real = fp8_linear.cast
@@ -157,6 +160,79 @@ def test_cpu_forward_preserves_parameter_and_uses_bf16():
     assert linear.weight is weight
     assert "_fp8_state" not in linear.__dict__
     torch.testing.assert_close(linear(x), expected, rtol=0, atol=0)
+
+
+def test_a_step_that_declines_the_budget_holds_nothing(monkeypatch):
+    """The other arm of the memory budget: the same arithmetic, no cached weight copies, and the activation cast again
+    in backward from the BF16 input instead of a held transposed copy."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    casts = []
+    real = fp8_linear.cast
+
+    def counting(x, amax, **kwargs):
+        casts.append(x.shape)
+        return real(x, amax, **kwargs)
+
+    monkeypatch.setattr(fp8_linear, "cast", counting)
+    x = torch.randn(8, 16, 32, dtype=torch.bfloat16)
+    w = torch.randn(32, 32, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(8, 16, 32, dtype=torch.bfloat16)
+    state = fp8_linear.FP8State(activation=fp8_linear._DelayedScale.like(x), gradient=fp8_linear._DelayedScale.like(x))
+    assert state.holds(w, 128) is False
+    y = fp8_linear._FP8LinearFunction.apply(x, w, state, True)
+    torch.autograd.grad(y, (w,), g)
+    # the weight, the input, then the input again for its transposed copy in backward and the gradient; nothing cached
+    assert len(state.weight_cache) == 0
+    assert casts == [(32, 32), (128, 32), (128, 32), (128, 32)]
+
+
+def test_holding_and_declining_a_step_compute_the_same_numbers(monkeypatch):
+    """The budget trades memory for a cast, never the arithmetic: both arms must match bit for bit."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(5)
+    x = torch.randn(4, 128, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(96, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(4, 128, 96, generator=rng, dtype=torch.bfloat16)
+    results = []
+    for hold in (True, False):
+        monkeypatch.setattr(fp8_linear, "_holds", lambda tokens, hold=hold: hold)
+        xc = x.detach().clone().requires_grad_(True)
+        wc = w.detach().clone().requires_grad_(True)
+        state = fp8_linear.FP8State(
+            activation=fp8_linear._DelayedScale.like(xc.reshape(-1, 64)),
+            gradient=fp8_linear._DelayedScale.like(xc.reshape(-1, 64)),
+        )
+        y = fp8_linear._FP8LinearFunction.apply(xc, wc, state, True)
+        dx, dw = torch.autograd.grad(y, (xc, wc), g)
+        results.append((y, dx, dw))
+    for actual, expected in zip(results[0], results[1], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_the_estimate_prices_the_held_copies_a_step_would_add(monkeypatch):
+    """Two FP8 copies of every eligible weight plus one byte an element of each eligible activation."""
+    monkeypatch.setattr(fp8_linear, "_CONVERTED", weakref.WeakSet())
+    wide = nn.Linear(2048, 4096, bias=False, dtype=torch.bfloat16)
+    narrow = nn.Linear(2048, 1024, bias=False, dtype=torch.bfloat16)
+    for linear in (wide, narrow):
+        fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
+    assert fp8_linear._step_estimate(8) == 2 * 2048 * 4096 + 8 * 2048
+
+
+def test_the_budget_is_free_bytes_over_the_estimate_growth_and_headroom(monkeypatch):
+    monkeypatch.setattr(fp8_linear, "_step_estimate", lambda tokens: 1000)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 500)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 400)
+    gib = 2**30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (fp8_linear.HEADROOM_BYTES + 1100, 140 * gib))
+    assert fp8_linear._holds(4096) is True
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (fp8_linear.HEADROOM_BYTES + 1099, 140 * gib))
+    assert fp8_linear._holds(4096) is False
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (fp8_linear.HEADROOM_BYTES + 1100 + 100, 140 * gib))
+    assert fp8_linear._holds(4096) is True
 
 
 if __name__ == "__main__":

@@ -10,11 +10,18 @@ The shape gate is the sweep's verdict, not a guess: from 4096 tokens and 2048 fe
 BF16 on every Qwen3-4B projection, and the shapes that lost, the 1024 column kv pair at every M and everything under
 4096 tokens, stay BF16. A device older than SM90, an unaligned shape, or a cuBLAS that rejects the scaled matmul falls
 back to BF16 for the whole projection and logs it, so one config reruns on a B200 by declining.
+
+What a step holds is a memory budget, decided once an optimizer step against the card's free bytes: the two FP8 copies of
+every eligible weight and the transposed copy of every eligible activation autograd keeps. A step whose estimate, plus
+the growth the previous step showed above what is allocated now, plus the 8 GiB the kit's batch probe leaves free for the
+base's own peak, does not fit, keeps the same FP8 arithmetic and casts its operands again instead of holding them: the
+quantization of a tensor is the same either way, so the loss does not move and only the speed and the peak do.
 """
 
 from __future__ import annotations
 
 import logging
+import weakref
 from dataclasses import dataclass, field
 
 import torch
@@ -22,7 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.kernels.lowp.fp8_cast import abs_max, cast, fused_casts, scalar
-from halo.kernels.lowp.quantization import WeightVersionCache
+from halo.kernels.lowp.quantization import E4M3_MAX, WeightVersionCache
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +39,10 @@ MIN_TOKENS = 4096
 MIN_FEATURES = 2048
 # torch._scaled_mm's operand alignment.
 ALIGNMENT = 16
+# The free bytes a step leaves for the base's own peak. The kit's batch probe sizes a `batch: max` point on the base and
+# the head then runs that batch, and it leaves 7 to 8.5 GiB free there, so a head that takes more than that turns a point
+# the base fits into one it does not, which the row verdict counts against the head.
+HEADROOM_BYTES = 8 * 2**30
 # What a cuBLAS refusal of a scaled matmul says, against a real fault that must propagate.
 _UNSUPPORTED_MARKERS = ("CUBLAS_STATUS_NOT_SUPPORTED", "not supported")
 
@@ -40,6 +51,37 @@ def _unsupported(error: RuntimeError) -> bool:
     """Whether a scaled matmul failed for a shape cuBLAS declines rather than for a real fault."""
     text = str(error)
     return isinstance(error, NotImplementedError) or any(marker in text for marker in _UNSUPPORTED_MARKERS)
+
+
+# Every retyped projection, so a step can price what holding its FP8 objects would cost without walking the model.
+_CONVERTED: weakref.WeakSet = weakref.WeakSet()
+
+
+def _step_estimate(tokens: int) -> int:
+    """The bytes a step holds in FP8 objects if it holds them: two FP8 copies of every eligible weight, and the
+    transposed copy of each eligible activation, which is one byte an element of the input."""
+    weights = activations = 0
+    for linear in list(_CONVERTED):
+        cols, contraction = linear.weight.shape[0], linear.weight.shape[1]
+        if min(contraction, cols) < MIN_FEATURES:
+            continue
+        weights += 2 * cols * contraction
+        activations += tokens * contraction
+    return weights + activations
+
+
+def _holds(tokens: int) -> bool:
+    """Whether a step may hold its FP8 objects.
+
+    The free bytes have to cover the estimate, the growth the last step showed (its high water mark over what is
+    allocated now, which for a step whose peak lands at the end is that step's own growth) and :data:`HEADROOM_BYTES`.
+    A step that declines is not a slower path through different arithmetic: every cast of a tensor is a pure function of
+    that tensor and its scale, so the operands, the GEMMs and the loss are the ones the holding step would have."""
+    if not torch.cuda.is_available():
+        return False
+    free, _total = torch.cuda.mem_get_info()
+    growth = max(0, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated())
+    return _step_estimate(tokens) + growth + HEADROOM_BYTES <= free
 
 
 def _scaled(a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor) -> torch.Tensor:
@@ -76,12 +118,15 @@ class _DelayedScale:
         return quantized, transposed, deq
 
 
-def _weight_operands(state: FP8State, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The weight in both FP8 orientations and its scale, quantized once per optimizer step.
+def _weight_operands(
+    state: FP8State, weight: torch.Tensor, hold: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The weight in both FP8 orientations and its scale, quantized once per optimizer step when the step holds them.
 
     Keyed on ``_version``, as :func:`halo.kernels.lowp.quantization.cached_fake_quant` keys an expert's: the fused AdamW
     this row runs updates a parameter in place, which bumps it. A non-leaf weight, a master copy's cast, is quantized
-    every call because its ``id`` churns at a constant version."""
+    every call because its ``id`` churns at a constant version. A step that does not hold its objects casts the weight
+    again, and the caller drops the row major copy as soon as the fprop GEMM has taken it."""
     fingerprint = (weight._version, weight.device, weight.dtype, weight.shape)
     if weight.is_leaf:
         cached = state.weight_cache.get(weight, fingerprint)
@@ -93,7 +138,7 @@ def _weight_operands(state: FP8State, weight: torch.Tensor) -> tuple[torch.Tenso
     row, transposed, deq = cast(weight, amax, extended=True)
     if not isinstance(transposed, torch.Tensor):
         raise TypeError("A weight cast always writes the transposed operand the dgrad GEMM needs.")
-    if weight.is_leaf:
+    if weight.is_leaf and hold:
         state.weight_cache.put(weight, fingerprint, (row, transposed, deq))
     return row, transposed, deq
 
@@ -111,12 +156,22 @@ def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor) -> bool
 
 @dataclass
 class FP8State:
-    """A projection's scaling state: one delayed scale for its activations, one for its gradients, and its weight
-    cache for the step."""
+    """A projection's scaling state: one delayed scale for its activations, one for its gradients, its weight cache for
+    the step, and whether this step holds the objects at all."""
 
     activation: _DelayedScale
     gradient: _DelayedScale
     weight_cache: WeightVersionCache = field(default_factory=WeightVersionCache)
+    hold: bool = False
+    hold_version: int = -1
+
+    def holds(self, weight: torch.Tensor, tokens: int) -> bool:
+        """Whether this step holds its FP8 objects, asked once an optimizer step: the weight's ``_version`` bumps when
+        the fused AdamW updates it, and every projection of a step sees the same answer."""
+        if self.hold_version != weight._version:
+            self.hold = _holds(tokens)
+            self.hold_version = weight._version
+        return self.hold
 
 
 def _bf16_grads(
@@ -137,8 +192,11 @@ class _FP8LinearFunction(torch.autograd.Function):
         ctx.fp8_backward = fp8_backward
         ctx.state = state
         ctx.fp8 = True
-        w8, w8t, sw = _weight_operands(state, weight)
-        x8, x8t, sx = state.activation.cast(flat, extended=fp8_backward)
+        hold = state.holds(weight, flat.shape[0])
+        w8, w8t, sw = _weight_operands(state, weight, hold)
+        # A step that does not hold its objects casts the transposed activation copy again in backward from the BF16 input
+        # autograd already keeps, instead of holding one byte an element of every projection's input for the step.
+        x8, x8t, sx = state.activation.cast(flat, extended=fp8_backward and hold)
         try:
             out = _scaled(x8, w8.t(), sx, sw)
         except RuntimeError as error:
@@ -153,17 +211,29 @@ class _FP8LinearFunction(torch.autograd.Function):
             )
             ctx.save_for_backward(flat, weight)
             return (flat @ weight.t()).reshape(*x.shape[:-1], weight.shape[0])
-        ctx.save_for_backward(flat, weight, x8t, w8t, sx, sw)
+        del x8, w8
+        # The BF16 input, which is the tensor the BF16 path saves too, plus the two FP8 operands a dgrad and a wgrad need.
+        ctx.save_for_backward(x, weight, w8t, sx, sw)
+        ctx.x8t = x8t
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad):
-        flat, weight = ctx.saved_tensors[:2]
-        grad = grad.reshape(-1, weight.shape[0])
         needs = [ctx.needs_input_grad[0], ctx.needs_input_grad[1]]
-        if not ctx.fp8 or not ctx.fp8_backward:
+        if not ctx.fp8:
+            # The forward GEMM itself was declined, so the BF16 operands are what it saved.
+            flat, weight = ctx.saved_tensors
+            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad.reshape(-1, weight.shape[0]))
+        x, weight, w8t, sx, sw = ctx.saved_tensors
+        flat = x.reshape(-1, weight.shape[1])
+        grad = grad.reshape(-1, weight.shape[0])
+        if not ctx.fp8_backward:
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
-        _, _, x8t, w8t, sx, sw = ctx.saved_tensors
+        x8t = ctx.x8t
+        if x8t is None:
+            # The step did not hold the transposed copy: cast it again at the scale the forward cast used, which is the
+            # same arithmetic on the same input the forward saw.
+            _, x8t, _ = cast(flat, sx * E4M3_MAX, extended=True)
         g8, g8t, sg = ctx.state.gradient.cast(grad, extended=True)
         try:
             # g @ W takes W column major, which is the transposed copy's own transpose; the same for x in g.T @ x.
@@ -201,3 +271,4 @@ class FP8Linear(nn.Linear):
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
         linear.__class__ = cls
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
+        _CONVERTED.add(linear)
