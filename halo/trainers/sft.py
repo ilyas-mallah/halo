@@ -205,7 +205,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
-        selection = self._pop_supervised_selection(inputs)
+        # Both selection keys leave the batch here, before any forward or loss sees them. A batch without them, and an
+        # eval pass, keep every position.
+        positions = inputs.pop(SUPERVISED_POSITIONS_KEY, None)
+        targets = inputs.pop(SUPERVISED_TARGETS_KEY, None)
+        training = bool(getattr(getattr(self, "model", None), "training", False))
+        selection = (positions, targets) if positions is not None and training else None
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
@@ -267,20 +272,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             ):
                 inputs["supervised_head"] = True
 
-    def _pop_supervised_selection(self, inputs) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """The batch's supervised positions and their targets, out of ``inputs`` so no forward sees the keys; ``None``
-        for a batch that has none or an eval pass, which keeps every position."""
-        positions = inputs.pop(SUPERVISED_POSITIONS_KEY, None)
-        targets = inputs.pop(SUPERVISED_TARGETS_KEY, None)
-        return (positions, targets) if positions is not None and self.model.training else None
-
     def _supervised_capacity_off_reason(self) -> str | None:
         """Why the training batches cannot carry a fixed count of supervised positions, which the forward projects
         alone; None where they can. The count is read off the dataset's labels, so the batches must be its first rows
         in order, scored as given, and the forward and loss must take positions and targets in place of every row."""
         config, args = self.parallelism_config, self.args
         model = self._top_level_model()
-        if config.is_cp_mode or config.is_pp_mode or args.world_size != 1:
+        if config.is_cp_mode or config.is_pp_mode or getattr(args, "world_size", None) != 1:
             return "the batches are split across ranks or stages"
         if args.loss_type != "nll" or self.LOSS_READS_LOGITS:
             return f"the loss reads every position's logits (loss_type {args.loss_type})"
@@ -300,6 +298,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     def _install_supervised_capacity(self) -> None:
         """Wrap the collator so each batch carries its supervised positions at the largest count a row of the run holds,
         where the batches are known in advance: the head then runs one shape every step. Logs which head runs."""
+        if getattr(self, "args", None) is None or getattr(self, "data_collator", None) is None:
+            # A construction that stubs the base init, as the trainer's own tests do, has no run to size a head from.
+            return
         reason = self._supervised_capacity_off_reason()
         if reason is not None:
             if is_global_main_process():
