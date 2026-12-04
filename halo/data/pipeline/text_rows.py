@@ -173,7 +173,7 @@ _CALL_STEPS = ("__call__", "_call_one", "encode_plus", "batch_encode_plus", "_en
 
 def _default_backend(tokenizer: PreTrainedTokenizer):
     """The Rust tokenizer of a fast tokenizer at default settings whose class changes no step of its call, else None."""
-    backend = tokenizer.backend_tokenizer if issubclass(type(tokenizer), PreTrainedTokenizerFast) else None
+    backend = tokenizer.backend_tokenizer if isinstance(tokenizer, PreTrainedTokenizerFast) else None
     default_settings = (
         backend is not None
         and backend.padding is None
@@ -222,7 +222,7 @@ def build_text_batch_processor(
     anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
     tokenizer found nothing in, and every other row of a usable document holds at least its EOS. ``serialized``
     is the backend's ``to_str()`` when the caller has it already."""
-    eos_id = tokenizer.eos_token_id
+    eos_id = tokenizer.eos_token_id if isinstance(tokenizer.eos_token_id, int) else None
     encode = build_text_encoder(tokenizer)
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
