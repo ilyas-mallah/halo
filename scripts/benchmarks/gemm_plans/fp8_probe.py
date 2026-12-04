@@ -349,10 +349,10 @@ def _timed_step_ms(blocks: list[_Block], tokens: int, repeat: int) -> float:
 
 
 def run_layers(args: argparse.Namespace) -> int:
-    """Chain ``BLOCKS`` decoder blocks of ``FP8Linear`` at each token count, forward and backward, with the table off
-    and on, interleaved. The difference per block, scaled to the row's 34 FP8 blocks, is the slice of a step the table
-    moves in a stream with the casts and elementwise kernels around it. Also prints how far the table's answer is from
-    the stock one on identical weights and inputs."""
+    """Chain ``BLOCKS`` decoder blocks of ``FP8Linear`` at each token count, forward and backward, with the table off, on
+    and empty (the router runs and routes nothing), interleaved. The difference per block, scaled to the row's 34 FP8
+    blocks, is the slice of a step the table moves in a stream with the casts and elementwise kernels around it. Also
+    prints how far the table's answer is from the stock one on identical weights and inputs."""
     if not torch.cuda.is_available():
         print("no CUDA device: the layer probe needs the row's GPU", file=sys.stderr)
         return 2
@@ -385,12 +385,13 @@ def run_layers(args: argparse.Namespace) -> int:
                 relative_difference(a, b) for a, b in zip(plan_grads, stock_grads, strict=True)
             ),
         }
-        timings: dict[str, list[float]] = {"stock": [], "plan": []}
+        tables = {"stock": None, "empty": replace(table, entries={}), "plan": table}
+        timings: dict[str, list[float]] = {arm: [] for arm in tables}
         for _ in range(args.rounds):
-            for arm in ("stock", "plan", "plan", "stock"):
-                fp8_gemm_plans.configure(table if arm == "plan" else None)
+            for arm in ("stock", "empty", "plan", "plan", "empty", "stock"):
+                fp8_gemm_plans.configure(tables[arm])
                 timings[arm].append(_timed_step_ms(blocks, tokens, args.iterations))
-        stock_ms, plan_ms = (statistics.median(timings[arm]) for arm in ("stock", "plan"))
+        stock_ms, empty_ms, plan_ms = (statistics.median(timings[arm]) for arm in ("stock", "empty", "plan"))
         per_step = (stock_ms - plan_ms) * STEP_BLOCKS / BLOCKS
         summary[tokens] = {"stock_ms": stock_ms, "plan_ms": plan_ms, "saved_ms_per_step": per_step}
         report_line(
@@ -400,6 +401,7 @@ def run_layers(args: argparse.Namespace) -> int:
                 "blocks": BLOCKS,
                 "stock_ms_per_chain": round(stock_ms, 3),
                 "plan_ms_per_chain": round(plan_ms, 3),
+                "empty_table_ms_per_chain": round(empty_ms, 3),
                 "gain": round((stock_ms - plan_ms) / stock_ms, 5),
                 "saved_ms_per_34_blocks": round(per_step, 3),
                 "samples": {arm: [round(v, 3) for v in values] for arm, values in timings.items()},
