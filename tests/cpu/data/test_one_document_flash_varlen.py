@@ -22,6 +22,7 @@ from halo.data.collators.padded import (
     DataCollatorForLanguageModelingWithVarlen,
 )
 from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS
+from halo.models.segment_markers import is_single_row_varlen_batch
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG
 from tests.common.offline_grpo import make_offline_tokenizer
@@ -186,6 +187,21 @@ def test_equal_length_rows_get_no_set(completion_only, packing):
     # No padding tells these rows apart from one document; only their count does.
     assert batch["input_ids"].shape[0] == 2 and batch["attention_mask"].all()
     assert not any(key in batch for key in VARLEN_KEYS), sorted(batch)
+
+
+def test_only_a_batch_with_the_one_document_set_reads_as_one_unpadded_row():
+    """A captured step drops the mask of a batch the predicate holds for, so it must never hold for padding, two rows
+    or a packed row of several documents."""
+    collator = _collator(_config("flash_attention_2"), completion_only=True)
+    one = collator([dict(COMPLETION_ROW)])
+    two = collator([dict(COMPLETION_ROW), {"input_ids": [5, RESPONSE_TEMPLATE[0], 8, EOS_ID]}])
+    padded = _collator(_config("flash_attention_2"), pad_to_multiple_of=8)([_row(False)])
+    rows = next(iter(MULTI_DOCUMENT_BATCHES.values()))[1]
+    packed = _collator(_config("flash_attention_2"), packing=True)([dict(row) for row in rows])
+    assert is_single_row_varlen_batch(one) and one["attention_mask"].all()
+    assert not is_single_row_varlen_batch(two)
+    assert not is_single_row_varlen_batch(padded) and not padded["attention_mask"].all(), "anti-vacuity: no padding"
+    assert "cu_seq_lens_q" in packed and not is_single_row_varlen_batch(packed)
 
 
 @pytest.mark.parametrize("name", MULTI_DOCUMENT_BATCHES)
