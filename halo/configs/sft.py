@@ -346,6 +346,15 @@ class SFTScriptArguments(
         metadata={"help": "Include the first and last decoder blocks in the selected FP8 projection groups."},
     )
 
+    sft_fp8_kv: bool = field(
+        default=False,
+        metadata={"help": "Use the measured narrow projection cost model for K and V in the selected decoder blocks."},
+    )
+    sft_fp8_tied_head: Literal["off", "all"] = field(
+        default="off",
+        metadata={"help": "Use native FP8 on the tied output head. Requires the loss to call the output module."},
+    )
+
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
     generate_eval_examples: bool = field(default=False, metadata={"help": "Generate text examples during evaluation."})
     train_on_last_assistant_only: bool = field(

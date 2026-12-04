@@ -30,6 +30,9 @@ _LAUNCH_SECONDS = 2e-6
 # The sweep's narrow projections underfill the FP8 tiles relative to its wide ones: every shape below 2048 columns lost
 # more of its FP8 advantage than its GEMM size predicts, and above it the loss is flat.
 _FULL_RATE_WIDTH = 16 * 128
+# The opt-in K/V path uses the narrowest measured width. At that width the measured GEMM gain was 1.60x at 4096 rows.
+_KV_RATE_WIDTH = 8 * 128
+_KV_FP8_FLOPS = 1.60 * _BF16_FLOPS
 # The saving a call has to clear by, above the sweep's 3 percent run to run spread.
 _COST_MARGIN = 0.10
 # torch._scaled_mm's operand alignment.
@@ -45,7 +48,13 @@ def _unsupported(error: RuntimeError) -> bool:
 
 
 def _cost_wins(
-    rows: int, contraction: int, cols: int, fp8_backward: bool, *, retain_weight_transpose: bool = False
+    rows: int,
+    contraction: int,
+    cols: int,
+    fp8_backward: bool,
+    *,
+    retain_weight_transpose: bool = False,
+    use_kv_cost: bool = False,
 ) -> bool:
     """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
@@ -58,8 +67,9 @@ def _cost_wins(
     gradients = rows * cols
     flops = (6 if fp8_backward else 2) * rows * weights
     bf16_time = flops / _BF16_FLOPS
-    width_efficiency = min(contraction, cols, _FULL_RATE_WIDTH) / _FULL_RATE_WIDTH
-    fp8_time = flops / (_FP8_FLOPS * width_efficiency)
+    rate, full_width = (_KV_FP8_FLOPS, _KV_RATE_WIDTH) if use_kv_cost else (_FP8_FLOPS, _FULL_RATE_WIDTH)
+    width_efficiency = min(contraction, cols, full_width) / full_width
+    fp8_time = flops / (rate * width_efficiency)
     # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
     if fp8_backward:
         cast_bytes = (6 if retain_weight_transpose else 8) * weights + 6 * inputs + 4 * gradients
@@ -119,6 +129,7 @@ def eligible(
     *,
     fp8_backward: bool = True,
     retain_weight_transpose: bool = False,
+    use_kv_cost: bool = False,
 ) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
     own requirements, and the cost model's verdict."""
@@ -129,7 +140,14 @@ def eligible(
         and cols % _ALIGNMENT == 0
         and (not fp8_backward or rows % _ALIGNMENT == 0)
         and fused_casts(like)
-        and _cost_wins(rows, contraction, cols, fp8_backward, retain_weight_transpose=retain_weight_transpose)
+        and _cost_wins(
+            rows,
+            contraction,
+            cols,
+            fp8_backward,
+            retain_weight_transpose=retain_weight_transpose,
+            use_kv_cost=use_kv_cost,
+        )
     )
 
 
@@ -277,6 +295,7 @@ class FP8Linear(nn.Linear):
 
     fp8_backward: bool = False
     retain_weight_transpose: bool = False
+    use_kv_cost: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
@@ -287,12 +306,18 @@ class FP8Linear(nn.Linear):
         cols = weight.shape[0]
         retain = self.fp8_backward and self.retain_weight_transpose and torch.is_grad_enabled() and x.requires_grad
         if not weight.is_contiguous() or not eligible(
-            rows, contraction, cols, flat, fp8_backward=self.fp8_backward, retain_weight_transpose=retain
+            rows,
+            contraction,
+            cols,
+            flat,
+            fp8_backward=self.fp8_backward,
+            retain_weight_transpose=retain,
+            use_kv_cost=self.use_kv_cost,
         ):
             return F.linear(x, weight, self.bias)
         if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols, retain_weight_transpose=retain)):
             if not retain or not (
-                _cost_wins(rows, contraction, cols, self.fp8_backward)
+                _cost_wins(rows, contraction, cols, self.fp8_backward, use_kv_cost=self.use_kv_cost)
                 and _workspace_fits(flat, _forward_bytes(rows, contraction, cols))
             ):
                 logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
@@ -305,9 +330,17 @@ class FP8Linear(nn.Linear):
         return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward, retain)  # type: ignore[return-value]
 
     @classmethod
-    def convert_(cls, linear: nn.Linear, *, fp8_backward: bool, retain_weight_transpose: bool = False) -> None:
+    def convert_(
+        cls,
+        linear: nn.Linear,
+        *,
+        fp8_backward: bool,
+        retain_weight_transpose: bool = False,
+        use_kv_cost: bool = False,
+    ) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
         linear.__class__ = cls
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
         linear.retain_weight_transpose = retain_weight_transpose  # type: ignore[union-attr]
+        linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]

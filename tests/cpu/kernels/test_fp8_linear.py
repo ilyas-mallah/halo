@@ -25,17 +25,18 @@ def _scaled_mm(a, b, scale_a, scale_b, *, out_dtype, use_fast_accum):
     return ((a.float() * scale_a) @ (b.float() * scale_b)).to(out_dtype)
 
 
-def test_the_three_gemms_take_the_operand_orientations_the_sweep_timed(monkeypatch):
+@pytest.mark.parametrize(("contraction", "cols"), [(64, 48), (2560, 1024), (32, 151936)])
+def test_the_three_gemms_take_the_operand_orientations_the_sweep_timed(monkeypatch, contraction, cols):
     monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
     _scaled_mm.calls = []
     rng = torch.Generator().manual_seed(7)
-    x = torch.randn(2, 32, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn(48, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    g = torch.randn(2, 32, 48, generator=rng, dtype=torch.bfloat16)
-    state = _state(x.reshape(-1, 64))
+    x = torch.randn(2, 32, contraction, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(cols, contraction, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(2, 32, cols, generator=rng, dtype=torch.bfloat16)
+    state = _state(x.reshape(-1, contraction))
     y = fp8_linear._FP8LinearFunction.apply(x, w, state, True)
     dx, dw = torch.autograd.grad(y, (x, w), g)
-    assert _scaled_mm.calls == [(64, 48, 64), (64, 64, 48), (48, 64, 64)]
+    assert _scaled_mm.calls == [(64, cols, contraction), (64, contraction, cols), (cols, contraction, 64)]
     ref = F.linear(x, w)
     ref_dx, ref_dw = torch.autograd.grad(ref, (x, w), g)
     for actual, expected in zip((y, dx, dw), (ref, ref_dx, ref_dw), strict=True):
@@ -212,6 +213,12 @@ def test_the_gate_prices_the_casts_it_charges_a_step():
     assert not fp8_linear._cost_wins(2048, 2560, 4096, False)
     assert fp8_linear._cost_wins(4096, 2560, 4096, False)
     assert fp8_linear._cost_wins(2048, 2560, 4096, True)
+
+
+def test_narrow_projection_cost_uses_the_measured_kv_rate():
+    assert not fp8_linear._cost_wins(4096, 2560, 1024, True, use_kv_cost=True)
+    assert fp8_linear._cost_wins(16384, 2560, 1024, True, use_kv_cost=True)
+    assert not fp8_linear._cost_wins(16384, 2560, 1024, True)
 
 
 def test_a_device_without_the_scaled_matmul_is_declined():

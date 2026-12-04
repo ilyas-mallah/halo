@@ -64,7 +64,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
-from halo.model_loading.fp8_decoder import install_fp8_linears
+from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -370,9 +370,13 @@ def main():
     )
     parallelism_config = context.parallelism_config
     fp8_group = args.sft_fp8_linears
-    if fp8_group != "off":
-        if fp8_group not in ("attention", "mlp", "all") or args.sft_fp8_backward not in ("bf16", "fp8"):
+    fp8_kv = args.sft_fp8_kv
+    fp8_head = args.sft_fp8_tied_head
+    if fp8_group != "off" or fp8_kv or fp8_head != "off":
+        if fp8_group not in ("off", "attention", "mlp", "all") or args.sft_fp8_backward not in ("bf16", "fp8"):
             raise ValueError(f"Unknown SFT FP8 group or backward precision: {fp8_group!r}, {args.sft_fp8_backward!r}.")
+        if fp8_head not in ("off", "all"):
+            raise ValueError(f"Unknown SFT FP8 tied head mode: {fp8_head!r}.")
         if (
             parallelism_config.world_size != 1
             or model_config.use_peft
@@ -388,6 +392,8 @@ def main():
             capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
             logger.warning("SFT FP8 linears need one Hopper GPU and this run has %s. Training in BF16.", capability)
             fp8_group = "off"
+            fp8_kv = False
+            fp8_head = "off"
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.
         args.tree_full_attention = resolve_tree_full_form(checkpoint_config, planned_attn, args.tree_full_attention)
@@ -458,15 +464,19 @@ def main():
         mtp_head=args.mtp_head_request,
     )
     model = policy.model
-    if fp8_group != "off":
+    if fp8_group != "off" or fp8_kv:
         converted = install_fp8_linears(
             model,
             fp8_group,
             fp8_backward=args.sft_fp8_backward == "fp8",
             retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
             include_boundary_blocks=args.sft_fp8_boundary_blocks,
+            include_kv=fp8_kv,
         )
         logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
+    if fp8_head != "off":
+        install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8")
+        logger.info("Using FP8 for the tied output head with %s backward.", args.sft_fp8_backward)
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)

@@ -14,9 +14,11 @@ from transformers import PreTrainedModel
 
 from halo.kernels.lowp.fp8_linear import FP8Linear
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS
+from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.models.introspection.module_tree import decoder_layers
 
-GROUPS = ("attention", "mlp", "all")
+GROUPS = ("off", "attention", "mlp", "all")
+KV_PROJECTIONS = ("k_proj", "v_proj")
 
 
 def _projections(module: nn.Module, names: Sequence[str], where: str) -> list[nn.Linear]:
@@ -37,20 +39,42 @@ def install_fp8_linears(
     fp8_backward: bool,
     retain_weight_transpose: bool = False,
     include_boundary_blocks: bool = False,
+    include_kv: bool = False,
 ) -> int:
     """Retype the requested projections and return their count. The first and last blocks are opt-in."""
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
+    if group == "off" and not include_kv:
+        return 0
     layers = decoder_layers(model.get_decoder())
     selected = layers if include_boundary_blocks or layers is None else layers[1:-1]
     if selected is None or not len(selected):
         raise ValueError("SFT FP8 linears require a decoder with at least one selected block.")
     projections: list[nn.Linear] = []
+    kv_projections: list[nn.Linear] = []
     for layer in selected:
         if group in ("attention", "all"):
-            projections.extend(_projections(layer.self_attn, ATTENTION_PROJECTIONS, "self_attn"))
+            attention = tuple(name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS)
+            projections.extend(_projections(layer.self_attn, attention, "self_attn"))
+        if include_kv:
+            kv_projections.extend(_projections(layer.self_attn, KV_PROJECTIONS, "self_attn"))
         if group in ("mlp", "all"):
             projections.extend(_projections(layer.mlp, MLP_PROJECTIONS, "mlp"))
     for linear in projections:
         FP8Linear.convert_(linear, fp8_backward=fp8_backward, retain_weight_transpose=retain_weight_transpose)
-    return len(projections)
+    for linear in kv_projections:
+        FP8Linear.convert_(
+            linear, fp8_backward=fp8_backward, retain_weight_transpose=retain_weight_transpose, use_kv_cost=True
+        )
+    return len(projections) + len(kv_projections)
+
+
+def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool) -> None:
+    """Retype the output module and keep its weight shared with the input embedding."""
+    if fused_loss_applied(model.config):
+        raise ValueError("SFT FP8 on the tied head requires fused_linear_cross_entropy to be off.")
+    head = model.get_output_embeddings()
+    embedding = model.get_input_embeddings()
+    if not isinstance(head, nn.Linear) or embedding is None or head.weight is not getattr(embedding, "weight", None):
+        raise TypeError("SFT FP8 on the tied head requires a linear sharing the input embedding weight.")
+    FP8Linear.convert_(head, fp8_backward=fp8_backward)
