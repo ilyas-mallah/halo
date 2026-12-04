@@ -95,8 +95,6 @@ class NativeBpe:
                     2**31 - 1 if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
-            if total < 0:  # the C refused the batch without saying which rows, so the batch encodes the stock way
-                return _stock("the native encoder refused this batch")
             long = np.flatnonzero(lengths < 0).tolist()  # lengths -1: the row holds a piece over MAX_PIECE bytes
             lengths[lengths < 0] = 0
             ids = ids[:total]
@@ -141,7 +139,7 @@ def _load(path: str) -> ctypes.CDLL:
 def build_native_bpe(backend: Tokenizer, library: str | None = None, text: str | None = None) -> NativeBpe | None:
     """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
     try:
-        for build in _ahead:  # its files are reused below, a stuck build is not waited for
+        for build in _ahead:  # wait up to 300 seconds per child before loading the files
             connection.wait([build.sentinel], 300)
         configured = library or env_str(LIBRARY_ENV)
         if not library and configured == "0":
