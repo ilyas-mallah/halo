@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.kernels.lowp.fp8_cast import abs_max, cast, cast_transposed, fused_casts, scalar
+from halo.kernels.lowp.fp8_cast import FP8_DTYPE, abs_max, cast, cast_transposed, fused_casts, scalar
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,48 @@ class _DelayedScale:
             self.amax, self.next_amax = self.next_amax, self.amax
         return row, transposed, deq
 
+    def begin_emit(
+        self, rows: int, n_cols: int, like: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """The buffers one producer launch works with: the row major and transposed E4M3 copies, the
+        dequantization scale, and the producer's bf16 gradient edge, cached on the scale at fixed addresses from
+        the first eager call of a shape on.
+
+        The transposed copy is what the consuming projections' weight gradients read, so it lives across the
+        backward by design. The gradient edge is never written by any launch: it exists as the autograd edge the
+        consumers' backward return the bf16 input gradient through, because an E4M3 tensor as the producer's graph
+        output would have the engine cast that gradient to E4M3, which quantizes it. A graph capture reuses the
+        cached buffers and a call that would have to allocate inside a capture, or that has no measurement to
+        divide by yet, gets ``None`` and the caller runs stock.
+        """
+        if not self.primed:
+            return None
+        cached = self.__dict__.get("_emit_cache")
+        if cached is not None and cached[0].shape == (rows, n_cols):
+            return cached
+        if _capturing():
+            return None
+        if like.is_cuda and not _workspace_fits(like, 3 * rows * n_cols):
+            return None
+        row = torch.empty((rows, n_cols), dtype=FP8_DTYPE, device=like.device)
+        transposed = torch.empty((n_cols, rows), dtype=FP8_DTYPE, device=like.device)
+        cached = (
+            row,
+            transposed,
+            torch.empty((), dtype=torch.float32, device=like.device),
+            torch.empty((rows, n_cols), dtype=torch.bfloat16, device=like.device),
+        )
+        self.__dict__["_emit_cache"] = cached
+        return cached
+
+    def advance_after_emit(self) -> None:
+        """Fold the measurement a producer launch just made into the scale its next call divides by: the same
+        advance :meth:`cast` performs for its own launch, a device copy under capture and a swap outside one."""
+        if _capturing():
+            self.amax.copy_(self.next_amax)
+        else:
+            self.amax, self.next_amax = self.next_amax, self.amax
+
 
 @dataclass
 class FP8State:
@@ -184,6 +226,67 @@ class FP8State:
 
     activation: _DelayedScale
     gradient: _DelayedScale
+    # Set once a scaled matmul of an emitted operand was refused, so the producer's group gate stops offering
+    # operands to this projection and it dequantizes nothing further.
+    emit_failed: bool = False
+
+
+@dataclass(frozen=True)
+class FP8Operand:
+    """The E4M3 operand a producer kernel emitted in flight: the row major copy its consumers' forward GEMMs read,
+    the transposed copy their weight gradients read, the dequantization scale both were quantized at, and the
+    producer's bf16 gradient edge the consumers' input gradients return through.
+
+    Producers hand this where the bf16 activation used to go, so the activation is never written and never read by
+    a cast. ``shape`` and ``dtype`` stand in for the tensor's, so callers written against a tensor keep working
+    until the projections take over.
+    """
+
+    row: torch.Tensor
+    transposed: torch.Tensor
+    deq: torch.Tensor
+    grad_edge: torch.Tensor
+
+    @property
+    def shape(self) -> torch.Size:
+        return self.row.shape
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return torch.bfloat16
+
+
+def operand_scale(consumers: list[nn.Linear], rows: int, contraction: int, like: torch.Tensor) -> _DelayedScale | None:
+    """The one activation scale a producer's operand is quantized at, when every consumer wants the operand.
+
+    A consumer wants it when it is a bias free ``FP8Linear`` with an FP8 backward, a primed scaling state created
+    off capture, an eligible shape and no refused operand GEMM. The gate returns the first consumer's activation
+    scale and repoints the rest at it, which is exact: they all read the same producer values, so running stock
+    they would prime and advance identical scales in lockstep, and sharing one keeps that true across any later
+    stock step. ``None`` sends the caller down the stock path, where every projection casts the bf16 itself.
+    """
+    states: list[FP8State] = []
+    for consumer in consumers:
+        if not isinstance(consumer, FP8Linear) or consumer.bias is not None or not consumer.fp8_backward:
+            return None
+        state = consumer.__dict__.get("_fp8_state")
+        if state is None:
+            if _capturing():
+                return None
+            state = FP8State(activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like))
+            consumer.__dict__["_fp8_state"] = state
+        if state.emit_failed or not state.activation.primed:
+            return None
+        weight = consumer.weight
+        if not weight.is_contiguous() or not eligible(rows, contraction, weight.shape[0], like, fp8_backward=True):
+            return None
+        states.append(state)
+    if not states:
+        return None
+    shared = states[0].activation
+    for state in states[1:]:
+        state.activation = shared
+    return shared
 
 
 def _bf16_grads(
@@ -269,6 +372,117 @@ class _FP8LinearFunction(torch.autograd.Function):
         return (grad_x.reshape(ctx.input_shape) if grad_x is not None else None), grad_weight, None, None
 
 
+def _dequantized_linear(operand: FP8Operand, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """The bf16 linear on the operand dequantized back: the fallback when a projection declines the operand, at
+    the precision of the E4M3 operand alone, since the bf16 activation it quantized never exists."""
+    return _DequantizedOperandLinear.apply(operand.row, operand.grad_edge, operand.deq, weight, bias)
+
+
+class _DequantizedOperandLinear(torch.autograd.Function):
+    """The declined projection's forward and backward on an emitted operand.
+
+    The forward dequantizes the row major copy and runs the bf16 linear. The input gradient returns through the
+    producer's bf16 gradient edge, so a projection that declined the operand still hands the producer the same
+    gradient the stock function's would have, and the producer's backward never sees a quantized gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, row8: torch.Tensor, grad_edge: torch.Tensor, deq: torch.Tensor, weight: torch.Tensor, bias):
+        ctx.save_for_backward(row8, deq, weight)
+        x = (row8.float() * deq).to(torch.bfloat16)
+        return F.linear(x, weight, bias)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        row8, deq, weight = ctx.saved_tensors
+        needs_edge, needs_weight = ctx.needs_input_grad[1], ctx.needs_input_grad[3]
+        grad2 = grad.reshape(-1, grad.shape[-1])
+        dx = (grad2 @ weight).reshape(row8.shape) if needs_edge else None
+        grad_weight = None
+        if needs_weight:
+            x = (row8.float() * deq).to(torch.bfloat16)
+            grad_weight = grad2.t() @ x.reshape(-1, x.shape[-1])
+        return None, dx, None, grad_weight, None
+
+
+class _FP8OperandLinearFunction(torch.autograd.Function):
+    """One projection's forward and backward on an emitted operand.
+
+    The forward GEMM reads the row major copy at the dequantization scale the producer launch wrote; the weight
+    gradient reads the transposed copy the same launch left behind, at the same scale, so the backward never
+    recasts anything. The input gradient returns through the producer's bf16 ``grad_edge``: an E4M3 tensor as the
+    producer's graph output would have the engine cast this gradient to E4M3, which quantizes it, so the bf16 edge
+    carries it instead and the E4M3 copy takes no gradient of its own.
+    """
+
+    @staticmethod
+    def forward(ctx, row8, grad_edge, tr8, deq, weight, state, fp8_backward):
+        ctx.state = state
+        weight_amax = torch.empty((), dtype=torch.float32, device=weight.device)
+        abs_max(weight, weight_amax)
+        w8, _w8t, sw = cast(weight, weight_amax, extended=False)
+        try:
+            out = _scaled(row8, w8.t(), deq, sw)
+        except RuntimeError as error:
+            if not _unsupported(error):
+                raise
+            logger.warning(
+                "FP8 scaled matmul rejected for the emitted operand (%d, %d, %d). Dequantizing for this projection.",
+                row8.shape[0],
+                weight.shape[1],
+                weight.shape[0],
+            )
+            state.emit_failed = True
+            del w8
+            dq = (row8.float() * deq).to(torch.bfloat16)
+            ctx.bf16 = True
+            ctx.save_for_backward(dq, weight)
+            return dq @ weight.t()
+        ctx.bf16 = False
+        ctx.save_for_backward(row8, weight, weight_amax, tr8, deq, sw)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        needs_edge, needs_weight = ctx.needs_input_grad[1], ctx.needs_input_grad[4]
+        grad2 = grad.reshape(-1, grad.shape[-1])
+        if ctx.bf16:
+            dq, weight = ctx.saved_tensors
+            dx = (grad2 @ weight).reshape(dq.shape) if needs_edge else None
+            grad_weight = grad2.t() @ dq if needs_weight else None
+            return None, dx, None, None, grad_weight, None, None
+        row8, weight, weight_amax, tr8, deq, sw = ctx.saved_tensors
+        if grad2.is_cuda and not _workspace_fits(
+            grad2,
+            _backward_bytes(
+                grad2.shape[0],
+                weight.shape[1],
+                weight.shape[0],
+                dgrad=needs_edge,
+                wgrad=needs_weight,
+                copy_grad=not grad2.is_contiguous(),
+            ),
+        ):
+            logger.debug("FP8 backward workspace exceeds available memory. Dequantizing for this projection.")
+            dq = (row8.float() * deq).to(torch.bfloat16)
+            dx = (grad2 @ weight).reshape(row8.shape) if needs_edge else None
+            grad_weight = grad2.t() @ dq if needs_weight else None
+            return None, dx, None, None, grad_weight, None, None
+        try:
+            g8, g8t, sg = ctx.state.gradient.cast(grad2.contiguous(), extended=needs_weight)
+            dx = _scaled(g8, cast_transposed(weight, weight_amax).t(), sg, sw) if needs_edge else None
+            del g8
+            grad_weight = _scaled(g8t, tr8.t(), sg, deq) if needs_weight else None
+        except RuntimeError as error:
+            if not _unsupported(error):
+                raise
+            logger.warning("FP8 scaled matmul rejected in the operand backward. Dequantizing for this projection.")
+            dq = (row8.float() * deq).to(torch.bfloat16)
+            dx = (grad2 @ weight).reshape(row8.shape) if needs_edge else None
+            grad_weight = grad2.t() @ dq if needs_weight else None
+        return None, dx, None, None, grad_weight, None, None
+
+
 class FP8Linear(nn.Linear):
     """Retype an existing linear without replacing any parameters or adding checkpoint state."""
 
@@ -276,6 +490,8 @@ class FP8Linear(nn.Linear):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
+        if isinstance(x, FP8Operand):
+            return self._operand_forward(x)
         if self.bias is not None or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
             return F.linear(x, weight, self.bias)
         flat = x.reshape(-1, weight.shape[1])
@@ -290,6 +506,27 @@ class FP8Linear(nn.Linear):
         if state is None:
             return F.linear(x, weight, self.bias)
         return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward)  # type: ignore[return-value]
+
+    def _operand_forward(self, operand: FP8Operand) -> torch.Tensor:
+        """The forward on an emitted operand: the GEMM at the producer's scale, or the bf16 linear on the operand
+        dequantized when this projection declines it (no FP8 backward, an ineligible shape, a refused GEMM)."""
+        weight = self.weight
+        row8 = operand.row
+        rows, contraction = row8.shape
+        if (
+            self.bias is not None
+            or not self.fp8_backward
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or not eligible(rows, contraction, weight.shape[0], row8, fp8_backward=True)
+        ):
+            return _dequantized_linear(operand, weight, self.bias)
+        state = self._scales(row8)
+        if state is None:
+            return _dequantized_linear(operand, weight, self.bias)
+        return _FP8OperandLinearFunction.apply(
+            row8, operand.grad_edge, operand.transposed, operand.deq, weight, state, self.fp8_backward
+        )
 
     def _scales(self, like: torch.Tensor) -> FP8State | None:
         """The projection's scaling state, created on its first eager call.
