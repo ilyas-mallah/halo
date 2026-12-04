@@ -1,7 +1,8 @@
-"""Three probes of the FP8 plan table that the sweep does not make: ``bringup``, a seconds-long check that the binding
+"""Four probes of the FP8 plan table that the sweep does not make: ``bringup``, a seconds-long check that the binding
 runs an E4M3 product and applies both tensor scales; ``confirm``, which re-times each shape's best algorithms against
-torch's interleaved and many times over, because one process's median of five launches moved a shape's stock time by
-12 percent between two passes; and ``layers``, decoder blocks of ``FP8Linear`` run
+torch's, interleaved and each launch on a cold L2, because one process's median of five launches moved a shape's stock
+time by 12 percent between two passes and warm operands flatter the gains; ``host``, what a product costs the host
+through torch and through the table; and ``layers``, decoder blocks of ``FP8Linear`` run
 forward and backward with the table off and on, the nearest thing to the row's FP8 slice a probe can time."""
 
 from __future__ import annotations
@@ -49,7 +50,9 @@ BLOCKS = 6
 # A confirmed entry beats torch's median by this much, and in this share of the interleaved rounds.
 CONFIRM_MIN_GAIN = 0.015
 CONFIRM_MIN_WIN_RATE = 0.7
-BURST = 5
+# The table's launch costs the host about 4 microseconds more than torch's own call (S6_HOST: 18 to 21 against 15 to
+# 17), so a product that saves less than twice that cannot win on a step the host bounds.
+CONFIRM_MIN_SAVING_US = 8.0
 # Larger than the card's 50 MB L2, so a write over it leaves nothing of the previous launch behind.
 COLD_FLUSH_BYTES = 256 * 1024 * 1024
 STEP_BLOCKS = gemm_plans.QWEN3_4B_FP8_LAYERS
@@ -97,18 +100,6 @@ def run_bringup(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def _burst_us(launch, burst: int = BURST) -> float:
-    """Microseconds per launch over ``burst`` back to back launches, which keeps the host's launch gaps out of a product
-    of 30 to 900 microseconds."""
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(burst):
-        launch()
-    end.record()
-    end.synchronize()
-    return start.elapsed_time(end) * 1e3 / burst
-
-
 def _cold_us(launch, flush: torch.Tensor) -> float:
     """Microseconds of one launch started on a cold L2: a write over ``flush`` evicts what the last launch left, as the
     casts and weights of a step's neighbours do, which repeated launches of one shape do not."""
@@ -142,17 +133,14 @@ def confirm_shape(entry: dict, workspace: torch.Tensor, args: argparse.Namespace
         return lambda: cublaslt_gemm.run(operands.call, algo, workspace.data_ptr(), workspace.numel())
 
     arms = [("stock", operands.stock), *((f"plan{index}", plan(algo)) for index, algo in enumerate(algos))]
-    flush = torch.empty(COLD_FLUSH_BYTES, dtype=torch.uint8, device="cuda") if args.cold else None
-
-    def time_us(launch) -> float:
-        return _burst_us(launch) if flush is None else _cold_us(launch, flush)
-
+    flush = torch.empty(COLD_FLUSH_BYTES, dtype=torch.uint8, device="cuda")
     for _, launch in arms:
-        _burst_us(launch, 3)
+        launch()
+    torch.cuda.synchronize()
     samples: dict[str, list[float]] = {name: [] for name, _ in arms}
     for round_index in range(args.confirm_rounds):
         for name, launch in arms if round_index % 2 == 0 else reversed(arms):
-            samples[name].append(time_us(launch))
+            samples[name].append(_cold_us(launch, flush))
     stock = statistics.median(samples["stock"])
     scored = []
     for index, algo in enumerate(algos):
@@ -161,7 +149,13 @@ def confirm_shape(entry: dict, workspace: torch.Tensor, args: argparse.Namespace
         scored.append((statistics.median(times), wins / len(times), algo))
     best = min(scored, key=lambda item: item[0]) if scored else None
     gain = 0.0 if best is None else (stock - best[0]) / stock
-    keep = best is not None and gain >= CONFIRM_MIN_GAIN and best[1] >= CONFIRM_MIN_WIN_RATE
+    saving_us = 0.0 if best is None else stock - best[0]
+    keep = (
+        best is not None
+        and gain >= CONFIRM_MIN_GAIN
+        and best[1] >= CONFIRM_MIN_WIN_RATE
+        and saving_us >= CONFIRM_MIN_SAVING_US
+    )
     report_line(
         "S6_CONFIRM ",
         {
@@ -206,7 +200,7 @@ def run_confirm(args: argparse.Namespace) -> int:
         print("no fingerprint: the confirmation needs the row's GPU", file=sys.stderr)
         return 2
     counts, _, tokens_of = inventories(argparse.Namespace(dtype=gemm_plans.FP8_DTYPE, tokens=args.tokens))
-    out = source.parent / ("confirmed-cold" if args.cold else "confirmed")
+    out = source.parent / "confirmed"
     started = start_arm("confirm", out, args.workspace_bytes)
     workspace = torch.empty(args.workspace_bytes, dtype=torch.uint8, device="cuda")
     results = [confirm_shape(entry, workspace, args) for entry in json.loads(source.read_text(encoding="utf-8"))]
@@ -428,8 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--workspace-bytes", type=int, default=64 * 1024 * 1024)
     parser.add_argument("--top", type=int, default=5, help="confirm: distinct algorithms re-timed per shape")
-    parser.add_argument("--confirm-rounds", type=int, default=25, help="confirm: interleaved rounds per shape")
-    parser.add_argument("--cold", action="store_true", help="confirm: start every timed launch on a cold L2")
+    parser.add_argument("--confirm-rounds", type=int, default=40, help="confirm: interleaved rounds per shape")
     parser.add_argument(
         "--table",
         default=str(gemm_plans.DEFAULT_FP8_TABLE),

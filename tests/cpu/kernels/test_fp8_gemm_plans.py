@@ -508,7 +508,6 @@ def test_the_probes_refuse_a_host_with_no_card_instead_of_reporting_nothing(monk
     assert probe.main(["--mode", "layers"]) == 2
     assert probe.main(["--mode", "host"]) == 2
     assert probe.main(["--mode", "confirm", "--shapes", "missing.json"]) == 2
-    assert probe.main(["--mode", "confirm", "--cold", "--shapes", "missing.json"]) == 2
 
 
 def test_the_difference_the_probe_reports_is_scale_free():
@@ -653,6 +652,16 @@ def test_the_scale_addresses_are_set_only_when_they_change(monkeypatch):
     other.launch(1, 2, 3, 0, 0, 0, scale_a=7, scale_b=6)
     assert len(library.attributes) == 4, "a second algorithm on the same descriptor sees the addresses it holds"
     cublaslt_gemm.reset()
+
+
+def test_every_shipped_fp8_plan_saves_more_than_it_costs_the_host():
+    raw = gemm_plans.read_table_file(gemm_plans.DEFAULT_FP8_TABLE)
+    if not raw or not raw.get("tuned"):
+        pytest.skip("the shipped FP8 table is not filled yet")
+    for key, body in raw["entries"].items():
+        saving = body["stock_us"] - body["us"]
+        assert saving >= probe.CONFIRM_MIN_SAVING_US, f"{key} saves {saving:.1f} us a call"
+        assert body["max_rel_err"] == 0.0, f"{key} differs from torch's own result"
 
 
 if __name__ == "__main__":

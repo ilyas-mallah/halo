@@ -8,7 +8,7 @@
 #
 # OUT defaults to $S6_OUT, or /tmp/s6-gemm-plans. DTYPE is bfloat16 (the default) or float8_e4m3fn, the row's scaled
 # FP8 matmuls, which then also get a refinement pass over cluster shape, stages, tile and split-K, and a confirmation
-# that re-times each shape's best algorithms against torch's, interleaved. Copy workspace-tuned/table.json (FP8:
+# that re-times each shape's best algorithms against torch's, interleaved and on a cold L2. Copy workspace-tuned/table.json (FP8:
 # final-table.json) over the shipped table only after reading its report.json.
 set -euo pipefail
 
@@ -70,15 +70,10 @@ if [ "$dtype" != bfloat16 ]; then
     shapes="$out/workspace-tuned/refined/shapes.json"
     [ -f "$shapes" ] || shapes="$out/workspace-tuned/shapes.json"
     echo
-    echo "=== confirmation, each shape's best algorithms re-timed against torch's, interleaved"
+    echo "=== confirmation, each shape's best algorithms re-timed against torch's, interleaved, on a cold L2"
     "$python" scripts/benchmarks/gemm_plans/fp8_probe.py --mode confirm --shapes "$shapes" \
         --workspace-bytes "$((tuned_kib * 1024))"
     cp "$(dirname "$shapes")/confirmed/table.json" "$out/final-table.json"
-    echo
-    echo "=== the same confirmation with every launch on a cold L2, which is what a product between a step's casts sees"
-    "$python" scripts/benchmarks/gemm_plans/fp8_probe.py --mode confirm --cold --confirm-rounds 40 --shapes "$shapes" \
-        --workspace-bytes "$((tuned_kib * 1024))"
-    cp "$(dirname "$shapes")/confirmed-cold/table.json" "$out/final-table-cold.json"
 fi
 
 echo
