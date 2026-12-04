@@ -1,9 +1,11 @@
 #!/usr/bin/env python
 """The flex-sliding attention on every masked causal layer: Step-3.7's full layers on FlexAttention, and Gemma 4's
 head_dim-512 global layers past the matmul budget on the per-document kernel. Outputs stay within SDPA's error against
-fp64, documents stay bitwise isolated, and nothing compiles after the warm-up.
+fp64, documents stay bitwise isolated, and nothing compiles after the warm-up. The sliding layers stay on FlexAttention
+here (`HALO_SLIDING_FLASH=0`), the other side of the windowed flash entry's A/B.
 """
 
+import os
 from unittest.mock import patch
 
 import torch
@@ -18,6 +20,10 @@ from tests.common.attention_stubs import causal_attention
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG, TINY_STEP3P7_CONFIG, TINY_STEP3P7_VISION_CONFIG
 from tests.common.numerics import fro_rel_err
+
+# These checks measure FlexAttention on the sliding layers, so they keep it: `HALO_SLIDING_FLASH` is the row's own A/B
+# between the two kernels, timed by tests/gpu/profiling/benchmark_sliding_flash.py.
+os.environ.setdefault("HALO_SLIDING_FLASH", "0")
 
 LAYERS = TINY_STEP3P7_CONFIG["num_hidden_layers"]
 PACKINGS = ([150, 30, 90], [100, 7, 200])

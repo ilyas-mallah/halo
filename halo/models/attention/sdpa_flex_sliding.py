@@ -1,12 +1,14 @@
-"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention, on FFPA's varlen kernel where it is installed, or, on packed rows past the budget, mem-efficient
-attention per document; the rest on ``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: windowed sliding layers on the flash varlen entry, the other masked causal
+layers on compiled FlexAttention, wide-head global layers on matmul attention, on FFPA's varlen kernel where it is
+installed, or, on packed rows past the budget, mem-efficient attention per document; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
+import inspect
 import logging
 import sys
 from collections.abc import Callable
+from functools import lru_cache
 from importlib import import_module
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
@@ -29,8 +31,11 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
+    layer_widths_fit_flash,
+    preferred_flash_impl,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,8 +79,12 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_WINDOWED_DOCUMENTS_ATTR = "_flex_sliding_windowed_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
+
+# The dtypes the flash kernels run.
+_FLASH_DTYPES = (torch.bfloat16, torch.float16)
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
@@ -181,6 +190,39 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
     return documents
+
+
+def window_documents(attention_mask: torch.Tensor, window: int) -> torch.Tensor | None:
+    """``cu_seqlens`` when each query attends its own document from ``max(document start, itself - window + 1)`` up to
+    itself, which the flash entry's causal window reproduces; ``None`` for any other mask, which keeps the present path.
+    Built once per mask and window, as every sliding layer of a forward shares them."""
+    cache = getattr(attention_mask, _WINDOWED_DOCUMENTS_ATTR, None) or {}
+    if window not in cache:
+        cache[window] = _windowed_cu_seqlens(attention_mask, window)
+        setattr(attention_mask, _WINDOWED_DOCUMENTS_ATTR, cache)
+    return cache[window]
+
+
+def _windowed_cu_seqlens(attention_mask: torch.Tensor, window: int) -> torch.Tensor | None:
+    """The document offsets of a windowed causal mask, or ``None`` where a query reads keys outside its own document's
+    window or a non-contiguous run of them, which the flash entry cannot reproduce."""
+    batch, _, seq, _ = attention_mask.shape
+    positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
+    reaches = positions - (window - 1)
+    banded = torch.ones((), dtype=torch.bool, device=attention_mask.device)
+    starts = []
+    for row in attention_mask:
+        intervals = key_intervals(row[0])
+        if intervals is None:
+            return None
+        first, last = intervals
+        begins = first == positions
+        document_start = torch.where(begins, positions, 0).cummax(dim=0).values
+        banded &= ((last == positions) & (first == torch.maximum(document_start, reaches))).all()
+        starts.append(positions[begins] + len(starts) * seq)
+    if not banded.item():  # one host sync per mask, which every sliding layer of a forward shares
+        return None
+    return torch.cat([*starts, positions.new_tensor([batch * seq])])
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -599,6 +641,93 @@ def _ffpa_global_attention(
     return out.view(batch, seq, heads, dim)
 
 
+@lru_cache(maxsize=1)
+def _window_flash_kernel() -> Callable | None:
+    """The flash varlen entry whose signature takes a ``window_size``, or ``None`` when no installed build has one.
+    FA2 comes first: it is a prebuilt extension with no first-call JIT, and the per-layer profiler's windowed arm
+    already runs that call, then this GPU's own arch, whose build a wheel may not ship."""
+    for attn_impl in dict.fromkeys(("flash_attention_2", preferred_flash_impl())):
+        try:
+            kernel = flash_kernel(attn_impl)
+        except (ImportError, OSError, RuntimeError):
+            continue
+        if "window_size" in inspect.signature(kernel).parameters:
+            return kernel
+    return None
+
+
+def _token_major(tensor: torch.Tensor) -> torch.Tensor:
+    """``[B, H, S, D]`` as the varlen kernels' ``[B*S, H, D]``, which repeats no KV head."""
+    return tensor.transpose(1, 2).reshape(-1, tensor.shape[1], tensor.shape[-1])
+
+
+def _windowed_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    window: int,
+    scaling: float,
+) -> torch.Tensor:
+    """The flash varlen entry over the call's packed documents: causal, and each query reads the ``window`` keys up to
+    itself, past its document's start no further. Returns ``[B, S, H, D]``."""
+    kernel = _window_flash_kernel()
+    batch, heads, seq, dim = query.shape
+    query, key, value = to_autocast_dtype(query, key, value)
+    out = kernel(
+        _token_major(query),
+        _token_major(key),
+        _token_major(value),
+        cu_seqlens,
+        cu_seqlens,
+        seq,
+        seq,
+        causal=True,
+        window_size=(window - 1, 0),
+        softmax_scale=scaling,
+    )
+    return out.reshape(batch, seq, heads, dim)
+
+
+def sliding_flash_enabled() -> bool:
+    """``HALO_SLIDING_FLASH=0`` keeps the windowed layers on FlexAttention, the A/B of the two kernels on one row."""
+    return env_flag("HALO_SLIDING_FLASH", True)
+
+
+def _windowed_flash_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    window: int,
+) -> torch.Tensor | None:
+    """``cu_seqlens`` when the windowed flash entry takes this call, ``None`` to keep the present path: an installed
+    windowed build outside deterministic mode, half-precision operands, the layer's own widths within the flash limit,
+    a row past the window, and a mask that is exactly causal-from-each-document within it."""
+    batch, heads, seq, dim = query.shape
+    half = torch.get_autocast_dtype(query.device.type) if torch.is_autocast_enabled(query.device.type) else query.dtype
+    if not (
+        sliding_flash_enabled()
+        and _window_flash_kernel() is not None
+        and not torch.are_deterministic_algorithms_enabled()
+        and half in _FLASH_DTYPES
+        and query.dtype == key.dtype == value.dtype
+        and attention_mask is not None
+        and attention_mask.dtype == torch.bool
+        and attention_mask.shape == (batch, 1, seq, key.shape[-2])
+        and key.shape[0] == value.shape[0] == batch
+        and key.shape[-2] == value.shape[-2] == seq
+        and key.shape[-1] == value.shape[-1] == dim
+        and key.shape[1] > 0
+        and heads % key.shape[1] == 0
+        # At or below the window every query SDPA serves already reads the same keys.
+        and seq > window
+        and layer_widths_fit_flash(dim, value.shape[-1])
+    ):
+        return None
+    return window_documents(attention_mask, window)
+
+
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
     return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
 
@@ -671,8 +800,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones on FFPA where it is installed, the rest on ``sdpa``."""
+    """Mem-efficient-only causal global calls within the budget on matmul attention, a windowed sliding call on the
+    flash varlen entry, the other masked causal calls on FlexAttention, wide-head global calls on FFPA where it is
+    installed, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -694,6 +824,10 @@ def flex_sliding_attention(
         out = _ffpa_global_attention(query, key, value, attention_mask, scale)
         if out is not None:
             return out, None
+    if eligible and sliding_window:
+        cu_seqlens = _windowed_flash_serves(query, key, value, attention_mask, sliding_window)
+        if cu_seqlens is not None:
+            return _windowed_flash_attention(query, key, value, cu_seqlens, sliding_window, scale), None
     if eligible and _chunked_global_serves(query, key, value, attention_mask, sliding_window, is_causal, module):
         return _ChunkedGlobalAttention.apply(query, key, value, scale), None
     if (
@@ -762,13 +896,15 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, so no rank compiles one mid-run, and record
-    the deterministic mode they compiled under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call, and run the windowed flash entry over each
+    sliding call, so no rank builds one mid-run, and record the deterministic mode they compiled under. Rank-local;
+    the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
-    if not calls:  # no graph for a later mode to miss
+    windowed = set() if not sliding_flash_enabled() or _window_flash_kernel() is None else windowed_flash_calls(model)
+    if not calls and not windowed:  # no graph for a later mode to miss
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -790,10 +926,45 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
+    for call in sorted(windowed, key=str):
+        _warm_windowed_flash(call, device, dtype)
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
-        f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
+        f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only), "
+        f"and ran the windowed flash entry over {len(windowed)}"
     )
+
+
+def windowed_flash_calls(model: torch.nn.Module) -> set[AttentionCall]:
+    """The sliding calls whose own geometry the flash limit admits, one warm-up per call."""
+    return {
+        call
+        for call in attention_calls(model)
+        if call.window
+        and call.softcap is None
+        and call.head_dim == call.v_head_dim
+        and layer_widths_fit_flash(call.head_dim, call.v_head_dim)
+    }
+
+
+def _warm_windowed_flash(call: AttentionCall, device: torch.device, dtype: torch.dtype) -> None:
+    """One two-document row past the window, trained and forward only, the shapes a run's first long call then hits."""
+    span = call.window
+    seq = 2 * span + 3
+    cu_seqlens = torch.tensor([0, span, seq], dtype=torch.int32, device=device)
+    scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
+    shapes = (
+        (1, call.heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.v_head_dim),
+    )
+    for records_grad in (True, False):
+        query, key, value = (
+            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
+        )
+        out = _windowed_flash_attention(query, key, value, cu_seqlens, span, scale)
+        if records_grad:
+            out.sum().backward()
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

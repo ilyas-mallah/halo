@@ -159,6 +159,12 @@ def has_head_dim_beyond_flash(model_config) -> bool:
     return declares_attention_heads(model_config) and resolve_head_dim(model_config) > FLASH_MAX_HEAD_DIM
 
 
+def layer_widths_fit_flash(head_dim: int, v_head_dim: int) -> bool:
+    """One layer's own query/key and value widths, where :func:`has_head_dim_beyond_flash` reads the widest layer of the
+    model: Gemma 4's 256-wide sliding layers fit the flash kernels its 512-wide global layers do not."""
+    return max(head_dim, v_head_dim) <= FLASH_MAX_HEAD_DIM
+
+
 def has_attention_logit_softcap(model_config) -> bool:
     """Gemma 2's softcap, which transformers' SDPA path refuses."""
     return bool(get_config_field(model_config, "attn_logit_softcapping", per_layer_reduce=max))
