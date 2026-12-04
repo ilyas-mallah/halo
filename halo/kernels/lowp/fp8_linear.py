@@ -102,7 +102,12 @@ def _holds(tokens: int) -> bool:
     if not torch.cuda.is_available():
         return False
     free, _total = torch.cuda.mem_get_info()
-    growth = max(0, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated())
+    growth = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
+    if growth <= 0:
+        # The first step of a run: nothing has peaked above what is allocated now, so the growth this step will ask for is
+        # unknown and the budget has nothing to hold the estimate against. Decline it and let the second step decide on a
+        # real measurement, which costs one step of a hundred at worst.
+        return False
     return _step_estimate(tokens) + growth + HEADROOM_BYTES <= free
 
 

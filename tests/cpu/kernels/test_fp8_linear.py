@@ -245,6 +245,10 @@ def test_the_budget_is_free_bytes_over_the_estimate_growth_and_headroom(monkeypa
     gib = 2**30
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (fp8_linear.HEADROOM_BYTES + 1100, 140 * gib))
     assert fp8_linear._holds(4096) is True
+    # a run with no peak above what is allocated now has no growth to measure, so its first step declines
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 400)
+    assert fp8_linear._holds(4096) is False
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 500)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (fp8_linear.HEADROOM_BYTES + 1099, 140 * gib))
     assert fp8_linear._holds(4096) is False
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (fp8_linear.HEADROOM_BYTES + 1100 + 100, 140 * gib))
