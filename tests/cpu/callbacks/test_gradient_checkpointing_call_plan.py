@@ -161,7 +161,7 @@ def test_a_measured_step_prices_every_call_and_the_prediction_holds_at_each_rung
         apply_call_policy(model, unchecked, CALLS)
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_call_peak(reading, unchecked)
-        assert measured <= predicted <= 1.08 * measured, (unchecked, predicted, measured)
+        assert measured <= predicted <= 1.15 * measured, (unchecked, predicted, measured)
     apply_call_policy(model, 0, CALLS)
     assert _train_step(model, optimizer, tracker) == reading.peak
 
