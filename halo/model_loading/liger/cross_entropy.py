@@ -15,6 +15,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -88,8 +89,77 @@ _LOSS_UTILS_NN = _AttributeOverride(
 
 
 def patch_loss_utils_cross_entropy() -> None:
-    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
+    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger, and score ``ForCausalLM`` losses over the
+    head's own bf16 plane. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    patch_loss_utils_bf16_loss()
+
+
+_STOCK_FOR_CAUSAL_LM_LOSS = loss_utils.ForCausalLMLoss
+# Every mapping entry the stock causal-LM loss serves, so the replacement covers a family declared as
+# ``ForConditionalGeneration`` as well as one declared as ``ForCausalLM``.
+_CAUSAL_LM_LOSS_KEYS = tuple(key for key, loss in loss_utils.LOSS_MAPPING.items() if loss is _STOCK_FOR_CAUSAL_LM_LOSS)
+
+
+def bf16_for_causal_lm_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor | None,
+    vocab_size: int,
+    num_items_in_batch: torch.Tensor | None = None,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    shift_labels: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """``ForCausalLMLoss`` without the fp32 logits plane: the head's bf16 logits go to the cross-entropy as they are,
+    and the batch's count is folded into the gradient it writes.
+
+    The stock loss upcasts the plane (a second copy of the same values), streams the fp32 copy, scales it and casts it
+    back; :func:`halo.kernels.bf16_cross_entropy.bf16_cross_entropy_sum` computes the same values from the bf16 plane
+    in one rounding. Every call outside that path keeps the stock loss: logits that are not bf16, no
+    ``num_items_in_batch`` (the mean reduction needs the count on the host, which is the read this path removes), an
+    ``ignore_index`` other than the kit's, or a keyword the stock path would hand to ``torch``'s cross-entropy.
+    """
+    if (
+        logits.dtype == torch.bfloat16
+        and num_items_in_batch is not None
+        and ignore_index == LABEL_IGNORE_INDEX
+        and logits.stride(-1) == 1
+        and not {"weight", "label_smoothing", "size_average", "reduce", "softcap"} & kwargs.keys()
+    ):
+        if shift_labels is None:
+            if labels is None:
+                raise ValueError("bf16_for_causal_lm_loss requires labels or shift_labels")
+            labels = F.pad(labels, (0, 1), value=ignore_index)
+            shift_labels = labels[..., 1:].contiguous()
+        targets = shift_labels.reshape(-1).to(logits.device).contiguous()
+        return bf16_cross_entropy_sum(logits.reshape(-1, vocab_size), targets, num_items_in_batch)
+    return _STOCK_FOR_CAUSAL_LM_LOSS(
+        logits=logits,
+        labels=labels,
+        vocab_size=vocab_size,
+        num_items_in_batch=num_items_in_batch,
+        ignore_index=ignore_index,
+        shift_labels=shift_labels,
+        **kwargs,
+    )
+
+
+def patch_loss_utils_bf16_loss() -> None:
+    """Score causal-LM losses through :func:`bf16_for_causal_lm_loss`. Idempotent.
+
+    It writes the mapping the model's ``loss_function`` property reads on every call, so a model built before the
+    patch resolves the replacement, and :func:`unpatch_loss_utils_bf16_loss` takes it back for a step whose loss is
+    rescaled after the head's.
+    """
+    for key in _CAUSAL_LM_LOSS_KEYS:
+        loss_utils.LOSS_MAPPING[key] = bf16_for_causal_lm_loss
+
+
+def unpatch_loss_utils_bf16_loss() -> None:
+    """Restore the stock causal-LM loss, for a run whose backward would scale the loss after the head's: the folded
+    gradient carries the batch's own scale, so a second one would have nowhere to land."""
+    for key in _CAUSAL_LM_LOSS_KEYS:
+        loss_utils.LOSS_MAPPING[key] = _STOCK_FOR_CAUSAL_LM_LOSS
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
