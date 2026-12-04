@@ -47,6 +47,10 @@ description: >-
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
+# This is the commit the 1.999x pair ran its base side on: the kit job of 2026-12-03 exported it. The branch sits
+# on the later competition tip f08583f65e4bb927f0f3d61d6d16daaa01ef7824, and no organizer commit between the two
+# touches a file this row reads (no kit file, no rows.yaml, no row config, no GRPO trainer or script), so the
+# declared base stays the one the measurement used. notes says the same in a sentence.
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
@@ -173,12 +177,48 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The result block comes from competition/relaxed_repeats.py (upstream 2e91de0e, 2 repeats a side for this row), run from this branch against the base. Launch seconds, base then head: 635.5 and 376.5."  # free form: anything else the judges should know
+notes: >-     # free form: anything else the judges should know
+  Section 3 is the kit report of HF job , folder gr1-glimmer-kit-20261203-204330, printed
+  by competition/relaxed_repeats.py (upstream 2e91de0e, 2 repeats a side for this row) run from this branch against
+  its base, which that job exported at db5cca3f2f529557a50dc9c76d116469dfbbdb32: base_commit names that commit
+  because it is the one the pair's base side ran. The branch sits on the later tip
+  f08583f65e4bb927f0f3d61d6d16daaa01ef7824, and none of the 56 organizer commits between the two touches a file this
+  row reads: no kit file (the kit's 74 files hash the same in both trees), no rows.yaml, no row config, no
+  halo/trainers/grpo, no scripts/training/grpo/offline.py. One of them adds competition/relaxed_repeats.py, which
+  this entry ran a fetched copy of at sha256 a45613ac and the branch now carries.
+  End to end, launch seconds base then head: 635.5 and 376.5, a whole launch 1.688x faster; launch to the end of
+  step 1 103.5 and 104.7 s; launch to the start of the measured window 125.2 and 116.0 s. Data preparation and the
+  model load are inside those launch seconds and are not timed apart on this row. Two launches a side at those
+  medians total 2024 s, 224 s over the 1800 s rerun clock, which is the risk this row carries.
+  The second row this branch carries is qwen3-4b-offline-grpo-1gpu on Qwen/Qwen3-4B-Instruct-2507, 1x H200, HF job
+  , folder qwen-three-repeat-20261204-141331, its command the same measure call with
+  `--point 6144x1` or `--point 6144x8`. Three interleaved repeats a side after one discarded warm-up, the row's own
+  seed 42 and data: 6144x1 reads 0.9977 (4.5352 to 4.5249 samples/s/GPU, a tie inside the launches' own 4.24 and
+  2.90 percent spread) and 6144x8 reads 1.9618 (11.3857 to 22.3362), geometric mean 1.3990 over the row's two
+  points. Launch seconds there, base/head: 64.1/61.4 at 6144x1 and 111.9/75.7 at 6144x8. That pair ran with the head
+  at f0d346bd6 on opt-meta-final, whose six commits above this tree are off by default on this row (the checkpoint
+  budget, its ladder, the MLP retention and the FA4 packing) or worth a launch second at most (the lazy evaluation
+  split, the collator spans), so this branch runs the same unpadded step and the same flash default on that row.
+  An extra row counts for modularity and creativity only, so the gain in section 3 is the Glimmer point.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  Blackwell loads FA4, whose rows already forward one by one, so the gate refuses there and the step runs padded.
-  Batch 1 has no pads to drop and is refused. The chunked scorer replaces the full logits head where the unpadded
-  step takes the run, which costs a little on its own; an unpadded path on the full logits head is not built.
+  Every switch this change adds, all of them disclosed: HALO_UNPADDED_GRPO, unset means on and 0 runs the padded
+  step; HALO_UNPADDED_MIN_SHARE, default 0.10, the padded share of a batch's tokens below which the padded path
+  stays. Two defaults move with no key set, and only for a run that takes the unpadded step: the chunked scorer
+  turns on, and a run whose YAML pins no attention backend asks the loader for its own pick (the GPU's flash varlen
+  kernel) in place of the padded sdpa default, which is the default on every host whose loader pick is not already
+  its own. The gate refuses a batch of one row, pipeline
+  parallelism, an attention backend pinned to sdpa, FA4, a family whose attention reads a row's token positions, and
+  anything Halo's packable check refuses.
+  The step is not bit identical: step 1 loss is -0.127336 on the base and -0.127398 on the head, 4.9e-4 apart, with
+  batch digests equal on both sides. Blackwell loads FA4, whose rows already forward one by one, so the gate refuses
+  there and the step runs padded. Batch 1 has no pads to drop and is refused. The chunked scorer replaces the full
+  logits head where the unpadded step takes the run, which costs 3.8 percent on its own in the split measurement; an
+  unpadded path on the full logits head is not built. The Mistral, gpt-oss and gemma rows keep their own attention
+  paths and are untouched. The Qwen row's 6144x1 point is a tie by construction, because a batch of one row is
+  refused there.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "meta-models/Muse-Glimmer-30B", reference_row: "muse-glimmer-30b-offline-grpo-fsdp2"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+# second_row and second_row_model name the extra row section 3's notes measure, which counts for modularity and not
+# for the gain.
+extra: {model: "meta-models/Muse-Glimmer-30B", reference_row: "muse-glimmer-30b-offline-grpo-fsdp2", second_row: "qwen3-4b-offline-grpo-1gpu", second_row_model: "Qwen/Qwen3-4B-Instruct-2507"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
