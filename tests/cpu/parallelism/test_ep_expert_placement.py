@@ -40,7 +40,7 @@ def test_unknown_or_empty_placement_shape_refuses(width, rows, total):
 def test_placement_plan_uses_measured_reserve_and_refuses_at_limit():
     total, runtime_reserve = 141 * GIB, 120 * GIB
     ok, predicted, limit = placement_memory_plan(512, 1, total, runtime_reserve, GIB, GIB)
-    assert ok and predicted > runtime_reserve + 2 * GIB
+    assert ok and predicted == runtime_reserve + 2 * GIB
     exact = limit - predicted
     assert placement_memory_plan(512, 1, total, runtime_reserve, GIB, GIB + exact - 1)[0]
     assert not placement_memory_plan(512, 1, total, runtime_reserve, GIB, GIB + exact)[0]

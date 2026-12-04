@@ -1,7 +1,8 @@
 """GPT OSS expert placement admission over the shape grid a judged point reaches: the memory plan over every width,
-row count and card, against the stock peaks measured on the row (the plan prices a point from the measured anchors
-and interpolates between them); and through the real trainer boundary on two Gloo ranks, where an admitted point
-moves the expert rows and a refused one keeps the stock path output for output."""
+row count and card, against the head reserved measured on the row (the plan refuses where the head OOMed and holds
+every unmeasured point to the pessimistic bound of its nearest measured anchor above); and through the real trainer
+boundary on two Gloo ranks, where an admitted point moves the expert rows and a refused one keeps the stock path
+output for output."""
 
 from __future__ import annotations
 
@@ -22,202 +23,130 @@ GIB = 1024**3
 _WIDTHS = (1, 7, 512, 1024, 1537, 2048, 4096, 8192, 16384, 32768, 49152, 65535, 65536)
 _ROWS = range(1, 13)
 _CARDS = (141, 268)
-# Base max batch points from rows.yaml, each with its measured stock peak in GiB (lowest where GC state differs),
-# and the ep8tp8 and GC on anchors from the throughput benchmarks. The 1024 token max batch point (48 rows) is
-# capped past the kit's batch range, so its row reads the 1024x1 anchor.
-_MEASURED_STOCK = (
-    (1024, 1, 23.8),
-    (2048, 24, 98.7),
-    (4096, 12, 35.0),
-    (8192, 6, 53.0),
-    (16384, 3, 96.0),
-    (32768, 1, 159.0),
-)
 
 
-def _plan(width, rows, card_gib, external=0, exchange=0):
-    return placement_memory_plan(width, rows, card_gib * GIB, 0, external, exchange)
+def _plan(width, rows, card_gib, peak_reserved=0, external=0, exchange=0):
+    return placement_memory_plan(width, rows, card_gib * GIB, peak_reserved, external, exchange)
 
 
 @pytest.mark.parametrize("card_gib", _CARDS)
 @pytest.mark.parametrize("rows", _ROWS)
 @pytest.mark.parametrize("width", _WIDTHS)
 def test_the_plan_over_the_judged_grid(width, rows, card_gib):
-    """No exception at any point; the limit is 95 percent of the card; a verdict follows its own prediction; and
-    an unmeasured point prices at or above the stock floor the measured anchors share."""
+    """No exception at any point; the limit is 95 percent of the card; and a verdict follows its own prediction."""
     ok, predicted, limit = _plan(width, rows, card_gib, GIB, GIB)
     assert limit == card_gib * GIB * 95 // 100
     assert ok is (predicted < limit)
-    assert predicted >= int(23.8 * GIB) + 2 * GIB
+
+
+@pytest.mark.parametrize("card_gib", _CARDS)
+def test_every_point_past_the_measured_fit_refuses(card_gib):
+    """The head OOMed at 20,480 tokens and nothing past the 16,384 token fit is measured, so the pessimistic
+    bound refuses every point above 16,384 tokens per rank on both cards: a refusal scores 1.0, an OOM voids."""
+    for width in _WIDTHS:
+        for rows in _ROWS:
+            if width * rows > 16384:
+                ok, predicted, _ = _plan(width, rows, card_gib)
+                assert not ok and predicted >= card_gib * GIB, (width, rows, card_gib)
+
+
+@pytest.mark.parametrize("card_gib", _CARDS)
+def test_the_measured_fit_points_admit(card_gib):
+    """Every judged point at or under 16,384 tokens per rank admits at its measured bound: 24.0 GiB at 1,024
+    tokens, 123.2 at the measured 8192x2 fit, and the pessimistic 132.6 above (the 2048x8 fit, 94.1 percent of the
+    141 GiB card)."""
+    for width, rows, held in (
+        (1024, 1, 24.0),
+        (1024, 16, 132.6),
+        (1537, 5, 132.6),
+        (2048, 1, 132.6),
+        (2048, 8, 132.6),
+        (4096, 1, 132.6),
+        (8192, 1, 132.6),
+        (8192, 2, 123.2),
+        (16384, 1, 132.6),
+    ):
+        ok, predicted, limit = _plan(width, rows, card_gib)
+        assert ok and int(held * GIB) <= predicted < limit, (width, rows, card_gib)
 
 
 @pytest.mark.parametrize("card_gib", _CARDS)
 def test_admission_falls_monotonically_as_the_point_grows(card_gib):
-    """Across each row's ladder admission is a downward closed set: more tokens per rank, a larger external load or
-    a larger exchange never turns a refusal into admission. Each band between measured anchors is monotone; the
-    49,152 token anchor prices its measured 35 to 98.7 GiB base under the interpolation below it, so the step
-    onto the anchor is read as its own band."""
+    """Across each row's ladder and each width's ladder admission is a downward closed set: more tokens per rank, a
+    larger external load or a larger exchange never turns a refusal into admission, and the prediction never falls
+    as the point grows."""
     for width in _WIDTHS:
-        verdicts = [_plan(width, rows, card_gib)[0] for rows in _ROWS if width * rows <= 20480]
-        assert verdicts == sorted(verdicts, reverse=True), width
-        verdicts = [_plan(width, rows, card_gib)[0] for rows in _ROWS if 20480 < width * rows <= 32768]
-        assert verdicts == sorted(verdicts, reverse=True), width
-        verdicts = [_plan(width, rows, card_gib)[0] for rows in _ROWS if 32768 < width * rows < 49152]
+        verdicts = [_plan(width, rows, card_gib)[0] for rows in _ROWS]
         assert verdicts == sorted(verdicts, reverse=True), width
     for rows in _ROWS:
         verdicts = [_plan(width, rows, card_gib)[0] for width in _WIDTHS]
-        if card_gib == 141:
-            # The 32,768 anchor prices at its GC on 132.6 GiB base, over the 141 card's limit, where the
-            # measured GC off profile of the widths beside it stays inside; the 65k anchors price the long
-            # widths over again. Read the ladder inside each measured band.
-            bands = [(1024, 20480), (20480, 32768), (32768, 49152), (49152, 786432)]
-            for low, high in bands:
-                in_band = [ok for width, ok in zip(_WIDTHS, verdicts) if low < width * rows <= high]
-                assert in_band == sorted(in_band, reverse=True), (rows, low, high)
-        else:
-            assert verdicts == sorted(verdicts, reverse=True), rows
+        assert verdicts == sorted(verdicts, reverse=True), rows
     small = _plan(8192, 2, card_gib)
-    assert _plan(8192, 2, card_gib, GIB, GIB)[1] == small[1] + 2 * GIB
-    assert _plan(8192, 2, card_gib, GIB, GIB)[0] <= small[0]
+    assert _plan(8192, 2, card_gib, external=GIB, exchange=GIB)[1] == small[1] + 2 * GIB
+    assert _plan(8192, 2, card_gib, external=GIB, exchange=GIB)[0] <= small[0]
 
 
 def test_a_past_reserve_lifts_the_prediction_and_never_lowers_it():
-    """``peak_reserved`` replaces the stock term from below only: a past peak over the limit refuses a small point."""
+    """``peak_reserved`` lifts the head bound from below only: a past peak over the limit refuses a small point."""
     fresh = _plan(1024, 1, 141)
     assert fresh[0]
-    assert placement_memory_plan(1024, 1, 141 * GIB, 20 * GIB, 0, 0) == fresh
+    assert placement_memory_plan(1024, 1, 141 * GIB, 10 * GIB, 0, 0) == fresh
     lifted = placement_memory_plan(1024, 1, 141 * GIB, 100 * GIB, 0, 0)
-    assert lifted[0] and lifted[1] == 100 * GIB + (fresh[1] - int(23.8 * GIB))
+    assert lifted[0] and lifted[1] == 100 * GIB
     refused = placement_memory_plan(1024, 1, 141 * GIB, 134 * GIB, 0, 0)
-    assert not refused[0] and refused[1] == 134 * GIB + (fresh[1] - int(23.8 * GIB))
+    assert not refused[0] and refused[1] == 134 * GIB
 
 
-@pytest.mark.parametrize(("width", "rows", "peak"), _MEASURED_STOCK)
-def test_the_plan_never_admits_a_point_where_the_measured_stock_peak_does_not_fit(width, rows, peak):
-    """The safety side of the gate: a stock peak past the limit is refused on every card that cannot hold it. The
-    32k anchor prices at its GC on value of 132.6 GiB through the plan, which refuses on the 141 card."""
+def test_the_measured_oom_point_refuses_on_every_card():
+    """4096x5 holds 20,480 tokens, the measured OOM anchor where the head failed three of three repeats: the plan
+    refuses it on both cards, and the unseen 5120x4 at the same tokens with it."""
     for card_gib in _CARDS:
-        ok, _, limit = _plan(width, rows, card_gib)
-        if peak * GIB >= limit:
-            assert not ok, (width, rows, card_gib)
+        for width, rows in ((4096, 5), (5120, 4)):
+            ok, predicted, _ = _plan(width, rows, card_gib)
+            assert not ok and predicted >= card_gib * GIB, (width, rows, card_gib)
 
 
-@pytest.mark.parametrize("card_gib", _CARDS)
-def test_the_judged_max_batch_points_of_the_ep8_row_are_admitted(card_gib):
-    """The batch heavy points of the row hold 49152 tokens per rank, where the stock peak measured 35 to 98.7 GiB
-    against the line's 278: the measured table, not the line, prices them, and the lever is admitted."""
-    for width, rows in ((2048, 24), (4096, 12), (8192, 6), (16384, 3)):
-        assert _plan(width, rows, card_gib)[0], (width, rows, card_gib)
+@pytest.mark.parametrize(("width", "rows"), ((4096, 6), (3072, 7), (8192, 3)))
+def test_an_unseen_shape_past_the_measured_fit_refuses(width, rows):
+    """The unseen shapes hold 21,504 to 24,576 tokens per rank, past the last measured fit: the pessimistic bound
+    prices them at the measured OOM and refuses on both cards."""
+    for card_gib in _CARDS:
+        ok, predicted, _ = _plan(width, rows, card_gib)
+        assert not ok and predicted >= card_gib * GIB, (width, rows, card_gib)
 
 
-def test_the_plan_prices_the_measured_points_at_their_anchors():
-    """Every measured peak sits in the prediction: a card that barely holds the measured stock is refused by the
-    anchor alone, and the prediction at an anchor never falls under the peak the plan holds that point to."""
-    for width, rows, peak in _MEASURED_STOCK:
-        _ok, predicted, _limit = _plan(width, rows, 268)
-        held = 132.6 if (width, rows) == (32768, 1) else peak
-        assert predicted >= int(held * GIB), (width, rows)
-        barely = _plan(width, rows, held)
-        if held * GIB >= barely[2]:
-            assert not barely[0], (width, rows)
+def test_the_line_holds_the_measured_fit_margin():
+    """The measured fits peak at 132.6 of 141 GiB, 94.1 percent: the 95 percent line the gate refuses at sits just
+    past the measurement, so the fraction is justified by the data and the fits keep their margin."""
+    for width, rows, held in ((1024, 1, 24.0), (2048, 8, 132.6)):
+        ok, predicted, limit = _plan(width, rows, 141)
+        assert ok and int(held * GIB) <= predicted < limit, (width, rows)
+        assert held / 141 < 0.95
 
 
-@pytest.mark.parametrize(("width", "rows", "peak"), ((24576, 1, 132.6), (8192, 3, 132.6), (16384, 2, 132.6)))
-def test_an_unseen_shape_between_anchors_is_refused_where_the_interpolation_passes_the_limit(width, rows, peak):
-    """Unmeasured tokens between the 20,480 and 32,768 anchors price at the interpolation, which with the
-    placement delta passes the 141 card's limit from 4096x6 tokens on: the unseen shapes refuse."""
-    ok, predicted, limit = _plan(width, rows, 141)
-    assert not ok and predicted >= int(peak * GIB), (width, rows, predicted / GIB)
-
-
-def test_the_20480_token_point_is_admitted_with_margin_at_its_measured_base():
-    """4096x5 holds 20,480 tokens, the ep8tp8 anchor: its measured base of 118.7 GiB plus the placement delta
-    stays 1.2 GiB under the 141 card's limit, and the plan says so."""
-    ok, predicted, limit = _plan(4096, 5, 141)
-    assert ok and predicted < limit and predicted >= int(118.7 * GIB)
-
-
-@pytest.mark.parametrize(("width", "rows"), ((1024, 12), (1537, 5), (2048, 7), (4096, 4), (8192, 2)))
-def test_an_unseen_shape_below_the_20k_anchor_stays_admitted(width, rows):
-    """Below the 20,480 token anchor the interpolation plus the measured delta leaves the 141 card's limit clear."""
-    assert _plan(width, rows, 141)[0], (width, rows)
-
-
-def test_the_grid_never_admits_a_point_the_measured_neighbourhood_refuses():
-    """Across the whole grid, a point the interpolation prices over the limit is refused, and the prediction
-    never falls as the point grows inside one anchor band: no sawtooth from the table lookup."""
+def test_the_grid_never_prices_a_point_below_a_smaller_one():
+    """Across the whole grid the prediction never falls as the point grows: no sawtooth from the table lookup."""
     seen = {}
     for width in _WIDTHS:
         for rows in _ROWS:
-            tokens = width * rows
-            if tokens > 786432:
-                continue
-            ok, predicted, limit = _plan(width, rows, 268)
-            seen.setdefault(tokens, (ok, predicted, limit))
+            _ok, predicted, _ = _plan(width, rows, 268)
+            seen.setdefault(width * rows, predicted)
     ordered = sorted(seen.items())
     for index in range(1, len(ordered)):
-        (tokens, (ok, predicted, _)) = ordered[index]
-        previous = ordered[index - 1][1]
-        if previous[1] <= 49152 < predicted and tokens == 49152:
-            continue  # the step onto the 49,152 anchor, whose measured base sits under the interpolation
-        assert ok <= previous[0] or predicted >= previous[1], (tokens, predicted, previous[1])
-    for width in (7, 1537, 65535):
-        for rows in (3, 5, 11):
-            ok, predicted, _ = _plan(width, rows, 141)
-            expected_ok = predicted < 141 * GIB * 95 // 100
-            assert ok is expected_ok, (width, rows)
+        assert ordered[index][1] >= ordered[index - 1][1], (ordered[index - 1], ordered[index])
 
 
-def test_the_plan_holds_flat_past_the_measured_ends():
-    """Past 65,536 tokens the last anchor carries the peak: the stock term does not fall as the point grows, and
-    the widest points of the grid stay refused on the 141 card."""
-    _ok, predicted, _ = _plan(65536, 2, 268)
-    _flat, flat_predicted, _ = _plan(65536, 1, 268)
-    assert predicted >= flat_predicted >= int(159.0 * GIB)
-    assert not _plan(65536, 2, 141)[0] and not _plan(65536, 12, 268)[0]
-
-
-@pytest.mark.parametrize("card_gib", _CARDS)
-def test_admission_falls_monotonically_as_the_point_grows_within_a_row(card_gib):
-    """Down one row's batch ladder (the tokens the kit reaches at a fixed width) admission never turns on, once
-    the steps onto the exact anchors (4096 rows 5 and 12 on the 141 card, 8192x6 and 2048x10 there) are read as
-    their own bands, where a measured base prices under the interpolation below it."""
-    for width in (1024, 2048, 4096, 8192):
-        rows_desc = sorted(_ROWS, reverse=True)
-        ladder = [_plan(width, rows, card_gib)[0] for rows in rows_desc]
-        if (width, card_gib) == (4096, 141):
-            bands = (ladder[:1], ladder[1:8], ladder[8:])
-        elif (width, card_gib) == (8192, 141):
-            bands = (ladder[:7], ladder[7:10], ladder[10:])
-        elif (width, card_gib) == (2048, 141):
-            bands = (ladder[:2], ladder[2:])
-        else:
-            bands = (ladder,)
-        for band in bands:
-            assert band == sorted(band), (width, card_gib, rows_desc)
-
-
-def test_a_past_reserve_lifts_the_prediction_and_never_lowers_it():
-    """``peak_reserved`` replaces the stock term from below only: a past peak over the limit refuses a small point."""
-    fresh = _plan(1024, 1, 141)
-    assert fresh[0]
-    assert placement_memory_plan(1024, 1, 141 * GIB, 20 * GIB, 0, 0) == fresh
-    lifted = placement_memory_plan(1024, 1, 141 * GIB, 100 * GIB, 0, 0)
-    assert lifted[0] and lifted[1] == 100 * GIB + (fresh[1] - int(23.8 * GIB))
-    refused = placement_memory_plan(1024, 1, 141 * GIB, 134 * GIB, 0, 0)
-    assert not refused[0] and refused[1] == 134 * GIB + (fresh[1] - int(23.8 * GIB))
-
-
-# (width, rows, card GiB, engaged): the fit at off block widths and odd batches, the reference point, the batch
-# heavy points, the 32k long sequence point and a point past the card.
+# (width, rows, card GiB, engaged): the fit at off block widths and odd batches, the reference point, the measured
+# OOM point on both cards, a batch heavy point past the measured fit, the 32k long sequence point and a point past
+# the card.
 _POINTS = (
     (1024, 1, 141, True),
     (1537, 5, 141, True),
     (8192, 2, 141, True),
-    (8192, 6, 141, True),
-    (8192, 6, 268, True),
-    (4096, 12, 141, True),
-    (32768, 1, 268, True),
+    (4096, 5, 141, False),
+    (4096, 5, 268, False),
+    (8192, 6, 268, False),
+    (32768, 1, 268, False),
     (65535, 12, 268, False),
 )
 

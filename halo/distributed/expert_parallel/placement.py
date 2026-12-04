@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from math import ceil
 
 import torch
 import torch.distributed as dist
@@ -14,32 +13,28 @@ ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
 _GIB = 1024**3
 
 
-# Measured stock peaks of the gpt-oss-20b-sft-ep8 row, keyed by tokens per rank and ascending in tokens: the
-# ep8tp8 anchor at 20,480 and the GC on anchor at 32,768 come from the throughput benchmarks, the rest from
-# rows.yaml's fits note and the max batch probe (memory-gates.md). The GC on value stands where GC state differs.
-_MEASURED_STOCK_GIB = ((1024, 23.8), (20480, 118.7), (32768, 132.6), (49152, 98.7), (65536, 159.0))
+# Measured placement head reserved peaks of the gpt-oss-20b-sft-ep8 row, keyed by shape: 24.0 GiB at 1024x1 and
+# 123.2 at 8192x2 (the A/B fits), 132.6 at 2048x8 (94.1 percent of the 141 GiB card, the tightest measured fit), and
+# the 4096x5 OOM (three of three repeats against a base fit of one of three at 118.7 GiB), whose reserved has no
+# reading, so the shape is refused.
+_HEAD_MEASURED_GIB = ((1024, 1, 24.0), (8192, 2, 123.2), (2048, 8, 132.6), (4096, 5, None))
+# The pessimistic reserved bound an unmeasured shape takes, keyed by tokens per rank and ascending: 24.0 GiB at 1,024
+# and 132.6 up to 16,384 (the largest measured fit). A point past the last fit has no reserved upper bound and refuses.
+_HEAD_TOKEN_BOUND_GIB = ((1024, 24.0), (16384, 132.6))
 
 
-def _stock_peak(tokens: int) -> int:
-    """The stock peak a point is held to, in bytes. Measured peaks are not a line in tokens (98.7 at 24 rows
-    against 159 at one row of 32k), so an exact anchor stands and an unmeasured point takes the larger of the
-    interpolation between its bracketing anchors and the nearest measured peak above it, held flat past the end."""
-    pairs = [(known, int(peak * _GIB)) for known, peak in _MEASURED_STOCK_GIB]
-    for known, peak in pairs:
-        if known == tokens:
+def _head_bound(width: int, rows: int) -> float | None:
+    """The head reserved a point is held to, in GiB. A measured shape stands at its own reserved or OOM; an
+    unmeasured shape takes the pessimistic bound of the nearest measured anchor at or above its tokens, and a point
+    past the last measured fit has no reserved upper bound, so the plan refuses it."""
+    for known_width, known_rows, peak in _HEAD_MEASURED_GIB:
+        if (known_width, known_rows) == (width, rows):
             return peak
-    lower = upper = None
-    for known, peak in pairs:
-        if known < tokens:
-            lower = (known, peak)
-        elif upper is None:
-            upper = (known, peak)
-    if lower is None:
-        return pairs[0][1]
-    if upper is None:
-        return pairs[-1][1]
-    interpolated = lower[1] + (tokens - lower[0]) * (upper[1] - lower[1]) // (upper[0] - lower[0])
-    return max(interpolated, upper[1])
+    tokens = width * rows
+    for known, peak in _HEAD_TOKEN_BOUND_GIB:
+        if tokens <= known:
+            return peak
+    return None
 
 
 def placement_memory_plan(
@@ -49,12 +44,13 @@ def placement_memory_plan(
     limit = total * 95 // 100
     if min(width, rows, total) <= 0:
         return False, 0, limit
-    tokens = width * rows
-    # Stock term: the measured anchors at the point's tokens, interpolated and floored by the next anchor above.
-    # A past reserved peak lifts the prediction from below; reserve slack reached 18.1 GiB.
-    stock = max(_stock_peak(tokens), peak_reserved)
-    # Placement added 11.2 GiB allocated at 16384 tokens per rank. Bank exchange is independent of tokens.
-    predicted = stock + external + tokens * ceil(11.2 * _GIB / 16384) + exchange
+    # Head term: the measured reserved bound at the point's shape. A past reserved peak lifts it from below; reserve
+    # slack reached 18.1 GiB. The measured fits peak at 132.6 of 141 GiB (94.1 percent), so the 95 percent line keeps
+    # that whole margin on the card and refuses every point at or past the measured OOM.
+    bound = _head_bound(width, rows)
+    if bound is None:
+        return False, total, limit
+    predicted = max(int(bound * _GIB), peak_reserved) + external + exchange
     return predicted < limit, predicted, limit
 
 
