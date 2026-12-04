@@ -128,39 +128,10 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
-# The head chunk budget, as Liger's ``chunk_mem_const``: the transient logits one chunk of the fused head holds, in
-# units of one row's ``[V]`` slice. The kernel plans ``ceil(BT / inc_factor)`` rows per chunk from it with
-# ``inc_factor = ceil(V / (budget * H))``, so budget 1 gives 64 chunks and 8 gives 8 at every measured gpt-oss and
-# Gemma point, and each chunk streams the whole ``[V, H]`` weight and its ``[V, H]`` fp32 gradient. Not an applier
-# flag: ``sanitize_liger_config`` pops it out of ``liger_kernel_config`` and stamps it run-scoped on the model config,
-# which is where the fused loss reads it.
-LIGER_HEAD_CHUNK_BUDGET_KEY = "head_chunk_budget"
-LIGER_HEAD_CHUNK_BUDGET_ATTR = "_halo_liger_head_chunk_budget"
-
 # Liger's per-family training forward binds the fused loss as a module global, and a delegating family runs that
-# forward rather than this module's, so its budget and masked-row handling are applied by rebinding the name there.
+# forward rather than this module's, so the masked-row handling is applied by rebinding the name there.
 _DELEGATED_LOSS_MODULE = "liger_kernel.transformers.model.{}"
 _UNANCHORED_LOSS = "_halo_unanchored_fused_loss"
-
-
-def resolve_head_chunk_budget(user_config: dict) -> int | None:
-    """The ``head_chunk_budget`` popped out of ``user_config``, or ``None`` when the run leaves the kernel's own
-    default. Raises on anything but a positive integer, since a budget of 0 or a string would reach the kernel as a
-    planner input it cannot use."""
-    budget = user_config.pop(LIGER_HEAD_CHUNK_BUDGET_KEY, None)
-    if budget is None:
-        return None
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
-        raise ValueError(
-            f"liger_kernel_config {LIGER_HEAD_CHUNK_BUDGET_KEY} must be a positive integer (Liger's "
-            f"chunk_mem_const, which sizes one chunk of the fused head), got {budget!r}."
-        )
-    return budget
-
-
-def head_chunk_budget(model_config) -> int | None:
-    """The ``chunk_mem_const`` this run configured for Liger's fused head, or ``None`` for the kernel's own default."""
-    return getattr(model_config, LIGER_HEAD_CHUNK_BUDGET_ATTR, None)
 
 
 def _supervised_rows(
@@ -195,11 +166,10 @@ def _supervised_rows(
     return rows[supervised], targets[supervised]
 
 
-def _anchored_fused_loss(loss_fn: Callable, budget: int | None) -> Callable:
-    """``loss_fn`` with this run's head chunk budget and only the supervised rows: the budget overrides the one its
-    caller passes, as the kernel's own default would otherwise win, and the gather keeps the masked rows off the
-    head. Re-anchoring unwraps the previous wrapper, so two applications do not stack. The parameters mirror
-    ``LigerForCausalLMLoss``, which is how Liger's own forward calls it."""
+def _gathered_fused_loss(loss_fn: Callable) -> Callable:
+    """``loss_fn`` with only the supervised rows reaching the head. Re-anchoring unwraps the previous wrapper, so two
+    applications do not stack. The parameters mirror ``LigerForCausalLMLoss``, which is how Liger's own forward calls
+    it."""
     original = getattr(loss_fn, _UNANCHORED_LOSS, loss_fn)
 
     @functools.wraps(original)
@@ -227,8 +197,6 @@ def _anchored_fused_loss(loss_fn: Callable, budget: int | None) -> Callable:
         if rows is not None:
             hidden_states, shift_labels = rows
             labels = None
-        if budget is not None:
-            kwargs["chunk_mem_const"] = budget
         return original(
             hidden_states=hidden_states,
             lm_head_weight=lm_head_weight,
@@ -247,11 +215,10 @@ def _anchored_fused_loss(loss_fn: Callable, budget: int | None) -> Callable:
     return fused_loss
 
 
-def anchor_delegated_fused_head(model_type: str, budget: int | None) -> bool:
-    """Rebind the fused loss Liger's own training forward for ``model_type`` calls, so this run's head chunk budget
-    reaches the kernel on a family whose forward comes from upstream. Idempotent, re-anchoring from the original
-    loss each time; the last applied budget wins for the process, as the name is module state. Returns whether
-    Liger's forward for ``model_type`` was found."""
+def anchor_delegated_fused_head(model_type: str) -> bool:
+    """Rebind the fused loss Liger's own training forward for ``model_type`` calls, so the supervised rows gather
+    reaches the head on a family whose forward comes from upstream. Idempotent, re-anchoring from the original loss
+    each time. Returns whether Liger's forward for ``model_type`` was found."""
     try:
         module = importlib.import_module(_DELEGATED_LOSS_MODULE.format(model_type))
     except ModuleNotFoundError:
@@ -259,7 +226,7 @@ def anchor_delegated_fused_head(model_type: str, budget: int | None) -> bool:
     loss_fn = getattr(module, "LigerForCausalLMLoss", None)
     if loss_fn is None:
         return False
-    module.LigerForCausalLMLoss = _anchored_fused_loss(loss_fn, budget)
+    module.LigerForCausalLMLoss = _gathered_fused_loss(loss_fn)
     return True
 
 
@@ -281,9 +248,6 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
-    budget = head_chunk_budget(model.config)
-    if budget is not None:
-        kwargs = {**kwargs, "chunk_mem_const": budget}
     rows = _supervised_rows(
         fused_hidden_states,
         labels,

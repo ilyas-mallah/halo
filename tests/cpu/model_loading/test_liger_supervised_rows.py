@@ -177,7 +177,7 @@ def test_the_delegated_forward_hands_the_head_the_supervised_rows(monkeypatch):
         return _fused_loss(**kwargs), None, None, None
 
     monkeypatch.setattr(gpt_oss, "LigerForCausalLMLoss", capture)
-    assert cross_entropy.anchor_delegated_fused_head("gpt_oss", None) is True
+    assert cross_entropy.anchor_delegated_fused_head("gpt_oss") is True
     loss = gpt_oss.LigerForCausalLMLoss(
         hidden_states=hidden_states,
         lm_head_weight=model.lm_head.weight,
