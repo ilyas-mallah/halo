@@ -18,11 +18,22 @@ from halo.kernels.gate_lerp import (
     supports_fused_gate_lerp,
     warm_fused_gate_lerp_kernels,
 )
+from halo.kernels.gated_output import (
+    fused_gated_output,
+    supports_fused_gated_output,
+    warm_fused_gated_output_kernels,
+)
 from halo.kernels.l2_clip import (
     fused_l2_clip,
     fused_scaled_l2_clip,
     supports_fused_l2_clip,
     warm_fused_l2_clip_kernels,
+)
+from halo.kernels.residual_add import (
+    fused_residual_add,
+    fused_residual_downcast,
+    supports_fused_residual_add,
+    warm_fused_residual_add_kernels,
 )
 from halo.kernels.rms_norm import (
     fused_rms_norm,
@@ -114,6 +125,211 @@ def _swiglu_forward(upstream):
         return fused_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
 
     return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """The output projection's eager fp32 gate (cast, sigmoid, cast, multiply, cast) as one fused Triton kernel pair
+    with our own backward on CUDA; CPU and the parity tests keep upstream's chain."""
+
+    @functools.wraps(upstream)
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not supports_fused_gated_output(attn_output):
+            return upstream(self, attn_output, hidden_states)
+        return self.linear(fused_gated_output(attn_output, self.gate_proj(hidden_states)))
+
+    return forward
+
+
+def _decoder_residual(self, block_residual: torch.Tensor, block_states: torch.Tensor, hidden_states: torch.Tensor):
+    """The decoder layer's fp32 residual: the post-attention conv output and the block residual summed in fp32, one
+    fused launch on CUDA and the eager two casts and add elsewhere. A block boundary keeps only the cast and stores
+    the input as the next block state."""
+    if self.is_block_boundary:
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        return block_states, hidden_states.float()
+    if supports_fused_residual_add(hidden_states):
+        return block_states, fused_residual_add(block_residual, hidden_states)
+    return block_states, block_residual.float() + hidden_states.float()
+
+
+def _decoder_residual_return(residual: torch.Tensor, hidden_states: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The closing ``(residual + post-mlp conv output).to(dtype)`` summed in fp32: one fused launch on CUDA, the eager
+    add and cast elsewhere."""
+    if supports_fused_residual_add(hidden_states):
+        return fused_residual_downcast(residual, hidden_states, dtype)
+    return (residual + hidden_states).to(dtype)
+
+
+def _sliding_decoder_forward(
+    self,
+    hidden_states,
+    block_states,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    **kwargs,
+):
+    """Inkling 2's sliding decoder layer with the residual casts fused; everything else is upstream's forward."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    if self.attention_input is not None:
+        hidden_states = self.attention_input(block_states, hidden_states)[0]
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.input_layernorm(hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    block_states, residual = _decoder_residual(self, block_residual, block_states, hidden_states)
+    hidden_states = self.mlp_input(block_states, residual)[0]
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return _decoder_residual_return(residual, hidden_states, dtype)
+
+
+def _full_decoder_forward(
+    self,
+    hidden_states,
+    block_states,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    **kwargs,
+):
+    """Inkling 2's full decoder layer with the residual casts fused; everything else is upstream's forward."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    if self.attention_input is None:
+        query_hidden_states = key_hidden_states = value_hidden_states = hidden_states
+    else:
+        query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    block_states, residual = _decoder_residual(self, block_residual, block_states, hidden_states)
+    hidden_states = self.mlp_input(block_states, residual)[0]
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return _decoder_residual_return(residual, hidden_states, dtype)
+
+
+def _sliding_loop_decoder_forward(
+    self,
+    hidden_states,
+    block_states,
+    messages=None,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset=0,
+    **kwargs,
+):
+    """Inkling-2-Mini's looped sliding decoder layer with the residual casts fused; everything else is upstream's
+    forward."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    hidden_states = self.attention_input(block_states, hidden_states)[0]
+
+    if messages is None:
+        query_hidden_states = key_hidden_states = value_hidden_states = self.input_layernorm(hidden_states)
+    else:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_hidden_states = self.input_layernorm(self.q_message_gate(hidden_states, query_message))
+        key_hidden_states = self.input_layernorm(self.k_message_gate(hidden_states, key_message))
+        value_hidden_states = self.input_layernorm(self.v_message_gate(hidden_states, value_message))
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=query_hidden_states.to(dtype),
+        key_hidden_states=key_hidden_states.to(dtype),
+        value_hidden_states=value_hidden_states.to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+
+    block_states, residual = _decoder_residual(self, block_residual, block_states, hidden_states)
+    hidden_states = self.mlp_input(block_states, residual)[0]
+    if messages is not None:
+        hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    return _decoder_residual_return(residual, hidden_states, dtype)
+
+
+def _full_loop_decoder_forward(
+    self,
+    hidden_states,
+    block_states,
+    messages=None,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset=0,
+    **kwargs,
+):
+    """Inkling-2-Mini's looped full decoder layer with the residual casts fused; everything else is upstream's
+    forward."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
+
+    if messages is not None:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_hidden_states = self.q_message_gate(query_hidden_states, query_message)
+        key_hidden_states = self.k_message_gate(key_hidden_states, key_message)
+        value_hidden_states = self.v_message_gate(value_hidden_states, value_message)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+
+    block_states, residual = _decoder_residual(self, block_residual, block_states, hidden_states)
+    hidden_states = self.mlp_input(block_states, residual)[0]
+    if messages is not None:
+        hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    return _decoder_residual_return(residual, hidden_states, dtype)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -211,10 +427,22 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
+_DECODER_BODIES = {
+    "Inkling2SlidingDecoderLayer": _sliding_decoder_forward,
+    "Inkling2LoopSlidingDecoderLayer": _sliding_decoder_forward,
+    "Inkling2FullDecoderLayer": _full_decoder_forward,
+    "Inkling2LoopFullDecoderLayer": _full_decoder_forward,
+    "Inkling2LoopSlidingLoopDecoderLayer": _sliding_loop_decoder_forward,
+    "Inkling2LoopFullLoopDecoderLayer": _full_loop_decoder_forward,
+}
+
+
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer.
+    The body is the layer's forward with the residual casts fused, dispatched on the class; an unknown class falls back
+    to upstream's un-fused forward."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -233,7 +461,8 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
-            return upstream(self, *args, **kwargs)
+            body = _DECODER_BODIES.get(type(self).__name__, lambda self, *a, **k: upstream(self, *a, **k))
+            return body(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
@@ -360,6 +589,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "l2_clip": cls("L2Clip").forward,
         "scaled_l2_clip": cls("ScaledL2Clip").forward,
         "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
+        "gated_output_projection": cls("GatedOutputProjection").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(upstream["rms_norm"], ("self", "hidden_states"), "_rms_norm_forward")
@@ -371,6 +601,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
     )
     verify_upstream_parameters(upstream["softcapped_swiglu"], ("self", "gate", "up"), "_swiglu_forward")
+    verify_upstream_parameters(
+        upstream["gated_output_projection"],
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     verify_upstream_parameters(
         upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
@@ -403,6 +638,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
     patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
     patch_layer_forward(cls("SoftcappedSwiGLU"), _swiglu_forward(upstream["softcapped_swiglu"]))
+    patch_layer_forward(
+        cls("GatedOutputProjection"),
+        _gated_output_projection_forward(upstream["gated_output_projection"]),
+    )
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -493,12 +732,63 @@ def _warm_inkling2_gate_lerps(model) -> None:
                 warm_fused_gate_lerp_kernels(device, torch.float32, module.message_gate_proj.out_features)
 
 
+_DECODER_LAYER_CLASSES = (
+    inkling2_modeling.Inkling2SlidingDecoderLayer,
+    inkling2_modeling.Inkling2FullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopSlidingDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer,
+)
+_GATED_OUTPUT_CLASSES = (
+    inkling2_modeling.Inkling2GatedOutputProjection,
+    inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
+)
+
+
+def _gated_output_layouts(model) -> set[tuple]:
+    """``(device, x dtype, width)`` of each gated output projection; the gate and the gated attention output share the
+    attention width ``num_heads * head_dim``, the output linear's input width."""
+    return {
+        (module.gate_proj.weight.device, model.dtype, module.linear.weight.shape[-1])
+        for module in model.modules()
+        if isinstance(module, _GATED_OUTPUT_CLASSES)
+    }
+
+
+def _residual_add_layouts(model) -> set[tuple]:
+    """``(device, x dtype, width)`` of each decoder layer's residual adds, both ``hidden_size`` wide."""
+    return {
+        (module.post_attention_layernorm.weight.device, model.dtype, module.post_attention_layernorm.weight.numel())
+        for module in model.modules()
+        if isinstance(module, _DECODER_LAYER_CLASSES)
+    }
+
+
+def _warm_inkling2_gated_outputs(model) -> None:
+    if not torch.cuda.is_available():
+        return
+    for device, dtype, width in sorted(_gated_output_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_fused_gated_output_kernels(device, dtype, width)
+
+
+def _warm_inkling2_residual_adds(model) -> None:
+    if not torch.cuda.is_available():
+        return
+    for device, dtype, width in sorted(_residual_add_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_fused_residual_add_kernels(device, dtype, width)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_rms_norms)
     register_kernel_warmup(_warm_inkling2_l2_clips)
     register_kernel_warmup(_warm_inkling2_swiglus)
     register_kernel_warmup(_warm_inkling2_gate_lerps)
+    register_kernel_warmup(_warm_inkling2_gated_outputs)
+    register_kernel_warmup(_warm_inkling2_residual_adds)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

@@ -1,61 +1,94 @@
-"""The Inkling 2 fusion stack in the loader's order (family patches, Liger, then the model is built): one training step
-of each family's tiny model must reach every fused kernel (L2 clip, softcapped SwiGLU, and the gate mix on Mini) while
-Liger keeps the weighted norm. Each kernel's own numerics are proven in its kernel test."""
+"""One Inkling 2 training step reaches the family kernels and Liger's fused loss in the loader's patch order."""
 
 import pytest
 import torch
+from transformers.loss.loss_utils import ForCausalLMLoss
 
+from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-_SUPPORTS = ("supports_fused_l2_clip", "supports_fused_softcapped_swiglu", "supports_fused_gate_lerp")
+_SUPPORTS = (
+    "supports_fused_rms_norm",
+    "supports_fused_l2_clip",
+    "supports_fused_softcapped_swiglu",
+    "supports_fused_gate_lerp",
+    "supports_fused_gated_output",
+    "supports_fused_residual_add",
+)
+_COMMON_KERNELS = {"rms", "l2", "scaled_l2", "swiglu", "gated_output", "residual", "downcast", "flce"}
 
 
 def _eager_swiglu(gate, up, gate_softcap, up_softcap):
+    dtype = gate.dtype
     gate, up = gate.float(), up.float()
     out = (
         torch.tanh(gate / gate_softcap) * gate_softcap * torch.sigmoid(gate) * torch.tanh(up / up_softcap) * up_softcap
     )
-    return out.to(gate.dtype)
+    return out.to(dtype)
 
 
 def _eager_gate_lerp(forget, gain, hidden, message):
     return (1.0 - forget) * hidden + gain * message
 
 
+def _eager_head_loss(hidden_states, lm_head_weight, labels, final_logit_softcapping, **kwargs):
+    logits = (hidden_states @ lm_head_weight.T).float()
+    cap = final_logit_softcapping
+    logits = cap * torch.tanh(logits / cap)
+    return ForCausalLMLoss(logits, labels, logits.shape[-1], shift_labels=kwargs["shift_labels"])
+
+
 @pytest.mark.parametrize(
     ("tiny", "expected"),
-    [("inkling2_text", {"l2", "swiglu"}), ("inkling2_loop_text", {"l2", "swiglu", "gate"})],
+    [("inkling2_text", _COMMON_KERNELS), ("inkling2_loop_text", _COMMON_KERNELS | {"gate"})],
 )
 def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, monkeypatch):
     apply_inkling2_patches()
-    config = tiny_family_model(TINY_MOE_FAMILIES[tiny]).config
-    assert apply_liger_kernel(config)["rms_norm"] is True
-    model = tiny_family_model(TINY_MOE_FAMILIES[tiny])
+    tiny_family = TINY_MOE_FAMILIES[tiny]
+    overrides = {"n_layers_per_attn_res_block": 2}
+    config = tiny_family_model(tiny_family, overrides=overrides).config
+    applied = apply_liger_kernel(config)
+    assert applied["rms_norm"] and applied["fused_linear_cross_entropy"]
+    model = tiny_family_model(tiny_family, overrides=overrides)
 
-    reached = dict.fromkeys(("l2", "swiglu", "gate"), 0)
+    reached = set()
 
     def recorder(key, eager):
         def run(*args, **kwargs):
-            reached[key] += 1
+            reached.add(key)
             return eager(*args, **kwargs)
 
         return run
 
     for name in _SUPPORTS:
         monkeypatch.setattr(family, name, lambda x: True)
+    monkeypatch.setattr(family, "fused_rms_norm_unweighted", recorder("rms", lambda x, eps: x))
+    monkeypatch.setattr(family, "fused_rms_norm", lambda *args: pytest.fail("Liger must own the weighted RMS norm"))
     monkeypatch.setattr(family, "fused_l2_clip", recorder("l2", lambda x, threshold: x))
-    monkeypatch.setattr(family, "fused_scaled_l2_clip", lambda x, scale, threshold: x)
+    monkeypatch.setattr(family, "fused_scaled_l2_clip", recorder("scaled_l2", lambda x, scale, threshold: x))
     monkeypatch.setattr(family, "fused_softcapped_swiglu", recorder("swiglu", _eager_swiglu))
     monkeypatch.setattr(family, "fused_gate_lerp", recorder("gate", _eager_gate_lerp))
+    monkeypatch.setattr(
+        family, "fused_gated_output", recorder("gated_output", lambda x, gate: x * torch.sigmoid(gate))
+    )
+    monkeypatch.setattr(family, "fused_residual_add", recorder("residual", lambda a, b: a.float() + b.float()))
+    monkeypatch.setattr(family, "fused_residual_downcast", recorder("downcast", lambda a, b, dtype: (a + b).to(dtype)))
+    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", recorder("flce", _eager_head_loss))
 
     model.train()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     ids = torch.randint(3, 500, (1, 40))
     model(input_ids=ids, labels=ids).loss.backward()
-    assert {key for key, count in reached.items() if count} == expected, reached
+    assert reached == expected
+
+
+@pytest.mark.parametrize("tiny", ("inkling2_text", "inkling2_loop_text"))
+def test_residual_warmup_finds_full_and_sliding_layers(tiny):
+    model = tiny_family_model(TINY_MOE_FAMILIES[tiny])
+    assert family._residual_add_layouts(model) == {(torch.device("cpu"), model.dtype, model.config.hidden_size)}
 
 
 if __name__ == "__main__":
