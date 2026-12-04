@@ -1,5 +1,7 @@
 """The fp32 update arithmetic and launch selection."""
 
+import re
+
 import pytest
 import torch
 from torch import Tensor, nn
@@ -23,6 +25,22 @@ def _fp32_reference(p, grad, ea, easq, hparams, scale):
     easq = _fma(grad, grad, beta2 * easq) if alpha2 == 1 else _fma(alpha2, grad * grad, beta2 * easq)
     denom = easq.sqrt() * inv_bc2 + eps
     return _fma(-lr, ea / denom, p * wd), ea, easq
+
+
+def _record_fp32_launches(monkeypatch) -> list:
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(_, __, ___, ____, index, *args, **kwargs):
+                launches.append((grid, index.tolist()[adamw_bf16._ROW_NUMEL.value], kwargs))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
+    monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
+    return launches
 
 
 @pytest.mark.parametrize("weight_decay", [0.0, 0.125])
@@ -83,18 +101,7 @@ def test_fp32_reference_against_eager(weight_decay, scale, exact):
 
 @pytest.mark.parametrize("guarded", [False, True])
 def test_fp32_launches_only_matching_contiguous_shards(monkeypatch, guarded):
-    launches = []
-
-    class Kernel:
-        def __getitem__(self, grid):
-            def launch(_, __, ___, ____, index, *args, **kwargs):
-                launches.append((grid, index.tolist()[adamw_bf16._ROW_NUMEL.value], kwargs))
-
-            return launch
-
-    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
-    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
-    monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
+    launches = _record_fp32_launches(monkeypatch)
     packed = [_CudaParameter(torch.ones(n)) for n in (1025, 2049, 0)]
     strided = _CudaParameter(torch.ones(3, 5).t())
     mixed = _CudaParameter(torch.ones(1027))
@@ -150,6 +157,22 @@ def test_fp32_kernel_compiles_offline(arch, width, aligned):
     )
     assert "sqrt.rn.f32" in asm["ptx"]
     assert "div.rn.f32" in asm["ptx"]
+    # An unqualified mul or add is one ptxas may contract into an fma the eager CUDA update does not take.
+    arithmetic = re.findall(r"^\s*(?:mul|add|sub)\.(?:[a-z]+\.)*f32\b", asm["ptx"], re.M)
+    assert arithmetic and all(".rn." in op for op in arithmetic), arithmetic
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_switch_selects_the_fp32_step(monkeypatch, switch):
+    monkeypatch.setenv("HALO_FUSED_FP32_ADAMW", switch)
+    launches = _record_fp32_launches(monkeypatch)
+    p = _CudaParameter(torch.ones(1025))
+    p.grad = torch.ones_like(p)
+    AdamWBF16([("w", p)], lr=0.125).step()
+
+    assert [sizes for _, sizes, _ in launches] == ([[1025]] if switch == "1" else [])
+    # The mocked launch writes nothing, so only the eager update moves the weight.
+    assert bool(torch.all(p < 1)) == (switch == "0")
 
 
 def test_fp32_kernel_interpreted_with_device_skip():

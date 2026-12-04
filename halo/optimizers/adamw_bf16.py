@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -474,7 +475,8 @@ def _eager_adam_bf16_step(
 
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
-    """AdamW with stochastic rounding for bf16 and a fused step for contiguous CUDA shards."""
+    """AdamW with stochastic rounding for bf16 and a fused step for contiguous CUDA shards. ``HALO_FUSED_FP32_ADAMW=0``
+    keeps fp32 shards on the eager update."""
 
     def __init__(
         self,
@@ -497,6 +499,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
+        self._fused_fp32 = use_triton and env_flag("HALO_FUSED_FP32_ADAMW", default=True)
         self._grad_scale: Tensor | None = None
 
     def defer_grad_scale(self, scale: Tensor) -> None:
@@ -537,7 +540,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
 
                 tensors = None
-                if self._use_triton and p.is_cuda and p.dtype in (torch.bfloat16, torch.float32):
+                if p.is_cuda and (
+                    (p.dtype == torch.bfloat16 and self._use_triton) or (p.dtype == torch.float32 and self._fused_fp32)
+                ):
                     tensors = _local_shards(p, state)
                     local_shape = tensors[0].shape
                     if p.dtype == torch.float32 and not all(
@@ -625,8 +630,10 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             if launch_device is None
             else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
         )
+        fp32_on_cuda = any(p.is_cuda for g in grouped for p in g["params"] if p.dtype == torch.float32)
+        fp32_step = "fused Triton step" if fp32_on_cuda and optimizer._fused_fp32 else "eager step"
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
-            f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
+            f"{fp32_count / 1e6:.1f}M fp32 params ({fp32_step})"
         )
     return optimizer
