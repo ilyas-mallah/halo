@@ -618,6 +618,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_liger_rope_repeated_calls.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=300
     ),
+    "kernels/test_sync_free_cross_entropy.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=300
+    ),
     "kernels/test_fla_blackwell_autotune.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600),
     "kernels/test_gated_delta_torch_backward.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600
@@ -778,6 +781,7 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/cp/test_cp_correctness.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "cp", "qwen3"), timeout=600
     ),
+    "trainers/sft/test_sft_step_graph.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "trainers/sft/test_sft_hybrid_cp.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "cp", "qwen3"),

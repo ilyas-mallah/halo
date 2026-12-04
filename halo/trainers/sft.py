@@ -129,6 +129,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    SUPPORTS_STEP_GRAPH = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -177,6 +178,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    def _step_graph_metric_sinks(self) -> tuple[WorldMetrics, ...]:
+        return (self._loss_metrics["train"],)
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

@@ -2,18 +2,22 @@
 """``DistributedTrainerMixin``'s composition: which sub-mixin owns what, and where its zero-arg ``super()`` calls land.
 Both are silent when broken: a typo in the bases tuple drops a method, and a base in between intercepts ``super()``."""
 
+import inspect
+
 import pytest
 
 from halo.trainers.construction.accelerator import AcceleratorMixin
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
+from halo.trainers.loop.step_graph import StepGraphMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
+from halo.trainers.sft import DistributedSFTTrainer
 
 # name -> the sub-mixin that must own it, so an owner change stays MRO-visible from the composed class.
 _OWNERSHIP = {
@@ -92,6 +96,15 @@ _OWNERSHIP = {
         "_sync_tp_replicated_grads",
         "_tp_per_head_norm_param_ids",
         "_tp_sharded_plain_param_ids",
+    ),
+    StepGraphMixin: (
+        "_capture_step_graph",
+        "_clip_or_replayed_norm",
+        "_install_step_graph",
+        "_replay_step_graph",
+        "_step_graph_metric_sinks",
+        "_step_graph_optimizer",
+        "_turn_step_graph_off",
     ),
     NonFiniteStepGuardMixin: (
         "_finalize_training",
@@ -219,6 +232,16 @@ def test_step_guard_timing_seam_is_carried_by_the_trainer_mixin():
     """The guard's ``get_batch_samples`` calls ``time_batch_fetches``, which only the token-metrics mixin owns."""
     assert _owner(DistributedTrainerMixin, "time_batch_fetches") is TokenMetricsMixin
     assert _owner(DistributedTrainerMixin, "get_batch_samples") is NonFiniteStepGuardMixin
+
+
+def test_the_trainers_own_step_counts_a_batch_before_the_step_graph_delegates():
+    """A replayed step returns from the graph mixin without reaching the base Trainer, so the trainer's own step must
+    have counted this batch's loss tokens and attention work before it delegates: counted once, not zero times."""
+    order = [base for base in DistributedSFTTrainer.__mro__ if "training_step" in base.__dict__]
+    assert order[:2] == [DistributedTrainerMixin, StepGraphMixin], [base.__name__ for base in order]
+    body = inspect.getsource(DistributedTrainerMixin.training_step)
+    for count in ("_accumulate_unmasked_output_tokens", "_accumulate_attention_flops"):
+        assert body.index(count) < body.index("super().training_step"), f"{count} runs after the delegation"
 
 
 def test_sibling_mixins_declare_no_overlapping_methods():

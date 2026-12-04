@@ -259,6 +259,19 @@ def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor
     return segment_marker_kwargs(torch.arange(input_ids.shape[1]).unsqueeze(0), SegmentMarkers(cu_seq_lens=True))
 
 
+def is_single_row_varlen_batch(batch: Mapping[str, Any]) -> bool:
+    """Whether ``batch`` carries the varlen set of one document spanning its one row, which
+    :func:`single_row_varlen_kwargs` adds only where the row holds no padding."""
+    input_ids, cu_seq_lens = batch.get("input_ids"), batch.get("cu_seq_lens_q")
+    return (
+        isinstance(input_ids, torch.Tensor)
+        and isinstance(cu_seq_lens, torch.Tensor)
+        and input_ids.shape[0] == 1
+        and cu_seq_lens.shape == (2,)
+        and batch.get("max_length_q") == input_ids.shape[1]
+    )
+
+
 def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:
     """Built from a single host copy of ``position_ids``. Empty for a row whose positions do not restart."""
     host = position_ids.cpu()

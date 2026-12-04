@@ -370,6 +370,17 @@ class WorldMetrics:
         """One value of the population whose ``q``-th percentile (``q`` in [0, 100]) the key reports."""
         self._record(key, "percentile", q, value)
 
+    def take_records(self) -> Records:
+        """The records made since the last flush, leaving none."""
+        records, self._records = self._records, {}
+        return records
+
+    def add_records(self, records: Records) -> None:
+        """Record ``records`` again, each tensor as a copy, so a later write to the original leaves this one."""
+        for key, (kind, rows) in records.items():
+            for values in rows:
+                self._record(key, kind, *(value.clone() if torch.is_tensor(value) else value for value in values))
+
     def _record(self, key: str, kind: str, *values: Count) -> None:
         recorded, records = self._records.setdefault(key, (kind, []))
         if recorded != kind:
