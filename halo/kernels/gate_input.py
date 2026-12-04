@@ -1,9 +1,6 @@
-"""Fused gate input for Inkling-2-Mini's ``Inkling2LoopMessageGate``: the eager chain it runs today (two fp32 casts, the
-unweighted norm of the hidden state and of the message, the concatenation on the last axis and the cast into the
-projection's dtype) as one Triton kernel pair with our own analytic backward. One program per row, two halves: it forms
-each half's reciprocal square root over column chunks and writes the normalised half straight into its slot of the single
-output, so neither fp32 normalised tensor nor the fp32 concatenation exists. The backward applies the unweighted norm's
-closed form to each half and writes both gradients in one launch.
+"""Fused gate input for Inkling-2-Mini's ``Inkling2LoopMessageGate``: the two unweighted norms of the hidden state and of
+the message, their concatenation on the last axis and the cast into the rank projection's dtype, as one Triton kernel pair
+with its own analytic backward. One program per row, so no fp32 normalised copy and no fp32 concatenation is written.
 """
 
 from __future__ import annotations
