@@ -1,6 +1,7 @@
 """Readers for the toolkit's env knobs (``HALO_``/``DIST_``/``VLLM_``/``SGLANG_``/``NVLINK_``); launcher, HF and OS
-variables are read raw at their owner. Also the scoped pin of a variable a library reads at each call. The body is
-stdlib-only, but importing it runs ``halo/__init__.py``."""
+variables are read raw at their owner. Also the scoped pin of a variable a library reads at each call, and the one
+allocator conf the caching allocator reads when it first allocates. The body is stdlib-only, but importing it runs
+``halo/__init__.py``."""
 
 import logging
 import os
@@ -159,6 +160,33 @@ def env_pinned(name: str, value: str) -> Iterator[None]:
             os.environ.pop(name, None)
         else:
             os.environ[name] = previous
+
+
+# The caching allocator's conf and the three names PyTorch reads it from: the CUDA spelling every supported version
+# reads, its newer alias, and the HIP twin. A run that exports any of them has decided its allocator for itself.
+ALLOCATOR_CONF_NAME = "PYTORCH_CUDA_ALLOC_CONF"
+ALLOCATOR_CONF_NAMES = (ALLOCATOR_CONF_NAME, "PYTORCH_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+EXPANDABLE_SEGMENTS_CONF = "expandable_segments:True"
+
+
+def apply_expandable_segments() -> bool:
+    """Ask the caching allocator for expandable segments, unless the run already carries an allocator conf.
+
+    PyTorch reads this conf once, when it first allocates, so a caller has to run before the first CUDA allocation and a
+    write after it changes nothing: the call in ``halo/__init__.py`` sits ahead of its ``import torch`` for that reason.
+    Expandable segments return a freed block to the pool as a segment the allocator can grow, so a step whose shapes
+    churn (a head rebuilt at every length, an exchange buffer resized with the token count) holds the bytes it uses
+    instead of a rounded block per distinct size. That is the reserved over allocated gap, and reserved is the number a
+    node runs out of. Returns whether it wrote the conf.
+
+    The conf moves where a block comes from, never what is in one, so the values a step produces are unchanged. A run
+    that sets any of :data:`ALLOCATOR_CONF_NAMES`, even to ``max_split_size_mb`` alone, keeps its own and the guard
+    stands down.
+    """
+    if any(_is_set(os.environ.get(name)) for name in ALLOCATOR_CONF_NAMES):
+        return False
+    os.environ[ALLOCATOR_CONF_NAME] = EXPANDABLE_SEGMENTS_CONF
+    return True
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.
