@@ -781,6 +781,7 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/cp/test_cp_correctness.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "cp", "qwen3"), timeout=600
     ),
+    "trainers/sft/test_sft_step_graph.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "trainers/sft/test_sft_hybrid_cp.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "cp", "qwen3"),
