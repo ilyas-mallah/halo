@@ -15,10 +15,13 @@ _CAST_SIGNATURE = {
     "amax_in_ptr": "*fp32",
     "amax_out_ptr": "*fp32",
     "deq_ptr": "*fp32",
+    "used_amax_ptr": "*fp32",
     "rows": "i32",
     "cols": "i32",
     "TRACK": "constexpr",
+    "WRITE_ROW": "constexpr",
     "WRITE_T": "constexpr",
+    "SAVE_AMAX": "constexpr",
     "BR": "constexpr",
     "BC": "constexpr",
 }
@@ -28,12 +31,27 @@ def _state(tensor):
     return fp8_cast.scalar(0.0, tensor)
 
 
-@pytest.mark.parametrize(("track", "write_t"), [(True, True), (True, False), (False, True)])
-def test_the_cast_kernel_compiles_without_a_gpu(track, write_t):
+@pytest.mark.parametrize(
+    ("track", "write_row", "write_t", "save_amax"),
+    [
+        (True, True, True, False),
+        (True, True, False, True),
+        (False, True, False, False),
+        (False, False, True, False),
+    ],
+)
+def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_amax):
     source = ASTSource(
         fp8_cast._cast_kernel,
         _CAST_SIGNATURE,
-        {"TRACK": track, "WRITE_T": write_t, "BR": fp8_cast.BLOCK_ROWS, "BC": fp8_cast.BLOCK_COLS},
+        {
+            "TRACK": track,
+            "WRITE_ROW": write_row,
+            "WRITE_T": write_t,
+            "SAVE_AMAX": save_amax,
+            "BR": fp8_cast.BLOCK_ROWS,
+            "BC": fp8_cast.BLOCK_COLS,
+        },
     )
     compiled = triton.compile(source, target=_TARGET)
     assert compiled.asm["ptx"].count(".visible .entry") == 1
@@ -63,6 +81,27 @@ def test_extended_false_skips_the_transposed_copy():
     x = torch.ones(8, 4, dtype=torch.bfloat16)
     row, transposed, _ = fp8_cast.cast(x, torch.tensor(1.0), extended=False)
     assert transposed is None and row.dtype == torch.float8_e4m3fn
+
+
+def test_the_transposed_replay_uses_the_snapshotted_amax():
+    """The backward's operand is the one the forward wrote: same scale, same rounding, transposed."""
+    x = torch.linspace(-1, 1, 48, dtype=torch.bfloat16).reshape(6, 8)
+    amax = torch.tensor(1.3)
+    used_amax = torch.empty_like(amax)
+    row, _, _ = fp8_cast.cast(x, amax, extended=False, used_amax=used_amax)
+    torch.testing.assert_close(used_amax, amax)
+    amax.fill_(2.6)
+    replayed = fp8_cast.cast_transposed(x, used_amax)
+    assert replayed.shape == (8, 6) and replayed.is_contiguous()
+    torch.testing.assert_close(replayed.float(), row.t().float(), rtol=0, atol=0)
+
+
+def test_the_replay_writes_one_operand_and_leaves_the_scale_alone():
+    x = torch.ones(2, 3, dtype=torch.bfloat16)
+    amax = torch.tensor(4.0)
+    replayed = fp8_cast.cast_transposed(x, amax)
+    torch.testing.assert_close(amax, torch.tensor(4.0))
+    torch.testing.assert_close(replayed.float(), torch.full((3, 2), 112.0))
 
 
 def test_carried_abs_max_is_what_the_next_call_divides_by():
