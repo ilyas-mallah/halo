@@ -22,6 +22,7 @@ from halo.data.collators.supervised_capacity import (
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import (
+    declare_folded_bf16_loss_unit_upstream_scale,
     takes_shift_labels,
     token_accuracy_count,
     unpatch_loss_utils_bf16_loss,
@@ -228,6 +229,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     "(gradient accumulation on a loss HF divides, or tokens averaged across processes), and the "
                     "folded bf16 loss carries the batch's own scale into the gradient it returns."
                 )
+        else:
+            # The step's own scaling is the identity, so the folded loss can store the gradient it wrote instead of
+            # multiplying it by the scalar HF's backward hands down: one pass over the logits plane per backward.
+            declare_folded_bf16_loss_unit_upstream_scale()
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where

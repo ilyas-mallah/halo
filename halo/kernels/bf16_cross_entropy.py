@@ -7,8 +7,8 @@ kernel, a third time for the scale and a fourth time for the downcast. The upcas
 loads the bf16 plane and casts each block in registers, which is the same fp32 value the upcast holds.
 
 Forked from ``liger_kernel`` ``ops/cross_entropy.py`` at :data:`LIGER_FORKED_FROM`: ``liger_cross_entropy_kernel``
-with the branches the plain path never takes removed (class weights, label smoothing, softcap, z-loss, predicted tokens,
-mean reduction, and the 3-D soft target). What differs from the fork's source, by construction:
+with the branches the plain path never takes removed (class weights, label smoothing, softcap, z-loss, predicted
+tokens, mean reduction, and the 3-D soft target). What differs from the fork's source, by construction:
 
 1. ``N_COLS`` is a ``tl.constexpr``, so every row loop has a compile-time bound. The vocabulary is fixed for a run,
    and the Triton interpreter cannot run a runtime loop bound.
@@ -24,6 +24,9 @@ mean reduction, and the 3-D soft target). What differs from the fork's source, b
    ``torch.argmax`` does) but writes an int64 index per row that its caller turns back into a comparison. Here the
    comparison happens before the store and the slot holds 1.0 or 0.0, which removes the int64 plane and the second
    pass over the vocabulary that the stock metric spends on the logits.
+6. The gradient is written through its own pointer, so ``keep_logits`` can leave the logits' plane alone for a step
+   whose metrics read it, and the caller's own upstream scalar is applied in the backward unless the caller declared
+   the step hands this op ``1.0``.
 
 :data:`LIGER_FORKED_FROM` is checked by ``tests/cpu/kernels/test_bf16_cross_entropy.py``, so a Liger bump forces a
 re-read of this file instead of a silent drift.
@@ -51,6 +54,8 @@ MAX_FUSED_SIZE = 65536 // 2
 def bf16_cross_entropy_kernel(
     X_ptr,
     X_stride,
+    G_ptr,
+    G_stride,
     Y_ptr,
     loss_ptr,
     scale_ptr,
@@ -62,12 +67,17 @@ def bf16_cross_entropy_kernel(
     RETURN_TOKEN_ACCURACY: tl.constexpr,
 ):
     """One row of ``[rows, N_COLS]``: its loss into ``loss_ptr``, with ``HAS_GRADIENTS`` the row's gradient times
-    ``scale_ptr``'s value stored back over the row in the plane's own dtype, and with ``RETURN_TOKEN_ACCURACY`` 1.0 or
-    0.0 into ``accuracy_ptr`` as its argmax equals its target."""
+    ``scale_ptr``'s value stored into ``G_ptr``'s row in the plane's own dtype, and with ``RETURN_TOKEN_ACCURACY`` 1.0
+    or 0.0 into ``accuracy_ptr`` as its argmax equals its target.
+
+    ``G_ptr`` is the logits plane when the caller has no reader for it and a fresh plane when it has one, so the
+    kernel never overwrites values another part of the step still reads.
+    """
     # https://github.com/triton-lang/triton/issues/1058: B*T*V overflows int32, so the row id is int64.
     program_id = tl.program_id(0).to(tl.int64)
     y = tl.load(Y_ptr + program_id)
     X_ptr += program_id * X_stride
+    G_ptr += program_id * G_stride
     if y == IGNORE_INDEX:
         # An ignored row contributes nothing: zero gradient, a zero in the accuracy slot, and its loss slot stays at the
         # zero it was allocated with.
@@ -76,15 +86,15 @@ def bf16_cross_entropy_kernel(
         if HAS_GRADIENTS:
             for i in range(0, N_COLS, BLOCK_SIZE):
                 X_offsets = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(X_ptr + X_offsets, 0.0, mask=X_offsets < N_COLS)
+                tl.store(G_ptr + X_offsets, 0.0, mask=X_offsets < N_COLS)
         return
 
     scale = tl.load(scale_ptr).to(tl.float32)
     ori_X_y = tl.load(X_ptr + y).cast(tl.float32)
 
-    # Online softmax, second pass in the paper's Algorithm 3: max and sum of e^(x - max) over the row. Accuracy rides on
-    # the same reduction: the lowest index of each block's maximum, kept when the block lifts the running maximum, which
-    # is the fork's own rule and what torch.argmax returns.
+    # Online softmax, second pass in the paper's Algorithm 3: max and sum of e^(x - max) over the row. Accuracy rides
+    # on the same reduction: the lowest index of each block's maximum, kept when the block lifts the running maximum,
+    # which is the fork's own rule and what torch.argmax returns.
     m = float("-inf")
     d = 0.0
     argmax_index = 0
@@ -103,19 +113,19 @@ def bf16_cross_entropy_kernel(
     lse = m + tl.log(d)
 
     if HAS_GRADIENTS:
-        # softmax(x) for every row element, times the scale, written over the row in one rounding.
+        # softmax(x) for every row element, times the scale, written into the gradient row in one rounding.
         for i in range(0, N_COLS, BLOCK_SIZE):
             X_offsets = i + tl.arange(0, BLOCK_SIZE)
             X_block = tl.load(X_ptr + X_offsets, mask=X_offsets < N_COLS, other=float("-inf")).cast(tl.float32)
             X_block = tl.exp2((X_block - m) * LOG2_E) / d
-            tl.store(X_ptr + X_offsets, X_block * scale, mask=X_offsets < N_COLS)
+            tl.store(G_ptr + X_offsets, X_block * scale, mask=X_offsets < N_COLS)
 
         # softmax(x_y) - 1, recomputed in fp32 and scaled before the store: (softmax(x_y) - 1) cancels in bf16, which
         # is why the fork's source writes the true-class slot separately too. The barrier keeps the loop's store to
         # X[y] from landing after this one.
         tl.debug_barrier()
         softmax_X_y = tl.exp2((ori_X_y - m) * LOG2_E) / d
-        tl.store(X_ptr + y, (softmax_X_y - 1.0) * scale)
+        tl.store(G_ptr + y, (softmax_X_y - 1.0) * scale)
 
     tl.store(loss_ptr + program_id, lse - ori_X_y)
     if RETURN_TOKEN_ACCURACY:
@@ -125,12 +135,19 @@ def bf16_cross_entropy_kernel(
 
 class _FoldedCrossEntropy(torch.autograd.Function):
     """The summed cross-entropy of ``[rows, vocab]`` logits against one target per row, its gradient scaled by the
-    batch's own scale and rounded once into the plane it was read from.
+    batch's own scale and rounded once.
 
-    The gradient is written in the forward pass, so the backward returns the saved plane unchanged: the fold the
-    caller asked for is already in it. A step that rescales the loss after this op (gradient accumulation on a loss
-    HF divides itself, ``average_tokens_across_devices`` with more than one process per batch) would need that scale
-    folded as well, which is why the install refuses those steps instead.
+    The batch's scale is written in the forward pass, so the backward has only the caller's own scalar left to apply.
+    It applies it, which costs one pass over the plane, unless the caller declared ``unit_upstream_scale`` because it
+    proved the step hands this op exactly ``1.0``; the SFT trainer is such a caller and proves it in
+    :meth:`halo.trainers.sft.DistributedSFTTrainer._settle_folded_bf16_loss`.
+
+    ``keep_logits`` gives the gradient its own plane. Without it the gradient is written over the logits, which is
+    right only when nothing else reads them afterwards: a metric that reads ``outputs.logits``, as the SFT trainer's
+    token accuracy did before it took the count off this loss, would read the gradient instead.
+
+    ``return_token_accuracy`` asks for the count of rows whose argmax is their target as a second, non-differentiable
+    output, counted in the pass that already holds each row.
     """
 
     @staticmethod
@@ -140,17 +157,22 @@ class _FoldedCrossEntropy(torch.autograd.Function):
         targets: torch.Tensor,
         scale: torch.Tensor,
         normalizer: torch.Tensor,
-        return_token_accuracy: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        keep_logits: bool = True,
+        unit_upstream_scale: bool = False,
+        return_token_accuracy: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         rows, vocab = logits.shape
         loss_1d = torch.zeros(rows, dtype=torch.float32, device=logits.device)
         accuracy_1d = torch.zeros(rows, dtype=torch.float32, device=logits.device)
         has_gradients = logits.requires_grad
+        traces = torch.empty_like(logits) if has_gradients and keep_logits else logits
         if rows:
             block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab))
             bf16_cross_entropy_kernel[(rows,)](
                 X_ptr=logits,
                 X_stride=logits.stride(-2),
+                G_ptr=traces,
+                G_stride=traces.stride(-2),
                 Y_ptr=targets,
                 loss_ptr=loss_1d,
                 scale_ptr=scale,
@@ -165,23 +187,31 @@ class _FoldedCrossEntropy(torch.autograd.Function):
         if has_gradients:
             # Saved after the kernel wrote it, detached, as the fork's source does: the plane holds the gradient now,
             # so the backward returns it instead of reading anything.
-            ctx.save_for_backward(logits.detach())
+            ctx.save_for_backward(traces.detach())
+        ctx.unit_upstream_scale = unit_upstream_scale
+        loss = loss_1d.sum() / normalizer
+        if not return_token_accuracy:
+            return loss
         # The count, not the fraction: the caller knows the batch's supervised count and weighs every window by it, so
         # the division belongs there and one more device tensor never reaches the step.
         accuracy = accuracy_1d.sum()
         ctx.mark_non_differentiable(accuracy)
-        return loss_1d.sum() / normalizer, accuracy
+        return loss, accuracy
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor, _grad_accuracy: torch.Tensor | None):
-        (logits,) = ctx.saved_tensors
+    def backward(ctx, grad_output: torch.Tensor, _grad_accuracy: torch.Tensor | None = None):
+        (traces,) = ctx.saved_tensors
         if grad_output.dim() != 0:
             raise RuntimeError(
-                "the folded bf16 cross-entropy holds its gradient in the logits plane, scaled by the batch's own "
-                f"scale, so its backward takes one scalar from above; got a {tuple(grad_output.shape)} gradient. "
+                "the folded bf16 cross-entropy holds its gradient in one plane, scaled by the batch's own scale, "
+                f"so its backward takes one scalar from above; got a {tuple(grad_output.shape)} gradient. "
                 "Score a loss that carries a per-row weight through liger_cross_entropy instead."
             )
-        return logits, None, None, None, None
+        # The caller's scalar: applied, unless the caller proved the step hands this op 1.0, where the multiply would
+        # be a pass over the whole plane for nothing.
+        applied = traces if ctx.unit_upstream_scale else traces * grad_output
+        # The last None is the accuracy output's gradient, which forward marks non-differentiable.
+        return applied, None, None, None, None, None, None
 
 
 def _check(logits: torch.Tensor, targets: torch.Tensor, num_items_in_batch) -> None:
@@ -192,29 +222,42 @@ def _check(logits: torch.Tensor, targets: torch.Tensor, num_items_in_batch) -> N
         )
     if logits.stride(-1) != 1 or targets.stride(-1) != 1:
         raise ValueError("bf16_cross_entropy takes logits and targets contiguous in their last dimension")
-    if (
-        not isinstance(num_items_in_batch, torch.Tensor | int)
-        or torch.is_tensor(num_items_in_batch)
-        and (num_items_in_batch.numel() != 1)
-    ):
+    if not torch.is_tensor(num_items_in_batch) or num_items_in_batch.numel() != 1:
         raise ValueError(
-            f"bf16_cross_entropy takes the batch's own normalisation as one item count, got {num_items_in_batch!r}"
+            "bf16_cross_entropy takes the batch's own normalisation as one count on the logits' device: an int or a "
+            f"host tensor here would have to be built or copied on a device mid step, which a captured step cannot "
+            f"do; got {num_items_in_batch!r}"
+        )
+    if num_items_in_batch.device != logits.device:
+        raise ValueError(
+            f"bf16_cross_entropy takes its item count on the logits' device {logits.device}, got it on "
+            f"{num_items_in_batch.device}: copying it there mid step is a synchronisation a captured step cannot hold"
         )
 
 
 def bf16_cross_entropy_sum(
     logits: torch.Tensor,
     targets: torch.Tensor,
-    num_items_in_batch: torch.Tensor | int,
+    num_items_in_batch: torch.Tensor,
     *,
+    keep_logits: bool = True,
+    unit_upstream_scale: bool = False,
     return_token_accuracy: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The fp32 ``sum(-log p(target)) / num_items_in_batch`` over ``[rows, vocab]`` logits whose ignored rows
-    (``LABEL_IGNORE_INDEX``) contribute nothing, and, when ``logits`` requires grad, the gradient divided by the same
-    count in fp32 and rounded once into ``logits``.
+    (``LABEL_IGNORE_INDEX``) contribute nothing, and, when ``logits`` requires grad, the gradient of that quotient
+    divided by the same count in fp32 and rounded once into one plane.
 
     ``num_items_in_batch`` is read on the device inside the kernel, so the step scales its own gradient without a host
-    read, and it is the same count ``fixed_cross_entropy`` divides the loss by.
+    read, and it is the same count ``fixed_cross_entropy`` divides the loss by. It has to be a tensor already on the
+    logits' device: see ``_check``.
+
+    ``keep_logits`` decides which plane holds the gradient. ``True`` (the default) allocates one and leaves the logits
+    alone, for a step that reads them after the loss, as the SFT trainer's metrics do. ``False`` writes over the
+    logits, which is only right when nothing reads them afterwards, and saves a plane of ``rows * vocab`` elements.
+
+    ``unit_upstream_scale`` promises that the caller above this op hands it exactly ``1.0``, so the backward stores
+    the plane as is instead of multiplying it, which is one pass over ``rows * vocab`` elements.
 
     With ``return_token_accuracy`` the op also returns how many rows predicted their target, counted in the pass that
     already holds each row and with ``torch.argmax``'s lowest-index rule for a tie. The metric needs a fraction, and
@@ -226,11 +269,7 @@ def bf16_cross_entropy_sum(
     """
     _check(logits, targets, num_items_in_batch)
     device = logits.device
-    normalizer = (
-        num_items_in_batch.to(device)
-        if torch.is_tensor(num_items_in_batch)
-        else torch.tensor(num_items_in_batch, device=device)
-    )
+    normalizer = num_items_in_batch
     # The quotient's gradient, as autograd builds it for ``loss / num_items_in_batch``: one fp32 division of 1 by the
     # count.
     scale = torch.ones((), dtype=torch.float32, device=device) / normalizer
@@ -239,5 +278,6 @@ def bf16_cross_entropy_sum(
         # target tensor gives the same, and the graph still carries the quotient.
         loss = logits.sum() * scale
         return (loss, torch.zeros((), dtype=torch.float32, device=device)) if return_token_accuracy else loss
-    loss, accuracy = _FoldedCrossEntropy.apply(logits, targets, scale, normalizer, return_token_accuracy)
-    return (loss, accuracy) if return_token_accuracy else loss
+    return _FoldedCrossEntropy.apply(
+        logits, targets, scale, normalizer, keep_logits, unit_upstream_scale, return_token_accuracy
+    )
