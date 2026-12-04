@@ -69,8 +69,23 @@ def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool) -> bo
     return fp8_time <= bf16_time * (1 - _COST_MARGIN)
 
 
+def _capturing() -> bool:
+    """Whether the current stream is under a CUDA graph capture.
+
+    Two of the decisions below cannot be asked again by the steps a graph replays, which run no Python: the switch that
+    advances a delayed scale, and the two queries the workspace guard makes.
+    """
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
 def _workspace_fits(like: torch.Tensor, needed: int) -> bool:
-    """Whether ``needed`` bytes of scratch fit free device memory plus what the allocator already holds and can reuse."""
+    """Whether ``needed`` bytes of scratch fit free device memory plus what the allocator already holds and can reuse.
+
+    Answered off the eager path only: a capture takes the eager steps' answer for its own, since a replay repeats the
+    allocations the capture made and asks the allocator for nothing it has not already handed out.
+    """
+    if _capturing():
+        return True
     device = like.device
     free, _total = torch.cuda.mem_get_info(device)
     cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
@@ -153,7 +168,13 @@ class _DelayedScale:
             abs_max(x, self.amax)
             self.primed = True
         row, transposed, deq = cast(x, self.amax, carried=self.next_amax, extended=extended, used_amax=used_amax)
-        self.amax, self.next_amax = self.next_amax, self.amax
+        if _capturing():
+            # The launch just recorded reads ``amax`` and writes ``next_amax`` at the addresses every replay will use,
+            # and the Python swap below runs for the capture and never again. The new measurement therefore has to reach
+            # the buffer the next replay reads: one copy, placed after this launch and before that one in the graph.
+            self.amax.copy_(self.next_amax)
+        else:
+            self.amax, self.next_amax = self.next_amax, self.amax
         return row, transposed, deq
 
 
@@ -265,11 +286,25 @@ class FP8Linear(nn.Linear):
         if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols)):
             logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
             return F.linear(x, weight, self.bias)
+        state = self._scales(flat)
+        if state is None:
+            return F.linear(x, weight, self.bias)
+        return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward)  # type: ignore[return-value]
+
+    def _scales(self, like: torch.Tensor) -> FP8State | None:
+        """The projection's scaling state, created on its first eager call.
+
+        ``None`` for a capture that would have to create it: the buffers would be tensors of the graph's pool, which the
+        graph reuses across replays and outlives once it is released, so a projection whose first eligible call happens
+        inside a capture runs BF16 for that step instead.
+        """
         state = self.__dict__.get("_fp8_state")
         if state is None:
-            state = FP8State(activation=_DelayedScale.like(flat), gradient=_DelayedScale.like(flat))
+            if _capturing():
+                return None
+            state = FP8State(activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like))
             self.__dict__["_fp8_state"] = state
-        return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward)  # type: ignore[return-value]
+        return state
 
     @classmethod
     def convert_(cls, linear: nn.Linear, *, fp8_backward: bool) -> None:

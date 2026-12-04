@@ -277,6 +277,26 @@ def test_a_replay_settles_copies_and_stages_before_it_runs(cuda):
     )
 
 
+def test_a_replay_re_arms_the_clip_coefficient_the_graph_filled(cuda):
+    """A clip that defers its coefficient runs inside the graph, so a replay has to hand the optimizer the buffer that
+    replay just filled: the Python that armed it ran once, for the capture, and the optimizer consumes it once a step."""
+    trainer, calls = cuda
+
+    class _Deferring(_Optimizer):
+        CAPTURES_STEP_GRAPH = False
+
+        def rearm_deferred_grad_scale(self):
+            calls.append("rearm")
+
+    trainer.optimizer = _Deferring(calls)
+    trainer._install_step_graph()
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert trainer._step_graph.replays == 1
+    calls.clear()
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert calls == ["settle", "rearm"], calls
+
+
 def test_a_replayed_step_clips_nothing_and_keeps_its_gradients(cuda):
     trainer, calls = _installed(cuda)
     trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))

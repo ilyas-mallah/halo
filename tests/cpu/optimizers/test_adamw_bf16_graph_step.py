@@ -212,6 +212,26 @@ def test_capture_takes_the_deferred_scale_from_its_fixed_buffer(graph):
     assert scale is optimizer._grad_scale_buffer and optimizer._grad_scale is None
 
 
+def test_a_replayed_step_re_arms_the_scale_its_clip_deferred(graph):
+    """The clip runs inside the graph on a replayed step, so the copy into the fixed buffer is what carries the
+    coefficient, and the eager step that follows reads it from there once the replay hands it over again."""
+    optimizer, _ = _optimizer([32])
+    optimizer.defer_grad_scale(torch.tensor(0.5))
+    assert optimizer._grad_scale is optimizer._grad_scale_buffer
+    # What a replayed step's ``step`` leaves behind: the reference consumed.
+    optimizer._grad_scale = None
+    optimizer.rearm_deferred_grad_scale()
+    assert optimizer._grad_scale is optimizer._grad_scale_buffer
+    assert torch.equal(optimizer._grad_scale, torch.tensor(0.5))
+
+
+def test_re_arming_without_a_deferred_scale_arms_nothing(graph):
+    """A run whose clip never deferred, or one with clipping off, has no buffer and nothing to hand over."""
+    optimizer, _ = _optimizer([32])
+    optimizer.rearm_deferred_grad_scale()
+    assert optimizer._grad_scale is None and optimizer._grad_scale_buffer is None
+
+
 def test_each_deferred_scale_lands_in_one_fixed_buffer(graph):
     """A graph captures the launch over the scale tensor's address, so that address never moves."""
     optimizer, _ = _optimizer([32])

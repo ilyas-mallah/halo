@@ -693,6 +693,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale_buffer.copy_(scale)
         self._grad_scale = self._grad_scale_buffer
 
+    def rearm_deferred_grad_scale(self) -> None:
+        """Arm :meth:`step` with the coefficient a replayed clip wrote into the fixed buffer.
+
+        The clip that defers runs inside the step graph on a replayed step, so its copy into ``_grad_scale_buffer`` is
+        recorded and runs on every replay, while the call above ran once, for the capture, and :meth:`step` consumes the
+        reference it left. Called before each replayed step's optimizer step, this finds the buffer holding that step's
+        coefficient and hands it over again. Nothing to arm where the clip did not defer this run.
+        """
+        if self._grad_scale_buffer is not None:
+            self._grad_scale = self._grad_scale_buffer
+
     def capture_graph_step(self, skip: Tensor) -> None:
         """Inside a CUDA graph capture: the fused launches of one step over every bf16 parameter holding a gradient,
         reading ``skip`` and any deferred clip scale, over tables :meth:`stage_graph_step` fills before each replay.

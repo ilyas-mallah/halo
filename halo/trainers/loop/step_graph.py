@@ -168,9 +168,25 @@ class StepGraphMixin:
             optimizer.replay_graph_steps()
         self._step_graph_replayed = True
         self._step_graph.replay()
+        self._rearm_replayed_grad_scale()
         for sink, records in self._step_graph_records:
             sink.add_records(records)
         return self._step_graph_loss
+
+    def _rearm_replayed_grad_scale(self) -> None:
+        """Point the optimizer back at the deferred clip coefficient a replay just wrote.
+
+        A clip that defers its coefficient hands the optimizer a device scalar instead of scaling every gradient, and on
+        a replayed step that clip ran inside the graph: the copy into the optimizer's own buffer is captured and runs on
+        every replay, but the Python that armed ``_grad_scale`` from it ran once, for the capture. The optimizer step that
+        follows is host code and acts after this returns, so the coefficient is re-armed here, from the buffer the replay
+        filled. Without this the second replayed step on steps its gradients unscaled, which at this row's
+        ``max_grad_norm`` is a step an order of magnitude too large.
+        """
+        optimizer = self._step_graph_optimizer()
+        rearm = getattr(optimizer, "rearm_deferred_grad_scale", None)
+        if callable(rearm):
+            rearm()
 
     def _capture_step_graph(self, model, inputs, num_items_in_batch) -> None:
         """Capture forward, backward, clip and, where the optimizer joins the graph, its launches over this batch's

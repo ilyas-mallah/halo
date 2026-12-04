@@ -264,5 +264,64 @@ def test_a_gradient_autograd_hands_over_strided_is_made_contiguous_before_its_ca
         assert error < 0.1
 
 
+def test_a_capture_advances_the_delayed_scale_by_a_copy_instead_of_a_swap(monkeypatch):
+    """A replay runs the cast's own launch and none of the Python around it, so the abs-max a step measures has to reach
+    the buffer the next replay reads. Outside a capture the two names swap, as they do for an eager step."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    scales = []
+    real = fp8_linear._scaled
+
+    def record(a, b, scale_a, scale_b):
+        scales.append(float(scale_a))
+        return real(a, b, scale_a, scale_b)
+
+    monkeypatch.setattr(fp8_linear, "_scaled", record)
+    w = torch.full((32, 32), 0.5, dtype=torch.bfloat16)
+    capturing = [True]
+    monkeypatch.setattr(fp8_linear, "_capturing", lambda: capturing[0])
+    state = _state(torch.zeros(32, 32, dtype=torch.bfloat16))
+    for magnitude in (2.0, 4.0):
+        fp8_linear._FP8LinearFunction.apply(torch.full((32, 32), magnitude, dtype=torch.bfloat16), w, state, False)
+    # The capture measured 4.0 while dividing by 2.0, and both buffers hold 4.0 afterwards, so the buffer the replayed
+    # launch reads carries this step's measurement into the next one.
+    torch.testing.assert_close(state.activation.amax, torch.tensor(4.0))
+    torch.testing.assert_close(state.activation.next_amax, torch.tensor(4.0))
+    fp8_linear._FP8LinearFunction.apply(torch.full((32, 32), 1.0, dtype=torch.bfloat16), w, state, False)
+    torch.testing.assert_close(torch.tensor(scales[-1]), torch.tensor(4.0 / 448))
+    # Eager again: the two names swap instead, so the buffer the next call reads holds 8.0 and the other keeps 1.0, the
+    # measurement the capture before it left behind.
+    capturing[0] = False
+    fp8_linear._FP8LinearFunction.apply(torch.full((32, 32), 8.0, dtype=torch.bfloat16), w, state, False)
+    torch.testing.assert_close(state.activation.amax, torch.tensor(8.0))
+    torch.testing.assert_close(state.activation.next_amax, torch.tensor(1.0))
+
+
+def test_a_capture_does_not_query_the_allocator_for_workspace(monkeypatch):
+    """The eager steps price the scratch, and a replay asks for nothing the capture did not already hand out; the query
+    is also one a replay could not take again, so it is not made."""
+
+    def refuse(device):
+        raise AssertionError("a capture must not query device memory")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", refuse)
+    monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
+    assert fp8_linear._workspace_fits(torch.empty(1, dtype=torch.bfloat16), 2**40) is True
+
+
+def test_a_capture_does_not_create_the_scale_state_inside_the_graph_pool(monkeypatch):
+    """The state's buffers would be pool tensors the graph reuses and outlives, so a projection whose first eligible call
+    lands inside a capture declines that step and takes the state on the next eager one."""
+    linear = nn.Linear(32, 48, bias=False, dtype=torch.bfloat16)
+    fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
+    like = torch.zeros(8, 32, dtype=torch.bfloat16)
+    monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
+    assert linear._scales(like) is None
+    assert "_fp8_state" not in vars(linear)
+    monkeypatch.setattr(fp8_linear, "_capturing", lambda: False)
+    state = linear._scales(like)
+    assert state is not None and linear._scales(like) is state
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
