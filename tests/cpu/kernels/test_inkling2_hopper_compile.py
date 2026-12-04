@@ -59,3 +59,7 @@ def test_gate_lerp_compiles_on_hopper(kernel, dtype, block):
 )
 def test_swiglu_compiles_on_hopper(kernel, dtype, block):
     _compile(kernel, dtype, {"BLOCK": block}, {"gate_softcap": "fp32", "up_softcap": "fp32"})
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
