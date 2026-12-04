@@ -5,8 +5,12 @@ import contextlib
 import ctypes
 import functools
 import hashlib
+import logging
+import os
 import sys
+import tempfile
 import threading
+import uuid
 from multiprocessing import connection, get_context
 from pathlib import Path
 
@@ -17,8 +21,11 @@ from transformers import AutoTokenizer
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
-from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, saved_tables
+from halo.data.pipeline.native_bpe_json import configure_reader, read_spec
+from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, load_tables, read_tables, save_tables, saved_tables
 from halo.env import env_str
+
+logger = logging.getLogger(__name__)
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -26,7 +33,8 @@ _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line p
 # The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-pthread", "-Wl,-z,defs")
-_ahead: list = []  # the builds this process started ahead of its loads
+_ahead: list = []  # the build this process started ahead of its loads
+_read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and where it leaves the tables
 
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
@@ -34,16 +42,43 @@ def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
     return build_library(_SOURCE, _FLAGS, scratch, save_classes)
 
 
-def build_ahead(*backend: Tokenizer) -> None:
-    """Runs a build in a forked process beside what a cold launch loads next: the library, or with a backend all."""
-    if len(_ahead) > len(backend) or not backend and env_str(LIBRARY_ENV):  # once a process, no named or off library
+def _library(named: str | None = None) -> Path | None:
+    """The library ``named``, else the one ``HALO_NATIVE_BPE_LIBRARY`` names, else the shared build; None when off."""
+    configured = named or env_str(LIBRARY_ENV)
+    if not named and configured == "0":
+        return None
+    return Path(configured) if configured else build_native_bpe_library()
+
+
+def _tokenizer_file(source: str | None) -> str | None:
+    """The real path of the tokenizer.json in the local tokenizer directory ``source``, else None."""
+    file = Path(source) / "tokenizer.json" if source else None
+    return os.path.realpath(file) if file is not None and file.is_file() else None
+
+
+def build_ahead(source: str | None = None) -> None:
+    """Forks, once a process, the library build beside what a cold launch loads next. With ``source``, a local
+    tokenizer directory, the child also reads its tokenizer.json into tables; the encoder checks them before use."""
+    if _ahead or env_str(LIBRARY_ENV) == "0":
         return
+    file = _tokenizer_file(source)
+    tables = Path(tempfile.gettempdir()) / f"halo-native-bpe-{os.getpid()}-{uuid.uuid4().hex[:8]}.npz"
     with contextlib.suppress(Exception):  # a process that may not start one builds in build_native_bpe
-        target = build_native_bpe if backend else build_native_bpe_library
-        job = get_context("fork").Process(target=target, args=backend)
+        job = get_context("fork").Process(target=_build_and_read, args=(file, tables))
         job.start()
         atexit.register(job.terminate)  # the end of the launch stops a build still running, and joins none for long
+        atexit.register(tables.unlink, missing_ok=True)
         _ahead.append(job)
+        if file is not None:
+            _read_ahead[file] = tables
+
+
+def _build_and_read(file: str | None, tables: Path) -> None:
+    library = _library()
+    if library is not None and file is not None:
+        read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load(str(library))))
+        if read is not None:
+            save_tables(read, tables)
 
 
 class _ArrowRange(ctypes.Structure):
@@ -62,13 +97,23 @@ class _ArrowRange(ctypes.Structure):
 
 
 class NativeBpe:
-    """Holds the C model of one tokenizer. Forked map workers inherit it; pickling rebuilds it from the backend."""
+    """Holds the C model of one tokenizer. Forked map workers inherit it; pickling rebuilds it from the backend.
+    ``serialized`` is the backend serialization the tables were built from. None marks tables read ahead from the
+    tokenizer's file, which the first encode checks against the backend's own before any id leaves it."""
 
-    def __init__(self, library: Path, backend: Tokenizer, tables: dict):
+    def __init__(self, library: Path, backend: Tokenizer, tables: dict, serialized: str | None):
         self.library, self.backend, self.lib = library, backend, _load(str(library))
+        self.serialized, self.model, self.lock = serialized, None, threading.Lock()
+        self._open(tables)
+
+    def _open(self, tables: dict) -> None:
+        if self.model:
+            self.lib.native_bpe_free(self.model)
+            self.model = None
+        backend = self.backend
         *settings, nfc = (int(v) for v in tables["settings"])
         self.normalize = backend.normalizer.normalize_str if nfc else None
-        self.lock, self.tables, self.classes = threading.Lock(), tables, unicode_classes(library)
+        self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
         counts = np.array([*(len(tables[name]) for name in COUNTS), *settings], dtype=np.int64)
         self.model = self.lib.native_bpe_open(pointers.ctypes.data, counts.ctypes.data, self.classes.ctypes.data)
@@ -82,10 +127,30 @@ class NativeBpe:
     def __reduce__(self):
         return build_native_bpe, (self.backend, str(self.library))
 
+    def _own_tables(self) -> tuple[str, dict | None]:
+        """The backend's serialization and the tables built from it, None for a configuration the encoder skips."""
+        text = self.backend.to_str()
+        read = functools.partial(read_spec, lib=self.lib)
+        return text, saved_tables(self.backend, self.library, text, read) if isinstance(
+            self.backend.model, models.BPE
+        ) else None
+
+    def _adopt(self, text: str, tables: dict | None) -> bool:
+        """Keeps the tables read ahead when they are the backend's own, else opens its own; False when it has none."""
+        if tables is None:
+            return False
+        if not _same_tables(tables, self.tables):
+            logger.warning("The tokenizer differs from its tokenizer.json, so it encodes with tables of its own")
+            self._open(tables)
+        self.serialized = text
+        return True
+
     def encode(self, texts_in: list, cap: int | None, eos: int | None, rejection: int | None, special: bool = False):
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
         if special and (post := self.backend.post_processor) and post.num_special_tokens_to_add(False):
             return _stock("special tokens a post-processor adds come from the stock way")
+        if self.serialized is None and not self._adopt(*self._own_tables()):
+            return _stock("the encoder does not cover this tokenizer configuration")
         try:
             texts, changed = texts_in, []
             try:
@@ -166,9 +231,30 @@ class NativeBpe:
                     )
                 )
         jobs = (_ArrowRange * len(ranges))(*ranges)
+        # Tables read ahead are checked against the backend's own while the workers encode, before any id is used.
+        own: list = []
+
+        def check_tables() -> None:
+            try:
+                own.extend(self._own_tables())
+            except Exception as error:  # the encode below reports it on the stock path
+                own.append(error)
+
+        check = None if self.serialized is not None else threading.Thread(target=check_tables)
+        if check is not None:
+            check.start()
         failed = self.lib.native_bpe_encode_arrow(
             self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos, self.normalize is not None
         )
+        if check is not None:
+            check.join()
+            if isinstance(own[0], Exception):
+                return _stock(f"{type(own[0]).__name__} checking the tables read ahead: {own[0]}")
+            tables = self.tables
+            if not self._adopt(*own):
+                return _stock("the encoder does not cover this tokenizer configuration")
+            if self.tables is not tables:
+                return self._encode_arrow(column, cap, eos, workers, with_mask)
         if failed:
             return _stock("the encoder could not allocate its workers' scratch")
 
@@ -227,6 +313,12 @@ class NativeBpe:
         return lengths, np.concatenate(pieces) if pieces else ids
 
 
+def _same_tables(left: dict, right: dict) -> bool:
+    return left.keys() == right.keys() and all(
+        left[name].dtype == right[name].dtype and np.array_equal(left[name], right[name]) for name in left
+    )
+
+
 def _addresses(*buffers) -> list:
     return [None if buffer is None else buffer.address for buffer in buffers]
 
@@ -241,24 +333,31 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_encode_arrow.restype = ctypes.c_int
     lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32, ctypes.c_int]
     lib.native_bpe_nfc_rows.restype, lib.native_bpe_nfc_rows.argtypes = None, [p, p, p, p, i64, p]
+    configure_reader(lib)
     return lib
 
 
-def build_native_bpe(backend: Tokenizer, library: str | None = None, text: str | None = None) -> NativeBpe | None:
-    """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path."""
+def build_native_bpe(
+    backend: Tokenizer, library: str | None = None, text: str | None = None, source: str | None = None
+) -> NativeBpe | None:
+    """The native encoder for ``backend``, chosen from its configuration alone, or None for the stock path. Tables a
+    build ahead read from ``source``'s tokenizer.json are taken unchecked, and the first encode checks them."""
     try:
         for build in _ahead:  # wait up to 300 seconds per child before loading the files
             connection.wait([build.sentinel], 300)
-        configured = library or env_str(LIBRARY_ENV)
-        if not library and configured == "0":
-            return None
-        path = Path(configured) if configured else build_native_bpe_library()
+        path = _library(library)
         if path is None:
             return None
-        tables = saved_tables(backend, path, text) if isinstance(backend.model, models.BPE) else None
+        file = _tokenizer_file(source) if text is None and library is None else None
+        ahead = load_tables(_read_ahead.pop(file)) if file in _read_ahead else None
+        if ahead:
+            return NativeBpe(path, backend, ahead, None)
+        text = backend.to_str() if text is None else text
+        read = functools.partial(read_spec, lib=_load(str(path)))
+        tables = saved_tables(backend, path, text, read) if isinstance(backend.model, models.BPE) else None
         if tables is None:
             return _stock("the encoder does not cover this tokenizer configuration")
-        return NativeBpe(path, backend, tables)
+        return NativeBpe(path, backend, tables, text)
     except Exception as error:  # anything at all ends in the stock path
         return _stock(f"{type(error).__name__}: {error}")
 
