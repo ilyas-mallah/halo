@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from halo.data.preprocessed import prepare_dataset_tool
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -60,3 +62,7 @@ def test_skipping_the_read_leaves_every_id_and_the_vocabulary_as_the_file_has_th
     assert skipped.all_special_ids == stock.all_special_ids
     assert skipped.added_tokens_decoder.keys() == stock.added_tokens_decoder.keys()
     assert skipped.backend_tokenizer.to_str() == stock.backend_tokenizer.to_str()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
