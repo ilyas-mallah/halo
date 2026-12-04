@@ -185,7 +185,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/results/20261204-070836-ab-b300/result.json"]       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. That entry commit is the head this branch submits: every code file here is the measured entry's, and the commits above it only fill in this manifest and add the run's result.json, so the step the judges rerun is the step that run measured."  # free form: anything else the judges should know
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
