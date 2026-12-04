@@ -341,6 +341,19 @@ def test_a_tensor_mean_of_no_weight_adds_nothing_even_a_nan(weight):
     assert world.flush() == {"m": 2.0}
 
 
+def test_taken_records_come_back_as_copies():
+    """A CUDA graph's step records into tensors each replay overwrites, so what comes back must not move with them."""
+    world = WorldMetrics()
+    correct = torch.tensor(3.0)
+    world.fraction("k", correct, 4)
+    records = world.take_records()
+    assert not world and world.flush() == {}
+    world.add_records(records)
+    world.add_records(records)
+    correct.fill_(1.0)
+    assert world.flush() == {"k": 0.75}
+
+
 def test_a_flush_appends_to_the_target_and_consumes_the_records():
     world = WorldMetrics()
     world.fraction("k", 1, 4)
