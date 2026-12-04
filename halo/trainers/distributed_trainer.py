@@ -16,12 +16,13 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import EMBEDDING_GATHER_HOIST, hoist_embedding_gathers, reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_flag
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -84,7 +85,7 @@ from halo.trainers.construction.training_args_overrides import (
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
-from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin, _stepped_optimizer
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
@@ -689,7 +690,21 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        self._install_embedding_gather_hoist()
         return self.optimizer
+
+    def _install_embedding_gather_hoist(self) -> None:
+        """Issue the head embedding tables' all-gathers on every optimizer step's tail (:func:`hoist_embedding_gathers`),
+        so the transfer runs under the step's host work rather than in front of the next forward's first kernel.
+        Installed once, and gated on ``HALO_EMBED_GATHER_HOIST`` so one environment holds both arms of a pair."""
+        if getattr(self, "_embedding_gather_hoist_installed", False):
+            return
+        self._embedding_gather_hoist_installed = True
+        if not env_flag(EMBEDDING_GATHER_HOIST, True):
+            return
+        hoisted = hoist_embedding_gathers(self.model, _stepped_optimizer(self.optimizer))
+        if hoisted and is_global_main_process():
+            logger.info(f"    - Head embedding all-gather hoisted past the optimizer step on {hoisted} FSDP2 group(s)")
 
     def cleanup_ep(self):
         """COLLECTIVE. Destroy the DeepEP buffers; call when done with the trainer, before GC tears down the CUDA
