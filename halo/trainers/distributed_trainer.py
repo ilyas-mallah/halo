@@ -83,6 +83,7 @@ from halo.trainers.construction.training_args_overrides import (
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
+from halo.trainers.loop.step_graph import StepGraphMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
@@ -186,6 +187,7 @@ class DistributedTrainerMixin(
     GradientClippingMixin,
     GradientSyncMixin,
     ModeSetupMixin,
+    StepGraphMixin,
     NonFiniteStepGuardMixin,
     PipelineTrainerMixin,
     TokenMetricsMixin,
@@ -686,6 +688,7 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        self._install_step_graph()
         return self.optimizer
 
     def cleanup_ep(self):

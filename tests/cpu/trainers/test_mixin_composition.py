@@ -8,6 +8,7 @@ from halo.trainers.construction.accelerator import AcceleratorMixin
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
+from halo.trainers.loop.step_graph import StepGraphMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
@@ -93,9 +94,18 @@ _OWNERSHIP = {
         "_tp_per_head_norm_param_ids",
         "_tp_sharded_plain_param_ids",
     ),
+    StepGraphMixin: (
+        "_batch_shape_differs",
+        "_capture_step_graph",
+        "_clip_or_replayed_norm",
+        "_copy_step_inputs",
+        "_install_step_graph",
+        "_step_graph_optimizer",
+        "_step_runs_eager",
+        "_turn_step_graph_off",
+    ),
     NonFiniteStepGuardMixin: (
         "_finalize_training",
-        "_get_grad_norm",
         "_hand_over_verdict",
         "_init_training_state",
         "_install_nonfinite_step_skip",
@@ -121,7 +131,6 @@ _SUPER_DELEGATED = {
     EvaluationMixin: ("evaluate", "evaluation_loop"),
     NonFiniteStepGuardMixin: (
         "_finalize_training",
-        "_get_grad_norm",
         "_init_training_state",
         "_maybe_log_save_evaluate",
         "get_batch_samples",
