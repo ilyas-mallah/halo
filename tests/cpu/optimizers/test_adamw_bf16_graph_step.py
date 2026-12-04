@@ -1,14 +1,15 @@
 #!/usr/bin/env python
-"""The AdamWBF16 launches a CUDA graph replays: fixed device tables per launch position, written by every step."""
+"""The AdamWBF16 step a CUDA graph holds: launches captured over one table buffer per kind, each replay's seeds and
+scalars staged at the step about to run, and the host bookkeeping a replayed step keeps."""
 
 import pytest
 import torch
 
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
-    _ROW_SEED,
+    _DIVISIBILITY,
     AdamWBF16,
-    _FixedTables,
+    _fused_update,
     _launch_tables,
     _tensors_per_launch,
 )
@@ -34,17 +35,19 @@ class _Event:
 
 
 @pytest.fixture
-def replay(monkeypatch):
-    """One launch per tensor, pinned and device tables on the host, the launches recorded in place of sent."""
+def graph(request, monkeypatch):
+    """The device's launch width (sm90 by default), tables on the host, launches recorded in place of sent."""
+    major_minor = getattr(request, "param", (9, 0))
     _tensors_per_launch.cache_clear()
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self.clone())
     launches = []
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, index, hparams, *args: launches.append((updates[:], index, hparams)),
+        lambda updates, index, hparams, num_programs, scale, skip, width: launches.append(
+            (updates[:], index, hparams, num_programs, scale, skip)
+        ),
     )
     events = []
     monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: events.append(_Event()) or events[-1])
@@ -52,163 +55,168 @@ def replay(monkeypatch):
     _tensors_per_launch.cache_clear()
 
 
-def _optimizer(sizes):
+def _optimizer(sizes, steps=1):
+    """``steps`` eager steps taken, so every parameter holds state, as at a capture."""
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
-    named = [(f"w{i}", p) for i, p in enumerate(params)]
-    return AdamWBF16(named, lr=1e-2), params
-
-
-def _gradients(params):
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
     for p in params:
         p.grad = torch.ones_like(p)
-
-
-def test_capture_step_writes_the_fixed_tables_and_launches(replay):
-    """The step a graph captures hands every launch its position's device tables, and launches as before."""
-    launches, events = replay
-    optimizer, params = _optimizer([32, 33])
-    optimizer.replay_launches(False)
-    _gradients(params)
-    optimizer.step()
-
-    assert [len(update) for update, _, _ in launches] == [1, 1]
-    assert events == [], "a capture queues no copy out of the pinned tables"
-    assert [tables.replay_only for tables in optimizer._fixed_tables] == [False, False]
-    for (updates, index, hparams), tables in zip(launches, optimizer._fixed_tables, strict=True):
-        assert index is tables.index and hparams is tables.hparams
-        fresh_index, fresh_hparams, _ = _launch_tables(updates)
-        assert torch.equal(tables.pinned_index, fresh_index)
-        assert torch.equal(tables.pinned_hparams, fresh_hparams)
-
-
-def test_replayed_step_launches_nothing_and_writes_its_tables(replay):
-    """Under replay the step runs its host work: seeds and scalars of its own step count, no launch."""
-    launches, events = replay
-    optimizer, params = _optimizer([32, 33])
-    optimizer.replay_launches()
-    _gradients(params)
-    for step in range(1, 4):
-        launches.clear()
+    for _ in range(steps):
         optimizer.step()
-        assert launches == []
-        for tables in optimizer._fixed_tables:
-            if tables.copied is not None:
-                assert tables.copied.syncs == 0, "a copy the stream has taken is not waited for"
-                tables.copied.done = True
-
-    tables = optimizer._fixed_tables
-    assert [state["step"] for state in optimizer.state.values()] == [3, 3]
-    assert len(events) == 2
-    for position, (fixed, param) in enumerate(zip(tables, params, strict=True)):
-        update = adamw_bf16._fused_update(param, f"w{position}", optimizer.state[param], optimizer.param_groups[0])
-        fresh_index, fresh_hparams, _ = _launch_tables([update])
-        assert torch.equal(fixed.hparams, fresh_hparams), "the device table holds step 3's scalars"
-        assert fixed.index[int(_ROW_SEED), 0].item() == update.seed, "the device table holds step 3's seed"
+    return optimizer, params
 
 
-def test_replay_then_eager_step_launches_the_next_step(replay):
-    """Back to launching, the step after replays reads the step count the replays kept."""
-    launches, _ = replay
-    optimizer, params = _optimizer([32])
-    _gradients(params)
-    optimizer.replay_launches()
-    optimizer.step()
-    optimizer.replay_launches(False)
-    optimizer.step()
-    assert len(launches) == 1
-    (updates, index, hparams), tables = launches[0], optimizer._fixed_tables[0]
-    fresh_index, fresh_hparams, _ = _launch_tables(updates)
-    assert index is tables.index and hparams is tables.hparams, "the launch reads the fixed device tables"
-    assert torch.equal(tables.pinned_index, fresh_index) and torch.equal(tables.pinned_hparams, fresh_hparams)
-    assert optimizer.state[params[0]]["step"] == 2
+def _fresh_tables(optimizer, params, step):
+    """The tables an eager step at ``step`` would build, one launch per parameter."""
+    group = optimizer.param_groups[0]
+    tables = []
+    for i, p in enumerate(params):
+        update = _fused_update(p, f"w{i}", {**optimizer.state[p], "step": step}, group)
+        tables.append(_launch_tables([update])[:2])
+    return tables
 
 
-def test_a_step_with_fewer_launches_than_the_graph_holds_is_refused(replay):
-    """A replayed step must step the same tensors in the same launches."""
-    launches, _ = replay
+def test_capture_launches_over_the_graph_tables_and_moves_no_state(graph):
+    launches, _ = graph
     optimizer, params = _optimizer([32, 33])
-    optimizer.replay_launches()
-    _gradients(params)
-    optimizer.step()
-    params[1].grad = None
-    with pytest.raises(RuntimeError, match="1 fused launches where a replayed step takes 2"):
+    launches.clear()
+    skip = torch.tensor(False)
+    optimizer.capture_graph_step(skip)
+    assert [optimizer.state[p]["step"] for p in params] == [1, 1], "a capture takes no step"
+    tables = optimizer._graph_tables
+    assert [[update.param for update in updates] for updates, *_ in launches] == [[params[0]], [params[1]]]
+    for (updates, index, hparams, num_programs, scale, flag), (view_index, view_hparams), programs in zip(
+        launches, tables.views, tables.num_programs, strict=True
+    ):
+        assert index is view_index and hparams is view_hparams, "the captured launch reads the graph tables"
+        assert index.untyped_storage().data_ptr() == tables.index.untyped_storage().data_ptr()
+        assert num_programs == programs == _launch_tables(updates)[2]
+        assert flag is skip and scale is None
+
+
+def test_each_launch_table_starts_16_byte_aligned(graph):
+    """Triton specializes a pointer argument on its alignment; another specialization would compile mid-capture."""
+    optimizer, _ = _optimizer([32, 33, 34])
+    optimizer.capture_graph_step(torch.tensor(False))
+    for index, hparams in optimizer._graph_tables.views:
+        for table, buffer in ((index, optimizer._graph_tables.index), (hparams, optimizer._graph_tables.hparams)):
+            offset = (table.data_ptr() - buffer.data_ptr()) % _DIVISIBILITY.value
+            assert offset == 0 and table.is_contiguous()
+
+
+@pytest.mark.parametrize("graph", [(9, 0), (10, 0)], indirect=True, ids=["sm90", "sm100"])
+def test_staging_writes_the_tables_of_the_step_about_to_run(graph):
+    """Before each replay the tables hold what an eager step at the next count would launch with."""
+    launches, events = graph
+    optimizer, params = _optimizer([32, 33, 32])
+    optimizer.capture_graph_step(torch.tensor(False))
+    captured = launches[-len(optimizer._graph_tables.views) :]
+    for step in (2, 3):
+        optimizer.stage_graph_step()
+        events[-1].done = True
+        for (updates, *_), (index, hparams) in zip(captured, optimizer._graph_tables.views, strict=True):
+            group = optimizer.param_groups[0]
+            names = {id(p): f"w{i}" for i, p in enumerate(params)}
+            fresh = [
+                _fused_update(u.param, names[id(u.param)], {**optimizer.state[u.param], "step": step}, group)
+                for u in updates
+            ]
+            fresh_index, fresh_hparams, _ = _launch_tables(fresh)
+            assert torch.equal(index, fresh_index), f"step {step}: seeds and addressing of the next count"
+            assert torch.equal(hparams, fresh_hparams), f"step {step}: scalars of the next count"
+        optimizer.replay_graph_steps()
         optimizer.step()
+        assert [optimizer.state[p]["step"] for p in params] == [step] * 3
 
 
-def test_pinned_tables_wait_for_their_unread_copy(replay):
-    """The host rewrites a pinned table only once the stream has taken its last copy."""
-    launches, events = replay
+def test_a_replayed_step_moves_counts_and_versions_and_launches_nothing(graph):
+    launches, _ = graph
+    optimizer, params = _optimizer([32, 33])
+    optimizer.capture_graph_step(torch.tensor(False))
+    launches.clear()
+    optimizer.replay_graph_steps()
+    versions = [p._version for p in params]
+    optimizer.step()
+    assert launches == []
+    assert [optimizer.state[p]["step"] for p in params] == [2, 2]
+    assert [p._version for p in params] == [v + 1 for v in versions], "the graph's stores are invisible to ATen"
+
+
+def test_a_skipped_replay_returns_its_counts_before_the_next_staging(graph):
+    """The skip flag rides the captured launch; the host settles the counts, so the next stage repeats the count."""
+    _, events = graph
     optimizer, params = _optimizer([32])
-    optimizer.replay_launches()
-    _gradients(params)
+    optimizer.capture_graph_step(torch.tensor(False))
+    optimizer.replay_graph_steps()
+    optimizer.stage_graph_step()
+    events[-1].done = True
+    optimizer.skip_next_step_if(torch.tensor(True))
     optimizer.step()
-    event = optimizer._fixed_tables[0].copied
-    assert event is not None and event.syncs == 0
-    event.done = False
-    optimizer.step()
-    assert event.syncs == 1
+    optimizer.settle_step(skipped=True)
+    assert optimizer.state[params[0]]["step"] == 1
+    optimizer.stage_graph_step()
+    fresh_index, _ = _fresh_tables(optimizer, params, 2)[0]
+    assert torch.equal(optimizer._graph_tables.views[0][0], fresh_index), "step 2 again"
+
+
+def test_staging_waits_for_the_unread_copy_of_its_pinned_tables(graph):
+    _, events = graph
+    optimizer, _ = _optimizer([32])
+    optimizer.capture_graph_step(torch.tensor(False))
+    optimizer.stage_graph_step()
+    event = events[-1]
+    assert event.syncs == 0
+    optimizer.stage_graph_step()
+    assert event.syncs == 1, "the pinned tables were still being copied"
     event.done = True
-    optimizer.step()
+    optimizer.stage_graph_step()
     assert event.syncs == 1, "a completed copy is not waited for"
 
 
-def test_fixed_tables_refuse_a_changed_shape(replay):
-    """A launch whose tables changed shape would read past them."""
-    tables = _FixedTables(torch.zeros(2, 2, dtype=torch.int64), torch.zeros(2, 8), torch.device("cpu"))
-    with pytest.raises(ValueError, match="tables changed shape"):
-        tables.write(torch.zeros(2, 3, dtype=torch.int64), torch.zeros(2, 8))
-    with pytest.raises(ValueError, match="tables changed shape"):
-        tables.write(torch.zeros(2, 2, dtype=torch.int64), torch.zeros(3, 8))
-
-
-def test_an_eager_step_allocates_no_fixed_tables(replay):
-    """Until a trainer hands the launches over, the step copies fresh pinned tables."""
-    launches, events = replay
+def test_a_released_graph_step_launches_again(graph):
+    launches, _ = graph
     optimizer, params = _optimizer([32])
-    _gradients(params)
+    optimizer.capture_graph_step(torch.tensor(False))
+    optimizer.replay_graph_steps()
     optimizer.step()
-    assert optimizer._fixed_tables is None and events == []
-    assert len(launches) == 1
+    optimizer.release_graph_step()
+    launches.clear()
+    optimizer.step()
+    assert len(launches) == 1 and optimizer.state[params[0]]["step"] == 3
+    assert optimizer._graph_tables is None, "the tables leave the graph's pool"
 
 
-def test_fixed_tables_replay_through_the_replayed_launch(replay):
-    """A graph holds the launches: a replayed step writes tables the captured launch reads when it runs."""
-    launches, _ = replay
+def test_replaying_without_a_capture_is_refused(graph):
+    optimizer, _ = _optimizer([32])
+    with pytest.raises(RuntimeError, match="no step was captured"):
+        optimizer.replay_graph_steps()
+
+
+def test_capture_refuses_a_parameter_off_the_fused_launch(graph):
     optimizer, params = _optimizer([32])
-    optimizer.replay_launches(False)
-    _gradients(params)
-    optimizer.step()
-    captured = launches.pop()
-    optimizer.replay_launches()
-    optimizer.step()
-    assert launches == []
-    updates, index, hparams = captured
-    assert index is optimizer._fixed_tables[0].index
-    seed = adamw_bf16.sr_seed_pair(adamw_bf16._SR_KEY, 2, adamw_bf16.sr_param_index("w0"))[0]
-    assert optimizer._fixed_tables[0].pinned_index[int(_ROW_SEED), 0].item() == seed
+    fp32 = _CudaParameter(torch.zeros(4))
+    optimizer.add_param_group({"params": [fp32], "param_names": ["fp32"]})
+    fp32.grad = torch.ones_like(fp32)
+    optimizer.state[fp32] = {"step": 1}
+    with pytest.raises(RuntimeError, match="fp32 is torch.float32"):
+        optimizer.capture_graph_step(torch.tensor(False))
 
 
-def test_model_zero_grad_leaves_fixed_grads(replay):
-    """A graph replays writes into fixed grad storage, so a step must not free it."""
-    optimizer, params = _optimizer([32])
-    _gradients(params)
-    optimizer.zero_grad(set_to_none=False)
-    assert all(p.grad is not None for p in params)
-    optimizer.zero_grad()
-    assert all(p.grad is None for p in params)
+def test_capture_takes_the_deferred_scale_from_its_fixed_buffer(graph):
+    launches, _ = graph
+    optimizer, _ = _optimizer([32])
+    optimizer.defer_grad_scale(torch.tensor(0.5))
+    launches.clear()
+    optimizer.capture_graph_step(torch.tensor(False))
+    (*_, scale, _) = launches[0]
+    assert scale is optimizer._grad_scale_buffer and optimizer._grad_scale is None
 
 
-def test_each_deferred_scale_lands_in_one_fixed_buffer(replay):
+def test_each_deferred_scale_lands_in_one_fixed_buffer(graph):
     """A graph captures the launch over the scale tensor's address, so that address never moves."""
-    _, _ = replay
-    optimizer, params = _optimizer([32])
-    _gradients(params)
-    scales = []
-    for _ in range(3):
-        scale = torch.tensor(0.5, dtype=torch.float32)
-        scales.append(scale)
+    optimizer, _ = _optimizer([32])
+    for value in (0.5, 0.25):
+        scale = torch.tensor(value)
         optimizer.defer_grad_scale(scale)
-        launched = optimizer._grad_scale
-        assert torch.equal(launched, scale)
-        assert launched is not scale
-        assert launched is optimizer._grad_scale_buffer
+        assert optimizer._grad_scale is optimizer._grad_scale_buffer is not scale
+        assert torch.equal(optimizer._grad_scale, scale)

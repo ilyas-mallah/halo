@@ -6,7 +6,7 @@ import functools
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, NamedTuple
 
 import torch
@@ -329,66 +329,108 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-class _FixedTables:
-    """The index and hyperparameter tables of one launch, as fixed device buffers a CUDA graph replays the launch
-    over. ``write`` puts a step's tables in the pinned copies and queues the copy into the device buffers, so the
-    replayed kernel reads that step's seeds and scalars and no pageable copy touches the stream."""
-
-    def __init__(self, index: Tensor, hparams: Tensor, device: torch.device):
-        self.pinned_index = index.pin_memory()
-        self.pinned_hparams = hparams.pin_memory()
-        self.index = torch.empty_like(self.pinned_index, device=device)
-        self.hparams = torch.empty_like(self.pinned_hparams, device=device)
-        # Set per step: True while a CUDA graph replays the launch, so the step writes the tables and launches nothing.
-        self.replay_only = False
-        # The event after the last queued copy out of the pinned tables.
-        self.copied: torch.cuda.Event | None = None
-
-    def write(self, index: Tensor, hparams: Tensor) -> None:
-        """Put this step's tables in place for the launch: pinned only under capture, since the capture records the
-        launch alone; pinned, then queued into the device tables, before a replay. The pinned copies are rewritten
-        only once the stream has taken their last copy."""
-        if index.shape != self.index.shape or hparams.shape != self.hparams.shape:
-            raise ValueError(
-                "AdamWBF16 replays a launch whose tables changed shape: a replayed step must step the same "
-                "tensors in the same launches every time."
-            )
-        if not self.replay_only:
-            self.pinned_index.copy_(index)
-            self.pinned_hparams.copy_(hparams)
-            return
-        if self.copied is not None and not self.copied.query():
-            self.copied.synchronize()
-        self.pinned_index.copy_(index)
-        self.pinned_hparams.copy_(hparams)
-        self.index.copy_(self.pinned_index, non_blocking=True)
-        self.hparams.copy_(self.pinned_hparams, non_blocking=True)
-        if self.copied is None:
-            self.copied = torch.cuda.Event()
-        self.copied.record()
-
-
-def _fused_adam_bf16_step(
-    updates: Sequence[_FusedUpdate],
-    grad_scale: Tensor | None,
-    skip: Tensor | None,
-    tables: _FixedTables | None = None,
-) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch.
-    A replayed step hands the launch's :class:`_FixedTables` and, under :meth:`AdamWBF16.replay_launches`, leaves
-    the launch to the CUDA graph captured over it; an eager step hands ``None`` and copies fresh pinned tables."""
+def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    if tables is not None:
-        tables.write(index, hparams)
-        index, hparams = tables.index, tables.hparams
-        if tables.replay_only:
-            return
-    else:
-        # A pageable copy would synchronize the stream at the step's head.
-        index = index.pin_memory().to(device, non_blocking=True)
-        hparams = hparams.pin_memory().to(device, non_blocking=True)
+    # A pageable copy would synchronize the stream at the step's head.
+    index = index.pin_memory().to(device, non_blocking=True)
+    hparams = hparams.pin_memory().to(device, non_blocking=True)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+
+
+def _grouped_launches(updates: Iterable[_FusedUpdate]) -> Iterator[list[_FusedUpdate]]:
+    """``updates`` in launches of at most :func:`_tensors_per_launch` sharing a group key: each launch as soon as it
+    fills, so the GPU starts on it while the host builds the rest, then the partial ones in first-seen key order. An
+    empty tensor takes no launch."""
+    pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+    for update in updates:
+        if not update.tensors[0].numel():
+            continue
+        launch = pending[update.group_key]
+        launch.append(update)
+        if len(launch) == _tensors_per_launch(update.tensors[0].device):
+            yield launch[:]
+            launch.clear()
+    yield from (launch for launch in pending.values() if launch)
+
+
+def _aligned_starts(tables: Sequence[Tensor]) -> list[int]:
+    """Element offsets of ``tables`` laid end to end, each start a multiple of 16 bytes, then the total length."""
+    per_alignment = _DIVISIBILITY.value // tables[0].element_size()
+    starts = [0]
+    for table in tables:
+        starts.append(starts[-1] + -(-table.numel() // per_alignment) * per_alignment)
+    return starts
+
+
+class _GraphTables:
+    """The index and scalar tables of every fused launch of a step a CUDA graph holds, as slices of one device buffer
+    per kind, so each replay takes its step's seeds and scalars in two copies. Built inside the capture, whose launches
+    read the slices; :meth:`stage` fills them before every replay, the first one included."""
+
+    def __init__(self, launches: Sequence[Sequence[_FusedUpdate]], names: dict[int, tuple[str, dict]], device):
+        tables = [_launch_tables(updates) for updates in launches]
+        self.num_programs = [num_programs for _, _, num_programs in tables]
+        # (param, rounding index, group) per launch column, so a staged step rebuilds each column's seed and scalars.
+        self.columns = [
+            [
+                (update.param, sr_param_index(names[id(update.param)][0]), names[id(update.param)][1])
+                for update in launch
+            ]
+            for launch in launches
+        ]
+        # Each launch's tables start 16-byte aligned, as an eager launch's fresh tables do: Triton specializes a pointer
+        # argument on that alignment, and another specialization would compile inside the capture.
+        index_starts = _aligned_starts([index for index, _, _ in tables])
+        hparams_starts = _aligned_starts([hparams for _, hparams, _ in tables])
+        self._host_index = torch.zeros(index_starts[-1], dtype=torch.int64)
+        self._host_hparams = torch.zeros(hparams_starts[-1], dtype=torch.float32)
+        # Inside the capture: allocated from the graph's pool, written by no captured copy.
+        self.index = torch.empty_like(self._host_index, device=device)
+        self.hparams = torch.empty_like(self._host_hparams, device=device)
+        self.views = []
+        self._starts = list(zip(index_starts[:-1], hparams_starts[:-1], strict=True))
+        for (index, hparams, _), (index_at, hparams_at) in zip(tables, self._starts, strict=True):
+            self._host_index[index_at : index_at + index.numel()] = index.flatten()
+            self._host_hparams[hparams_at : hparams_at + hparams.numel()] = hparams.flatten()
+            self.views.append(
+                (
+                    self.index[index_at : index_at + index.numel()].view(index.shape),
+                    self.hparams[hparams_at : hparams_at + hparams.numel()].view(hparams.shape),
+                )
+            )
+        self._pinned_index: Tensor | None = None
+        self._pinned_hparams: Tensor | None = None
+        # The event after the last queued copy out of the pinned tables.
+        self._copied: torch.cuda.Event | None = None
+
+    @property
+    def params(self) -> list[Tensor]:
+        return [param for launch in self.columns for param, _, _ in launch]
+
+    def stage(self, state: dict) -> None:
+        """Write each column's seed and scalars at its parameter's next step count, then queue the two copies the
+        replay reads; the pinned tables are rewritten only once the stream has taken their last copy."""
+        if self._pinned_index is None:
+            self._pinned_index = self._host_index.pin_memory()
+            self._pinned_hparams = self._host_hparams.pin_memory()
+        elif self._copied is not None and not self._copied.query():
+            self._copied.synchronize()
+        index, hparams = self._pinned_index.numpy(), self._pinned_hparams.numpy()
+        for launch, (index_at, hparams_at) in zip(self.columns, self._starts, strict=True):
+            width = len(launch)
+            for column, (param, rounding_index, group) in enumerate(launch):
+                step = state[param]["step"] + 1
+                index[index_at + _ROW_SEED.value * width + column] = sr_seed_pair(_SR_KEY, step, rounding_index)[0]
+                beta1, beta2 = group["betas"]
+                for row, value in enumerate((*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)):
+                    hparams[hparams_at + row * width + column] = value
+        self.index.copy_(self._pinned_index, non_blocking=True)
+        self.hparams.copy_(self._pinned_hparams, non_blocking=True)
+        if self._copied is None:
+            self._copied = torch.cuda.Event()
+        self._copied.record()
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -464,49 +506,65 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
         self._grad_scale_buffer: Tensor | None = None
-        # One fixed table pair per launch position, once a trainer captures the step in a CUDA graph.
-        self._fixed_tables: list[_FixedTables] | None = None
-        # Set per step: True when the graph replays this step's launches, so the step writes tables and launches none.
-        self._replay_launches = False
-
-    def replay_launches(self, replay: bool = True) -> None:
-        """Hand the fused launches to a CUDA graph captured over the step. From the next :meth:`step` on, every
-        launch reads its tables from fixed device buffers and, with ``replay``, the step runs its host work and
-        writes the tables but launches nothing: the graph holds the launches over the same buffers. ``False``
-        launches again, for the capture itself, which must record them."""
-        if self._fixed_tables is None:
-            self._fixed_tables = []
-        self._replay_launches = replay
-
-    def _step_tables(self, updates: Sequence[_FusedUpdate]) -> _FixedTables | None:
-        """The fixed tables of this launch's position in the step, allocated at its first use; None while the step
-        is eager and copies fresh pinned tables."""
-        if self._fixed_tables is None:
-            return None
-        position = self._launch_position
-        self._launch_position += 1
-        if position == len(self._fixed_tables):
-            index, hparams, _ = _launch_tables(updates)
-            self._fixed_tables.append(_FixedTables(index, hparams, updates[0].tensors[0].device))
-        tables = self._fixed_tables[position]
-        tables.replay_only = self._replay_launches
-        return tables
+        # The launches of a step a CUDA graph holds, from its capture on; and whether the next steps replay them.
+        self._graph_tables: _GraphTables | None = None
+        self._graph_steps = False
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
         scaled exactly as ``grad.mul_(scale)`` would, product rounded to its dtype, so the step matches clip-then-step
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
-        scale = scale.detach().to(dtype=torch.float32).reshape(()).clone()
+        scale = scale.detach().to(dtype=torch.float32).reshape(())
         # One fixed buffer, so a CUDA graph captured over the step reads the scale of the step that replays it.
         if self._grad_scale_buffer is None:
             self._grad_scale_buffer = torch.empty_like(scale)
         self._grad_scale_buffer.copy_(scale)
         self._grad_scale = self._grad_scale_buffer
 
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        # A scale deferred for gradients that are being discarded must not reach the next step's.
-        self._grad_scale = None
-        super().zero_grad(set_to_none=set_to_none)
+    def capture_graph_step(self, skip: Tensor) -> None:
+        """Inside a CUDA graph capture: the fused launches of one step over every bf16 parameter holding a gradient,
+        reading ``skip`` and any deferred clip scale, over tables :meth:`stage_graph_step` fills before each replay.
+        Moves no step count and no state. Raises where a parameter would take the eager or plain AdamW step."""
+        if not self._use_triton:
+            raise RuntimeError("AdamWBF16 replays only its fused Triton step; it was built with use_triton=False")
+        grad_scale, self._grad_scale = self._grad_scale, None
+        names: dict[int, tuple[str, dict]] = {}
+        updates = []
+        for group in self.param_groups:
+            for p, name in zip(group["params"], group["param_names"], strict=True):
+                if p.grad is None:
+                    continue
+                if p.dtype != torch.bfloat16 or not p.is_cuda or not self.state[p]:
+                    raise RuntimeError(
+                        f"AdamWBF16 replays fused bf16 launches only: {name} is {p.dtype} on {p.device} "
+                        f"with {'a' if self.state[p] else 'no'} optimizer state"
+                    )
+                names[id(p)] = (name, group)
+                updates.append(_fused_update(p, name, self.state[p], group))
+        launches = list(_grouped_launches(updates))
+        device = launches[0][0].tensors[0].device
+        self._graph_tables = _GraphTables(launches, names, device)
+        for launch, (index, hparams), num_programs in zip(
+            launches, self._graph_tables.views, self._graph_tables.num_programs, strict=True
+        ):
+            _launch_fused(launch, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+
+    def stage_graph_step(self) -> None:
+        """Before a replay: queue the seeds and scalars of the step about to run, each parameter's next step count, into
+        the tables the captured launches read."""
+        self._graph_tables.stage(self.state)
+
+    def replay_graph_steps(self) -> None:
+        """From now on :meth:`step` moves the step counts and the skip bookkeeping and launches nothing, the captured
+        launches standing in for it."""
+        if self._graph_tables is None:
+            raise RuntimeError("AdamWBF16.replay_graph_steps: no step was captured (capture_graph_step)")
+        self._graph_steps = True
+
+    def release_graph_step(self) -> None:
+        """Drop the captured launches' tables, so the graph's pool can be freed; :meth:`step` launches again."""
+        self._graph_tables = None
+        self._graph_steps = False
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -517,34 +575,46 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
-        self._launch_position = 0
-        # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
-        pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        fused_params = []
+        fused_params: list[Tensor] = []
+        if self._graph_steps:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    self._advance_step(p)
+            fused_params = self._graph_tables.params
+        else:
+            for launch in _grouped_launches(self._step_updates(grad_scale, skip, fused_params)):
+                _fused_adam_bf16_step(launch, grad_scale, skip)
+        if fused_params:
+            torch.autograd.graph.increment_version(fused_params)
+        return loss
+
+    def _advance_step(self, p: Tensor) -> dict:
+        """``p``'s state, created at its first step, with the step count moved to the step being taken."""
+        state = self.state[p]
+        if not state:
+            state["step"] = 0
+            state["exp_avg"] = torch.zeros_like(p)
+            state["exp_avg_sq"] = torch.zeros_like(p)
+        state["step"] += 1
+        return state
+
+    def _step_updates(
+        self, grad_scale: Tensor | None, skip: Tensor | None, fused_params: list[Tensor]
+    ) -> Iterator[_FusedUpdate]:
+        """Advance every parameter's step and yield the fused update of each bf16 CUDA one with a gradient, collecting
+        it in ``fused_params``; the others step here, eagerly, as they are reached."""
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
-                state = self.state[p]
-                if not state:
-                    state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p)
-                    state["exp_avg_sq"] = torch.zeros_like(p)
-                state["step"] += 1
+                state = self._advance_step(p)
                 if p.grad is None:
                     continue
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
-                        continue
-                    launch = pending[update.group_key]
-                    launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip, self._step_tables(launch))
-                        launch.clear()
+                    yield _fused_update(p, name, state, group)
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
@@ -586,19 +656,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     p_data.mul_(p_decay)
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
-
-        for launch in pending.values():
-            if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip, self._step_tables(launch))
-        if self._fixed_tables is not None and self._launch_position < len(self._fixed_tables):
-            raise RuntimeError(
-                f"AdamWBF16 took {self._launch_position} fused launches where a replayed step takes "
-                f"{len(self._fixed_tables)}: a replayed step must step the same tensors in the same launches every "
-                f"time."
-            )
-        if fused_params:
-            torch.autograd.graph.increment_version(fused_params)
-        return loss
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):
