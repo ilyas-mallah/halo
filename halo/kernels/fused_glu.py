@@ -14,6 +14,8 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.lowp.fp8_cast import cast as fp8_cast
+from halo.kernels.lowp.fp8_linear import FP8Operand
 
 logger = logging.getLogger(__name__)
 
@@ -382,3 +384,197 @@ def resolve_clamped_glu_mul(
         return activated * up.clamp(min=-limit, max=limit)
 
     return clamped_glu_mul_eager
+
+
+# ``@triton.jit`` bodies read no plain module global, only a constexpr: the same two constants
+# ``fp8_cast._cast_kernel`` quantizes with, restated here so the epilogue's arithmetic is the cast's.
+_E4M3 = tl.constexpr(448.0)
+_AMAX_FLOOR = tl.constexpr(448.0 * 1.1754944e-38)
+
+
+@triton.jit
+def _swiglu_emit8_forward_kernel(
+    gate_ptr,
+    up_ptr,
+    row8_ptr,
+    tr8_ptr,
+    amax_in_ptr,
+    amax_out_ptr,
+    deq_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Liger's SwiGLU forward with the E4M3 epilogue: ``silu(f32(gate))`` rounds to bf16 before the bf16 multiply,
+    exactly Liger's ``c_row``, and that bf16 value quantizes to the row major and transposed operands in the same
+    launch, so the bf16 product the down projection would read and cast never lands in memory."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < width
+    a_row = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0).to(tl.float32)
+    b_row = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0)
+    c_row = (a_row * tl.sigmoid(a_row)).to(b_row.dtype) * b_row
+    c_f32 = c_row.to(tl.float32)
+    amax = tl.maximum(tl.load(amax_in_ptr), 1e-30)
+    c8 = tl.minimum(tl.maximum(c_f32 * (_E4M3 / amax), -_E4M3), _E4M3).to(tl.float8e4nv)
+    tl.store(row8_ptr + row * width + cols, c8, mask=mask)
+    tl.store(tr8_ptr + cols.to(tl.int64) * n_rows + row, c8, mask=mask)
+    tl.atomic_max(amax_out_ptr, tl.maximum(tl.max(tl.abs(c_f32), axis=0), _AMAX_FLOOR))
+    if row == 0:
+        tl.store(deq_ptr, amax / _E4M3)
+
+
+@triton.jit
+def _swiglu_emit8_backward_kernel(
+    dc_ptr,
+    gate_ptr,
+    up_ptr,
+    dgate_ptr,
+    dup_ptr,
+    width,
+    stride_gate,
+    stride_up,
+    stride_dgate,
+    stride_dup,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Liger's SwiGLU backward, its exact expression order: the gate gradient is
+    ``dc * (silu_a * (1 - sig) + sig) * up``, the up gradient ``dc * silu_a``, the gradients rounded to bf16 the
+    way Liger's in-place stores round them."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < width
+    a_row = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0).to(tl.float32)
+    b_row = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0).to(tl.float32)
+    dc_row = tl.load(dc_ptr + row * width + cols, mask=mask, other=0).to(tl.float32)
+    sig_a = tl.sigmoid(a_row)
+    silu_a = a_row * sig_a
+    da_row = dc_row * (silu_a * (1.0 - sig_a) + sig_a) * b_row
+    db_row = dc_row * silu_a
+    tl.store(dgate_ptr + row * stride_dgate + cols, da_row, mask=mask)
+    tl.store(dup_ptr + row * stride_dup + cols, db_row, mask=mask)
+
+
+def _swiglu_emit8_takes(gate: torch.Tensor, up: torch.Tensor) -> bool:
+    """The SwiGLU emit kernel's gate: bf16 CUDA rows of one width the kernel blocks over, the layout Liger's
+    own kernel indexes."""
+    return (
+        _FUSED_GLU_ENABLED
+        and gate.is_cuda
+        and gate.dtype == torch.bfloat16
+        and up.dtype == gate.dtype
+        and up.shape == gate.shape
+        and gate.is_contiguous()
+        and up.is_contiguous()
+        and gate.dim() >= 1
+        and gate.shape[-1] <= 65536
+    )
+
+
+class _SwiGLUEmit8(torch.autograd.Function):
+    """SwiGLU whose activation output is emitted as E4M3 operands in flight. The forward is Liger's SwiGLU with
+    the cast epilogue; the backward is Liger's, with the gradients rounded to bf16 the way its in-place stores
+    round them. The gradient that arrives is the down projection's bf16 input gradient, returned through the
+    producer's unwritten bf16 gradient edge, because an E4M3 graph output would have the engine quantize it."""
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, scale, row8, tr8, deq, proxy):
+        needs_any = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
+        gate2d, up2d = gate.reshape(-1, gate.shape[-1]), up.reshape(-1, up.shape[-1])
+        n_rows, width = gate2d.shape
+        if _swiglu_emit8_takes(gate2d, up2d):
+            scale.next_amax.zero_()
+            block_size = triton.next_power_of_2(width)
+            num_warps = 4
+            if block_size >= 32768:
+                num_warps = 32
+            elif block_size >= 8192:
+                num_warps = 16
+            elif block_size >= 2048:
+                num_warps = 8
+            _swiglu_emit8_forward_kernel[(n_rows,)](
+                gate2d,
+                up2d,
+                row8,
+                tr8,
+                scale.amax,
+                scale.next_amax,
+                deq,
+                n_rows,
+                width,
+                gate2d.stride(0),
+                up2d.stride(0),
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+            )
+        else:
+            activation = torch.nn.functional.silu(gate2d.float()).to(up2d.dtype) * up2d
+            _row, _tr, _deq = fp8_cast(activation, scale.amax, carried=scale.next_amax, extended=True)
+            assert _tr is not None
+            row8.copy_(_row.view(row8.shape))
+            tr8.copy_(_tr.view(tr8.shape))
+            deq.copy_(_deq)
+        scale.advance_after_emit()
+        if needs_any:
+            ctx.save_for_backward(gate2d, up2d)
+            ctx.shapes = (gate.shape, up.shape)
+        # A detached alias of the cached buffer, so autograd attaches this Function's node to the edge.
+        return proxy.detach()
+
+    @staticmethod
+    def backward(ctx, grad_proxy: torch.Tensor | None):
+        gate, up = ctx.saved_tensors
+        if grad_proxy is None:
+            return None, None, None, None, None, None, None
+        dgate = torch.empty_like(gate)
+        dup = torch.empty_like(up)
+        n_rows, width = gate.shape
+        if gate.is_cuda and _FUSED_GLU_ENABLED:
+            block_size = triton.next_power_of_2(width)
+            num_warps = 4
+            if block_size >= 32768:
+                num_warps = 32
+            elif block_size >= 8192:
+                num_warps = 16
+            elif block_size >= 2048:
+                num_warps = 8
+            _swiglu_emit8_backward_kernel[(n_rows,)](
+                grad_proxy.reshape(n_rows, width),
+                gate,
+                up,
+                dgate,
+                dup,
+                width,
+                gate.stride(0),
+                up.stride(0),
+                dgate.stride(0),
+                dup.stride(0),
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+            )
+        else:
+            a_row = gate.float()
+            sig_a = torch.sigmoid(a_row)
+            silu_a = a_row * sig_a
+            dc = grad_proxy.reshape(n_rows, width).float()
+            dgate = (dc * (silu_a * (1.0 - sig_a) + sig_a) * up.float()).to(dgate.dtype)
+            dup = (dc * silu_a).to(dup.dtype)
+        return dgate.view(ctx.shapes[0]), dup.view(ctx.shapes[1]), None, None, None, None, None
+
+
+def swiglu_emit8(gate: torch.Tensor, up: torch.Tensor, scale) -> FP8Operand | None:
+    """The Liger SwiGLU emitting the activation's E4M3 operand through the down projection's delayed ``scale``.
+
+    Returns the :class:`halo.kernels.lowp.fp8_linear.FP8Operand` the down projection takes in place of the bf16
+    activation, or ``None`` when ``scale`` cannot emit this call (unprimed, no buffers, or inside a capture that
+    has none): the caller runs the stock combine and the down projection casts the bf16.
+    """
+    rows = gate.numel() // gate.shape[-1]
+    buffers = scale.begin_emit(rows, gate.shape[-1], gate)
+    if buffers is None:
+        return None
+    row8, tr8, deq, proxy = buffers
+    edge = _SwiGLUEmit8.apply(gate, up, scale, row8, tr8, deq, proxy)
+    return FP8Operand(row8, tr8, deq, edge)
