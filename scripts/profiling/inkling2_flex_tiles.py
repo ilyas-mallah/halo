@@ -26,8 +26,8 @@ from triton.runtime.errors import OutOfResources
 # The model's own score_mod and block mask, not copies of them: the sweep times what a step runs.
 from halo.models.attention.inkling2_relative_flex import (
     _PINNED_KERNEL_OPTIONS,
+    _batch_block_mask,
     _relative_score_mod,
-    _row_block_masks,
 )
 
 # The tiles a sweep may choose between: what the pinned dict holds, the inductor defaults, and the steps between. A
@@ -99,7 +99,7 @@ def _sweep(heads: int, kv_heads: int, head_dim: int, extent: int, length: int, d
     query, key, value, position_bias, sinks = _planes(heads, kv_heads, head_dim, extent, length, device, dtype)
     scale = head_dim**-0.5
     # The mask the model builds for a single document, at the length being timed.
-    (block_mask,) = _row_block_masks(torch.arange(length, device=device).unsqueeze(0), None, None, 1, length)
+    block_mask = _batch_block_mask(torch.arange(length, device=device).unsqueeze(0), None, None, 1, length)
     best: tuple[float, dict[str, int]] | None = None
     for tiles in _candidates():
         try:
