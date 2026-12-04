@@ -11,6 +11,9 @@ the two arms of one kernel:
 2. Folding the scale into the store is the caller's ``element_mul`` and downcast: the folded arm's plane is the
    unfolded arm's plane multiplied by the same fp32 scalar, bit for bit.
 
+The token-accuracy count the op optionally returns rides the same reduction: it is compared against ``torch``'s argmax
+over the same plane, ties included, since a metric that disagrees with the one it replaces is a silent change.
+
 An independent check rides along: the per-row loss and the gradient against Liger's own plain cross-entropy arithmetic,
 ``logsumexp - x_y`` per row and ``(softmax - onehot) / num_items``, evaluated in float64 so the comparison is against
 the exact value rather than a second fp32 route, and against ``torch``'s fp32 cross-entropy, so a
@@ -53,21 +56,31 @@ def _targets(rows: int, vocab: int, seed: int) -> torch.Tensor:
 
 def _run(plane: torch.Tensor, targets: torch.Tensor, scale: torch.Tensor, *, gradients: bool) -> torch.Tensor:
     """The kernel in one configuration, its per-row losses; ``plane`` holds the gradient times ``scale`` after it."""
+    return _run_with_accuracy(plane, targets, scale, gradients=gradients)[0]
+
+
+def _run_with_accuracy(
+    plane: torch.Tensor, targets: torch.Tensor, scale: torch.Tensor, *, gradients: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The per-row losses, and the per-row 1.0 or 0.0 the kernel writes for a row whose argmax is its target."""
     rows, vocab = plane.shape
     loss_1d = torch.zeros(rows, dtype=torch.float32, device=plane.device)
+    accuracy_1d = torch.zeros(rows, dtype=torch.float32, device=plane.device)
     bf16_cross_entropy_kernel[(rows,)](
         X_ptr=plane,
         X_stride=plane.stride(-2),
         Y_ptr=targets,
         loss_ptr=loss_1d,
         scale_ptr=scale,
+        accuracy_ptr=accuracy_1d,
         N_COLS=vocab,
         IGNORE_INDEX=LABEL_IGNORE_INDEX,
         BLOCK_SIZE=min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab)),
         HAS_GRADIENTS=gradients,
+        RETURN_TOKEN_ACCURACY=True,
         num_warps=32,
     )
-    return loss_1d
+    return loss_1d, accuracy_1d
 
 
 # The fork's fp32 arithmetic against the exact value, as a multiple of the fp32 ulp at the loss's or the gradient's
@@ -168,7 +181,28 @@ def interpreted_findings() -> list[str]:
     if worst > GRADIENT_ULPS:
         findings.append(f"stored gradient: {worst:.2f} fp32 ulps from the truncation of the exact value")
 
-    # 5. No host read on the step: neither pass may drain the device.
+    # 5. Token accuracy: the rows whose argmax is their target, counted in the pass that already holds each row. It has
+    # to agree with torch's argmax on the same plane, including where two classes tie, since the metric's value is what
+    # the stock metric logged before this path existed.
+    _, row_accuracy = _run_with_accuracy(logits.clone(), targets, torch.ones(()), gradients=False)
+    expected_rows = ((logits.float().argmax(dim=-1) == targets) & supervised).float()
+    _mismatches("row accuracy", row_accuracy, expected_rows, findings)
+    # The count the op hands back is the same number, from the same pass.
+    _, counted = bf16_cross_entropy_sum(logits.clone(), targets, num_items, return_token_accuracy=True)
+    if float(counted) != float(expected_rows.sum()):
+        findings.append(f"accuracy count: {float(counted)} against {float(expected_rows.sum())}")
+    # A tie is resolved to the lowest index, as torch's argmax does, inside one block and across block boundaries.
+    for vocab, tied_at, expected_hit in ((32, (5, 9), (True, False)), (40_000, (7, 33_000), (True, False))):
+        tied = _logits(2, vocab, seed=vocab)
+        top = tied[0].max()
+        tied[0, tied_at[0]] = top
+        tied[0, tied_at[1]] = top
+        tied_targets = torch.tensor([tied_at[0], tied_at[1]])
+        _, tie_accuracy = _run_with_accuracy(tied.clone(), tied_targets, torch.ones(()), gradients=False)
+        if tuple(bool(hit) for hit in tie_accuracy) != expected_hit:
+            findings.append(f"a tie at columns {tied_at}: {tuple(tie_accuracy.tolist())} against {expected_hit}")
+
+    # 6. No host read on the step: neither pass may drain the device.
     def _no_host_read(*_args, **_kwargs):
         raise AssertionError("the loss read a device value on the host")
 

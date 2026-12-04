@@ -231,7 +231,7 @@ def test_the_forward_scores_the_selected_positions_to_the_same_loss_and_metrics(
     assert outputs.logits.shape == (2, 12, VOCAB) and base_outputs.logits.shape == (2, 16, VOCAB)
     torch.testing.assert_close(loss, base_loss, rtol=1e-6, atol=0)
     assert metrics["mean_token_accuracy"] == pytest.approx(base_metrics["mean_token_accuracy"], rel=1e-6)
-    assert metrics["entropy"] == pytest.approx(base_metrics["entropy"], rel=1e-6)
+    assert "entropy" not in metrics and "entropy" not in base_metrics
 
 
 def test_the_forward_never_sees_the_selection_keys():
