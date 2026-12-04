@@ -21,6 +21,7 @@ from halo.data.collators.supervised_capacity import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.cross_entropy import takes_shift_labels, unpatch_loss_utils_bf16_loss
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -172,7 +173,27 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._settle_folded_bf16_loss()
         self._install_supervised_capacity()
+
+    def _settle_folded_bf16_loss(self) -> None:
+        """Keep the folded bf16 loss only for a step that leaves the loss alone after the head's own. It returns the
+        gradient the kernel wrote, with the batch's scale already in it, so HF's division by the accumulation steps
+        (on a loss it did not normalize by ``num_items_in_batch``) or its multiplication by the processes sharing a
+        batch would have printed a scale the plane cannot carry. Those runs score over the stock fp32 plane instead.
+        """
+        if (
+            self.loss_is_scaled_for_ga is False
+            or not self.model_accepts_loss_kwargs
+            or (self.args.average_tokens_across_devices and self.accelerator.num_processes > 1)
+        ):
+            unpatch_loss_utils_bf16_loss()
+            if is_global_main_process():
+                logger.info(
+                    "Scoring the loss over the stock fp32 logits plane: this step rescales the loss after the head's "
+                    "(gradient accumulation on a loss HF divides, or tokens averaged across processes), and the "
+                    "folded bf16 loss carries the batch's own scale into the gradient it returns."
+                )
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -261,7 +282,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return f"the loss reads every position's logits (loss_type {args.loss_type})"
         if not _forward_slices_by_position(model):
             return f"{type(model).__name__}'s forward does not slice its hidden states by logits_to_keep"
-        if getattr(model.loss_function, "__name__", None) != "ForCausalLMLoss":
+        if not takes_shift_labels(model.loss_function):
             return "the model's loss is not the causal LM loss, which takes shift_labels"
         if args.train_sampling_strategy != "sequential" or args.max_steps <= 0:
             return "the batches are not the first rows in order for a set number of steps"

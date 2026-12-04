@@ -19,7 +19,12 @@ from halo.data.collators.supervised_capacity import (
     SUPERVISED_TARGETS_KEY,
     SupervisedCapacityCollator,
 )
-from halo.model_loading.liger.cross_entropy import build_lce_forward
+from halo.model_loading.liger.cross_entropy import (
+    bf16_for_causal_lm_loss,
+    build_lce_forward,
+    patch_loss_utils_bf16_loss,
+    unpatch_loss_utils_bf16_loss,
+)
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer, _forward_slices_by_position
 from tests.common.models import TINY_QWEN3_CONFIG
@@ -128,6 +133,29 @@ def test_the_head_stays_off_where_the_loss_reads_logits():
     trainer = make_trainer()
     trainer.LOSS_READS_LOGITS = True
     assert "reads every position's logits" in trainer._supervised_capacity_off_reason()
+
+
+def _a_loss_that_shifts_labels_itself(*args, **kwargs):
+    """The fused head's own loss signature: it takes no shift labels, so the capacity's targets would go unread."""
+    return None
+
+
+def test_the_head_takes_the_bf16_loss_fork_and_only_a_loss_that_scores_shift_labels():
+    trainer = make_trainer()
+    assert trainer._supervised_capacity_off_reason() is None
+    patch_loss_utils_bf16_loss()
+    try:
+        # The fork is written into the mapping the model's property reads, so the head follows the mapping.
+        assert trainer.model.loss_function is bf16_for_causal_lm_loss
+        assert trainer._supervised_capacity_off_reason() is None
+    finally:
+        unpatch_loss_utils_bf16_loss()
+    assert trainer.model.loss_function is not bf16_for_causal_lm_loss
+    with mock.patch.object(
+        Qwen3ForCausalLM, "loss_function", property(lambda self: _a_loss_that_shifts_labels_itself)
+    ):
+        off_reason = trainer._supervised_capacity_off_reason()
+    assert off_reason is not None and "not the causal LM loss" in off_reason
 
 
 def test_the_head_stays_off_without_baked_labels():
