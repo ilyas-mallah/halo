@@ -422,15 +422,24 @@ def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_piece_past_the_scratch_cap_encodes_the_stock_way(library, capsys):
+def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(library, capsys):
     compiled_library.report_unavailable.cache_clear()
     backend = _tokenizer(_O200K, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     at_cap = "a" * 1024
     stock = backend.encode(at_cap, add_special_tokens=False).ids
     assert native.encode([at_cap], None, None, None)[1].tolist() == stock
-    assert native.encode([at_cap + "a"], None, None, None) is None
-    assert "long piece" in capsys.readouterr().err
+    over = at_cap + "a"
+    lengths, ids = native.encode([over], None, None, None)
+    assert ids.tolist() == backend.encode(over, add_special_tokens=False).ids
+    assert lengths.tolist() == [len(ids)]
+    # A batch holding one long row: only that row takes the stock way, the neighbours stay in the C encoder, and
+    # every id is stock's. No STOCK line about the long piece is the point of the fix, so it is pinned too.
+    batch = ["a short row", over, "another short row"]
+    lengths, ids = native.encode(batch, None, None, None)
+    for text, row in zip(batch, np.split(ids, np.cumsum(lengths)[:-1]), strict=True):
+        assert row.tolist() == backend.encode(text, add_special_tokens=False).ids
+    assert "a long piece" not in capsys.readouterr().err
 
 
 def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
