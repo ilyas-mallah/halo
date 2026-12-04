@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
-residual, 8,192 tokens, one and three queries: the toolkit's matmul forward matches upstream's residual, which
-transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
+residual, 8,192 tokens, one and three queries: the toolkit's forward and all three gradients, the query's over many
+chunks of positions and feature tiles, match upstream's residual, which transformers 5.24 runs as the eager attention,
+and the toolkit peaks no higher in its forward and backward."""
 
 import time
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentio
 
 from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
 DEV = "cuda"
@@ -18,8 +20,9 @@ HIDDEN, BLOCKS, TOKENS = 4608, 8, 8192
 
 
 def _scored(forward, module, block_states, partial, probe):
-    """``(outputs, input gradients, seconds, peak GiB above the inputs)`` of one forward and backward."""
-    block_states.grad = partial.grad = None
+    """``(outputs, block, partial and query gradients, seconds, peak GiB above the inputs)`` of one forward and
+    backward."""
+    block_states.grad = partial.grad = module.query.grad = None
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
@@ -29,7 +32,8 @@ def _scored(forward, module, block_states, partial, probe):
     torch.cuda.synchronize()
     seconds = time.perf_counter() - start
     peak = (torch.cuda.max_memory_allocated() - base) / 2**30
-    return outputs.detach(), (block_states.grad.float(), partial.grad.clone()), seconds, peak
+    gradients = (block_states.grad.float(), partial.grad.clone(), module.query.grad.clone())
+    return outputs.detach(), gradients, seconds, peak
 
 
 def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
@@ -59,6 +63,9 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     # The block states' gradient is bf16: the two fp32 sums round to neighbouring values.
     torch.testing.assert_close(toolkit[1][0], upstream[1][0], rtol=1e-2, atol=2e-2)
     torch.testing.assert_close(toolkit[1][1], upstream[1][1], rtol=1e-4, atol=1e-4)
+    # The query gradient sums 8,192 positions in chunks over 36 feature tiles; fp32 differs in summation order only.
+    query_error = fro_rel_err(toolkit[1][2], upstream[1][2])
+    assert query_error <= 1e-4, f"the query gradient differs from upstream's by {query_error:.2e}"
     assert toolkit[3] <= upstream[3], f"the toolkit residual peaks at {toolkit[3]:.2f} GiB, upstream {upstream[3]:.2f}"
 
 
