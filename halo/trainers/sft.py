@@ -158,10 +158,14 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         (on a loss it did not normalize by ``num_items_in_batch``) or its multiplication by the processes sharing a
         batch would have printed a scale the plane cannot carry. Those runs score over the stock fp32 plane instead.
         """
+        # Both flags come from the base trainer's init, and both are read as unset when it did not run (a construction
+        # that stubs it) or when HF's own version does not have them: unset means the step's scaling is unknown, and an
+        # unknown scaling keeps the stock plane rather than printing a second one.
+        processes = getattr(getattr(self, "accelerator", None), "num_processes", 1)
         if (
-            self.loss_is_scaled_for_ga is False
-            or not self.model_accepts_loss_kwargs
-            or (self.args.average_tokens_across_devices and self.accelerator.num_processes > 1)
+            getattr(self, "loss_is_scaled_for_ga", False) is False
+            or not getattr(self, "model_accepts_loss_kwargs", False)
+            or (getattr(getattr(self, "args", None), "average_tokens_across_devices", False) and processes > 1)
         ):
             unpatch_loss_utils_bf16_loss()
             if is_global_main_process():
