@@ -112,6 +112,7 @@ def test_warmup_routes_only_cuda_layouts(monkeypatch):
         ("gate_lerp", (torch.float32, 32)),
         ("gated_output", (torch.bfloat16, 64)),
         ("residual_add", (torch.bfloat16, 32)),
+        ("block_attention_residual", (torch.bfloat16, 16, 1, 3)),
     )
     reached = []
     for name, args in warmups:

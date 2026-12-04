@@ -13,6 +13,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.block_residual import (
+    fused_block_attention_residual,
+    supports_fused_block_attention_residual,
+    warm_fused_block_attention_residual_kernels,
+)
 from halo.kernels.gate_lerp import (
     fused_gate_lerp,
     supports_fused_gate_lerp,
@@ -348,7 +353,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    matmuls. On CUDA the whole chain (cat, fp32 cast, unweighted norm, both matmuls and the block softmax) is one launch
+    per position with its own analytic backward; CPU and any shape the fused kernel's tiles do not hold keep the eager
+    chain."""
+    if supports_fused_block_attention_residual(block_states, partial_block_states, self.query):
+        return fused_block_attention_residual(block_states, partial_block_states, self.query)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -739,6 +748,18 @@ def _residual_add_layouts(model) -> set[tuple]:
     }
 
 
+def _block_attention_residual_layouts(model) -> set[tuple]:
+    """``(device, x dtype, hidden, finished blocks, num_queries)`` of each block attention residual. The finished-block
+    count and the query count are runtime arguments to the fused kernel, so one block count and one query count per width
+    compile every layer's launch; one and three queries are the sliding and full decoders' inputs, both under the
+    four-query tile."""
+    return {
+        (module.query.device, model.dtype, module.query.shape[-1], 1, module.query.numel() // module.query.shape[-1])
+        for module in model.modules()
+        if isinstance(module, inkling2_modeling.Inkling2BlockAttentionResidual)
+    }
+
+
 def _warm_inkling2_kernels(model) -> None:
     if not torch.cuda.is_available():
         return
@@ -749,6 +770,7 @@ def _warm_inkling2_kernels(model) -> None:
         (_gate_lerp_layouts, warm_fused_gate_lerp_kernels),
         (_gated_output_layouts, warm_fused_gated_output_kernels),
         (_residual_add_layouts, warm_fused_residual_add_kernels),
+        (_block_attention_residual_layouts, warm_fused_block_attention_residual_kernels),
     ):
         for device, *args in sorted(layouts(model), key=str):
             if device.type == "cuda":
