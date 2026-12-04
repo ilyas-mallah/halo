@@ -152,6 +152,9 @@ class _DelayedScale:
     amax: torch.Tensor
     next_amax: torch.Tensor
     primed: bool = False
+    # The pair of E4M3 copies of one call's output gradient that a producer's backward launch wrote in flight,
+    # offered to this scale's projection's backward; ``None`` once taken or when no producer emitted.
+    pending_grad: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     @classmethod
     def like(cls, tensor: torch.Tensor) -> _DelayedScale:
@@ -218,6 +221,46 @@ class _DelayedScale:
             self.amax.copy_(self.next_amax)
         else:
             self.amax, self.next_amax = self.next_amax, self.amax
+
+    def stage_grad_emit(
+        self, rows: int, n_cols: int, like: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """The gradient-side twin of :meth:`begin_emit`: the pair of E4M3 copies of one call's output gradient that a
+        producer's backward launch writes in flight, cached on the scale at fixed addresses from the first eager call
+        of a shape on. The producer resets the destination and measures into it; the advance waits for the consumer's
+        backward, which takes the pair exactly where its own cast would have measured and advanced, so every branch of
+        the consumer's backward leaves the state the stock cast chain would have."""
+        if not self.primed:
+            return None
+        cached = self.__dict__.get("_grad_emit_cache")
+        if cached is not None and cached[0].shape == (rows, n_cols):
+            return cached
+        if _capturing():
+            return None
+        if like.is_cuda and not _workspace_fits(like, 2 * rows * n_cols):
+            return None
+        cached = (
+            torch.empty((rows, n_cols), dtype=FP8_DTYPE, device=like.device),
+            torch.empty((n_cols, rows), dtype=FP8_DTYPE, device=like.device),
+            torch.empty((), dtype=torch.float32, device=like.device),
+        )
+        self.__dict__["_grad_emit_cache"] = cached
+        return cached
+
+    def offer_grad_pair(self, row8: torch.Tensor, tr8: torch.Tensor, deq: torch.Tensor) -> None:
+        """Hand the pair a producer's backward just wrote to the consuming projection's backward."""
+        self.pending_grad = (row8, tr8, deq)
+
+    def take_grad_pair(self, rows: int, n_cols: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """The pair offered for this call's gradient cast, or ``None`` when there is none and the caller casts.
+
+        The consumer's forward clears the slot before its backward can run, so a pair left over from an earlier step
+        is never taken, and a pair whose shape does not match this gradient's is refused the same way."""
+        pending = self.pending_grad
+        if pending is None or pending[0].shape[0] != rows or pending[0].shape[1] != n_cols:
+            return None
+        self.pending_grad = None
+        return pending
 
 
 @dataclass
@@ -293,6 +336,26 @@ def operand_scale(consumers: list[nn.Linear], rows: int, contraction: int, like:
     return shared
 
 
+def grad_operand_scale(consumers: list[nn.Linear]) -> _DelayedScale | None:
+    """The one gradient scale a producer's backward emits its gradient operand into, when every branch consumer's
+    backward would cast a gradient at one: an armed, bias free ``FP8Linear`` with no refused operand GEMM, all
+    sharing one state's gradient scale. The gate reads no shapes; arming is the scale's own state, the same rule
+    the activation side's gate follows. ``None`` sends the producer back to stock and the consumer's backward casts
+    the bf16 gradient itself, exactly as it does today."""
+    scale = None
+    for consumer in consumers:
+        if not isinstance(consumer, FP8Linear) or consumer.bias is not None or not consumer.fp8_backward:
+            return None
+        state = consumer.__dict__.get("_fp8_state")
+        if state is None or state.emit_failed or not state.gradient.primed:
+            return None
+        if scale is None:
+            scale = state.gradient
+        elif scale is not state.gradient:
+            return None
+    return scale
+
+
 def _bf16_grads(
     needs_input: list[bool], ctx_shape: torch.Size, flat: torch.Tensor, weight: torch.Tensor, grad: torch.Tensor
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
@@ -331,6 +394,10 @@ class _FP8LinearFunction(torch.autograd.Function):
         else:
             ctx.fp8_backward = fp8_backward
         if ctx.fp8_backward:
+            # Any gradient operand a producer's backward offered for the PREVIOUS step must not survive into this
+            # one: the slot is cleared here, so only an offer made after this forward, by the backward launch this
+            # step's own graph runs before this backward, can be taken.
+            ctx.state.gradient.pending_grad = None
             # The BF16 operands autograd already keeps, the abs-max each forward cast used, and the two scales: the
             # transposed operands the backward GEMMs need are cast again from the first two.
             ctx.save_for_backward(x, weight, input_amax, weight_amax, sx, sw)
@@ -362,8 +429,17 @@ class _FP8LinearFunction(torch.autograd.Function):
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
 
         input_amax, weight_amax, sx, sw = scales
+        # A producer's backward launch may have cast this exact gradient in flight: the bf16 the edge carried is the
+        # tensor this backward received, so its pair is the cast's own output at this scale, bit for bit. The pair
+        # is taken before the workspace check and the advance happens only where the cast's would have, so every
+        # decline branch leaves the scale where the stock cast chain leaves it.
+        pair = ctx.state.gradient.take_grad_pair(grad.shape[0], weight.shape[0])
         try:
-            g8, g8t, sg = ctx.state.gradient.cast(grad.contiguous(), extended=needs[1])
+            if pair is not None:
+                g8, g8t, sg = pair
+                ctx.state.gradient.advance_after_emit()
+            else:
+                g8, g8t, sg = ctx.state.gradient.cast(grad.contiguous(), extended=needs[1])
             # The transposes are the ones the forward's casts would have written, replayed at the amax they used.
             grad_x = _scaled(g8, cast_transposed(weight, weight_amax).t(), sg, sw) if needs[0] else None
             del g8

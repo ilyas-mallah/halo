@@ -15,6 +15,7 @@ from triton.compiler import ASTSource
 import halo.kernels.lowp.fp8_linear as fp8_linear
 from halo.kernels.fused_add_rms_norm import (
     FusedAddRMSNorm,
+    _add_rms_norm_backward_kernel,
     _add_rms_norm_forward_kernel,
     _rms_norm_forward_kernel,
     add_rms_norm_emit8,
@@ -443,12 +444,38 @@ _RMS_SIGNATURE = {
 }
 
 
+_GRAD_SIGNATURE = {
+    "DS_ptr": "*bf16",
+    "DY_ptr": "*bf16",
+    "DX_ptr": "*bf16",
+    "S_ptr": "*bf16",
+    "W_ptr": "*bf16",
+    "RSTD_ptr": "*fp32",
+    "DW_ptr": "*fp32",
+    "ROW8_ptr": "*fp8e4nv",
+    "TR8_ptr": "*fp8e4nv",
+    "AMAX_IN_ptr": "*fp32",
+    "AMAX_OUT_ptr": "*fp32",
+    "DEQ_ptr": "*fp32",
+    "row_stride": "i32",
+    "n_rows": "i32",
+    "n_cols": "i32",
+    "offset": "fp32",
+    "rows_per_program": "i32",
+    "BLOCK_SIZE": "constexpr",
+    "COMPUTE_DW": "constexpr",
+    "EMIT8": "constexpr",
+}
+
+
 @pytest.mark.parametrize(
     ("kernel", "signature", "constexprs"),
     [
         (_add_rms_norm_forward_kernel, _NORM_SIGNATURE, {"EMIT8": True, "BLOCK_SIZE": 128}),
         (_add_rms_norm_forward_kernel, _NORM_SIGNATURE, {"EMIT8": False, "BLOCK_SIZE": 128}),
         (_rms_norm_forward_kernel, _RMS_SIGNATURE, {"EMIT8": True, "BLOCK_SIZE": 128}),
+        (_add_rms_norm_backward_kernel, _GRAD_SIGNATURE, {"EMIT8": True, "COMPUTE_DW": True, "BLOCK_SIZE": 128}),
+        (_add_rms_norm_backward_kernel, _GRAD_SIGNATURE, {"EMIT8": False, "COMPUTE_DW": False, "BLOCK_SIZE": 128}),
         (
             _swiglu_emit8_forward_kernel,
             {

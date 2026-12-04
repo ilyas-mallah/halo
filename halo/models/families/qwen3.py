@@ -16,7 +16,12 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer
 from transformers.utils.deprecation import deprecate_kwarg
 
 from halo.env import env_flag
-from halo.kernels.fused_add_rms_norm import add_rms_norm_emit8, fused_add_rms_norm, rms_norm_emit8
+from halo.kernels.fused_add_rms_norm import (
+    add_rms_norm_emit8,
+    fused_add_rms_norm,
+    fused_add_rms_norm_grad_emit,
+    rms_norm_emit8,
+)
 from halo.kernels.fused_glu import swiglu_emit8
 from halo.kernels.lowp.fp8_linear import FP8Operand, operand_scale
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -102,7 +107,18 @@ def _fused_decoder_layer_forward(
         add_rms_norm_emit8(hidden_states, residual, self.post_attention_layernorm, scale_mlp) if scale_mlp else None
     )
     if emitted is None:
-        residual, hidden_states = fused_add_rms_norm(hidden_states, residual, self.post_attention_layernorm)
+        # I3: the same fused pair, with its backward emitting the total gradient's E4M3 pair into o_proj's gradient
+        # scale, so o_proj's backward reads the operand instead of casting the bf16 gradient; the residual stream's
+        # own gradient stays bf16. Everything the consumer's gate declines runs the stock pair.
+        grad_emitted = (
+            fused_add_rms_norm_grad_emit(hidden_states, residual, self.post_attention_layernorm, self.self_attn.o_proj)
+            if _EMIT8_ENABLED
+            else None
+        )
+        if grad_emitted is None:
+            residual, hidden_states = fused_add_rms_norm(hidden_states, residual, self.post_attention_layernorm)
+        else:
+            residual, hidden_states = grad_emitted
         # Fully Connected
         hidden_states = self.mlp(hidden_states)
     else:

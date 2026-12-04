@@ -7,6 +7,7 @@ Torch operations cover inputs outside the fused kernel's supported layouts and d
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 import triton
@@ -15,8 +16,11 @@ from triton.language.extra.libdevice import rsqrt
 
 from halo.env import env_flag
 from halo.kernels.lowp.fp8_cast import cast
-from halo.kernels.lowp.fp8_linear import FP8Operand
+from halo.kernels.lowp.fp8_linear import FP8Operand, grad_operand_scale
 from halo.kernels.lowp.quantization import E4M3_MAX
+
+if TYPE_CHECKING:
+    from halo.kernels.lowp.fp8_linear import _DelayedScale
 
 # ``HALO_FUSED_ADD_NORM=0`` runs the pair eagerly on CUDA too, for a GPU where this kernel fails to build.
 _FUSED_ADD_NORM_ENABLED = env_flag("HALO_FUSED_ADD_NORM", True)
@@ -164,6 +168,11 @@ def _add_rms_norm_backward_kernel(
     W_ptr,
     RSTD_ptr,
     DW_ptr,
+    ROW8_ptr,
+    TR8_ptr,
+    AMAX_IN_ptr,
+    AMAX_OUT_ptr,
+    DEQ_ptr,
     row_stride,
     n_rows,
     n_cols,
@@ -171,6 +180,7 @@ def _add_rms_norm_backward_kernel(
     rows_per_program,
     BLOCK_SIZE: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
+    EMIT8: tl.constexpr,
 ):
     row_block_id = tl.program_id(0).to(tl.int64)
     row_start = row_block_id * rows_per_program
@@ -181,6 +191,11 @@ def _add_rms_norm_backward_kernel(
     # The accumulator is unconditional: when COMPUTE_DW is a constexpr False, triton dead-code-eliminates it
     # along with the guarded adds and the store.
     dW_row = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+
+    # The delayed abs-max this launch divides the emitted gradient by, read once per program: the gradient scale's
+    # read buffer, the value the consuming cast would have divided by.
+    if EMIT8:
+        amax = tl.maximum(tl.load(AMAX_IN_ptr), 1e-30)
 
     W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0.0)
     # Liger promotes the weight to fp32 through the zero offset before the gradient multiply.
@@ -205,9 +220,21 @@ def _add_rms_norm_backward_kernel(
 
         DX_row = DS_row + dX_row.to(S_row.dtype)
         tl.store(DX_ptr + row_idx * row_stride + col_offsets, DX_row, mask=mask)
+        if EMIT8:
+            # I3's epilogue: the total gradient this program just formed is the branch consumer's dgrad operand, so
+            # the two E4M3 orientations its backward GEMMs read are stores from these registers, and the delayed
+            # abs-max lands in the same launch. The bf16 store above stays: the residual stream's own gradient
+            # reads it. The measurement goes into the destination buffer; the advance waits for the consumer.
+            dx_f32 = DX_row.to(tl.float32)
+            g8 = tl.minimum(tl.maximum(dx_f32 * (_E4M3 / amax), -_E4M3), _E4M3).to(tl.float8e4nv)
+            tl.store(ROW8_ptr + row_idx * n_cols + col_offsets, g8, mask=mask)
+            tl.store(TR8_ptr + col_offsets.to(tl.int64) * n_rows + row_idx, g8, mask=mask)
+            tl.atomic_max(AMAX_OUT_ptr, tl.maximum(tl.max(tl.abs(dx_f32), axis=0), _AMAX_FLOOR))
 
     if COMPUTE_DW:
         tl.store(DW_ptr + row_block_id * n_cols + col_offsets, dW_row, mask=mask)
+    if EMIT8 and row_start == 0:
+        tl.store(DEQ_ptr, amax / _E4M3)
 
 
 def _kernel_forward(x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: float):
@@ -303,7 +330,13 @@ def _kernel_rms_norm_emit8(x: torch.Tensor, w: torch.Tensor, eps: float, scale, 
 
 
 def _kernel_backward(
-    grad_s: torch.Tensor, grad_y: torch.Tensor, s: torch.Tensor, w: torch.Tensor, rstd: torch.Tensor, needs_dw: bool
+    grad_s: torch.Tensor,
+    grad_y: torch.Tensor,
+    s: torch.Tensor,
+    w: torch.Tensor,
+    rstd: torch.Tensor,
+    needs_dw: bool,
+    emit: tuple[torch.Tensor, torch.Tensor, torch.Tensor, _DelayedScale] | None = None,
 ):
     rows, n_cols = s.view(-1, s.shape[-1]).shape
     dx = torch.empty_like(s)
@@ -311,23 +344,58 @@ def _kernel_backward(
     rows_per_program = math.ceil(rows / sm_count)
     dw = torch.empty((sm_count, n_cols), dtype=torch.float32, device=s.device) if needs_dw else None
     block_size, num_warps = _launch_settings(n_cols)
-    _add_rms_norm_backward_kernel[(sm_count,)](
-        grad_s,
-        grad_y,
-        dx,
-        s,
-        w,
-        rstd,
-        dw,
-        s.stride(-2) if s.dim() > 1 else 1,
-        rows,
-        n_cols,
-        0.0,
-        rows_per_program,
-        BLOCK_SIZE=block_size,
-        COMPUTE_DW=needs_dw,
-        num_warps=num_warps,
-    )
+    if emit is not None:
+        # The producer resets the measurement's destination before the launch; the advance waits for the consumer's
+        # backward, which takes the pair exactly where its own cast would have measured and advanced.
+        row8, tr8, deq, scale = emit
+        scale.next_amax.zero_()
+        _add_rms_norm_backward_kernel[(sm_count,)](
+            grad_s,
+            grad_y,
+            dx,
+            s,
+            w,
+            rstd,
+            dw,
+            row8,
+            tr8,
+            scale.amax,
+            scale.next_amax,
+            deq,
+            s.stride(-2) if s.dim() > 1 else 1,
+            rows,
+            n_cols,
+            0.0,
+            rows_per_program,
+            BLOCK_SIZE=block_size,
+            COMPUTE_DW=needs_dw,
+            EMIT8=True,
+            num_warps=num_warps,
+        )
+    else:
+        _add_rms_norm_backward_kernel[(sm_count,)](
+            grad_s,
+            grad_y,
+            dx,
+            s,
+            w,
+            rstd,
+            dw,
+            s,  # the emit pointers are dead under EMIT8=False; any buffer of the right device stands in
+            s,
+            rstd,
+            rstd,
+            rstd,
+            s.stride(-2) if s.dim() > 1 else 1,
+            rows,
+            n_cols,
+            0.0,
+            rows_per_program,
+            BLOCK_SIZE=block_size,
+            COMPUTE_DW=needs_dw,
+            EMIT8=False,
+            num_warps=num_warps,
+        )
     if needs_dw and dw is not None:
         dw = dw.sum(dim=0).to(w.dtype)
     return dx, dw
@@ -429,9 +497,84 @@ class FusedAddRMSNorm(torch.autograd.Function):
         return dx if needs_x else None, dx if needs_r else None, dw if needs_w else None, None
 
 
+class FusedAddRMSNormGradEmit(torch.autograd.Function):
+    """The fused pair whose backward emits the total gradient's E4M3 operands in flight (I3 in
+    ``elementwise-fusion.md``): the gradient this launch computes for the add's two inputs is the branch consumer's
+    dgrad operand, so its backward reads the pair from the consumer's gradient scale instead of casting the bf16
+    gradient, and the residual stream's own gradient stays bf16. The forward is the stock pair's; the edges stay
+    bf16, so the engine carries this gradient unquantized and the arithmetic is the stock path's bit for bit.
+
+    The measurement lands in the scale's destination buffer and waits there: the consumer's backward takes the pair
+    exactly where its own cast would have measured and advanced, so a consumer that declines its FP8 backward leaves
+    the scale where the stock chain leaves it. The consumer's forward clears the offer, so nothing stale is taken.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: float, consumer):
+        needs_any = any(ctx.needs_input_grad)
+        if _kernel_takes(x, r, w):
+            s, y, rstd = _kernel_forward(x, r, w, eps)
+        else:
+            s, y, rstd = _reference_forward(x, r, w, eps)
+        if needs_any:
+            ctx.save_for_backward(s, w, rstd)
+        ctx.consumer = consumer
+        return s, y
+
+    @staticmethod
+    def backward(ctx, grad_s: torch.Tensor | None, grad_y: torch.Tensor | None):
+        s, w, rstd = ctx.saved_tensors
+        needs_x, needs_r, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if grad_s is None and grad_y is None:
+            return None, None, torch.zeros_like(w) if needs_w else None, None
+        if grad_y is None:
+            # No norm path: the pair degenerates to the add's pass-through, and nothing is emitted.
+            return (
+                grad_s if needs_x else None,
+                grad_s if needs_r else None,
+                (torch.zeros_like(w) if needs_w else None),
+                None,
+            )
+        if grad_s is None:
+            grad_s = torch.zeros_like(s)
+        rows, n_cols = s.view(-1, s.shape[-1]).shape
+        scale = grad_operand_scale([ctx.consumer]) if ctx.consumer is not None else None
+        if scale is not None:
+            buffers = scale.stage_grad_emit(rows, n_cols, s)
+            if buffers is not None:
+                if _backward_kernel_takes(s, grad_s, grad_y):
+                    dx, dw = _kernel_backward(grad_s, grad_y, s, w, rstd, needs_w, emit=(*buffers, scale))
+                else:
+                    dx, dw = _reference_backward(grad_s, grad_y, s, w, rstd, needs_w)
+                    scale.next_amax.zero_()
+                    _emit_reference_cast(dx.view(rows, n_cols), scale, *buffers)
+                scale.offer_grad_pair(*buffers)
+            elif _backward_kernel_takes(s, grad_s, grad_y):
+                dx, dw = _kernel_backward(grad_s, grad_y, s, w, rstd, needs_w)
+            else:
+                dx, dw = _reference_backward(grad_s, grad_y, s, w, rstd, needs_w)
+        elif _backward_kernel_takes(s, grad_s, grad_y):
+            dx, dw = _kernel_backward(grad_s, grad_y, s, w, rstd, needs_w)
+        else:
+            dx, dw = _reference_backward(grad_s, grad_y, s, w, rstd, needs_w)
+        return dx if needs_x else None, dx if needs_r else None, dw if needs_w else None, None, None
+
+
 def fused_add_rms_norm(x: torch.Tensor, r: torch.Tensor, norm: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     """``(x + r, rmsnorm(x + r) * weight)`` as one kernel pair on CUDA, from ``norm``'s weight and eps."""
     return FusedAddRMSNorm.apply(x, r, norm.weight, norm.variance_epsilon)
+
+
+def fused_add_rms_norm_grad_emit(
+    x: torch.Tensor, r: torch.Tensor, norm: torch.nn.Module, consumer: torch.nn.Linear | None
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The fused pair whose backward emits the total gradient's E4M3 pair into ``consumer``'s gradient scale (I3):
+    ``consumer`` is the linear the branch output fed, whose backward reads the pair instead of casting the bf16
+    gradient. Returns ``None`` when the consumer cannot take one (not an armed FP8Linear, no scaling state yet, its
+    gradient scale unprimed or a refused GEMM): the caller runs :func:`fused_add_rms_norm` and nothing changes."""
+    if consumer is None or grad_operand_scale([consumer]) is None:
+        return None
+    return FusedAddRMSNormGradEmit.apply(x, r, norm.weight, norm.variance_epsilon, consumer)
 
 
 def _emit_reference_cast(y: torch.Tensor, scale, row8: torch.Tensor, tr8: torch.Tensor, deq: torch.Tensor) -> None:
