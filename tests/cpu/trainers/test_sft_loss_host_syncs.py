@@ -127,7 +127,7 @@ def test_micro_batches_issue_no_metric_collective_or_host_read(tmp_path, counted
         assert logged["num_input_tokens_seen"] == LOGGING_STEPS * GRAD_ACCUM * BATCH * SEQ_LEN
     assert logged["num_attended_tokens_seen"] == LOGGING_STEPS * GRAD_ACCUM * BATCH * SEQ_LEN
     assert 0.0 <= logged["mean_token_accuracy"] <= 1.0
-    assert logged["entropy"] > 0.0
+    assert "entropy" not in logged, "the per-step entropy diagnostic is gone, so it must not reach the log either"
 
 
 if __name__ == "__main__":

@@ -25,6 +25,9 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 
+# The tensor attribute that carries the argmax-hit count out of the loss, readable through :func:`token_accuracy_count`.
+TOKEN_ACCURACY_COUNT_ATTR = "token_accuracy_count"
+
 
 @functools.lru_cache(maxsize=1)
 def _default_ce():
@@ -132,7 +135,14 @@ def bf16_for_causal_lm_loss(
             labels = F.pad(labels, (0, 1), value=ignore_index)
             shift_labels = labels[..., 1:].contiguous()
         targets = shift_labels.reshape(-1).to(logits.device).contiguous()
-        return bf16_cross_entropy_sum(logits.reshape(-1, vocab_size), targets, num_items_in_batch)
+        loss, token_accuracy_count = bf16_cross_entropy_sum(
+            logits.reshape(-1, vocab_size), targets, num_items_in_batch, return_token_accuracy=True
+        )
+        # The count rides the tensor, because ``ForCausalLM.forward`` builds ``CausalLMOutputWithPast(loss=loss, ...)``
+        # itself: a loss function cannot add a field to that object, and the trainer holds the loss. It counts the rows
+        # whose prediction is their target, so the metric's window weighs it by the batch's own token count.
+        setattr(loss, TOKEN_ACCURACY_COUNT_ATTR, token_accuracy_count)
+        return loss
     return _STOCK_FOR_CAUSAL_LM_LOSS(
         logits=logits,
         labels=labels,
@@ -142,6 +152,15 @@ def bf16_for_causal_lm_loss(
         shift_labels=shift_labels,
         **kwargs,
     )
+
+
+def token_accuracy_count(loss: torch.Tensor | None) -> torch.Tensor | None:
+    """The number of rows whose argmax is their target, when ``loss`` came from :func:`bf16_for_causal_lm_loss`, and
+    ``None`` for any other loss: the count rides the loss tensor because ``ForCausalLM.forward`` builds its own output
+    object, so a loss function has nowhere else to put it. A caller that finds ``None`` reads accuracy off the logits
+    plane as before, which is what a step scored by the stock loss or a fused head does.
+    """
+    return getattr(loss, TOKEN_ACCURACY_COUNT_ATTR, None)
 
 
 def patch_loss_utils_bf16_loss() -> None:

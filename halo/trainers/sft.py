@@ -11,11 +11,10 @@ import datasets
 import torch
 from transformers import Trainer
 from trl import SFTTrainer
-from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.liger.cross_entropy import unpatch_loss_utils_bf16_loss
+from halo.model_loading.liger.cross_entropy import token_accuracy_count, unpatch_loss_utils_bf16_loss
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -76,9 +75,24 @@ def _record_loss_metrics(
     metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
-    a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
+    a non-final rank's last position then predicts the next chunk's first token, as in the loss.
+
+    Token accuracy is the only read of the logits, and only when the loss did not count it: the per-step entropy
+    diagnostic that streamed the plane a second time is gone, since nothing in a run reads it.
+    """
     logits = getattr(outputs, "logits", None)
-    if labels is not None and logits is not None:
+    # Accuracy, cheapest source first. The bf16 fork counts the rows whose prediction is their target in the pass that
+    # scores them and hands the count back on the loss; a fused head reports its own; only a loss that does neither
+    # costs an argmax over this rank's logits plane.
+    counted = token_accuracy_count(getattr(outputs, "loss", None))
+    if labels is not None and counted is not None:
+        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+        metrics.fraction("mean_token_accuracy", counted, (targets != LABEL_IGNORE_INDEX).sum())
+    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
+        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+        tokens = (targets != LABEL_IGNORE_INDEX).sum()
+        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+    elif labels is not None and logits is not None:
         if cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
         else:
@@ -87,11 +101,6 @@ def _record_loss_metrics(
         mask = shift_labels != LABEL_IGNORE_INDEX
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
-        metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
-    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
-        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
-        tokens = (targets != LABEL_IGNORE_INDEX).sum()
-        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
