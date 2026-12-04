@@ -17,13 +17,20 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 
 
 class _Graph:
-    """A captured graph: records its replays."""
+    """A captured graph: records its replays, and writes the captured buffers on a replay the way a device does."""
 
     def __init__(self):
         self.replays = 0
+        self.resets = 0
+        self.write = None
 
     def replay(self):
         self.replays += 1
+        if self.write is not None:
+            self.write()
+
+    def reset(self):
+        self.resets += 1
 
 
 class _Optimizer:
@@ -122,8 +129,9 @@ def cuda(monkeypatch):
     sync_free_cross_entropy.configure_sync_free_cross_entropy(False)
 
 
-def _batch(length=4, varlen=True):
-    batch = {"input_ids": torch.arange(length).unsqueeze(0), "attention_mask": torch.ones(1, length, dtype=torch.long)}
+def _batch(length=4, varlen=True, offset=0):
+    ids = torch.arange(offset, offset + length)
+    batch = {"input_ids": ids.unsqueeze(0), "attention_mask": torch.ones(1, length, dtype=torch.long)}
     if varlen:
         cu = torch.tensor([0, length], dtype=torch.int32)
         batch |= {"cu_seq_lens_q": cu, "cu_seq_lens_k": cu, "max_length_q": length, "max_length_k": length}
@@ -272,7 +280,8 @@ def test_the_capture_records_the_whole_step_then_replays_it(cuda):
     ], "the capture holds forward, clip and the optimizer launches; the varlen set certifies the mask away"
     assert trainer._step_graph.replays == 1, "the capture executes nothing, so the captured step replays"
     assert trainer.optimizer.replaying and trainer._step_graph_replayed
-    assert loss is trainer._step_graph_loss
+    assert float(loss) == float(trainer._step_graph_loss), "the replay's loss is the captured step's, copied out"
+    assert loss is not trainer._step_graph_loss, "the graph's buffer is written again by the next replay"
     assert ("zero_grad", True) in calls[:2], "the backward allocates every gradient from the graph's pool"
     static = trainer._step_graph_inputs["input_ids"]
     assert static is not batch["input_ids"] and torch.equal(static, batch["input_ids"])
@@ -399,6 +408,22 @@ def test_an_uncapturable_first_step_turns_the_graph_off(cuda, batch, reason_part
     )
     assert not sync_free_cross_entropy.uses_sync_free_cross_entropy()
     assert trainer.accelerator.clip_grad_norm_ == trainer._eager_clip and "zero_grad" not in vars(trainer.model)
+
+
+def test_a_replay_reports_the_loss_its_own_step_computed(cuda):
+    """A device writes the graph's loss buffer from the batch the step staged, so each replay carries that step's own
+    value: the tensor the trainer returns belongs to its step, and the next replay does not rewrite it behind it. A
+    replayed step that reported the capture step's loss would read as a flat line against a base with moving data."""
+    trainer, _ = _installed(cuda)
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    graph = trainer._step_graph
+    graph.write = lambda: trainer._step_graph_loss.copy_(trainer._step_graph_inputs["input_ids"].float().sum())
+    first = trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    second = trainer.training_step(trainer.model, _batch(offset=10), torch.tensor(3.0))
+    assert float(first) == 6.0
+    assert float(second) == 46.0
+    # The step the first tensor belongs to keeps that value, whatever the graph writes afterwards.
+    assert float(first) == 6.0
 
 
 def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkeypatch):

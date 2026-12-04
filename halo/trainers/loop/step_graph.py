@@ -175,7 +175,9 @@ class StepGraphMixin:
         self._rearm_replayed_grad_scale()
         for sink, records in self._step_graph_records:
             sink.add_records(records)
-        return self._step_graph_loss
+        # The graph's loss buffer is written again by the next replay, so the step reports a copy of its own value: an
+        # eager step returns a fresh tensor too, and no consumer can be handed a tensor the graph later overwrites.
+        return self._step_graph_loss.clone()
 
     def _rearm_replayed_grad_scale(self) -> None:
         """Point the optimizer back at the deferred clip coefficient a replay just wrote.
