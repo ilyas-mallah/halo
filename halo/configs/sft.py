@@ -355,6 +355,11 @@ class SFTScriptArguments(
         metadata={"help": "Use native FP8 on the tied output head. Requires the loss to call the output module."},
     )
 
+    sft_fp8_share_activation_cast: bool = field(
+        default=False,
+        metadata={"help": "Share the FP8 input cast between sibling Qwen3 projections that read the same activation."},
+    )
+
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
     generate_eval_examples: bool = field(default=False, metadata={"help": "Generate text examples during evaluation."})
     train_on_last_assistant_only: bool = field(

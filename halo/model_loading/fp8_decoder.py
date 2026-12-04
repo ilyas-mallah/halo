@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import torch.nn as nn
 from transformers import PreTrainedModel
 
-from halo.kernels.lowp.fp8_linear import FP8Linear
+from halo.kernels.lowp.fp8_linear import FP8Linear, SharedActivationCast
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS
 from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.models.introspection.module_tree import decoder_layers
@@ -40,6 +40,7 @@ def install_fp8_linears(
     retain_weight_transpose: bool = False,
     include_boundary_blocks: bool = False,
     include_kv: bool = False,
+    share_activation_cast: bool = False,
 ) -> int:
     """Retype the requested projections and return their count. The first and last blocks are opt-in."""
     if group not in GROUPS:
@@ -50,23 +51,35 @@ def install_fp8_linears(
     selected = layers if include_boundary_blocks or layers is None else layers[1:-1]
     if selected is None or not len(selected):
         raise ValueError("SFT FP8 linears require a decoder with at least one selected block.")
-    projections: list[nn.Linear] = []
-    kv_projections: list[nn.Linear] = []
+    if share_activation_cast and model.config.model_type != "qwen3":
+        raise ValueError("SFT FP8 activation cast sharing requires a Qwen3 decoder.")
+    shared: dict[nn.Linear, SharedActivationCast] = {}
+    projections: dict[nn.Linear, bool] = {}
     for layer in selected:
         if group in ("attention", "all"):
             attention = tuple(name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS)
-            projections.extend(_projections(layer.self_attn, attention, "self_attn"))
+            projections.update(dict.fromkeys(_projections(layer.self_attn, attention, "self_attn"), False))
         if include_kv:
-            kv_projections.extend(_projections(layer.self_attn, KV_PROJECTIONS, "self_attn"))
+            projections.update(dict.fromkeys(_projections(layer.self_attn, KV_PROJECTIONS, "self_attn"), True))
         if group in ("mlp", "all"):
-            projections.extend(_projections(layer.mlp, MLP_PROJECTIONS, "mlp"))
-    for linear in projections:
-        FP8Linear.convert_(linear, fp8_backward=fp8_backward, retain_weight_transpose=retain_weight_transpose)
-    for linear in kv_projections:
+            projections.update(dict.fromkeys(_projections(layer.mlp, MLP_PROJECTIONS, "mlp"), False))
+        if share_activation_cast:
+            for owner, names in (
+                (layer.self_attn, ("q_proj", "k_proj", "v_proj")),
+                (layer.mlp, ("gate_proj", "up_proj")),
+            ):
+                siblings = [linear for name in names if (linear := getattr(owner, name, None)) in projections]
+                if len(siblings) > 1:
+                    shared.update(dict.fromkeys(siblings, SharedActivationCast(owner)))
+    for linear, use_kv_cost in projections.items():
         FP8Linear.convert_(
-            linear, fp8_backward=fp8_backward, retain_weight_transpose=retain_weight_transpose, use_kv_cost=True
+            linear,
+            fp8_backward=fp8_backward,
+            retain_weight_transpose=retain_weight_transpose,
+            use_kv_cost=use_kv_cost,
+            shared_activation=shared.get(linear),
         )
-    return len(projections) + len(kv_projections)
+    return len(projections)
 
 
 def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool) -> None:

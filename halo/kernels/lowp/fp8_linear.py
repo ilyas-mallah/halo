@@ -55,6 +55,7 @@ def _cost_wins(
     *,
     retain_weight_transpose: bool = False,
     use_kv_cost: bool = False,
+    reuse_input_cast: bool = False,
 ) -> bool:
     """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
@@ -73,10 +74,13 @@ def _cost_wins(
     # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
     if fp8_backward:
         cast_bytes = (6 if retain_weight_transpose else 8) * weights + 6 * inputs + 4 * gradients
-        launches = 6 if retain_weight_transpose else 7
+        launches = 8 if retain_weight_transpose else 9
     else:
         cast_bytes = 5 * weights + 3 * inputs
-        launches = 4
+        launches = 5
+    if reuse_input_cast:
+        cast_bytes -= 3 * inputs
+        launches -= 2
     fp8_time += cast_bytes / _CAST_BANDWIDTH + launches * _LAUNCH_SECONDS
     return fp8_time <= bf16_time * (1 - _COST_MARGIN)
 
@@ -130,6 +134,7 @@ def eligible(
     fp8_backward: bool = True,
     retain_weight_transpose: bool = False,
     use_kv_cost: bool = False,
+    reuse_input_cast: bool = False,
 ) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
     own requirements, and the cost model's verdict."""
@@ -147,6 +152,7 @@ def eligible(
             fp8_backward,
             retain_weight_transpose=retain_weight_transpose,
             use_kv_cost=use_kv_cost,
+            reuse_input_cast=reuse_input_cast,
         )
     )
 
@@ -176,7 +182,7 @@ class _DelayedScale:
         return cls(amax=scalar(0.0, tensor), next_amax=scalar(0.0, tensor))
 
     def cast(
-        self, x: torch.Tensor, *, extended: bool, used_amax: torch.Tensor | None = None
+        self, x: torch.Tensor, *, extended: bool, used_amax: torch.Tensor | None = None, fixed_addresses: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Cast ``x`` at this tensor's delayed scale, carrying the abs-max it measures into the next call.
 
@@ -186,8 +192,50 @@ class _DelayedScale:
             abs_max(x, self.amax)
             self.primed = True
         row, transposed, deq = cast(x, self.amax, carried=self.next_amax, extended=extended, used_amax=used_amax)
-        self.amax, self.next_amax = self.next_amax, self.amax
+        if fixed_addresses:
+            self.amax.copy_(self.next_amax)
+        else:
+            self.amax, self.next_amax = self.next_amax, self.amax
         return row, transposed, deq
+
+
+class SharedActivationCast:
+    """Reuse a cast within one attention or MLP forward, with a delayed scale for the shared input."""
+
+    def __init__(self, owner: nn.Module) -> None:
+        self.active = False
+        self.source: torch.Tensor | None = None
+        self.result: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
+        self.scale: _DelayedScale | None = None
+        owner.register_forward_pre_hook(self._enter)
+        owner.register_forward_hook(self._leave, always_call=True)
+
+    def _enter(self, _module, _args) -> None:
+        self.active = True
+
+    def _leave(self, _module, _args, _output) -> None:
+        self.active = False
+        self.source = None
+        self.result = None
+
+    def has_cast(self, source: torch.Tensor) -> bool:
+        return self.source is source and self.result is not None
+
+    def cast(
+        self, source: torch.Tensor, flat: torch.Tensor, *, save_amax: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+        if not self.active or (self.source is not None and self.source is not source):
+            return None
+        if self.result is None:
+            if self.scale is None:
+                if flat.is_cuda and torch.cuda.is_current_stream_capturing():
+                    return None
+                self.scale = _DelayedScale.like(flat)
+            used_amax = torch.empty_like(self.scale.amax) if save_amax else None
+            row, _, deq = self.scale.cast(flat, extended=False, used_amax=used_amax, fixed_addresses=True)
+            self.source = source
+            self.result = row, deq, used_amax
+        return self.result
 
 
 @dataclass
@@ -196,6 +244,7 @@ class FP8State:
 
     activation: _DelayedScale
     gradient: _DelayedScale
+    shared_activation: SharedActivationCast | None = None
 
 
 def _bf16_grads(
@@ -219,8 +268,13 @@ class _FP8LinearFunction(torch.autograd.Function):
         abs_max(weight, weight_amax)
         ctx.retain_weight_transpose = retain_weight_transpose and ctx.needs_input_grad[0]
         w8, w8t, sw = cast(weight, weight_amax, extended=ctx.retain_weight_transpose)
-        input_amax = torch.empty_like(weight_amax) if fp8_backward else None
-        x8, _x8t, sx = state.activation.cast(flat, extended=False, used_amax=input_amax)
+        shared = state.shared_activation
+        activation = shared.cast(x, flat, save_amax=fp8_backward) if shared is not None else None
+        if activation is None:
+            input_amax = torch.empty_like(weight_amax) if fp8_backward else None
+            x8, _x8t, sx = state.activation.cast(flat, extended=False, used_amax=input_amax)
+        else:
+            x8, sx, input_amax = activation
         try:
             out = _scaled(x8, w8.t(), sx, sw)
         except RuntimeError as error:
@@ -296,6 +350,7 @@ class FP8Linear(nn.Linear):
     fp8_backward: bool = False
     retain_weight_transpose: bool = False
     use_kv_cost: bool = False
+    shared_activation: SharedActivationCast | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
@@ -304,6 +359,8 @@ class FP8Linear(nn.Linear):
         flat = x.reshape(-1, weight.shape[1])
         rows, contraction = flat.shape
         cols = weight.shape[0]
+        shared = self.shared_activation
+        reuse_input_cast = shared is not None and shared.has_cast(x)
         retain = self.fp8_backward and self.retain_weight_transpose and torch.is_grad_enabled() and x.requires_grad
         if not weight.is_contiguous() or not eligible(
             rows,
@@ -313,11 +370,19 @@ class FP8Linear(nn.Linear):
             fp8_backward=self.fp8_backward,
             retain_weight_transpose=retain,
             use_kv_cost=self.use_kv_cost,
+            reuse_input_cast=reuse_input_cast,
         ):
             return F.linear(x, weight, self.bias)
         if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols, retain_weight_transpose=retain)):
             if not retain or not (
-                _cost_wins(rows, contraction, cols, self.fp8_backward, use_kv_cost=self.use_kv_cost)
+                _cost_wins(
+                    rows,
+                    contraction,
+                    cols,
+                    self.fp8_backward,
+                    use_kv_cost=self.use_kv_cost,
+                    reuse_input_cast=reuse_input_cast,
+                )
                 and _workspace_fits(flat, _forward_bytes(rows, contraction, cols))
             ):
                 logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
@@ -325,7 +390,9 @@ class FP8Linear(nn.Linear):
             retain = False
         state = self.__dict__.get("_fp8_state")
         if state is None:
-            state = FP8State(activation=_DelayedScale.like(flat), gradient=_DelayedScale.like(flat))
+            state = FP8State(
+                activation=_DelayedScale.like(flat), gradient=_DelayedScale.like(flat), shared_activation=shared
+            )
             self.__dict__["_fp8_state"] = state
         return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward, retain)  # type: ignore[return-value]
 
@@ -337,6 +404,7 @@ class FP8Linear(nn.Linear):
         fp8_backward: bool,
         retain_weight_transpose: bool = False,
         use_kv_cost: bool = False,
+        shared_activation: SharedActivationCast | None = None,
     ) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
@@ -344,3 +412,4 @@ class FP8Linear(nn.Linear):
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
         linear.retain_weight_transpose = retain_weight_transpose  # type: ignore[union-attr]
         linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]
+        linear.shared_activation = shared_activation  # type: ignore[union-attr]

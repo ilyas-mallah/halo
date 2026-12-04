@@ -472,6 +472,7 @@ def main():
             retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
             include_boundary_blocks=args.sft_fp8_boundary_blocks,
             include_kv=fp8_kv,
+            share_activation_cast=args.sft_fp8_share_activation_cast,
         )
         logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
     if fp8_head != "off":
