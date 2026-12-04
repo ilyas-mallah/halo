@@ -5,7 +5,12 @@ from transformers import MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3Fo
 
 from halo.configs.sft import SFTScriptArguments
 from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear
-from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
+from halo.model_loading.fp8_decoder import (
+    fp8_capability_reason,
+    fp8_decline_reasons,
+    install_fp8_linears,
+    install_fp8_tied_head,
+)
 from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
 
 
@@ -104,6 +109,49 @@ def test_tied_head_refuses_a_loss_that_bypasses_the_output_module():
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)
     with pytest.raises(ValueError, match="fused_linear_cross_entropy"):
         install_fp8_tied_head(model, fp8_backward=True)
+
+
+def _declines(**overrides):
+    """A run this conversion can take, with one fact changed at a time."""
+    facts = {
+        "capability": (9, 0),
+        "world_size": 1,
+        "peft": False,
+        "fp32_non_ep_params": False,
+        "lowp_precision": "bf16",
+        "training_dtype": torch.bfloat16,
+        "quantized": False,
+    }
+    facts.update(overrides)
+    return fp8_decline_reasons(**facts)
+
+
+def test_a_one_gpu_bf16_hopper_run_declines_nothing():
+    assert _declines() == []
+    # The capability floor is the kernel's own, so the cards that run the scaled matmul keep the lever.
+    assert _declines(capability=(10, 0)) == []
+    assert _declines(capability=None) != []
+
+
+def test_a_launch_that_cannot_convert_reports_every_reason():
+    """A config written for one Hopper GPU reaches aggregation, adapter and quantized launches: the reasons come back
+    as a list, and the launcher decides between a warning and an error from them."""
+    assert _declines(world_size=8) == ["the launch spans 8 GPUs and the conversion rewrites one model's own weights"]
+    assert _declines(peft=True) == ["the run trains an adapter"]
+    assert _declines(fp32_non_ep_params=True) == ["the run keeps FP32 non expert parameters"]
+    assert _declines(lowp_precision="fp8") == ["the low precision path is fp8"]
+    assert _declines(training_dtype=torch.float32) == ["the training dtype is torch.float32"]
+    assert _declines(quantized=True) == ["the model carries a quantization config"]
+    assert _declines(capability=(8, 9)) == ["no CUDA device at compute capability 9 or newer, this run reports (8, 9)"]
+    # Every reason at once: one warning line, in the order the launcher reads the run.
+    assert len(_declines(world_size=2, peft=True, quantized=True, capability=None)) == 4
+
+
+def test_the_capability_reason_follows_the_kernels_floor_not_hopper_alone():
+    assert fp8_capability_reason((9, 0)) is None
+    assert fp8_capability_reason((10, 0)) is None
+    assert "reports (8, 0)" in fp8_capability_reason((8, 0))
+    assert "reports None" in fp8_capability_reason(None)
 
 
 if __name__ == "__main__":

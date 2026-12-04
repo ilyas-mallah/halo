@@ -172,5 +172,16 @@ def test_a_device_without_the_scaled_matmul_takes_the_eager_path():
     assert not fp8_cast.fused_casts(torch.ones(4, 4, dtype=torch.float32))
 
 
+def test_the_capability_floor_is_open_ended_above_sm90():
+    """The floor is ``MIN_CAPABILITY`` and not ``== 9``: a Blackwell card runs the same scaled matmul and the same
+    casts, so the launcher and the kernel must read one predicate and both accept it."""
+    assert fp8_cast.MIN_CAPABILITY == 9
+    assert fp8_cast.supported_capability((9, 0))
+    assert fp8_cast.supported_capability((10, 0))
+    assert fp8_cast.supported_capability((12, 1))
+    assert not fp8_cast.supported_capability((8, 9))
+    assert not fp8_cast.supported_capability(None)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import torch
 import torch.nn as nn
 from transformers import PreTrainedModel
 
+from halo.kernels.lowp.fp8_cast import MIN_CAPABILITY, supported_capability
 from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear, SharedActivationCast
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS
 from halo.model_loading.liger.dispatch import fused_loss_applied
@@ -108,3 +110,46 @@ def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool, weight_
         raise TypeError("SFT FP8 on the tied head requires a linear sharing the input embedding weight.")
     linear_type = FP8WeightGradLinear if weight_grad_only else FP8Linear
     linear_type.convert_(head, fp8_backward=fp8_backward)
+
+
+def fp8_capability_reason(capability: tuple[int, int] | None) -> str | None:
+    """Why a device at ``capability`` cannot run the scaled matmul, or None where the kernel's own floor is met."""
+    if supported_capability(capability):
+        return None
+    return f"no CUDA device at compute capability {MIN_CAPABILITY} or newer, this run reports {capability}"
+
+
+def fp8_decline_reasons(
+    *,
+    capability: tuple[int, int] | None,
+    world_size: int,
+    peft: bool,
+    fp32_non_ep_params: bool,
+    lowp_precision: str,
+    training_dtype: torch.dtype,
+    quantized: bool,
+) -> list[str]:
+    """Every reason this run cannot take the FP8 projections, and nothing when it can.
+
+    The launcher reads these before it converts: an automatic selection trains in BF16 with every reason in the log,
+    an explicit request on a run this conversion cannot take is an error naming them, and a card below the floor trains
+    in BF16 with the warning either way. The floor is the kernel's own, ``fp8_cast.MIN_CAPABILITY``, so a Blackwell card
+    that runs ``torch._scaled_mm`` is not declined.
+    """
+    reasons = []
+    capability_reason = fp8_capability_reason(capability)
+    if world_size != 1:
+        reasons.append(f"the launch spans {world_size} GPUs and the conversion rewrites one model's own weights")
+    if peft:
+        reasons.append("the run trains an adapter")
+    if fp32_non_ep_params:
+        reasons.append("the run keeps FP32 non expert parameters")
+    if lowp_precision != "bf16":
+        reasons.append(f"the low precision path is {lowp_precision}")
+    if training_dtype != torch.bfloat16:
+        reasons.append(f"the training dtype is {training_dtype}")
+    if quantized:
+        reasons.append("the model carries a quantization config")
+    if capability_reason is not None:
+        reasons.append(capability_reason)
+    return reasons

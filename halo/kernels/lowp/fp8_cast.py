@@ -77,6 +77,15 @@ def _cast_kernel(
         tl.store(tr_ptr + offs_c[None, :] * rows + offs_r[:, None], y, mask=mask)
 
 
+def supported_capability(capability: tuple[int, int] | None) -> bool:
+    """Whether a device's compute capability takes the scaled matmul and the casts that feed it.
+
+    The one place the floor is read: a launcher deciding whether to convert a model passes the capability it read, and
+    ``fused_casts`` passes the operand's own, so the two can never disagree about which devices qualify.
+    """
+    return capability is not None and capability[0] >= MIN_CAPABILITY
+
+
 def fused_casts(x: torch.Tensor) -> bool:
     """Whether ``x`` takes the fused Triton casts: a contiguous 2D BF16 tensor on an SM90 or newer device."""
     return (
@@ -84,7 +93,7 @@ def fused_casts(x: torch.Tensor) -> bool:
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and x.is_contiguous()
-        and torch.cuda.get_device_capability(x.device)[0] >= MIN_CAPABILITY
+        and supported_capability(torch.cuda.get_device_capability(x.device))
     )
 
 

@@ -66,7 +66,12 @@ from halo.entrypoints.script import (
 from halo.kernels.gemm_plans import apply_workspace_env
 from halo.kernels.lowp.fp8_gemm_plans import install_fp8_gemm_plans
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
-from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
+from halo.model_loading.fp8_decoder import (
+    fp8_capability_reason,
+    fp8_decline_reasons,
+    install_fp8_linears,
+    install_fp8_tied_head,
+)
 from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -389,24 +394,23 @@ def main():
         if fp8_head not in ("off", "all", "wgrad"):
             raise ValueError(f"Unknown SFT FP8 tied head mode: {fp8_head!r}.")
         capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
-        full_bf16 = (
-            parallelism_config.world_size == 1
-            and not model_config.use_peft
-            and not parallelism_config.fp32_non_ep_params
-            and parallelism_config.lowp.precision == "bf16"
-            and resolve_training_dtype(sft_config) == torch.bfloat16
-            and resolve_quantization_config(model_config, sft_config) is None
+        declined = fp8_decline_reasons(
+            capability=capability,
+            world_size=parallelism_config.world_size,
+            peft=model_config.use_peft,
+            fp32_non_ep_params=parallelism_config.fp32_non_ep_params,
+            lowp_precision=parallelism_config.lowp.precision,
+            training_dtype=resolve_training_dtype(sft_config),
+            quantized=resolve_quantization_config(model_config, sft_config) is not None,
         )
-        if not full_bf16:
-            if asked:
-                raise ValueError("SFT FP8 linears require a single GPU and a full BF16 model.")
-            fp8_group = "off"
-            fp8_kv = False
-            fp8_head = "off"
-        elif not capability or capability[0] != 9:
-            # A card without the SM90 scaled matmul declines to BF16 rather than failing the run: the projections'
-            # own gate declines on the same capability, so a config written for a Hopper GPU still trains here.
-            logger.warning("SFT FP8 linears need one Hopper GPU and this run has %s. Training in BF16.", capability)
+        # The capability floor is the kernel's own, so a Blackwell card that runs the scaled matmul keeps FP8.
+        run_declined = [reason for reason in declined if reason != fp8_capability_reason(capability)]
+        if run_declined and asked:
+            raise ValueError("SFT FP8 linears cannot run here: " + "; ".join(run_declined) + ".")
+        if declined:
+            # Automatic selection, and a card below the floor, train in BF16 with every reason in the log: the
+            # projections' own gate declines on the same capability, so a config written for a Hopper GPU still trains.
+            logger.warning("SFT FP8 declined. Training in BF16: %s.", "; ".join(declined))
             fp8_group = "off"
             fp8_kv = False
             fp8_head = "off"
