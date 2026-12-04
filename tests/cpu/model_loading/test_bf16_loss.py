@@ -89,6 +89,65 @@ def test_the_shift_matches_the_stock_loss_for_pre_shifted_labels():
     assert torch.equal(loss, stock)
 
 
+def _truncated_to_bf16(values: torch.Tensor) -> torch.Tensor:
+    """The conversion Triton's interpreter applies to a bf16 store: the mantissa's low 16 bits dropped."""
+    return (values.view(torch.int32) >> 16 << 16).view(torch.float32)
+
+
+def test_the_forks_loss_and_plane_gradient_are_the_stock_ones_at_a_fixed_seed():
+    """The free kill test the ceiling note asks for (row J): transformers' own ``ForCausalLMLoss`` against the fork on
+    one bf16 plane, at a fixed seed, comparing the scalar loss and the gradient the loss writes into the plane.
+
+    The per-row losses are bit identical, which ``tests/common/bf16_cross_entropy_reference.py`` asserts directly, so
+    what this test adds is the two things the stock function does around them. The scalar: the fork sums an ``[M]``
+    vector that keeps explicit zeros where the stock path sums only the kept rows, so the two reductions walk different
+    trees and the scalar can differ in its last bits. Measured at this seed, 7.165117 against 7.165118, one part in
+    five million, which is three fp32 ulps and orders of magnitude inside the row's loss band. The gradient: the fork
+    writes the stock path's fp32 gradient truncated to bf16, as the interpreter's store truncates it, while the stock
+    path's own backward rounds that gradient to nearest even on its way into the bf16 plane. So the planes differ by one
+    bf16 ulp on exactly the elements where truncation and nearest-even disagree and agree bit for bit everywhere else.
+    That residue is the interpreter, not the fork: on a card both arms round to nearest even, which the A/B job settles.
+    """
+    torch.manual_seed(1234)
+    vocab = 1024
+    logits, labels, count = _plain_batch(rows=3, sequence=8, vocab=vocab, dtype=torch.bfloat16)
+
+    stock_logits = logits.clone().requires_grad_(True)
+    stock_loss = loss_utils.ForCausalLMLoss(stock_logits, labels, vocab_size=vocab, num_items_in_batch=count)
+    stock_loss.backward()
+    assert stock_logits.grad is not None
+    stock_gradient = stock_logits.grad
+
+    reference_logits = logits.float().requires_grad_(True)
+    reference_loss = loss_utils.ForCausalLMLoss(reference_logits, labels, vocab_size=vocab, num_items_in_batch=count)
+    reference_loss.backward()
+    assert reference_logits.grad is not None
+    reference_gradient = reference_logits.grad
+
+    fork_logits = logits.clone().requires_grad_(True)
+    fork_loss = bf16_for_causal_lm_loss(fork_logits, labels, vocab_size=vocab, num_items_in_batch=count)
+    fork_loss.backward()
+    assert fork_logits.grad is not None
+    fork_gradient = fork_logits.grad
+
+    # The scalar, inside a bound the reduction order explains: the same per-row values, summed over a longer vector.
+    gap = (fork_loss - stock_loss).abs()
+    assert bool(gap <= stock_loss.abs() * 8 * 2**-24), f"loss {fork_loss.item()} against the stock {stock_loss.item()}"
+    assert torch.equal(stock_loss, reference_loss), "the stock arm on the bf16 plane is not the fp32 value"
+
+    nearest = reference_gradient.to(torch.bfloat16)
+    truncated = _truncated_to_bf16(reference_gradient).to(torch.bfloat16)
+    assert torch.equal(stock_gradient, nearest), "the stock backward is not the nearest-even cast"
+    assert torch.equal(fork_gradient, truncated), "the fork's plane is not the truncation of the stock gradient"
+
+    disagree = nearest != truncated
+    assert torch.equal(fork_gradient[~disagree], stock_gradient[~disagree])
+    assert int((fork_gradient != stock_gradient).sum()) == int(disagree.sum())
+    # One bf16 ulp apart where they disagree, which is the interpreter's truncation against hardware rounding.
+    gap = (fork_gradient.float() - stock_gradient.float()).abs()
+    assert bool((gap[disagree] <= stock_gradient.float().abs()[disagree] * 2**-7).all())
+
+
 def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, processes):
     patch_loss_utils_bf16_loss()
     trainer = cast(
