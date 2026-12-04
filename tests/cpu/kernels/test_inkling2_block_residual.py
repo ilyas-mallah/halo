@@ -22,8 +22,7 @@ from tests.common.block_residual_reference import {check}
 print({marker!r} + "|".join({check}({args})))
 """
 _IDS = ["x".join(str(part) for part in shape) for shape in SHAPES]
-# The fused kernel reads bf16 states and an fp32 query; every other buffer the module allocates is fp32. The partial
-# state is bf16 at a sublayer's input and fp32 at the MLP's.
+# The fused kernel reads bf16 states and an fp32 query; every other buffer the module allocates is fp32.
 _POINTERS = {
     "blocks_ptr": "*bf16",
     "partial_ptr": "*bf16",
@@ -95,13 +94,13 @@ def test_the_comparison_catches_a_backward_that_drops_the_mean_shift():
     ], findings
 
 
-def _signature(kernel, constexprs: dict, floats: tuple[str, ...], pointers: dict) -> dict:
+def _signature(kernel, constexprs: dict, floats: tuple[str, ...]) -> dict:
     signature = {}
     for name in kernel.arg_names:
         if name in constexprs:
             signature[name] = "constexpr"
-        elif name in pointers:
-            signature[name] = pointers[name]
+        elif name in _POINTERS:
+            signature[name] = _POINTERS[name]
         elif name in floats:
             signature[name] = "fp32"
         else:
@@ -109,10 +108,8 @@ def _signature(kernel, constexprs: dict, floats: tuple[str, ...], pointers: dict
     return signature
 
 
-@pytest.mark.parametrize("partial", ["*bf16", "*fp32"])
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
-def test_the_kernels_compile_for_every_target(target, partial):
-    pointers = {**_POINTERS, "partial_ptr": partial, "dpartial_ptr": partial}
+def test_the_kernels_compile_for_every_target(target):
     block_hidden = 128
     shared = {
         "BLOCK_HIDDEN": block_hidden,
@@ -138,7 +135,7 @@ def test_the_kernels_compile_for_every_target(target, partial):
         ),
     )
     for kernel, constexprs, floats in kernels:
-        signature = _signature(kernel, constexprs, floats, pointers)
+        signature = _signature(kernel, constexprs, floats)
         asm = triton.compile(ASTSource(fn=kernel, signature=signature, constexprs=constexprs), target=target).asm
         assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"], (
             f"{kernel.__name__} not compiled for sm_{target.arch}"

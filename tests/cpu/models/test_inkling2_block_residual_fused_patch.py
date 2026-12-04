@@ -12,7 +12,6 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
-from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 
 from halo.kernels.block_residual import _shape_supported, supports_fused_block_attention_residual
 from halo.models.families import inkling2 as family
@@ -133,12 +132,12 @@ def test_the_forward_dispatches_to_the_fused_kernel_only_when_supported(monkeypa
 
     def _fused(states, partial_states, query):
         calls.append((tuple(states.shape), tuple(partial_states.shape), tuple(query.shape)))
-        return states.new_zeros(states.shape[0], states.shape[1], query.shape[0], _HIDDEN)
+        return (states.new_zeros(states.shape[0], states.shape[1], _HIDDEN),)
 
     monkeypatch.setattr(family, "supports_fused_block_attention_residual", lambda states, partial_states, query: True)
     monkeypatch.setattr(family, "fused_block_attention_residual", _fused)
     out = family._block_attention_residual_forward(module, block_states, partial)
-    assert calls == [(tuple(block_states.shape), tuple(partial.shape), (1, _HIDDEN))]
+    assert calls == [(tuple(block_states.shape), tuple(partial.shape), tuple(module.query.shape))]
     assert len(out) == 1 and out[0].shape == (2, 5, _HIDDEN)
 
     calls.clear()
@@ -149,54 +148,39 @@ def test_the_forward_dispatches_to_the_fused_kernel_only_when_supported(monkeypa
 
 
 @pytest.mark.parametrize(("modeling", "prefix"), _MODULES, ids=_IDS)
-@pytest.mark.parametrize("num_queries", [1, 3], ids=["one_query", "three_queries"])
-def test_every_decoder_residual_reaches_the_fused_kernel_on_cuda(monkeypatch, modeling, prefix, num_queries):
-    """Each upstream residual's own query, as the patched forward hands it on, sits inside the kernel's tiles: a
-    one-query residual stores ``[hidden]``, which the kernel's shape check alone would send to the eager chain."""
-    module = getattr(modeling, prefix + "BlockAttentionResidual")(
-        Inkling2TextConfig(hidden_size=_HIDDEN), num_queries=num_queries
-    )
+def test_a_one_query_residual_keeps_the_eager_chain_and_three_queries_fuse(monkeypatch, modeling, prefix):
+    """A sublayer's input stores its query as ``[hidden]``, which the kernel's shape check refuses, so it stays eager;
+    a full layer's three-query ``q/k/v`` read still takes the fused kernel. The row measured 23.4 percent faster with
+    the one-query and message reads eager (``ink2-regression-probe-20261204-161849``)."""
     block_states = torch.zeros(1, 5, 2, _HIDDEN, dtype=torch.bfloat16)
     partial = torch.zeros(1, 5, _HIDDEN)
     taken = []
 
     def _fused(states, partial_states, query):
-        taken.append(tuple(query.shape))
-        return states.new_zeros(*states.shape[:-2], query.shape[0], _HIDDEN, dtype=torch.float32)
+        taken.append(query.shape[0])
+        return tuple(
+            states.new_zeros(*states.shape[:-2], query.shape[0], _HIDDEN, dtype=torch.float32).unbind(-2)
+        )
 
     monkeypatch.setattr(family, "supports_fused_block_attention_residual", _shape_supported)
     monkeypatch.setattr(family, "fused_block_attention_residual", _fused)
-    family._block_attention_residual_forward(module, block_states, partial)
-    assert taken == [(num_queries, _HIDDEN)]
 
+    one_query = getattr(modeling, prefix + "BlockAttentionResidual")(Inkling2TextConfig(hidden_size=_HIDDEN), num_queries=1)
+    family._block_attention_residual_forward(one_query, block_states, partial)
+    assert taken == []
 
-def test_a_pass_shares_one_copy_of_its_sliced_block_states_across_message_reads(monkeypatch):
-    """Each looped layer of a pass reads the same sliced view of the previous pass's block states; the fused kernel
-    takes it contiguous, and one copy serves every read instead of one saved per layer."""
-    config = Inkling2LoopTextConfig(hidden_size=_HIDDEN)
-    module = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual(config)
-    states = torch.randn(1, 5, 4, _HIDDEN, dtype=torch.bfloat16)[..., 2:, :]
-    partial = torch.randn(1, 5, _HIDDEN, dtype=torch.bfloat16)
-    taken = []
-
-    def _fused(block_states, partial_states, query):
-        taken.append((block_states.data_ptr(), block_states.is_contiguous(), torch.equal(block_states, states)))
-        return block_states.new_zeros(*block_states.shape[:-2], query.shape[0], _HIDDEN, dtype=torch.float32)
-
-    monkeypatch.setattr(family, "supports_fused_block_attention_residual", _shape_supported)
-    monkeypatch.setattr(family, "fused_block_attention_residual", _fused)
-    for loop_layer_idx in range(module.query.shape[0]):
-        family._message_attention_residual_forward(module, states, partial, loop_layer_idx)
-    assert len(taken) == module.query.shape[0] > 1
-    assert len({pointer for pointer, _, _ in taken}) == 1
-    assert all(contiguous and same for _, contiguous, same in taken)
+    three_queries = getattr(modeling, prefix + "BlockAttentionResidual")(
+        Inkling2TextConfig(hidden_size=_HIDDEN), num_queries=3
+    )
+    family._block_attention_residual_forward(three_queries, block_states, partial)
+    assert taken == [3]
 
 
 def test_a_cuda_read_the_kernel_refuses_warns_once_with_its_reason(monkeypatch, caplog):
     """A refused CUDA read falls back to the eager chain with a warning naming the reason, once per reason."""
     cuda_states = SimpleNamespace(is_cuda=True)
     monkeypatch.setattr(family, "supports_fused_block_attention_residual", lambda *args: False)
-    monkeypatch.setattr(family, "find_block_residual_refusal", lambda *args: "an unseen refusal")
+    monkeypatch.setattr(family, "_shape_message", lambda *args: "an unseen refusal")
     family._warn_eager_residual_read.cache_clear()
     with caplog.at_level("WARNING", logger=family.__name__):
         for _ in range(2):

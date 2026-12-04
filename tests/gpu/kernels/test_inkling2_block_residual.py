@@ -1,7 +1,7 @@
 """Inkling 2's fused block attention residual against the upstream eager formula evaluated in fp64.
 
 Check the forward and all three gradients with fp32 and bf16 states at one and three queries, through the full
-eight-block stack and 4096 positions, and at the dtypes and width Inkling-2-Mini's decoder and message read hand it.
+eight-block stack and 4096 positions.
 """
 
 import torch
@@ -16,7 +16,6 @@ _FP32 = 1e-6
 # rounding boundary in at most a few columns.
 _BF16_GRAD = 2e-2
 _SEQ = 4096
-_MINI_HIDDEN = 2304
 
 
 def _eager(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -28,10 +27,10 @@ def _eager(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tenso
     return (weights.transpose(-1, -2) @ s).unbind(-2)
 
 
-def _inputs(positions, blocks, hidden, num_queries, dtype, device, seed, partial_dtype=None):
+def _inputs(positions, blocks, hidden, num_queries, dtype, device, seed):
     generator = torch.Generator(device=device).manual_seed(seed)
     block_states = torch.randn(positions, blocks, hidden, generator=generator, device=device, dtype=dtype)
-    partial = torch.randn(positions, hidden, generator=generator, device=device, dtype=partial_dtype or dtype)
+    partial = torch.randn(positions, hidden, generator=generator, device=device, dtype=dtype)
     query = torch.randn(num_queries, hidden, generator=generator, device=device, dtype=torch.float32)
     return block_states, partial, query
 
@@ -41,15 +40,15 @@ def _grads(positions, hidden, num_queries, device, seed):
     return [torch.randn(positions, hidden, generator=generator, device=device) for _ in range(num_queries)]
 
 
-def _residual(device, dtype, positions, blocks, hidden, num_queries, partial_dtype=None) -> None:
+def _residual(device, dtype, positions, blocks, hidden, num_queries) -> None:
     state_tol = _FP32 if dtype == torch.float32 else _BF16_GRAD
-    block_states, partial, query = _inputs(positions, blocks, hidden, num_queries, dtype, device, 0, partial_dtype)
+    block_states, partial, query = _inputs(positions, blocks, hidden, num_queries, dtype, device, 0)
     grads = _grads(positions, hidden, num_queries, device, 1)
 
     got_block = block_states.clone().requires_grad_(True)
     got_partial = partial.clone().requires_grad_(True)
     got_query = query.clone().requires_grad_(True)
-    got = fused_block_attention_residual(got_block, got_partial, got_query).unbind(-2)
+    got = fused_block_attention_residual(got_block, got_partial, got_query)
     got_grads = torch.autograd.grad(got, (got_block, got_partial, got_query), grads)
 
     ref_block = block_states.clone().requires_grad_(True)
@@ -83,13 +82,6 @@ def run(ctx):
                 name,
                 lambda d=dtype, p=positions, b=blocks, h=hidden, q=num_queries: _residual(device, d, p, b, h, q),
             )
-    # bf16 states, the MLP input's fp32 partial and the fp32 query: one query for a decoder input, four for a message.
-    for blocks, num_queries in ((2, 1), (2, 4)):
-        record_check(
-            checks,
-            f"mini_{_SEQ}x{blocks}x{_MINI_HIDDEN}_q{num_queries}",
-            lambda b=blocks, q=num_queries: _residual(device, torch.bfloat16, _SEQ, b, _MINI_HIDDEN, q, torch.float32),
-        )
     return {"checks": checks}
 
 

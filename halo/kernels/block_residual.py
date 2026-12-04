@@ -17,7 +17,7 @@ from triton.runtime.jit import JITFunction
 # The finished blocks of Inkling-2-Small's 48 layers in blocks of 6 peak at 8, so 9 stacked states; the tile is a power
 # of two as ``tl.arange`` takes.
 _MAX_SLOTS = 16
-# One query per sublayer input, three for a full layer's q/k/v, four for Inkling-2-Mini's message read.
+# One and three queries cover the attention and MLP inputs and the full layer's q/k/v.
 _MAX_QUERIES = 4
 # One program's hidden columns.
 _MAX_BLOCK = 128
@@ -46,7 +46,7 @@ def _query_grid(positions: int, hidden: int, num_queries: int) -> tuple[int, int
     )
 
 
-def find_block_residual_refusal(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> str | None:
+def _shape_message(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> str | None:
     """The first reason the fused kernels cannot take these tensors, or ``None`` when every shape sits inside their tiles."""
     if block_states.dim() < 2:
         return f"block states of shape {tuple(block_states.shape)} have no finished-block axis"
@@ -69,17 +69,17 @@ def find_block_residual_refusal(block_states: torch.Tensor, partial: torch.Tenso
 
 
 def _require(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> None:
-    message = find_block_residual_refusal(block_states, partial, query)
+    message = _shape_message(block_states, partial, query)
     if message is not None:
         raise ValueError(message)
 
 
 def _shape_supported(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> bool:
     """``True`` when the fused kernels' tiles hold these tensors, without regard to device."""
-    return find_block_residual_refusal(block_states, partial, query) is None
+    return _shape_message(block_states, partial, query) is None
 
 
-@triton.jit(do_not_specialize=["positions", "blocks", "num_queries"])
+@triton.jit
 def _block_residual_fwd_kernel(
     blocks_ptr,
     partial_ptr,
@@ -175,7 +175,7 @@ def _block_residual_fwd_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["positions", "blocks", "num_queries"])
+@triton.jit
 def _block_residual_bwd_kernel(
     blocks_ptr,
     partial_ptr,
@@ -307,7 +307,7 @@ def _block_residual_bwd_kernel(
         tl.store(dpartial_ptr + p * hidden + cols, dpartial.to(dpartial_ptr.dtype.element_ty), mask=col_in)
 
 
-@triton.jit(do_not_specialize=["positions", "blocks", "num_queries"])
+@triton.jit
 def _block_residual_dquery_partial_kernel(
     blocks_ptr,
     partial_ptr,
@@ -360,7 +360,7 @@ def _block_residual_dquery_partial_kernel(
     tl.store(partials_ptr + (chunk * num_queries + query) * hidden + cols, acc, mask=col_in)
 
 
-@triton.jit(do_not_specialize=["chunks", "num_queries"])
+@triton.jit
 def _block_residual_dquery_reduce_kernel(
     partials_ptr,
     dquery_ptr,
@@ -426,17 +426,17 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
         ctx.hidden = hidden
         ctx.num_queries = num_queries
         ctx.positions = positions
-        return out
+        return tuple(out.unbind(-2))
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out):
+    def backward(ctx, *grad_outputs):
         block_states, partial, query, rstd, weights = ctx.saved_tensors
         blocks = ctx.blocks
         hidden = ctx.hidden
         num_queries = ctx.num_queries
         positions = ctx.positions
-        grad_out = grad_out.contiguous()
+        grad_out = torch.stack(list(grad_outputs), dim=-2).contiguous()
         dblocks = torch.empty_like(block_states)
         dpartial = torch.empty_like(partial)
         dscores = torch.empty((positions, blocks + 1, num_queries), device=block_states.device, dtype=torch.float32)
@@ -516,24 +516,24 @@ def supports_fused_block_attention_residual(
 
 def fused_block_attention_residual(
     block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, ...]:
     """The block attention residual of Inkling 2's patch as one launch per position, stored in fp32.
 
     With ``s`` the fp32 unweighted-normed stacked states, ``w`` the softmax over the finished blocks of
-    ``s @ query.T / sqrt(hidden)``, the output is ``w.T @ s``, ``[..., queries, hidden]``. The analytic backward returns
-    the block states', the partial state's and the query's gradients, equal to upstream's autograd of the eager chain.
+    ``s @ query.T / sqrt(hidden)``, the output is ``w.T @ s``, one tensor per query. The analytic backward returns the
+    block states', the partial state's and the query's gradients, equal to upstream's autograd of the eager chain.
     """
     return _FusedBlockAttentionResidual.apply(block_states, partial_block_states, query)
 
 
 def warm_fused_block_attention_residual_kernels(
-    device: torch.device, states_dtype: torch.dtype, partial_dtype: torch.dtype, hidden: int
+    device: torch.device, x_dtype: torch.dtype, hidden: int, blocks: int, num_queries: int
 ) -> None:
-    """Compile the forward, both backward kernels and both query-gradient stages for one set of input dtypes at one
-    width. Position, block and query counts are unspecialized runtime arguments, so these binaries serve every call."""
+    """Compile the forward, both backward kernels and both query-gradient stages at one width, block count and query
+    count."""
     options = {"device": device, "requires_grad": True}
-    block_states = torch.zeros(2, 1, hidden, dtype=states_dtype, **options)
-    partial = torch.zeros(2, hidden, dtype=partial_dtype, **options)
-    query = torch.zeros(1, hidden, dtype=torch.float32, **options)
+    block_states = torch.zeros(2, blocks, hidden, dtype=x_dtype, **options)
+    partial = torch.zeros(2, hidden, dtype=x_dtype, **options)
+    query = torch.zeros(num_queries, hidden, dtype=torch.float32, **options)
     out = fused_block_attention_residual(block_states, partial, query)
-    torch.autograd.grad(out.sum(), (block_states, partial, query))
+    torch.autograd.grad(torch.cat(list(out)).sum(), (block_states, partial, query))

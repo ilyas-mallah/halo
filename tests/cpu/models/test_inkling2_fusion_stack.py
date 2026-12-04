@@ -24,7 +24,8 @@ _SUPPORTS = (
     "supports_fused_gated_output",
     "supports_fused_residual_add",
 )
-# A block residual read by query count: one for a sublayer's input, three for a full layer's q/k/v, four for a message.
+# A block residual read by query count: three for a full layer's q/k/v. A sublayer's one-query input and Mini's
+# four-query message read stay on the eager chain, which is the rate the row wants.
 _COMMON_KERNELS = {
     "rms",
     "l2",
@@ -34,17 +35,17 @@ _COMMON_KERNELS = {
     "residual",
     "downcast",
     "flce",
-    "read_1",
     "read_3",
 }
-_LOOP_KERNELS = _COMMON_KERNELS | {"gate", "read_4"}
-# The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel.
+_LOOP_KERNELS = _COMMON_KERNELS | {"gate"}
+# The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel, and
+# the message read no longer enters a fused kernel, so naming either of the two turns nothing off.
 _UNFUSED_REACH = {
-    "block_residual": {"read_1", "read_3"},
+    "block_residual": {"read_3"},
     "gate_lerp": {"gate"},
     "gated_output": {"gated_output"},
     "l2_clip": {"l2", "scaled_l2"},
-    "message_residual": {"read_4"},
+    "message_residual": set(),
     "residual_add": {"residual", "downcast"},
     "rms_norm": {"rms"},
     "sink_rescale": set(),
@@ -121,7 +122,8 @@ def _reached_kernels(tiny, monkeypatch) -> set[str]:
 
     def block_residual(block_states, partial, query):
         reached.add(f"read_{query.shape[0]}")
-        return _eager_block_residual(block_states, partial, query)
+        # The fused call answers one tensor per query, as the kernel does.
+        return tuple(_eager_block_residual(block_states, partial, query).unbind(-2))
 
     monkeypatch.setattr(family, "fused_block_attention_residual", block_residual)
     monkeypatch.setattr(family, "fused_residual_downcast", recorder("downcast", lambda a, b, dtype: (a + b).to(dtype)))

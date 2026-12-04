@@ -88,7 +88,7 @@ def _forward_and_gradients(positions: int, blocks: int, hidden: int, num_queries
     got_block = block_states.clone().requires_grad_(True)
     got_partial = partial.clone().requires_grad_(True)
     got_query = query.clone().requires_grad_(True)
-    got = fused_block_attention_residual(got_block, got_partial, got_query).unbind(-2)
+    got = fused_block_attention_residual(got_block, got_partial, got_query)
     got_grads = torch.autograd.grad(got, (got_block, got_partial, got_query), grads)
 
     ref_block = block_states.clone().requires_grad_(True)
@@ -262,7 +262,7 @@ def control_findings() -> list[str]:
     got_block = block_states.clone().requires_grad_(True)
     got_partial = partial.clone().requires_grad_(True)
     got_query = query.clone().requires_grad_(True)
-    got = fused_block_attention_residual(got_block, got_partial, got_query).unbind(-2)
+    got = fused_block_attention_residual(got_block, got_partial, got_query)
     block_grad, partial_grad = torch.autograd.grad(got, (got_block, got_partial), grads)
 
     # The correct gradient with respect to the normalized states, then scaled by rstd only.
