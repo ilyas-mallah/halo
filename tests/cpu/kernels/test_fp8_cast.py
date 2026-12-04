@@ -128,6 +128,22 @@ def test_abs_max_of_a_tensor_is_one_launch_of_the_same_value():
     assert out.ndim == 0 and out.dtype == torch.float32
 
 
+def test_a_scale_is_filled_on_the_device_and_never_copied_from_a_host_scalar(monkeypatch):
+    """A captured step may not take a pageable host-to-device copy, and one projection's weight amax is built inside the
+    captured forward every step, so the scalar comes from a fill on the device."""
+    like = torch.zeros(2, 2, dtype=torch.bfloat16)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("Cannot copy between CPU and CUDA tensors during CUDA graph capture")
+
+    monkeypatch.setattr(torch.Tensor, "copy_", refuse)
+    monkeypatch.setattr(torch, "tensor", refuse)
+    for value in (0.0, 3.5):
+        out = fp8_cast.scalar(value, like)
+        assert out.ndim == 0 and out.dtype == torch.float32 and out.device == like.device
+        assert float(out) == value
+
+
 def test_a_device_without_the_scaled_matmul_takes_the_eager_path():
     assert not fp8_cast.fused_casts(torch.ones(4, 4, dtype=torch.bfloat16))
     assert not fp8_cast.fused_casts(torch.ones(4, 4, dtype=torch.float32))

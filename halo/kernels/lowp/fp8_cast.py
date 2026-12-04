@@ -89,8 +89,15 @@ def fused_casts(x: torch.Tensor) -> bool:
 
 
 def scalar(value: float, like: torch.Tensor) -> torch.Tensor:
-    """A 0-dim FP32 tensor on ``like``'s device, the shape every scale here and ``torch._scaled_mm`` take."""
-    return torch.tensor(value, dtype=torch.float32, device=like.device)
+    """A 0-dim FP32 tensor on ``like``'s device, the shape every scale here and ``torch._scaled_mm`` take.
+
+    Filled by a kernel on the device, never copied from a host scalar: ``torch.tensor(..., device=``cuda``)`` stages the
+    value through a pageable host-to-device copy, which a captured step may not take ("Cannot copy between CPU and CUDA
+    tensors during CUDA graph capture unless the CPU tensor is pinned"), and one projection's weight amax is built inside
+    the captured forward every step.
+    """
+    out = torch.zeros((), dtype=torch.float32, device=like.device)
+    return out if value == 0.0 else out.fill_(value)
 
 
 def _eager_cast(x: torch.Tensor, deq: torch.Tensor) -> torch.Tensor:
