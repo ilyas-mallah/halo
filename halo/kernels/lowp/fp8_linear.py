@@ -238,7 +238,11 @@ class FP8Operand:
     producer's bf16 gradient edge the consumers' input gradients return through.
 
     Producers hand this where the bf16 activation used to go, so the activation is never written and never read by
-    a cast. ``shape`` and ``dtype`` stand in for the tensor's, so callers written against a tensor keep working
+    a cast. That drop is the route the S4 contract asks to select before omitting X: every consumer fallback is the
+    bf16 linear on the operand dequantized back at its own scale (bf16 arithmetic, fp8-rounded values), and the
+    stock bf16 producer path stays for every ineligible call (an unprimed scale, no room for the emit buffers, a
+    capture without its cached decision, ``emit_failed``) and for consumers that are not armed projections.
+    ``shape`` and ``dtype`` stand in for the tensor's, so callers written against a tensor keep working
     until the projections take over.
     """
 

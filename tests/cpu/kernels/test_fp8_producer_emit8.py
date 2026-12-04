@@ -252,6 +252,36 @@ def test_advance_after_emit_swaps_the_ping_pong_pair():
     torch.testing.assert_close(scale.next_amax, torch.tensor(4.0))
 
 
+def test_emit8_scale_state_matches_the_stock_path_after_every_step():
+    """The S4 contract's state rule: after each producer step the delayed scale sits exactly where the stock cast
+    chain would leave it, so the delayed history and every later operand stay the stock path's."""
+    torch.manual_seed(11)
+    rows, cols = 6, 64
+    norm = Qwen3RMSNorm(cols, eps=1e-6).to(torch.bfloat16)
+    emit_scale = fp8_linear._DelayedScale.like(torch.empty(0))
+    stock_scale = fp8_linear._DelayedScale.like(torch.empty(0))
+    for _step in range(3):
+        x = torch.randn(rows, cols, dtype=torch.bfloat16)
+        if not stock_scale.primed:
+            # the unprimed seeding both paths share: one eager measurement, then the first delayed cast
+            abs_max(x, emit_scale.amax)
+            abs_max(x, stock_scale.amax)
+            emit_scale.primed = stock_scale.primed = True
+        # the stock path casts the value the fused pair writes, the one S4's cast chain sees
+        _s, y_stock = FusedAddRMSNorm.apply(x, torch.zeros_like(x), norm.weight, 1e-6)
+        ref_row, ref_tr, ref_deq = cast(y_stock, stock_scale.amax, carried=stock_scale.next_amax, extended=True)
+        assert ref_tr is not None
+        stock_scale.advance_after_emit()
+        assert ref_tr is not None
+        operand = rms_norm_emit8(x, norm, emit_scale)
+        assert operand is not None
+        torch.testing.assert_close(emit_scale.amax, stock_scale.amax, rtol=0, atol=0)
+        torch.testing.assert_close(emit_scale.next_amax, stock_scale.next_amax, rtol=0, atol=0)
+        torch.testing.assert_close(operand.row.view(torch.uint8), ref_row.view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(operand.transposed.view(torch.uint8), ref_tr.view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(operand.deq, ref_deq, rtol=0, atol=0)
+
+
 def test_operand_scale_shares_one_scale_and_declines_a_stock_consumer(monkeypatch):
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda t: True)
     monkeypatch.setattr(fp8_linear, "eligible", lambda *args, **kwargs: True)
