@@ -39,9 +39,10 @@ def test_a_per_row_gradient_is_refused_rather_than_folded():
     """The plane holds one scalar's worth of scale, so a per-row upstream weight cannot land in it."""
     plane = torch.zeros(2, 4)
     ctx = SimpleNamespace(saved_tensors=(plane,))
-    assert _FoldedCrossEntropy.backward(ctx, torch.ones(())) == (plane, None, None, None)
+    # The second gradient is the accuracy count's, which forward marks non-differentiable and no caller fills.
+    assert _FoldedCrossEntropy.backward(ctx, torch.ones(()), None) == (plane, None, None, None, None)
     with pytest.raises(RuntimeError, match="one scalar from above"):
-        _FoldedCrossEntropy.backward(ctx, torch.ones(2))
+        _FoldedCrossEntropy.backward(ctx, torch.ones(2), None)
 
 
 if __name__ == "__main__":
