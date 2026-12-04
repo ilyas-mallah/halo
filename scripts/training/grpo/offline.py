@@ -36,6 +36,7 @@ from halo.entrypoints.script import (
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
@@ -173,6 +174,13 @@ def main():
     log_model_info(model, tokenizer)
 
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
+    # Only when the callback will consume it, and only when the run evaluates at all: the callback hangs off
+    # on_evaluate, so a no-eval run would prepare the whole test split for a pass it never fires.
+    generation_max_length = (
+        offline_grpo_config.max_prompt_length
+        if args.generate_eval_examples and uses_evaluation(offline_grpo_config)
+        else None
+    )
 
     # Published once: every later launch reads the rendered splits back instead of re-rendering 8192 rows.
     ds_processed = coordinated_dataset_transform(
@@ -197,13 +205,13 @@ def main():
             partial(
                 prepare_generative_row,
                 tokenizer=tokenizer,
-                max_length=offline_grpo_config.max_prompt_length,
+                max_length=generation_max_length,
                 **template_column_kwargs(args),
             ),
             desc="Preparing generation dataset",
             **map_kwargs,
         )
-        if args.generate_eval_examples
+        if generation_max_length is not None
         else None
     )
 
