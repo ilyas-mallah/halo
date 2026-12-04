@@ -220,7 +220,7 @@ def _fp8_operands(shape: Shape, device: torch.device) -> Operands:
     )
 
     def stock() -> torch.Tensor:
-        return torch._scaled_mm(a8, b8.t(), scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=True)
+        return torch._scaled_mm(a8, b8.t(), scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=True)  # pyright: ignore[reportPrivateImportUsage]
 
     def exact_error(result: torch.Tensor) -> float:
         return float((result[rows].float() - exact).abs().max() / exact.abs().max())

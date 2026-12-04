@@ -243,7 +243,7 @@ def run_host(args: argparse.Namespace) -> int:
         b = b8.t()
 
         def stock(a=a8, b=b, sa=scale_a, sb=scale_b):
-            return torch._scaled_mm(a, b, sa, sb, out_dtype=torch.bfloat16, use_fast_accum=True)
+            return torch._scaled_mm(a, b, sa, sb, out_dtype=torch.bfloat16, use_fast_accum=True)  # pyright: ignore[reportPrivateImportUsage]
 
         def plan(a=a8, b=b, sa=scale_a, sb=scale_b):
             return fp8_gemm_plans.planned_scaled_mm(a, b, sa, sb)
