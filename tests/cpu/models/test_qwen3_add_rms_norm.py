@@ -1,7 +1,4 @@
-"""CPU parity for the qwen3 fused post-attention add + RMSNorm pair: the fused autograd Function's reference
-path against the stock eager chain, then the patched decoder layer against itself pre-patch (same weights, two
-passes), plus the exact-type keying and patch idempotency. The Triton kernel's GPU numerics are the GPU tier's
-tests/gpu/kernels/test_fused_add_rms_norm.py; no GPU is needed here."""
+"""CPU parity for the Qwen3 fused residual add and RMSNorm pair."""
 
 from __future__ import annotations
 

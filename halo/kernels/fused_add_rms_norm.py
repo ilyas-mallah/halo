@@ -1,10 +1,8 @@
-"""Fused residual add + RMSNorm for the qwen3 decoder layer's post-attention pair: one kernel forward and one
-backward replace the eager add, the separate norm kernel and the s-node backward grad sum. The arithmetic is
-Liger's ``rms_norm`` llama casting bit for bit (fp32 row moments over the bf16-upcast row, the normalized value
-rounded to the input dtype before the weight multiply, fp32 per-program weight-grad accumulators). The backward
-runs the norm backward on the norm path's gradient alone and folds the residual branch's gradient into the store,
-reproducing the base's separate s-node add kernel bit for bit. A reference path (the same algebra in torch ops)
-serves CPU parity tests and any shape or dtype the kernel does not take."""
+"""Fused residual add and RMSNorm for the Qwen3 post-attention pair.
+
+The fused path follows Liger's normalization precision and folds the residual gradient into the backward store.
+Torch operations cover inputs outside the fused kernel's supported layouts and dtypes.
+"""
 
 from __future__ import annotations
 
