@@ -206,15 +206,16 @@ def test_the_unit_scale_declaration_is_settled_and_cleared_with_the_patch():
     assert not cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
 
 
-def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, processes):
+def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, processes, *, n_gpu=1, tp_size=1):
     patch_loss_utils_bf16_loss()
     trainer = cast(
         "DistributedSFTTrainer",
         SimpleNamespace(
             loss_is_scaled_for_ga=loss_is_scaled_for_ga,
             model_accepts_loss_kwargs=model_accepts_loss_kwargs,
-            args=SimpleNamespace(average_tokens_across_devices=average_tokens),
+            args=SimpleNamespace(average_tokens_across_devices=average_tokens, n_gpu=n_gpu),
             accelerator=SimpleNamespace(num_processes=processes),
+            get_tp_size=lambda *_: tp_size,
         ),
     )
     DistributedSFTTrainer._settle_folded_bf16_loss(trainer)
@@ -245,6 +246,21 @@ def test_the_folded_loss_stands_down_for_a_step_that_rescales_the_loss():
     # Tokens averaged across processes multiply the loss by the processes sharing a batch.
     assert not _settle(None, True, True, 2)
     assert _settle(None, True, False, 2)
+
+
+def test_the_folded_loss_stands_down_for_the_devices_one_process_carries():
+    """One process over several devices: HF multiplies the averaged-token loss by ``n_gpu`` after the head, so the
+    folded plane would come out that many times too large, in the loss and in the gradient it stores. The row's shape,
+    one device and one process, is the identity and keeps the fold."""
+    assert _settle(None, True, True, 1)
+    assert _settle(None, True, True, 1, n_gpu=1)
+    assert not _settle(None, True, True, 1, n_gpu=2)
+    # Standing down clears the declaration with the install, so a later install starts from the safe default.
+    assert not cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
+    # The factor, not the process count: TP ranks see replicated batches, so two processes over two TP ranks multiply
+    # by one and leave the loss alone, while two processes without TP do not.
+    assert _settle(None, True, True, 2, tp_size=2)
+    assert not _settle(None, True, True, 2, tp_size=1)
 
 
 if __name__ == "__main__":
