@@ -48,6 +48,14 @@ from halo.kernels.rms_norm import (
     supports_fused_rms_norm,
     warm_fused_rms_norm_kernels,
 )
+from halo.kernels.short_convolution import (
+    fused_dynamic_short_convolution,
+    fused_short_convolution,
+    supports_fused_dynamic_short_convolution,
+    supports_fused_short_convolution,
+    warm_fused_dynamic_short_convolution_kernels,
+    warm_fused_short_convolution_kernels,
+)
 from halo.kernels.sink_rescale import warm_fused_sink_rescale_kernels
 from halo.kernels.softcapped_swiglu import (
     fused_softcapped_swiglu,
@@ -531,12 +539,33 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return crossing_taps(positions, convolution.conv_kernel_size)
 
 
+def _convolution_positions(convolution, hidden_states: torch.Tensor) -> torch.Tensor:
+    """One document position per token of a one-row call: the row's ``position_ids``, or its own index on a row that
+    packs no documents, which reads as one document."""
+    positions = getattr(convolution, "document_positions", None)
+    if positions is None or positions.dim() != 2 or positions.shape[0] != 1:
+        return torch.arange(hidden_states.shape[1], device=hidden_states.device)
+    return positions[0]
+
+
 def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    """On a packed row, the upstream convolution less the taps that reach into the previous document, or the fused
+    kernel from the mask to the residual where it runs; a row holding one document runs the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        if cache is None and kwargs.get("seq_idx") is None and is_kernel_fused("short_convolution"):
+            # The kernel reads the weight by lag, upstream's conv1d stores it by window slot, so one flip serves the
+            # call and torch carries the parameter's gradient back through it.
+            weight = torch.flip(self.conv1d.weight.squeeze(1), (-1,))
+            if supports_fused_short_convolution(hidden_states, weight):
+                return fused_short_convolution(
+                    hidden_states,
+                    weight,
+                    _convolution_positions(self, hidden_states),
+                    None if conv_mask is None else conv_mask[0],
+                    scale=1.0 / math.sqrt(self.conv_kernel_size + 1),
+                )
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -565,10 +594,27 @@ def _short_convolution_forward(upstream):
 
 def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    document, or the fused kernel that builds the per-token weight plane on the way; a row holding one document runs
+    the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        plane = None
+        if cache is None and kwargs.get("seq_idx") is None and is_kernel_fused("dynamic_short_convolution"):
+            # ``static_weight`` is stored by lag and the projection writes its taps by lag too, so the kernel reads
+            # both planes as they are laid out. The eager chain below reuses the plane rather than projecting again.
+            plane = self.weight_proj(dynamic_input).float().view(
+                hidden_states.shape[0], hidden_states.shape[1], self.num_heads, self.conv_kernel_size
+            )
+            if supports_fused_dynamic_short_convolution(hidden_states, self.static_weight.t(), plane[0]):
+                return fused_dynamic_short_convolution(
+                    hidden_states,
+                    self.static_weight.t(),
+                    plane[0],
+                    _convolution_positions(self, hidden_states),
+                    None if conv_mask is None else conv_mask[0],
+                    scale=1.0 / math.sqrt(2 * self.conv_kernel_size + 1),
+                )
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -583,8 +629,11 @@ def _dynamic_short_convolution_forward(upstream):
         kernel_size = self.conv_kernel_size
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
-        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
+        if plane is None:
+            plane = self.weight_proj(dynamic_input).float().view(
+                batch_size, seq_len, self.num_heads, kernel_size
+            )
+        dynamic_weights = plane.unsqueeze(3)
         weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
         # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
         positions = self.document_positions[0]
@@ -803,6 +852,41 @@ def _sink_rescale_layouts(model) -> set[tuple]:
     }
 
 
+_CONVOLUTION_CLASSES = (
+    inkling2_modeling.Inkling2ShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopShortConvolution,
+)
+_DYNAMIC_CONVOLUTION_CLASSES = (
+    inkling2_modeling.Inkling2DynamicShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
+)
+
+
+def _short_convolution_layouts(model) -> set[tuple]:
+    """``(device, x dtype, width, window)`` of each short convolution, its width the depthwise weight's channels."""
+    return {
+        (module.conv1d.weight.device, model.dtype, module.conv1d.weight.shape[0], module.conv_kernel_size)
+        for module in model.modules()
+        if isinstance(module, _CONVOLUTION_CLASSES)
+    }
+
+
+def _dynamic_short_convolution_layouts(model) -> set[tuple]:
+    """``(device, x dtype, width, heads, window)`` of each dynamic short convolution; the width is the key/value width
+    its static plane spans, and the per-token plane carries a tap per head."""
+    return {
+        (
+            module.static_weight.device,
+            model.dtype,
+            module.static_weight.shape[1],
+            module.num_heads,
+            module.conv_kernel_size,
+        )
+        for module in model.modules()
+        if isinstance(module, _DYNAMIC_CONVOLUTION_CLASSES)
+    }
+
+
 def _warm_inkling2_kernels(model) -> None:
     if not torch.cuda.is_available():
         return
@@ -815,6 +899,8 @@ def _warm_inkling2_kernels(model) -> None:
         (_residual_add_layouts, warm_fused_residual_add_kernels),
         (_block_attention_residual_layouts, warm_fused_block_attention_residual_kernels),
         (_sink_rescale_layouts, warm_fused_sink_rescale_kernels),
+        (_short_convolution_layouts, warm_fused_short_convolution_kernels),
+        (_dynamic_short_convolution_layouts, warm_fused_dynamic_short_convolution_kernels),
     ):
         for device, *args in sorted(layouts(model), key=str):
             if device.type == "cuda":

@@ -10,12 +10,14 @@ from halo.env import env_str
 
 FusedKernel = Literal[
     "block_residual",
+    "dynamic_short_convolution",
     "gate_lerp",
     "gated_output",
     "l2_clip",
     "message_residual",
     "residual_add",
     "rms_norm",
+    "short_convolution",
     "sink_rescale",
     "softcapped_swiglu",
 ]

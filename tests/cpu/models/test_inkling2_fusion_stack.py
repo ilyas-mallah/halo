@@ -42,12 +42,14 @@ _LOOP_KERNELS = _COMMON_KERNELS | {"gate"}
 # the message read no longer enters a fused kernel, so naming either of the two turns nothing off.
 _UNFUSED_REACH = {
     "block_residual": {"read_3"},
+    "dynamic_short_convolution": set(),
     "gate_lerp": {"gate"},
     "gated_output": {"gated_output"},
     "l2_clip": {"l2", "scaled_l2"},
     "message_residual": set(),
     "residual_add": {"residual", "downcast"},
     "rms_norm": {"rms"},
+    "short_convolution": set(),
     "sink_rescale": set(),
     "softcapped_swiglu": {"swiglu"},
 }
@@ -177,6 +179,8 @@ def test_warmup_routes_only_cuda_layouts(monkeypatch):
         ("residual_add", (torch.bfloat16, 32)),
         ("block_attention_residual", (torch.bfloat16, torch.float32, torch.bfloat16, 16)),
         ("sink_rescale", (torch.bfloat16, 128)),
+        ("short_convolution", (torch.bfloat16, 2304, 4)),
+        ("dynamic_short_convolution", (torch.bfloat16, 1024, 8, 4)),
     )
     reached = []
     for name, args in warmups:

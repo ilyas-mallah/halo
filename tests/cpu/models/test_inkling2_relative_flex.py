@@ -5,6 +5,7 @@ rows, the family's short convolutions on packed rows, and the resolver's choice 
 from __future__ import annotations
 
 import contextlib
+import math
 from unittest import mock
 
 import pytest
@@ -24,12 +25,14 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
+from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
 from tests.common.flex_sliding import no_device_check
 from tests.common.inkling2 import excite_messages
+from tests.common.short_convolution_reference import dynamic_chain, static_chain
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 # Past the tiny config's 16-token window and relative extent.
@@ -330,6 +333,68 @@ def test_a_batch_with_packed_rows_uses_upstream_convolutions(attn_implementation
         ):
             expected = _logits(model, attn_implementation, input_ids, position_ids=position_ids)
         actual = _logits(model, attn_implementation, input_ids, position_ids=position_ids)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_the_fused_short_convolutions_read_the_positions_the_mask_and_the_scale(monkeypatch):
+    """The fused arm is CUDA's, so the gates are forced here and the two kernels are replaced by the eager chains they
+    stand for: each convolution must hand the kernel its weight by lag, the row's document positions, the padding mask
+    without its batch axis and the output scale, and the model must come out where the tap removal put it."""
+    model = _model()
+    input_ids = _ids(model, 1, sum(DOCUMENTS), seed=2)
+    position_ids = _packed_positions()
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[0, 3:5] = 0
+    expected = _logits(model, "eager", input_ids, position_ids=position_ids, attention_mask=attention_mask)
+
+    seen: dict[str, list[tuple]] = {"static": [], "dynamic": []}
+    kernel_size = model.config.sconv_kernel_size
+
+    def static_recorder(states, weight, positions, padding, *, scale):
+        seen["static"].append((tuple(states.shape), tuple(weight.shape), positions.clone(), padding, scale))
+        return static_chain(states, weight, positions, padding, scale)
+
+    def dynamic_recorder(states, weight, plane, positions, padding, *, scale):
+        seen["dynamic"].append((tuple(states.shape), tuple(weight.shape), tuple(plane.shape), padding, scale))
+        return dynamic_chain(states, weight, plane, positions, padding, scale)
+
+    monkeypatch.setattr(family, "supports_fused_short_convolution", lambda *operands: True)
+    monkeypatch.setattr(family, "fused_short_convolution", static_recorder)
+    monkeypatch.setattr(family, "supports_fused_dynamic_short_convolution", lambda *operands: True)
+    monkeypatch.setattr(family, "fused_dynamic_short_convolution", dynamic_recorder)
+    actual = _logits(model, "eager", input_ids, position_ids=position_ids, attention_mask=attention_mask)
+
+    assert _gap(actual, expected) < TOLERANCE
+    assert len(seen["static"]) + len(seen["dynamic"]) == 4 * model.config.num_hidden_layers
+    assert seen["dynamic"], "the full-attention layers read their keys and values through the dynamic variant"
+    for rows, weight, positions, padding, scale in seen["static"]:
+        assert rows[0] == 1 and weight == (rows[2], kernel_size), (rows, weight)
+        assert torch.equal(positions, position_ids[0])
+        assert padding is not None and torch.equal(padding, attention_mask[0])
+        assert scale == pytest.approx(1.0 / math.sqrt(kernel_size + 1))
+    for rows, weight, plane, padding, scale in seen["dynamic"]:
+        assert rows[0] == 1 and weight == (rows[2], kernel_size) and plane[0] == rows[1] and plane[2] == kernel_size
+        assert padding is not None and torch.equal(padding, attention_mask[0])
+        assert scale == pytest.approx(1.0 / math.sqrt(2 * kernel_size + 1))
+
+
+def test_an_unfused_short_convolution_keeps_the_tap_removal(monkeypatch):
+    model = _model()
+    input_ids = _ids(model, 1, sum(DOCUMENTS), seed=2)
+    position_ids = _packed_positions()
+    expected = _logits(model, "eager", input_ids, position_ids=position_ids)
+    monkeypatch.setenv("HALO_UNFUSED_KERNELS", "short_convolution,dynamic_short_convolution")
+    resolve_unfused_kernels.cache_clear()
+    monkeypatch.setattr(family, "supports_fused_short_convolution", lambda *operands: True)
+    monkeypatch.setattr(family, "fused_short_convolution", lambda *operands, **kwargs: pytest.fail("unfused"))
+    monkeypatch.setattr(family, "supports_fused_dynamic_short_convolution", lambda *operands: True)
+    monkeypatch.setattr(
+        family, "fused_dynamic_short_convolution", lambda *operands, **kwargs: pytest.fail("unfused")
+    )
+    try:
+        actual = _logits(model, "eager", input_ids, position_ids=position_ids)
+    finally:
+        resolve_unfused_kernels.cache_clear()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
