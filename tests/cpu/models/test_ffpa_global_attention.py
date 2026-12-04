@@ -17,6 +17,8 @@ from tests.common.numerics import fro_rel_err
 from tests.common.sliding_reference import fp64_documents_reference
 
 HEAD_DIM = 512
+# The floor the module ships, which the fixture lowers so the stub kernel sees the few-token rows these tests build.
+SHIPPED_MIN_ROW = attention._FFPA_MIN_ROW
 
 # Two rows of two documents each, one of them uneven: the packing whose documents the parity check rebuilds.
 PACKED_ROWS = [[0, 0, 0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1, 1, 1]]
@@ -28,6 +30,7 @@ def ffpa(monkeypatch):
     monkeypatch.delenv("HALO_FFPA_TARGET", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", 1)
     return install_ffpa_stub(monkeypatch)
 
 
@@ -177,6 +180,7 @@ def test_autocast_inputs_take_the_autocast_dtype(ffpa):
         "compile",
         "deterministic",
         "sinks",
+        "short_row",
     ],
 )
 def test_a_guarded_call_keeps_the_path_it_takes_today(monkeypatch, ffpa, guard):
@@ -223,6 +227,8 @@ def test_a_guarded_call_keeps_the_path_it_takes_today(monkeypatch, ffpa, guard):
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     if guard == "deterministic":
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    if guard == "short_row":
+        monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
     kwargs = {
         "window": {"sliding_window": 2},
         "noncausal": {"is_causal": False},
@@ -231,6 +237,26 @@ def test_a_guarded_call_keeps_the_path_it_takes_today(monkeypatch, ffpa, guard):
     }.get(guard, {})
     assert attention.flex_sliding_attention(module, query, key, value, mask, **kwargs) == (stock, None)
     assert ffpa.calls == []
+
+
+@pytest.mark.parametrize("seq", [1, 3, 100, SHIPPED_MIN_ROW - 1])
+def test_a_row_below_the_floor_keeps_the_path_it_takes_today(monkeypatch, ffpa, seq):
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
+    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "0")
+    stock = object()
+    monkeypatch.setattr(attention, "_matmul_global_attention", lambda *args: stock)
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs(seq=seq)
+    assert attention.flex_sliding_attention(module, query, key, value, None) == (stock, None)
+    assert ffpa.calls == []
+
+
+def test_a_row_at_the_floor_takes_the_kernel(monkeypatch, ffpa):
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs(seq=SHIPPED_MIN_ROW)
+    out, _ = attention.flex_sliding_attention(module, query, key, value, None)
+    assert len(ffpa.calls) == 1 and out.shape == (2, SHIPPED_MIN_ROW, 4, HEAD_DIM)
 
 
 def test_the_ffpa_target_resolves_only_the_package(monkeypatch, tmp_path, ffpa):

@@ -53,6 +53,8 @@ _CHUNKED_GLOBAL_ROWS = 256
 _CHUNKED_GLOBAL_HEAD_DIM = 512
 # The width Gemma 4's global layers attend at, the one shape FFPA's varlen kernel was measured on.
 _FFPA_HEAD_DIM = 512
+# FFPA's kernel is checked on rows of 700 tokens and more; a shorter row keeps the path below, which serves any length.
+_FFPA_MIN_ROW = 128
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -604,7 +606,7 @@ def _ffpa_global_attention(
     if not (
         batch
         and heads
-        and seq
+        and seq >= _FFPA_MIN_ROW
         and key.shape == value.shape
         and key.shape[0] == batch
         and key.shape[2:] == (seq, dim)
