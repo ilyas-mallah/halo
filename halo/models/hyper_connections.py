@@ -7,8 +7,6 @@ import inspect
 import logging
 
 import torch
-import transformers.models.deepseek_v4.modeling_deepseek_v4 as deepseek_v4_modeling
-import transformers.models.glm5_next.modeling_glm5_next as glm5_next_modeling
 
 from halo.env import env_flag
 from halo.kernels.hyper_connection import collapse_streams, mix_streams, project_streams, sinkhorn_knopp
@@ -99,19 +97,29 @@ def _deepseek_v4_head_forward(self, x):
     return collapse_streams(x, torch.sigmoid(mixes * self.hc_scale.float() + self.hc_base.float()) + self.eps)
 
 
-# Each family's classes that read the streams, with the forward that replaces upstream's. HY-V4's hyper-connection has
-# no mixing matrix, and it is off the roster.
-_FAMILIES = {
-    GLM5_NEXT: (
+# Each family's classes that read the streams, with the forward that replaces upstream's, resolved per family on
+# first patch: a family's modeling module imports fla's kernel tree, which no other family's run loads. HY-V4's
+# hyper-connection has no mixing matrix, and it is off the roster.
+def _glm5_next_patches():
+    import transformers.models.glm5_next.modeling_glm5_next as glm5_next_modeling  # noqa: PLC0415
+
+    return (
         (glm5_next_modeling.Glm5NextTextHyperConnection, _hyper_connection_forward),
         (glm5_next_modeling.Glm5NextTextDecoderLayer, _glm5_next_layer_forward),
-    ),
-    DEEPSEEK_V4: (
+    )
+
+
+def _deepseek_v4_patches():
+    import transformers.models.deepseek_v4.modeling_deepseek_v4 as deepseek_v4_modeling  # noqa: PLC0415
+
+    return (
         (deepseek_v4_modeling.DeepseekV4HyperConnection, _hyper_connection_forward),
         (deepseek_v4_modeling.DeepseekV4DecoderLayer, _deepseek_v4_layer_forward),
         (deepseek_v4_modeling.DeepseekV4HyperHead, _deepseek_v4_head_forward),
-    ),
-}
+    )
+
+
+_FAMILIES = {GLM5_NEXT: _glm5_next_patches, DEEPSEEK_V4: _deepseek_v4_patches}
 
 
 def _install(owner: type, fused) -> None:
@@ -134,7 +142,7 @@ def _install(owner: type, fused) -> None:
 def apply_hyper_connection_patches(model_config) -> None:
     if not env_flag("HALO_HC_KERNELS", True):
         return
-    for family, patches in _FAMILIES.items():
+    for family, resolve_patches in _FAMILIES.items():
         if model_type_matches(model_config, *family.model_types):
-            for owner, fused in patches:
+            for owner, fused in resolve_patches():
                 _install(owner, fused)

@@ -37,10 +37,10 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
-from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
+    model_type_matches,
     restore_config_fields,
     set_config_field_run_scoped,
     snapshot_config_fields,
@@ -405,7 +405,11 @@ class DistributedTrainerMixin(
             rows_per_forward=self.args.per_device_train_batch_size,
             eval_rows_per_forward=self.args.per_device_eval_batch_size if uses_evaluation(self.args) else 1,
         )
-        verify_qwen4_exp_patched(self._top_level_model())
+        # The family patch module imports qwen4_exp's modeling module, which imports fla; no other family checks it.
+        if model_type_matches(model_config, "qwen4_exp"):
+            from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched  # noqa: PLC0415
+
+            verify_qwen4_exp_patched(self._top_level_model())
         # A model handed in, or built from an id, never passed the loader's lowp step.
         verify_lowp_conversion(self._top_level_model(), config.lowp)
         reject_unreloadable_best_model(self.args, config, self.model)

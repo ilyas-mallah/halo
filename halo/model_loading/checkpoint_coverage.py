@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 import torch.nn as nn
-from transformers import PreTrainedModel
+from transformers import AutoModelForSequenceClassification, PreTrainedModel
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE
@@ -118,6 +118,13 @@ def reject_adapter_directory(model_name_or_path: str) -> None:
     )
 
 
+def _register_score_heads(model_class) -> None:
+    """Register the toolkit's sequence-classification heads before an Auto* class resolves one. Importing them loads
+    qwen3_5_moe's and gemma4's modeling modules, which no causal-LM load resolves."""
+    if model_class is AutoModelForSequenceClassification:
+        import halo.models.upstream.seq_cls_heads  # noqa: F401, PLC0415
+
+
 def from_pretrained_verified(
     model_class, model_name_or_path: str | None, *, excuse_task_head: bool = True, source: str | None = None, **kwargs
 ) -> PreTrainedModel:
@@ -125,6 +132,7 @@ def from_pretrained_verified(
     ``config`` carries this run's stamps and is kept; one read from the checkpoint takes
     :func:`drop_toolkit_stamps`. ``model_name_or_path`` ``None`` loads the ``state_dict`` keyword in place of a
     checkpoint (a keyed random init), which ``source`` names in the coverage report."""
+    _register_score_heads(model_class)
     if model_name_or_path is not None:
         reject_adapter_directory(model_name_or_path)
     with full_weights_on_every_rank():

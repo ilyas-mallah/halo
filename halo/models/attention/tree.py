@@ -3,6 +3,7 @@ sequence mixers read their part of the collator's plan, on backends pinned again
 
 import copy
 import functools
+import importlib
 import logging
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
@@ -11,12 +12,6 @@ import numpy as np
 import torch
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import get_target_dtype
-from transformers.models.glm5_next import modeling_glm5_next
-from transformers.models.gpt_oss import modeling_gpt_oss
-from transformers.models.qwen3 import modeling_qwen3
-from transformers.models.qwen3_5 import modeling_qwen3_5
-from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
-from transformers.models.qwen3_moe import modeling_qwen3_moe
 
 from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -69,16 +64,27 @@ class _StatefulMixer:
     recurrence: str
     layer_attr: str
     conv_kernel_field: str
-    mixer_class: type | None = None
+    mixer_class: str | None = None
 
 
 @dataclass(frozen=True)
 class TreeFamily:
-    """``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward."""
+    """``module_name`` is imported where it is first read: a family's modeling module pulls the kernels of every layer
+    it declares into the process that reads this table, tree packing or not (fla's, for a gated delta net).
+    ``sparse`` is the class of key-selecting softmax layers, which read the plan in their own forward, named here
+    and resolved through ``module`` on first read."""
 
-    module: ModuleType
+    module_name: str
     stateful: _StatefulMixer | None = None
-    sparse: type | None = None
+    sparse_class_name: str | None = None
+
+    @property
+    def module(self) -> ModuleType:
+        return importlib.import_module(self.module_name)
+
+    @property
+    def sparse(self) -> type | None:
+        return None if self.sparse_class_name is None else getattr(self.module, self.sparse_class_name)
 
 
 _GATED_DELTA_NET = _StatefulMixer(
@@ -93,19 +99,21 @@ _KIMI_DELTA_ATTENTION = _StatefulMixer(
     recurrence="chunk_kimi_delta_attention",
     layer_attr="self_attn",
     conv_kernel_field="linear_conv_kernel_dim",
-    mixer_class=modeling_glm5_next.Glm5NextTextLinearAttention,
+    mixer_class="Glm5NextTextLinearAttention",
 )
 
 # Verified against every example run alone; the CPU tree-attention oracle and the sparse-attention test sweep it.
 TREE_FAMILIES = {
     "glm5_next_text": TreeFamily(
-        modeling_glm5_next, _KIMI_DELTA_ATTENTION, sparse=modeling_glm5_next.Glm5NextTextAttention
+        "transformers.models.glm5_next.modeling_glm5_next",
+        _KIMI_DELTA_ATTENTION,
+        sparse_class_name="Glm5NextTextAttention",
     ),
-    "gpt_oss": TreeFamily(modeling_gpt_oss),
-    "qwen3": TreeFamily(modeling_qwen3),
-    "qwen3_moe": TreeFamily(modeling_qwen3_moe),
-    "qwen3_5_text": TreeFamily(modeling_qwen3_5, _GATED_DELTA_NET),
-    "qwen3_5_moe_text": TreeFamily(modeling_qwen3_5_moe, _GATED_DELTA_NET),
+    "gpt_oss": TreeFamily("transformers.models.gpt_oss.modeling_gpt_oss"),
+    "qwen3": TreeFamily("transformers.models.qwen3.modeling_qwen3"),
+    "qwen3_moe": TreeFamily("transformers.models.qwen3_moe.modeling_qwen3_moe"),
+    "qwen3_5_text": TreeFamily("transformers.models.qwen3_5.modeling_qwen3_5", _GATED_DELTA_NET),
+    "qwen3_5_moe_text": TreeFamily("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", _GATED_DELTA_NET),
 }
 
 
@@ -507,11 +515,13 @@ def warm_split_form_kernels(model_config, *, dtype: torch.dtype) -> None:
 
 def warm_recurrent_mixer_kernels(model, *, dtype: torch.dtype) -> None:
     """Compiles the recurrence kernels that take and return a state. A no-op for a family without one."""
-    stateful = _require_tree_family(model.config).stateful
+    family = _require_tree_family(model.config)
+    stateful = family.stateful
     if stateful is None:
         return
     config = text_config(model.config)
-    mixer = copy.deepcopy(_decoder_layer_modules(model, stateful.layer_attr, stateful.mixer_class)[0]).to(dtype)
+    mixer_class = getattr(family.module, stateful.mixer_class) if stateful.mixer_class else None
+    mixer = copy.deepcopy(_decoder_layer_modules(model, stateful.layer_attr, mixer_class)[0]).to(dtype)
     device = next(mixer.parameters()).device
     plan = _warmup_plan(
         _RECURRENCE_WARMUP_DEPTH, device, full_form="gather", conv_kernel=getattr(config, stateful.conv_kernel_field)

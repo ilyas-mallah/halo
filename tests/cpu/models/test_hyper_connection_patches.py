@@ -25,7 +25,7 @@ from tests.common.distributed import fake_process_group_mesh
 from tests.common.models import TINY_DSV4_CONFIG
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-_PATCHED_CLASSES = tuple(owner for patches in _FAMILIES.values() for owner, _ in patches)
+_PATCHED_CLASSES = tuple(owner for resolve_patches in _FAMILIES.values() for owner, _ in resolve_patches())
 _GLM5_NEXT_CLASSES = (glm5_next_modeling.Glm5NextTextHyperConnection, glm5_next_modeling.Glm5NextTextDecoderLayer)
 _GENERATED_TOKENS = 4
 _DEEPSEEK_V4_CLASSES = (
@@ -178,7 +178,7 @@ def _forwards_on_eager_kernels(monkeypatch, model_type: str, mix=_eager_mix) -> 
     monkeypatch.setattr(hyper_connections, "sinkhorn_knopp", _eager_sinkhorn)
     monkeypatch.setattr(hyper_connections, "collapse_streams", _eager_collapse)
     monkeypatch.setattr(hyper_connections, "mix_streams", mix)
-    for owner, fused in _FAMILIES[find_moe_family_spec(model_type)]:
+    for owner, fused in _FAMILIES[find_moe_family_spec(model_type)]():
         monkeypatch.setattr(owner, "forward", fused)
 
 

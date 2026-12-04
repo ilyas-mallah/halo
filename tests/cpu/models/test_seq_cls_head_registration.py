@@ -105,18 +105,22 @@ _IDS = [entry[0] for entry in _REGISTRATIONS]
 _PARAMETRIZE = pytest.mark.parametrize(("model_type", "build_config", "expected"), _REGISTRATIONS, ids=_IDS)
 
 
-def test_the_production_import_path_pulls_in_every_registration():
-    """Asserted in a fresh interpreter because this file imports the heads itself: in-process the chain could be
-    severed and every other test here would still pass."""
+def test_the_guard_registers_the_heads_before_it_reads_them():
+    """The refusal reads the heads out of the Auto* mapping, so its own import must have registered them; asserted in
+    a fresh interpreter because this file imports the heads itself, so in-process the registration is always there.
+    A non-multimodal config stops it at the containment test, which is the read under test."""
     probe = (
-        "import halo.model_loading.parallel.loader\n"
-        "from transformers import AutoModelForSequenceClassification as A\n"
+        "import types\n"
+        "import halo.entrypoints.model_setup as m\n"
+        "from transformers import AutoModelForSequenceClassification as A, LlamaConfig\n"
+        "m.fetch_checkpoint_config = lambda *args, **kwargs: LlamaConfig()\n"
+        "m.reject_multimodal_model_without_seq_cls_head(types.SimpleNamespace(model_name_or_path='any/llama'))\n"
         "print(sorted(c.model_type for c in A._model_mapping._extra_content))\n"
     )
     result = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
     registered = set(ast.literal_eval(result.stdout.strip().splitlines()[-1]))
 
-    assert set(_IDS) <= registered, f"only {sorted(registered)} reachable from the production import"
+    assert set(_IDS) <= registered, f"only {sorted(registered)} reachable from the sequence-classification guard"
 
 
 def test_transformers_still_ships_no_native_head(subtests):

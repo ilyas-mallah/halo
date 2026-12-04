@@ -8,7 +8,6 @@ from typing import NamedTuple
 import torch
 from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
-from transformers.models.glm5_next import modeling_glm5_next
 
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
@@ -222,6 +221,8 @@ def install_glm5_next_masked_matmul() -> None:
     """The local override transformers documents for a modeling file, so ``config._attn_implementation`` stays ``sdpa``
     and the stock boolean mask, selection, warm-up and layout code keep reading it. Idempotent; a module already behind
     tree attention's view of the library registry stays there and runs stock SDPA."""
+    from transformers.models.glm5_next import modeling_glm5_next  # noqa: PLC0415 — imports fla's kernel tree
+
     if modeling_glm5_next.ALL_ATTENTION_FUNCTIONS is ALL_ATTENTION_FUNCTIONS:
         modeling_glm5_next.ALL_ATTENTION_FUNCTIONS = _GLM5_NEXT_ATTENTION_FUNCTIONS
 
@@ -231,6 +232,8 @@ def warm_masked_matmul_kernels(
 ) -> None:
     """Compile the backward's launch in each form a trained or frozen input reaches, so no rank compiles one mid-step.
     Rank-local; the caller fences it. A load with no GPU warms nothing, as everything off CUDA stays on stock."""
+    from transformers.models.glm5_next import modeling_glm5_next  # noqa: PLC0415 — imports fla's kernel tree
+
     if (
         (device is None and not torch.cuda.is_available())
         or modeling_glm5_next.ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None) is not masked_matmul_attention
