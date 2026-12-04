@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -23,11 +23,19 @@ SCHEMA = 1
 WORKSPACE_ENV = "CUBLASLT_WORKSPACE_SIZE"
 # The kill switch: 0 restores the stock cuBLAS heuristic at the next start, with or without a shipped table.
 ENABLE_ENV = "HALO_SFT_GEMM_PLANS"
+# The same switch for the FP8 table alone, so the two tables can be measured against each other.
+FP8_ENABLE_ENV = "HALO_SFT_FP8_GEMM_PLANS"
 # The row's card has 7 to 8.5 GiB free at its 24,576-token points, so a plan's workspace is a rounding error there.
 MAX_WORKSPACE_BYTES = 64 * 1024 * 1024
 # bf16 accumulation noise between two reduction orders of the same GEMM, as a fraction of the reference's scale.
 NUMERIC_TOLERANCE = 2e-3
 DEFAULT_TABLE = Path(__file__).with_name("gemm_plans_qwen3_4b_h200.json")
+# The FP8 table is a second file with its own fingerprint, since an E4M3 product is another cuBLASLt problem: the
+# operand type is part of what a tuned algorithm depends on. Its tolerance is a bf16 output's rounding step, which two
+# accumulation orders of one FP8 product can differ by on the largest element.
+FP8_DTYPE = "float8_e4m3fn"
+DEFAULT_FP8_TABLE = Path(__file__).with_name("gemm_plans_fp8_qwen3_4b_h200.json")
+FP8_NUMERIC_TOLERANCE = 8e-3
 
 # cuBLAS counts a GEMM by the memory order of each operand: N reads the plane as given, T reads it transposed.
 Op = str
@@ -183,9 +191,9 @@ def operand_leading_dimensions(op_a: Op, op_b: Op, m: int, n: int, k: int) -> tu
     return (k if op_a == "N" else m, n if op_b == "N" else k, n)
 
 
-def plans_enabled(environ: Mapping[str, str] | None = None) -> bool:
+def plans_enabled(environ: Mapping[str, str] | None = None, switch: str = ENABLE_ENV) -> bool:
     """The kill switch, default on: an absent or blank value keeps the table."""
-    raw = (os.environ if environ is None else environ).get(ENABLE_ENV)
+    raw = (os.environ if environ is None else environ).get(switch)
     if raw is None or not raw.strip():
         return True
     return raw.strip().lower() not in ("0", "false", "no", "off")
@@ -287,11 +295,18 @@ def load_plan_table(
     *,
     observed: DeviceFingerprint | None = None,
     environ: Mapping[str, str] | None = None,
+    calls: Mapping[str, int] | None = None,
+    tolerance: float = NUMERIC_TOLERANCE,
+    switch: str = ENABLE_ENV,
+    bound_to_env: bool = True,
 ) -> PlanTable:
-    """Read the shipped table and decide whether this process may run from it. Never raises: every refusal is a
-    reason on an unusable table, which the run path treats as the stock cuBLAS heuristic."""
-    if not plans_enabled(environ):
-        return PlanTable(reason=f"{ENABLE_ENV} is off")
+    """Read a table and decide whether this process may run from it. Never raises: every refusal is a reason on an
+    unusable table, which the run path treats as the stock cuBLAS heuristic. ``calls`` is the model's call count per
+    shape in one step, the bf16 inventory unless the table is another one's. ``bound_to_env`` refuses a table whose
+    workspace is not the one ``CUBLASLT_WORKSPACE_SIZE`` asks for, which a router that hands its plans a workspace of its
+    own does not need."""
+    if not plans_enabled(environ, switch):
+        return PlanTable(reason=f"{switch} is off")
     raw = read_table_file(path)
     if not raw:
         return PlanTable(reason="no plan table")
@@ -309,7 +324,7 @@ def load_plan_table(
     if not 0 < tuned.workspace_bytes <= MAX_WORKSPACE_BYTES:
         return PlanTable(reason=f"a {tuned.workspace_bytes} byte workspace is outside the row's headroom")
     declared = workspace_env_bytes((os.environ if environ is None else environ).get(WORKSPACE_ENV))
-    if declared is not None and declared != tuned.workspace_bytes:
+    if bound_to_env and declared is not None and declared != tuned.workspace_bytes:
         return PlanTable(reason=f"{WORKSPACE_ENV} asks for {declared} bytes, not the tuned {tuned.workspace_bytes}")
     mismatched = tuned.mismatches(live)
     if mismatched:
@@ -324,13 +339,13 @@ def load_plan_table(
         except (TypeError, ValueError) as exc:
             table.dropped[key] = str(exc)
             continue
-        if entry.max_rel_err > NUMERIC_TOLERANCE:
-            table.dropped[key] = f"max_rel_err {entry.max_rel_err:.2e} is over the {NUMERIC_TOLERANCE:.0e} tolerance"
+        if entry.max_rel_err > tolerance:
+            table.dropped[key] = f"max_rel_err {entry.max_rel_err:.2e} is over the {tolerance:.0e} tolerance"
             continue
         table.entries[key] = entry
     # The call counts live with the row's inventory, not in the table: a shape's count per step is a property of the
     # model, so a table stays readable when a projection is added and the log's saving is the run's, not the sweep's.
-    counts = inventory()
+    counts = inventory() if calls is None else calls
     table.entries = {key: replace(entry, calls_per_step=counts.get(key, 0)) for key, entry in table.entries.items()}
     if table.dropped:
         logger.warning("Dropped %d GEMM plan entries: %s", len(table.dropped), table.dropped)
@@ -360,6 +375,8 @@ QWEN3_4B_PROJECTIONS: tuple[Projection, ...] = (
 # them and the router never claims them.
 QWEN3_4B_HEAD = Projection("lm_head", 151936, 2560, per_layer=False)
 QWEN3_4B_LAYERS = 36
+# The first and the last block stay in bf16 under the FP8 linears.
+QWEN3_4B_FP8_LAYERS = QWEN3_4B_LAYERS - 2
 # The scored points as the kit's batch search fits them, by tokens per step: the sweep's own row points, see
 # /ideas-sft/batch-fit.md for the fit behind each max batch.
 QWEN3_4B_TOKENS_PER_STEP: tuple[int, ...] = (1024, 2048, 4096, 8192, 16384, 24576)
@@ -370,16 +387,28 @@ def inventory(
     *,
     layers: int = QWEN3_4B_LAYERS,
     projections: Sequence[Projection] = QWEN3_4B_PROJECTIONS,
+    keys: Callable[[Projection, int], tuple[str, str, str]] | None = None,
 ) -> dict[str, int]:
     """Every distinct GEMM the router issues per step, keyed as the table keys it, with its call count in one
     step: the forward product, the input gradient and the weight gradient of each decoder projection."""
+    keys_of = _projection_keys if keys is None else keys
     counts: dict[str, int] = {}
     for tokens in tokens_per_step:
         for projection in projections:
             calls = layers if projection.per_layer else 1
-            for key in _projection_keys(projection, tokens):
+            for key in keys_of(projection, tokens):
                 counts[key] = counts.get(key, 0) + calls
     return counts
+
+
+def fp8_inventory(
+    tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
+    *,
+    layers: int = QWEN3_4B_FP8_LAYERS,
+    projections: Sequence[Projection] = QWEN3_4B_PROJECTIONS,
+) -> dict[str, int]:
+    """The same inventory for the FP8 products of the decoder's middle blocks, which all take one memory order."""
+    return inventory(tokens_per_step, layers=layers, projections=projections, keys=_fp8_projection_keys)
 
 
 def priced_only(
@@ -400,15 +429,26 @@ def tokens_per_shape(
     tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
     *,
     projections: Sequence[Projection] = (*QWEN3_4B_PROJECTIONS, QWEN3_4B_HEAD),
+    keys: Callable[[Projection, int], tuple[str, str, str]] | None = None,
 ) -> dict[str, int]:
     """The token count per step each inventoried shape belongs to. A weight gradient's M is the projection's output
     width, so the key alone does not say which point a saving there belongs to."""
+    keys_of = _projection_keys if keys is None else keys
     found: dict[str, int] = {}
     for tokens in tokens_per_step:
         for projection in projections:
-            for key in _projection_keys(projection, tokens):
+            for key in keys_of(projection, tokens):
                 found.setdefault(key, tokens)
     return found
+
+
+def fp8_tokens_per_shape(
+    tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
+    *,
+    projections: Sequence[Projection] = QWEN3_4B_PROJECTIONS,
+) -> dict[str, int]:
+    """:func:`tokens_per_shape` for the FP8 inventory."""
+    return tokens_per_shape(tokens_per_step, projections=projections, keys=_fp8_projection_keys)
 
 
 def _projection_keys(projection: Projection, tokens: int) -> tuple[str, str, str]:
@@ -418,4 +458,15 @@ def _projection_keys(projection: Projection, tokens: int) -> tuple[str, str, str
         plan_key("N", "T", tokens, out_features, in_features),
         plan_key("N", "N", tokens, in_features, out_features),
         plan_key("T", "N", out_features, in_features, tokens),
+    )
+
+
+def _fp8_projection_keys(projection: Projection, tokens: int) -> tuple[str, str, str]:
+    """The forward, input-gradient and weight-gradient keys of one projection's FP8 products. cuBLASLt takes a row major
+    first operand and a column major second one, so every FP8 product is ``N T`` and the three differ in extents."""
+    out_features, in_features = projection.out_features, projection.in_features
+    return (
+        plan_key("N", "T", tokens, out_features, in_features),
+        plan_key("N", "T", tokens, in_features, out_features),
+        plan_key("N", "T", out_features, in_features, tokens),
     )

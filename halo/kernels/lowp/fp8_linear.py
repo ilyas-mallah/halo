@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.kernels.lowp.fp8_cast import abs_max, cast, cast_transposed, fused_casts, scalar
+from halo.kernels.lowp.fp8_gemm_plans import planned_scaled_mm
 from halo.kernels.lowp.quantization import E4M3_MAX
 
 logger = logging.getLogger(__name__)
@@ -165,8 +166,12 @@ def _scaled(a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: to
     """``a @ b`` in FP8 with tensor scales, fast accumulated.
 
     cuBLASLt takes only a row major first operand and a column major second one, so ``a`` is the contiguous FP8 tensor
-    and ``b`` is a transposed view of one, which is why a cast can write either orientation alone.
+    and ``b`` is a transposed view of one, which is why a cast can write either orientation alone. A shape the shipped
+    algorithm table names runs the table's algorithm.
     """
+    planned = planned_scaled_mm(a, b, scale_a, scale_b)
+    if planned is not None:
+        return planned
     return torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
         a, b, scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=True
     )

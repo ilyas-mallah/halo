@@ -64,6 +64,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.kernels.gemm_plans import apply_workspace_env
+from halo.kernels.lowp.fp8_gemm_plans import install_fp8_gemm_plans
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
 from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
@@ -484,6 +485,8 @@ def main():
     if fp8_head != "off":
         install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8", weight_grad_only=fp8_head == "wgrad")
         logger.info("Using FP8 for the tied output head in %s mode.", fp8_head)
+    if fp8_group != "off" or fp8_kv or fp8_head != "off":
+        install_fp8_gemm_plans()
     # The table names Qwen3-4B's decoder shapes, so another family asks for nothing and loads as it did.
     if getattr(model.config, "model_type", None) == "qwen3":
         planned = install_qwen3_gemm_plans(model)

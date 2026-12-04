@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +20,7 @@ import torch
 import torch.nn as nn
 
 from halo.kernels import cublaslt_gemm, gemm_plans
+from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS
 from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
 
@@ -30,12 +32,22 @@ PROCESS_START = time.perf_counter()
 # here only to turn a saved microsecond into a share of a step. The table does not need them.
 BASE_STEP_MS = {16384: 1184.6, 24576: None}
 BASE_GEMM_MS = {16384: 548.3, 24576: None}
+# The S4 FP8 A/B's step at the same token count (1044.6 ms, 1.134x of the bf16 one), for the FP8 table's share.
+FP8_STEP_MS = {16384: 1044.6, 24576: None}
 WARMUP = 2
 REPEAT = 5
 # The cuBLASLt workspace values the job tries, in KiB, since the variable is a KiB count: torch's own default of 1 MiB,
 # then the sizes up to the row's 64 MiB ceiling. The knob is global per process and read at handle creation, so every
 # value is its own pass, and the plan path allocates the same number of bytes itself.
 WORKSPACE_KIBS = (1024, 8192, 16384, 32768, 65536)
+# An FP8 candidate may sit this far above torch's own distance from the exact product of the dequantized operands, plus
+# a floor of a bf16 output's rounding step, before its accumulation counts as worse than the stock one's.
+FP8_EXACT_ERROR_RATIO = 1.25
+FP8_EXACT_ERROR_FLOOR = 1e-4
+# The cluster shapes a refinement tries on top of a candidate, as cublasLtClusterShape_t numbers: the library's own
+# choice, 1x1, 2x1, 1x2, 2x2, 4x1 and 1x4 thread blocks. Split-K depths are tried the same way.
+CLUSTER_SHAPES = (0, 2, 3, 5, 6, 4, 8)
+SPLITK_DEPTHS = (1, 2, 3, 4)
 
 
 def elapsed_s() -> float:
@@ -138,7 +150,19 @@ def worst_relative_error(planned: torch.Tensor, reference: torch.Tensor) -> floa
     return float(difference.abs().max() / scale)
 
 
-def _buffers(shape: Shape, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+@dataclass
+class Operands:
+    """One shape's operands as a sweep launches it: the call a plan runs, the output it writes, torch's own product for
+    the same operands, and for FP8 the error of a result against the exact product of the dequantized operands."""
+
+    call: cublaslt_gemm.GemmCall
+    out: torch.Tensor
+    stock: Callable[[], torch.Tensor]
+    exact_error: Callable[[torch.Tensor], float] | None
+    keep: tuple[torch.Tensor, ...]
+
+
+def _bf16_operands(shape: Shape, device: torch.device) -> Operands:
     a = torch.randn(
         (shape.m, shape.k) if shape.op_a == "N" else (shape.k, shape.m), device=device, dtype=torch.bfloat16
     )
@@ -146,25 +170,8 @@ def _buffers(shape: Shape, device: torch.device) -> tuple[torch.Tensor, torch.Te
         (shape.k, shape.n) if shape.op_b == "N" else (shape.n, shape.k), device=device, dtype=torch.bfloat16
     )
     out = torch.empty((shape.m, shape.n), device=device, dtype=torch.bfloat16)
-    return a, b, out
-
-
-def measure_stock(shape: Shape) -> float:
-    """torch's own GEMM for this shape, which is the number a plan has to beat."""
-    a, b, _ = _buffers(shape, torch.device("cuda"))
     left = a.t() if shape.op_a == "T" else a
     right = b.t() if shape.op_b == "T" else b
-    return median_us(lambda: torch.mm(left, right))
-
-
-def sweep_shape(shape: Shape, workspace_bytes: int, limit: int, min_gain: float) -> dict:
-    """Every candidate the heuristic offers for this shape, timed and checked, with the row's verdict."""
-    device = torch.device("cuda")
-    a, b, out = _buffers(shape, device)
-    left = a.t() if shape.op_a == "T" else a
-    right = b.t() if shape.op_b == "T" else b
-    reference = left @ right
-    stock = median_us(lambda: torch.mm(left, right))
     call = cublaslt_gemm.GemmCall(
         op_a=shape.op_a,
         op_b=shape.op_b,
@@ -176,11 +183,128 @@ def sweep_shape(shape: Shape, workspace_bytes: int, limit: int, min_gain: float)
         d=out.data_ptr(),
         stream=torch.cuda.current_stream(device).cuda_stream,
     )
+    return Operands(call, out, lambda: torch.mm(left, right), None, (a, b))
+
+
+def _quantized(raw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """An E4M3 tensor and its fp32 scalar scale, the abs-max over the format's largest value, as the row's casts make
+    them."""
+    scale = (raw.float().abs().amax() / E4M3_MAX).reshape(())
+    return (raw.float() / scale).to(torch.float8_e4m3fn), scale
+
+
+def _fp8_operands(shape: Shape, device: torch.device) -> Operands:
+    """Row major ``[m, k]`` against a ``[n, k]`` buffer, the one order the row's FP8 products take. The second
+    operand's magnitude differs from the first's, so a product that applies one scale twice is visibly wrong."""
+    if (shape.op_a, shape.op_b) != ("N", "T"):
+        raise ValueError(f"FP8 products are N T, got {shape.key}")
+    a8, scale_a = _quantized(torch.randn((shape.m, shape.k), device=device, dtype=torch.bfloat16))
+    b8, scale_b = _quantized(0.37 * torch.randn((shape.n, shape.k), device=device, dtype=torch.bfloat16))
+    out = torch.empty((shape.m, shape.n), device=device, dtype=torch.bfloat16)
+    rows = slice(0, shape.m, max(1, shape.m // 256))
+    exact = (a8[rows].float() * scale_a) @ (b8.float() * scale_b).t()
+    call = cublaslt_gemm.GemmCall(
+        op_a="N",
+        op_b="T",
+        m=shape.m,
+        n=shape.n,
+        k=shape.k,
+        a=a8.data_ptr(),
+        b=b8.data_ptr(),
+        d=out.data_ptr(),
+        stream=torch.cuda.current_stream(device).cuda_stream,
+        dtype=gemm_plans.FP8_DTYPE,
+        out_dtype="bfloat16",
+        scale_a=scale_a.data_ptr(),
+        scale_b=scale_b.data_ptr(),
+    )
+
+    def stock() -> torch.Tensor:
+        return torch._scaled_mm(a8, b8.t(), scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=True)
+
+    def exact_error(result: torch.Tensor) -> float:
+        return float((result[rows].float() - exact).abs().max() / exact.abs().max())
+
+    return Operands(call, out, stock, exact_error, (a8, b8, scale_a, scale_b))
+
+
+def make_operands(shape: Shape, dtype: str, device: torch.device) -> Operands:
+    return _fp8_operands(shape, device) if dtype == gemm_plans.FP8_DTYPE else _bf16_operands(shape, device)
+
+
+def tolerance_of(dtype: str) -> float:
+    return gemm_plans.FP8_NUMERIC_TOLERANCE if dtype == gemm_plans.FP8_DTYPE else gemm_plans.NUMERIC_TOLERANCE
+
+
+def measure_stock(shape: Shape, dtype: str = "bfloat16") -> float:
+    """torch's own GEMM for this shape, which is the number a plan has to beat."""
+    return median_us(make_operands(shape, dtype, torch.device("cuda")).stock)
+
+
+def settings_or_error(algo: tuple[int, ...]) -> dict:
+    """An algorithm's configuration for a report line, or the library's refusal to read it: a diagnostic must not be the
+    failure that ends the pass."""
+    try:
+        return cublaslt_gemm.algo_settings(algo)
+    except cublaslt_gemm.CublasLtError as exc:
+        return {"error": str(exc)}
+
+
+def accepted(error: float, exact_error: float | None, stock_exact_error: float | None, tolerance: float) -> bool:
+    """A candidate stays inside torch's own result by ``tolerance``, and for FP8 is also no further from the exact
+    product than torch's own result is: fast accumulation promotes at the tile's K step, so another algorithm may
+    accumulate worse without differing visibly from the stock one on a sample."""
+    if error > tolerance:
+        return False
+    if exact_error is None or stock_exact_error is None:
+        return True
+    return exact_error <= FP8_EXACT_ERROR_RATIO * stock_exact_error + FP8_EXACT_ERROR_FLOOR
+
+
+def time_candidate(
+    operands: Operands,
+    algo: tuple[int, ...],
+    workspace: torch.Tensor,
+    reference: torch.Tensor,
+    stock_exact_error: float | None,
+    tolerance: float,
+) -> dict:
+    """One candidate algorithm on one shape: launch it once for the error against torch (and the exact product for
+    FP8), then time it. A refusal is a row of its own, so the sweep keeps going."""
+
+    def launch() -> None:
+        cublaslt_gemm.run(operands.call, algo, workspace=workspace.data_ptr(), workspace_bytes=workspace.numel())
+
+    try:
+        launch()
+    except cublaslt_gemm.CublasLtError as exc:
+        return {"us": None, "max_rel_err": None, "exact_err": None, "refused": str(exc), "algo": list(algo)}
+    torch.cuda.synchronize()
+    error = worst_relative_error(operands.out, reference)
+    exact_error = None if operands.exact_error is None else operands.exact_error(operands.out)
+    return {
+        "us": median_us(launch),
+        "max_rel_err": error,
+        "exact_err": exact_error,
+        "refused": None,
+        "algo": list(algo),
+        "within_tolerance": accepted(error, exact_error, stock_exact_error, tolerance),
+    }
+
+
+def sweep_shape(shape: Shape, workspace_bytes: int, limit: int, min_gain: float, dtype: str = "bfloat16") -> dict:
+    """Every candidate the heuristic offers for this shape, timed and checked, with the row's verdict."""
+    device = torch.device("cuda")
+    operands = make_operands(shape, dtype, device)
+    reference = operands.stock().clone()
+    stock = median_us(operands.stock)
+    stock_exact_error = None if operands.exact_error is None else operands.exact_error(reference)
+    tolerance = tolerance_of(dtype)
     workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
     # A refused heuristic is this shape's verdict, not the pass's: the stock time is already measured, so the shape is
     # recorded as having no plan and the sweep goes on to the next one.
     try:
-        candidates = cublaslt_gemm.enumerate_candidates(call, workspace_bytes, limit=limit)
+        candidates = cublaslt_gemm.enumerate_candidates(operands.call, workspace_bytes, limit=limit)
         refused_heuristic = None
     except cublaslt_gemm.CublasLtError as exc:
         candidates, refused_heuristic = [], str(exc)
@@ -190,43 +314,40 @@ def sweep_shape(shape: Shape, workspace_bytes: int, limit: int, min_gain: float)
         )
     rows = []
     for index, candidate in enumerate(candidates):
-        try:
-            cublaslt_gemm.run(call, candidate.algo, workspace=workspace.data_ptr(), workspace_bytes=workspace_bytes)
-        except cublaslt_gemm.CublasLtError as exc:
-            rows.append({"candidate": index, "us": None, "max_rel_err": None, "refused": str(exc)})
-            report_line(
-                "S6_CANDIDATE ",
-                {
-                    "shape": shape.key,
-                    "candidate": index,
-                    "waves": candidate.waves,
-                    "refused": str(exc),
-                    "elapsed_s": elapsed_s(),
-                },
-            )
-            continue
-        torch.cuda.synchronize()
-        error = worst_relative_error(out, reference)
-        us = median_us(
-            lambda algo=candidate.algo: cublaslt_gemm.run(
-                call, algo, workspace=workspace.data_ptr(), workspace_bytes=workspace_bytes
-            )
-        )
-        rows.append({"candidate": index, "us": us, "max_rel_err": error, "refused": None, "waves": candidate.waves})
+        row = time_candidate(operands, candidate.algo, workspace, reference, stock_exact_error, tolerance)
+        row.update(candidate=index, waves=candidate.waves, workspace_bytes=candidate.workspace_bytes)
+        rows.append(row)
         report_line(
             "S6_CANDIDATE ",
             {
                 "shape": shape.key,
                 "candidate": index,
-                "us": round(us, 3),
-                "max_rel_err": error,
-                "stock_us": round(stock, 3),
                 "waves": candidate.waves,
-                "within_tolerance": error <= gemm_plans.NUMERIC_TOLERANCE,
+                "us": None if row["us"] is None else round(row["us"], 3),
+                "max_rel_err": row["max_rel_err"],
+                "exact_err": row["exact_err"],
+                "stock_exact_err": stock_exact_error,
+                "stock_us": round(stock, 3),
+                "refused": row["refused"],
+                "within_tolerance": row.get("within_tolerance"),
+                "workspace_bytes": candidate.workspace_bytes,
+                "settings": None if row["us"] is None else settings_or_error(candidate.algo),
                 "elapsed_s": elapsed_s(),
             },
         )
-    valid = [row for row in rows if row["us"] is not None and row["max_rel_err"] <= gemm_plans.NUMERIC_TOLERANCE]
+    return verdict(shape, stock, stock_exact_error, rows, refused_heuristic, min_gain)
+
+
+def verdict(
+    shape: Shape,
+    stock: float,
+    stock_exact_error: float | None,
+    rows: list[dict],
+    refused_heuristic: str | None,
+    min_gain: float,
+) -> dict:
+    """The best accepted row against torch's time, and whether it clears the gain a table entry has to."""
+    valid = [row for row in rows if row["us"] is not None and row.get("within_tolerance")]
     best = min(valid, key=lambda row: row["us"]) if valid else None
     gain = 0.0 if best is None else (stock - best["us"]) / stock
     keep = best is not None and gain >= min_gain
@@ -246,10 +367,11 @@ def sweep_shape(shape: Shape, workspace_bytes: int, limit: int, min_gain: float)
     return {
         "key": shape.key,
         "stock_us": stock,
+        "stock_exact_err": stock_exact_error,
         "refused": refused_heuristic,
         "best_us": None if best is None else best["us"],
-        "best_candidate": None if best is None else best["candidate"],
-        "algo": None if best is None else [int(word) for word in candidates[best["candidate"]].algo],
+        "best_candidate": None if best is None else best.get("candidate"),
+        "algo": None if best is None else [int(word) for word in best["algo"]],
         "max_rel_err": None if best is None else best["max_rel_err"],
         "gain": gain,
         "kept": keep,
@@ -274,8 +396,15 @@ def refused_result(shape: Shape, reason: str, stock_us: float) -> dict:
     }
 
 
-def _report(results: list[dict], counts: dict[str, int], tokens_of: dict[str, int], workspace_bytes: int) -> dict:
+def _report(
+    results: list[dict],
+    counts: dict[str, int],
+    tokens_of: dict[str, int],
+    workspace_bytes: int,
+    step_ms: dict[int, float | None] | None = None,
+) -> dict:
     """The per-shape table and the estimate, so a reader sees what each shape bought and what the row would get."""
+    steps = BASE_STEP_MS if step_ms is None else step_ms
     saved_us = 0.0
     by_point: dict[int, float] = {}
     lines = []
@@ -294,7 +423,7 @@ def _report(results: list[dict], counts: dict[str, int], tokens_of: dict[str, in
         )
     per_point = []
     for tokens in sorted(by_point):
-        step = BASE_STEP_MS.get(tokens)
+        step = steps.get(tokens)
         share = "" if step is None else f"  {100 * by_point[tokens] / (1000 * step):5.2f}% of a {step:.1f} ms step"
         per_point.append(f"  {tokens:6d} tokens a step: {by_point[tokens] / 1000:7.2f} ms saved{share}")
     gemm = BASE_GEMM_MS.get(16384)
@@ -314,7 +443,7 @@ def _report(results: list[dict], counts: dict[str, int], tokens_of: dict[str, in
     }
 
 
-def build_table(fingerprint: gemm_plans.DeviceFingerprint, results: list[dict]) -> dict:
+def build_table(fingerprint: gemm_plans.DeviceFingerprint, results: list[dict], sweep: str | None = None) -> dict:
     """The JSON the repository carries: only the shapes that beat torch, each with the measurement behind it. Call
     counts stay with the model's inventory, which the loader attaches, so the table never claims a per-step number."""
     entries = {}
@@ -334,7 +463,7 @@ def build_table(fingerprint: gemm_plans.DeviceFingerprint, results: list[dict]) 
         "tuned": True,
         "provenance": {
             "row": "qwen3-4b-sft-1gpu",
-            "sweep": "scripts/benchmarks/gemm_plans/run.sh",
+            "sweep": sweep or "scripts/benchmarks/gemm_plans/run.sh",
             "measured": "one process per workspace on one GPU, median of five launches after two warmups",
         },
         "fingerprint": fingerprint.to_json(),
@@ -347,6 +476,20 @@ def arm_workspace_bytes(args: argparse.Namespace) -> int:
     it once at handle creation, and the flag only when the shell set none."""
     declared = gemm_plans.workspace_env_bytes(os.environ.get(gemm_plans.WORKSPACE_ENV))
     return args.workspace_bytes if declared is None else declared
+
+
+def inventories(args: argparse.Namespace) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """The calls per step of each shape the arm's dtype issues, the shapes it only prices, and the token count per step
+    each one belongs to. The FP8 arm prices no head: the head's products stay bf16."""
+    if args.dtype == gemm_plans.FP8_DTYPE:
+        return gemm_plans.fp8_inventory(args.tokens), {}, gemm_plans.fp8_tokens_per_shape(args.tokens)
+    priced = gemm_plans.priced_only(tuple(tokens for tokens in args.tokens if tokens <= 16384))
+    return gemm_plans.inventory(args.tokens), priced, gemm_plans.tokens_per_shape(args.tokens)
+
+
+def step_ms(dtype: str) -> dict[int, float | None]:
+    """The measured step a saved microsecond is expressed against: the bf16 probe's, or the FP8 A/B's."""
+    return FP8_STEP_MS if dtype == gemm_plans.FP8_DTYPE else BASE_STEP_MS
 
 
 def run_workspaces(args: argparse.Namespace) -> int:
@@ -370,8 +513,7 @@ def run_matrix(args: argparse.Namespace) -> int:
     if not measured:
         print(f"no stock-w*k/stock.json under {root}: run the stock passes first", file=sys.stderr)
         return 2
-    counts = gemm_plans.inventory(args.tokens)
-    tokens_of = gemm_plans.tokens_per_shape(args.tokens)
+    counts, _, tokens_of = inventories(args)
     baseline = 1024 * 1024
     rows = []
     for workspace, times in sorted(measured.items()):
@@ -385,7 +527,7 @@ def run_matrix(args: argparse.Namespace) -> int:
             if base is None or row is base
             else f"{100 * (base['us_per_step'] - row['us_per_step']) / base['us_per_step']:+6.2f}%"
         )
-        step = BASE_STEP_MS.get(16384)
+        step = step_ms(args.dtype).get(16384)
         share = (
             ""
             if step is None
@@ -422,12 +564,11 @@ def run_table(args: argparse.Namespace) -> int:
         print("no CUDA device: the sweep needs the row's GPU", file=sys.stderr)
         return 2
     workspace = args.workspace_bytes
-    fingerprint = gemm_plans.observed_fingerprint(workspace)
+    fingerprint = gemm_plans.observed_fingerprint(workspace, dtype=args.dtype)
     if fingerprint is None:
         print("no fingerprint: the sweep needs the row's GPU", file=sys.stderr)
         return 2
-    counts = gemm_plans.inventory(args.tokens)
-    priced = gemm_plans.priced_only(tuple(tokens for tokens in args.tokens if tokens <= 16384))
+    counts, priced, tokens_of = inventories(args)
     shapes = [parse_shape(key) for key in list(counts) + list(priced)]
     out = Path(args.out)
     started = start_arm("candidates", out, workspace)
@@ -437,21 +578,21 @@ def run_table(args: argparse.Namespace) -> int:
     results = []
     for index, shape in enumerate(shapes, 1):
         try:
-            result = sweep_shape(shape, workspace, args.limit, args.min_gain)
+            result = sweep_shape(shape, workspace, args.limit, args.min_gain, args.dtype)
         except cublaslt_gemm.CublasLtError as exc:
             # Anything cuBLASLt refuses before the heuristic, a descriptor or a workspace it will not take, is this
             # shape's verdict too: one shape never costs the other 104 their measurement.
             report_line(
                 "S6_REFUSED ", {"shape": shape.key, "stage": "sweep", "reason": str(exc), "elapsed_s": elapsed_s()}
             )
-            result = refused_result(shape, str(exc), measure_stock(shape))
+            result = refused_result(shape, str(exc), measure_stock(shape, args.dtype))
         results.append(result)
         print(
             f"[{index}/{len(shapes)}] {result['key']:<24} stock {result['stock_us']:8.1f} us"
             f" gain {100 * result['gain']:6.2f}%{' kept' if result['kept'] else ''}",
             flush=True,
         )
-    report = _report(results, counts, gemm_plans.tokens_per_shape(args.tokens), workspace)
+    report = _report(results, counts, tokens_of, workspace, step_ms(args.dtype))
     report["startup_s"] = started
     report["gpu"] = gpu_identity()
     table = build_table(fingerprint, results)
@@ -479,18 +620,131 @@ def run_table(args: argparse.Namespace) -> int:
     return 0
 
 
+def refine_shape(shape: Shape, previous: dict, workspace_bytes: int, args: argparse.Namespace) -> dict:
+    """Vary one configuration attribute at a time on the best candidates of a shape: cluster shape, pipeline stages,
+    tile and split-K depth, keeping a variant only when it runs the shape, stays inside the tolerances and is faster.
+    A variant the library refuses is dropped silently, since most values an attribute takes do not suit a kernel."""
+    device = torch.device("cuda")
+    operands = make_operands(shape, args.dtype, device)
+    reference = operands.stock().clone()
+    stock = median_us(operands.stock)
+    stock_exact_error = None if operands.exact_error is None else operands.exact_error(reference)
+    tolerance = tolerance_of(args.dtype)
+    workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+    rows = [row for row in previous["candidates"] if row.get("algo") is not None]
+    ranked = sorted(
+        (row for row in rows if row["us"] is not None and row.get("within_tolerance")), key=lambda r: r["us"]
+    )
+    tried = {tuple(row["algo"]) for row in rows}
+    for base in ranked[: args.top]:
+        try:
+            options = cublaslt_gemm.algo_options(tuple(base["algo"]))
+        except cublaslt_gemm.CublasLtError as exc:
+            report_line("S6_REFUSED ", {"shape": shape.key, "stage": "options", "reason": str(exc)})
+            options = {"stages": [], "tile": [], "splitk": [0]}
+        current, current_us = tuple(int(word) for word in base["algo"]), base["us"]
+        for name, values in (
+            ("cluster", CLUSTER_SHAPES),
+            ("stages", options["stages"][: args.max_values]),
+            ("tile", options["tile"][: args.max_values]),
+            ("splitk", SPLITK_DEPTHS if options["splitk"][0] else ()),
+        ):
+            best_algo, best_us = current, current_us
+            for value in values:
+                try:
+                    variant = cublaslt_gemm.with_settings(current, **{name: value})
+                    if variant in tried:
+                        continue
+                    tried.add(variant)
+                    if cublaslt_gemm.check(operands.call, variant).workspace_bytes > workspace_bytes:
+                        continue
+                except (cublaslt_gemm.CublasLtError, ValueError):
+                    continue
+                row = time_candidate(operands, variant, workspace, reference, stock_exact_error, tolerance)
+                row.update(candidate=f"{base.get('candidate')}:{name}={value}")
+                rows.append(row)
+                if row["us"] is None:
+                    continue
+                report_line(
+                    "S6_OVERRIDE ",
+                    {
+                        "shape": shape.key,
+                        "base": base.get("candidate"),
+                        "set": {name: value},
+                        "us": round(row["us"], 3),
+                        "stock_us": round(stock, 3),
+                        "max_rel_err": row["max_rel_err"],
+                        "exact_err": row["exact_err"],
+                        "within_tolerance": row["within_tolerance"],
+                        "elapsed_s": elapsed_s(),
+                    },
+                )
+                if row["within_tolerance"] and row["us"] < best_us:
+                    best_algo, best_us = variant, row["us"]
+            current, current_us = best_algo, best_us
+    return verdict(shape, stock, stock_exact_error, rows, previous.get("refused"), args.min_gain)
+
+
+def run_refine(args: argparse.Namespace) -> int:
+    """Refine the shapes a candidate pass measured, in a launch of its own: a configuration the library accepts and the
+    kernel then faults on must not cost the candidate pass its table. Writes ``refined/{table,shapes,report}.json``."""
+    if not torch.cuda.is_available():
+        print("no CUDA device: the sweep needs the row's GPU", file=sys.stderr)
+        return 2
+    workspace = args.workspace_bytes
+    fingerprint = gemm_plans.observed_fingerprint(workspace, dtype=args.dtype)
+    if fingerprint is None:
+        print("no fingerprint: the sweep needs the row's GPU", file=sys.stderr)
+        return 2
+    source = Path(args.out) / "shapes.json"
+    if not source.is_file():
+        print(f"no {source}: run the candidate pass first", file=sys.stderr)
+        return 2
+    previous = json.loads(source.read_text(encoding="utf-8"))
+    counts, _, tokens_of = inventories(args)
+    out = Path(args.out) / "refined"
+    started = start_arm("refine", out, workspace)
+    results = []
+    for index, entry in enumerate(previous, 1):
+        shape = parse_shape(entry["key"])
+        if not entry["candidates"]:
+            results.append(entry)
+            continue
+        result = refine_shape(shape, entry, workspace, args)
+        results.append(result)
+        print(
+            f"[{index}/{len(previous)}] {result['key']:<24} stock {result['stock_us']:8.1f} us"
+            f" gain {100 * result['gain']:6.2f}% (candidates alone {100 * entry['gain']:6.2f}%)",
+            flush=True,
+        )
+    report = _report(results, counts, tokens_of, workspace, step_ms(args.dtype))
+    report["startup_s"] = started
+    report["gpu"] = gpu_identity()
+    out.mkdir(parents=True, exist_ok=True)
+    table = build_table(fingerprint, results, sweep="scripts/benchmarks/gemm_plans/run.sh, refined with --mode refine")
+    (out / "table.json").write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8")
+    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (out / "shapes.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    for line in report["lines"]:
+        print(line)
+    print()
+    for line in report["per_point"]:
+        print(line)
+    print(f"\n{report['kept']} of {report['shapes']} shapes kept, table {out / 'table.json'}")
+    return 0
+
+
 def run_stock(args: argparse.Namespace) -> int:
     """torch's own time for every shape under this process's workspace, which is what a workspace A/B compares."""
     if not torch.cuda.is_available():
         print("no CUDA device: the sweep needs the row's GPU", file=sys.stderr)
         return 2
-    counts = gemm_plans.inventory(args.tokens)
-    priced = gemm_plans.priced_only(tuple(tokens for tokens in args.tokens if tokens <= 16384))
+    counts, priced, _ = inventories(args)
     out = Path(args.out)
     started = start_arm(f"stock-w{arm_workspace_bytes(args) // 1024}k", out, arm_workspace_bytes(args))
     measured = {}
     for key in list(counts) + list(priced):
-        measured[key] = measure_stock(parse_shape(key))
+        measured[key] = measure_stock(parse_shape(key), args.dtype)
         report_line(
             "S6_STOCK ",
             {"shape": key, "us": round(measured[key], 3), "elapsed_s": elapsed_s()},
@@ -612,6 +866,12 @@ def run_selftest(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     shipped = gemm_plans.load_plan_table()
     load_ms = round(1e3 * (time.perf_counter() - started), 3)
+    shipped_fp8 = gemm_plans.load_plan_table(
+        gemm_plans.DEFAULT_FP8_TABLE,
+        calls=gemm_plans.fp8_inventory(),
+        tolerance=gemm_plans.FP8_NUMERIC_TOLERANCE,
+        switch=gemm_plans.FP8_ENABLE_ENV,
+    )
     hidden, layers = 8, 1
     stub = _SelftestModel(hidden=hidden, layers=layers)
     installing = time.perf_counter()
@@ -625,6 +885,9 @@ def run_selftest(args: argparse.Namespace) -> int:
             "shipped_reason": shipped.reason,
             "shipped_entries": len(shipped.entries),
             "shipped_summary": shipped.summary(),
+            "fp8_shipped_usable": shipped_fp8.usable,
+            "fp8_shipped_entries": len(shipped_fp8.entries),
+            "fp8_shipped_summary": shipped_fp8.summary(),
             "converted": converted,
             "expected_converted": expected,
             "workspace_env": os.environ.get(gemm_plans.WORKSPACE_ENV),
@@ -652,9 +915,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("table", "stock", "compare", "matrix", "workspaces", "summary", "selftest"),
+        choices=("table", "refine", "stock", "compare", "matrix", "workspaces", "summary", "selftest"),
         default="table",
     )
+    parser.add_argument(
+        "--dtype",
+        choices=("bfloat16", gemm_plans.FP8_DTYPE),
+        default="bfloat16",
+        help="the operand type of the products swept: the bf16 projections, or the row's E4M3 scaled matmuls",
+    )
+    parser.add_argument(
+        "--top", type=int, default=3, help="refine: candidates per shape whose configuration is varied"
+    )
+    parser.add_argument("--max-values", type=int, default=48, help="refine: tile and stage ids tried per attribute")
     parser.add_argument("--workspace-bytes", type=int, default=33554432)
     parser.add_argument("--limit", type=int, default=8, help="heuristic candidates to time per shape")
     parser.add_argument("--min-gain", type=float, default=0.005, help="per-shape gain a kept entry must clear")
@@ -674,6 +947,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_summary(args)
     if args.mode == "selftest":
         return run_selftest(args)
+    if args.mode == "refine":
+        return run_refine(args)
     return run_table(args)
 
 
