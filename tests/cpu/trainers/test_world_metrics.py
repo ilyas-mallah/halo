@@ -355,8 +355,8 @@ def test_a_single_rank_flush_logs_the_ranks_own_fold_exactly():
 
 
 def test_a_single_rank_flush_of_every_kind_matches_the_ranks_own_fold():
-    """Every kind through the single-rank decode: no rank folds with this one, so whatever the grid folds on the
-    device and whatever stays a host number must return the host fold's bits."""
+    """Every kind through the single-rank decode: single-record columns pass through and multi-record ones fold on
+    the device, and both must return the host fold's bits."""
     world = WorldMetrics()
     _record_every_kind(world, 0)
     reference = {}
@@ -364,6 +364,18 @@ def test_a_single_rank_flush_of_every_kind_matches_the_ranks_own_fold():
         reference.update(world_metrics._KINDS[kind][1](key, *state))
     logged = {key: _identity(value) for key, value in world.flush().items()}
     assert logged == {key: _identity(value) for key, value in reference.items()}
+
+
+def test_a_single_record_tensor_column_folds_without_the_grid():
+    """One tensor record per column is its own fold: the value passes through with no grid built, from the fold's
+    zero, where a lone -0.0 reads as +0.0."""
+    world = WorldMetrics()
+    world.fraction("frac", torch.tensor(3.0), torch.tensor(4.0))
+    world.sum("negzero", torch.tensor(-0.0, dtype=torch.float64))
+    world.maximum("max", torch.tensor(-0.0, dtype=torch.float64))
+    with patch.object(world_metrics._RankFold, "_fold_on_device", side_effect=AssertionError("the grid was built")):
+        logged = {key: _identity(value) for key, value in world.flush().items()}
+    assert logged == {"frac": _identity(0.75), "negzero": _identity(0.0), "max": _identity(-0.0)}
 
 
 def test_a_key_recorded_as_two_kinds_is_refused_on_a_rank():

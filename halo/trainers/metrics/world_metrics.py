@@ -140,7 +140,15 @@ class _RankFold:
         for key, (kind, rows) in records.items():
             for column, fold in enumerate(_KINDS[kind][0] or ()):
                 values = [row[column] for row in rows]
-                if any(torch.is_tensor(value) for value in values):
+                if len(values) == 1 and torch.is_tensor(values[0]):
+                    # One record folds to itself on its device, from the fold's zero: the sum of one value is the
+                    # value added to +0.0, which alone turns a lone -0.0 into +0.0, and a max or a min of one value
+                    # is the value, negated here when a MAX all-reduce carries the min.
+                    value = values[0].to(torch.float64)
+                    if fold is sum:
+                        value = value + 0.0
+                    self._folded[(key, column)] = -value if fold is min else value
+                elif any(torch.is_tensor(value) for value in values):
                     on_device.append(((key, column), fold, values))
                 else:
                     folded = fold(float(value) for value in values)
