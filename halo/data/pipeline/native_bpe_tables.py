@@ -13,7 +13,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
-CASED_WORDS, LETTER_RUNS = 0, 1  # the styles of native_bpe.c
+CASED_WORDS, LETTER_RUNS, SENTENCEPIECE = 0, 1, 2  # the styles of native_bpe.c
 ADDED_BUCKETS = 65537  # one offset per first two bytes, and the end
 UPPERS = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]"
 LOWERS = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
@@ -29,12 +29,39 @@ GRAMMARS = {
 }
 
 
+def _sentencepiece(spec: dict) -> bool:
+    """The SentencePiece BPE signature: a Replace space normalizer, a bare Split pre tokenizer, byte fallback."""
+    model, pre, normalizer, post = spec.get("model") or {}, spec.get("pre_tokenizer") or {}, spec.get("normalizer"), spec.get("post_processor")
+    single = [p["Sequence"]["id"] for p in (post or {}).get("single", ()) if "Sequence" in p]
+    added = spec.get("added_tokens", ())
+    return (
+        not any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added)
+        and model.get("type") == "BPE"
+        and model.get("dropout") is None
+        and model.get("unk_token") is not None
+        and model.get("fuse_unk") is True
+        and model.get("byte_fallback") is True
+        and not model.get("ignore_merges")
+        and not any(map(model.get, ("continuing_subword_prefix", "end_of_word_suffix")))
+        and (normalizer or {}).get("type") == "Replace"
+        and (normalizer or {}).get("pattern") == {"String": " "}
+        and (normalizer or {}).get("content") == "\u2581"
+        and pre.get("type") == "Split"
+        and (pre.get("pattern") or {}) == {"String": " "}
+        and pre.get("behavior") == "MergedWithPrevious"
+        and not pre.get("invert")
+        and single == ["A"]
+    )
+
+
 def grammar(spec: dict) -> tuple[tuple[int, int, int], bool] | None:
     """Returns the exact scanner settings and NFC flag for supported tokenizers."""
     model, pre = spec.get("model") or {}, spec.get("pre_tokenizer") or {}
     added, normalizer = spec.get("added_tokens", ()), spec.get("normalizer")
     post: dict = spec.get("post_processor") or {"type": "ByteLevel"}
     processors: list[dict] = post["processors"] if post["type"] == "Sequence" else [post]
+    if _sentencepiece(spec):
+        return (SENTENCEPIECE, 0, 0), False
     split, byte_level = pre["pretokenizers"] if len(pre.get("pretokenizers", ())) == 2 else ({}, {})
     refused = (
         any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added)
@@ -95,6 +122,17 @@ def _word_table(vocab: dict, alphabet: list[str]) -> tuple[np.ndarray, np.ndarra
     return spelled, offsets, ids
 
 
+def _chars_table(vocab: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """One id per single character vocabulary entry, keyed by its UTF-8 spelling, for the SentencePiece symbol scan."""
+    tokens = [token for token in vocab if len(token) == 1]
+    encoded = [token.encode("utf-8") for token in tokens]
+    spelled = b"".join(encoded)
+    byte_lengths = np.fromiter(map(len, encoded), dtype=np.int64, count=len(tokens))
+    offsets = np.concatenate(([0], np.cumsum(byte_lengths))).astype(np.uint32)
+    ids = np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1) if tokens else np.zeros(0, np.int32)
+    return np.frombuffer(spelled, dtype=np.uint8), offsets, ids
+
+
 def _added_tables(tokens) -> tuple:
     """Added tokens for a leftmost longest match: spellings bucketed by their first two bytes, longest first."""
     spelled = [(t["content"].encode(), t["id"]) for t in tokens]
@@ -118,12 +156,18 @@ def _tables(spec: dict) -> dict | None:
     model, added, vocab = spec["model"], spec.get("added_tokens", ()), spec["model"]["vocab"]
     if max([*vocab.values(), *(t["id"] for t in added)], default=0) > np.iinfo(np.int32).max:
         return None
-    alphabet, no_words = _byte_alphabet(), (np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32))
+    no_words = (np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32))
+    if style == SENTENCEPIECE:
+        byte_ids, chars = np.array([vocab[f"<0x{c:02X}>"] for c in range(256)], dtype=np.int32), _chars_table(vocab)
+    else:
+        alphabet = _byte_alphabet()
+        byte_ids = np.array([vocab[ch] for ch in alphabet], dtype=np.int32)
+        chars = _word_table(vocab, alphabet) if model.get("ignore_merges") else no_words
     arrays = (
         np.array([style, contractions, digits, nfc], dtype=np.int32),
-        np.array([vocab[ch] for ch in alphabet], dtype=np.int32),
+        byte_ids,
         _merge_table(vocab, model["merges"]),
-        *(_word_table(vocab, alphabet) if model.get("ignore_merges") else no_words),
+        *chars,
         *_added_tables(added),
     )
     return dict(zip(("settings", *TABLES), arrays, strict=True))

@@ -4,7 +4,7 @@
 
 /* Class bits in CLASSES order (native_bpe_classes.py), NFC_STOP last. */
 enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32, NFC_STOP = 64 };
-enum { CASED_WORDS = 0, LETTER_RUNS = 1 }; /* as in native_bpe_tables.py */
+enum { CASED_WORDS = 0, LETTER_RUNS = 1, SENTENCEPIECE = 2 }; /* as in native_bpe_tables.py */
 
 typedef struct {
     uint64_t key;
@@ -153,15 +153,8 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
         link(model, &symbols[left->prev], symbols);
 }
 
-/* One symbol per byte, merged lowest rank first, leftmost among equal ranks. */
-static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
-    if (n > MAX_PIECE)
-        return -1;
-    Symbol *symbols = model->symbols;
-    for (size_t i = 0; i < n; ++i)
-        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1};
-    for (size_t i = 0; i < n; ++i)
-        link(model, &symbols[i], symbols);
+/* Run the merges over linked symbols, lowest rank first, leftmost among equal ranks. */
+static int merge_symbols(Model *model, Symbol *symbols, int32_t *out) {
     for (;;) {
         int32_t best = -1, rank = INT32_MAX;
         for (int32_t i = 0; i >= 0; i = symbols[i].next)
@@ -177,7 +170,60 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
     return count;
 }
 
+/* One symbol per byte, merged lowest rank first, leftmost among equal ranks. */
+static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+    if (n > MAX_PIECE)
+        return -1;
+    Symbol *symbols = model->symbols;
+    for (size_t i = 0; i < n; ++i)
+        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1};
+    for (size_t i = 0; i < n; ++i)
+        link(model, &symbols[i], symbols);
+    return merge_symbols(model, symbols, out);
+}
+
+/* One symbol per vocabulary character, one per UTF-8 byte of a character absent from the vocabulary (byte fallback).
+   Every space is one U+2581 marker; the merge step then joins markers ("▁▁") and the following word as the model says. */
+static int sentencepiece_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+    if (n > MAX_PIECE)
+        return -1;
+    static const uint8_t marker[3] = {0xe2, 0x96, 0x81};
+    int32_t marker_id = model->words ? whole_word(model, marker, 3, hash_bytes(marker, 3)) : -1;
+    Symbol *symbols = model->symbols;
+    size_t count = 0, i = 0;
+    while (i < n) {
+        if (text[i] == ' ') {
+            symbols[count++].id = marker_id;
+            ++i;
+            continue;
+        }
+        unsigned c = text[i];
+        size_t width = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+        if (!width || i + width > n) {
+            symbols[count++].id = model->byte_ids[text[i++]];
+            continue;
+        }
+        int32_t id = model->words ? whole_word(model, text + i, width, hash_bytes(text + i, width)) : -1;
+        if (id >= 0) {
+            symbols[count++].id = id;
+        } else {
+            for (size_t j = 0; j < width; ++j)
+                symbols[count++].id = model->byte_ids[text[i + j]];
+        }
+        i += width;
+    }
+    for (size_t j = 0; j < count; ++j) {
+        symbols[j].prev = (int32_t)j - 1;
+        symbols[j].next = j + 1 < count ? (int32_t)j + 1 : -1;
+    }
+    for (size_t j = 0; j < count; ++j)
+        link(model, &symbols[j], symbols);
+    return count ? merge_symbols(model, symbols, out) : 0;
+}
+
 static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+    if (model->style == SENTENCEPIECE)
+        return sentencepiece_piece(model, text, n, out);
     if (n == 1) {
         out[0] = model->byte_ids[text[0]];
         return 1;
@@ -256,6 +302,13 @@ static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
 }
 
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
+    if (model->style == SENTENCEPIECE) { /* a new piece starts at a space that follows a non space, but "> </" stays
+                                           whole: ">" merges with "▁</" (the one cross space merge in a SentencePiece BPE) */
+        const uint8_t *at = start + 1;
+        while (at < end && !(*at == ' ' && at[-1] != ' ' && !(at[-1] == '>' && at + 2 < end && at[1] == '<' && at[2] == '/')))
+            ++at;
+        return at;
+    }
     const uint8_t *after;
     unsigned first = class_at(model, start, end, &after);
     int lead = !(first & (LETTER | NUMBER | NEWLINE));
