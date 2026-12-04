@@ -17,6 +17,7 @@ HEAD_DIM = 512
 @pytest.fixture
 def ffpa(monkeypatch):
     """Hopper, and ``ffpa_attn`` importable, over the tensors here standing in for CUDA ones."""
+    monkeypatch.delenv("HALO_FFPA_TARGET", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     return install_ffpa_stub(monkeypatch)
@@ -155,6 +156,53 @@ def test_a_guarded_call_keeps_the_path_it_takes_today(monkeypatch, ffpa, guard):
     }.get(guard, {})
     assert attention.flex_sliding_attention(module, query, key, value, mask, **kwargs) == (stock, None)
     assert ffpa.calls == []
+
+
+def test_the_ffpa_target_resolves_only_the_package(monkeypatch, tmp_path, ffpa):
+    package = tmp_path / "ffpa_attn"
+    package.mkdir()
+    (tmp_path / "ffpa_target_neighbor.py").touch()
+    (package / "__init__.py").write_text(
+        "from importlib.util import find_spec\n"
+        "assert find_spec('ffpa_target_neighbor') is None\n"
+        "from .kernel import ffpa_attn_varlen_func\n"
+    )
+    (package / "kernel.py").write_text("def ffpa_attn_varlen_func(query, *args, **kwargs): return query\n")
+    monkeypatch.setitem(sys.modules, "ffpa_attn", None)
+    monkeypatch.setitem(sys.modules, "ffpa_attn.kernel", None)
+    del sys.modules["ffpa_attn.kernel"]
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(tmp_path))
+    path_before = tuple(sys.path)
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs()
+    out, _ = attention.flex_sliding_attention(module, query, key, value, None)
+
+    torch.testing.assert_close(out, query.transpose(1, 2))
+    assert tuple(sys.path) == path_before
+    assert sys.modules["ffpa_attn"].__file__ == str(package / "__init__.py")
+    assert attention.load_ffpa_varlen_kernel() is sys.modules["ffpa_attn.kernel"].ffpa_attn_varlen_func
+
+
+def test_a_configured_ffpa_target_must_contain_ffpa(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "ffpa_attn", None)
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(tmp_path))
+    with pytest.raises(ImportError, match="HALO_FFPA_TARGET has no ffpa_attn package"):
+        attention.load_ffpa_varlen_kernel()
+
+
+def test_a_failed_ffpa_import_discards_its_partial_modules(monkeypatch, tmp_path):
+    package = tmp_path / "ffpa_attn"
+    package.mkdir()
+    (package / "__init__.py").write_text("from . import kernel\nraise OSError('load failed')\n")
+    (package / "kernel.py").touch()
+    monkeypatch.setitem(sys.modules, "ffpa_attn", None)
+    monkeypatch.setitem(sys.modules, "ffpa_attn.kernel", None)
+    del sys.modules["ffpa_attn.kernel"]
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(tmp_path))
+    with pytest.raises(OSError, match="load failed"):
+        attention.load_ffpa_varlen_kernel()
+    assert "ffpa_attn" not in sys.modules
+    assert "ffpa_attn.kernel" not in sys.modules
 
 
 if __name__ == "__main__":

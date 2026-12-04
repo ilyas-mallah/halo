@@ -5,7 +5,13 @@ attention per document; the rest on ``sdpa``."""
 from __future__ import annotations
 
 import logging
+import sys
+from collections.abc import Callable
 from importlib import import_module
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
+from pathlib import Path
+from threading import Lock
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -13,7 +19,7 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, env_str
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
@@ -79,6 +85,7 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _warmed_deterministic: bool | None = None
 
 _warned_unwarmed_calls: set[tuple] = set()
+_ffpa_import_lock = Lock()
 
 
 def _pad_to_tile(length: int) -> int:
@@ -491,6 +498,40 @@ def _varlen_causal_attention(
     return out.view(batch, seq, heads, dim)
 
 
+def load_ffpa_varlen_kernel() -> Callable[..., torch.Tensor] | None:
+    """Resolve FFPA from its configured pip target or the interpreter's optional packages."""
+    target = env_str("HALO_FFPA_TARGET")
+    name = "ffpa_attn"
+    if target is None:
+        try:
+            return import_module(name).ffpa_attn_varlen_func
+        except (AttributeError, ImportError, OSError):
+            return None
+
+    path = Path(target).absolute()
+    with _ffpa_import_lock:
+        module = sys.modules.get(name)
+        if module is None:
+            # Search only for FFPA in the target. Its dependencies still use the image's import path.
+            spec = PathFinder.find_spec(name, [str(path)])
+            if spec is None or spec.loader is None:
+                raise ImportError(f"HALO_FFPA_TARGET has no ffpa_attn package at {path}")
+            module = module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                for key in tuple(sys.modules):
+                    if key == name or key.startswith(f"{name}."):
+                        del sys.modules[key]
+                raise
+        else:
+            origin = getattr(module, "__file__", None)
+            if origin is None or Path(origin).parent.parent != path:
+                raise ImportError("ffpa_attn was loaded outside HALO_FFPA_TARGET")
+        return module.ffpa_attn_varlen_func
+
+
 def ffpa_attention_enabled() -> bool:
     return env_flag("HALO_FFPA_ATTENTION", True)
 
@@ -534,18 +575,19 @@ def _ffpa_global_attention(
     packed = to_autocast_dtype(*tensors)
     if any(t.dtype != torch.bfloat16 for t in packed):
         return None
-    try:
-        kernel = import_module("ffpa_attn").ffpa_attn_varlen_func
-    except (AttributeError, ImportError, OSError):  # not installed, missing its entry point, or unloadable
-        return None
-    if attention_mask is None:
-        cu_seqlens, max_len = torch.arange(batch + 1, dtype=torch.int32, device=query.device) * seq, seq
-    else:
+    documents = None
+    if attention_mask is not None:
         if attention_mask.device != query.device or attention_mask.shape != (batch, 1, seq, seq):
             return None
         documents = causal_documents(attention_mask)
         if documents is None:  # a padded query, a window or a bidirectional span is not one causal sequence
             return None
+    kernel = load_ffpa_varlen_kernel()
+    if kernel is None:
+        return None
+    if documents is None:
+        cu_seqlens, max_len = torch.arange(batch + 1, dtype=torch.int32, device=query.device) * seq, seq
+    else:
         cu_seqlens, max_len = documents
     # The kernel takes the packed THD layout, with the native K/V head count: ``enable_gqa`` repeats each one itself.
     q, k, v = (t.transpose(1, 2).reshape(batch * seq, t.shape[1], dim) for t in packed)
