@@ -31,7 +31,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
         stride-2 slicing on grouped_mm outputs gives NaN backward gradients. Expert biases are optional."""
         self._require_fused_experts(experts)
-        rows = self._expert_container_rows(weights_already_sharded)
+        start, end = self._local_expert_range(weights_already_sharded)
+        rows = slice(start, end)
 
         if self.expert_tp_size > 1:
             self._adopt_expert_params_tp(experts, rows)

@@ -1,6 +1,4 @@
-"""Per layer expert placement for gpt-oss: the greedy fit over routing loads, the id/slot mapping each layer applies,
-and that a placed layer keeps the contiguous layer's output and gradients within the sum-order band. Off unless a
-table or the warm-up switch arms it."""
+"""The GPT OSS warm-up fit, ID mapping, output and gradients."""
 
 from __future__ import annotations
 
@@ -11,13 +9,11 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
-from halo.distributed.expert_parallel.placement import ExpertPlacement, ExpertPlacementTable, place_greedily
 from halo.distributed.expert_parallel.moe_layer.layer import finalize_expert_placement
+from halo.distributed.expert_parallel.placement import ExpertPlacement, place_greedily
 from tests.common.parallelism import single_process_ep_config
-from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import E, _gpt_oss, _block_inputs
+from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import E, _block_inputs, _gpt_oss
 
-# The block's module path as the EP patch hands it to a layer. The table keys its rows by this path.
-KEY = "model.layers.0.mixer"
 # Reversed ids: every slot lands on the far end of the expert axis, which no contiguous run reaches.
 ROW = tuple(reversed(range(E)))
 _DTYPE_IDS = {torch.float64: "fp64", torch.float32: "fp32"}
@@ -35,12 +31,10 @@ def _wrapped(dtype: torch.dtype, row: tuple[int, ...] = ROW) -> tuple[EPGptOssMo
         if buffer.is_floating_point():
             nn.init.normal_(buffer, std=0.3)
     config = single_process_ep_config(E)
-    placed_config = single_process_ep_config(E)
-    placed_config.expert_placement = ExpertPlacementTable({KEY: row}, E, 1)
-    return (
-        EPGptOssMoELayer(copy.deepcopy(block), config, layer_key=KEY).cpu(),
-        EPGptOssMoELayer(copy.deepcopy(block), placed_config, layer_key=KEY).cpu(),
-    )
+    contiguous = EPGptOssMoELayer(copy.deepcopy(block), config).cpu()
+    placed = EPGptOssMoELayer(copy.deepcopy(block), config).cpu()
+    placed.apply_placement(ExpertPlacement(row, 1), None)
+    return contiguous, placed
 
 
 def _forward_and_backward(layer, args, cotangent=None):
@@ -140,7 +134,7 @@ def test_warmup_accumulates_the_routed_id_counts():
     config = single_process_ep_config(E)
     config.warmup_placement_steps = 1
     torch.manual_seed(0)
-    layer = EPGptOssMoELayer(_gpt_oss().to(torch.float32), config, layer_key=KEY).cpu()
+    layer = EPGptOssMoELayer(_gpt_oss().to(torch.float32), config).cpu()
     args = _block_inputs(torch.float32)
     layer(*args)
     assert layer._placement is None, "a warm-up run must keep the contiguous layout until finalize"
@@ -150,27 +144,18 @@ def test_warmup_accumulates_the_routed_id_counts():
 
 
 def test_finalize_leaves_an_armed_or_idle_layer_alone():
-    """Safe to call unconditionally: a static table's layer, an unarmed layer, and a single-rank layer are no-ops."""
+    """Finalization leaves an armed layer or a single-rank layer alone."""
     _contiguous, placed = _wrapped(torch.float64)
-    finalize_expert_placement([placed])
+    finalize_expert_placement([placed], None)
     assert placed._placement is not None, "finalize dropped an armed layer's placement"
 
     torch.manual_seed(1)
-    idle = EPGptOssMoELayer(_gpt_oss().to(torch.float32), single_process_ep_config(E), layer_key=KEY).cpu()
-    finalize_expert_placement([idle])
+    idle = EPGptOssMoELayer(_gpt_oss().to(torch.float32), single_process_ep_config(E)).cpu()
+    finalize_expert_placement([idle], None)
     assert idle._placement is None, "finalize placed a layer with no accumulated loads"
 
 
-def test_a_row_that_is_not_a_permutation_is_refused():
-    with pytest.raises(ValueError, match="not a permutation"):
-        ExpertPlacementTable({KEY: (0, 1, 2, 3, 4, 5, 6, 6)}, E, 1)
-    with pytest.raises(ValueError, match="not a permutation"):
-        ExpertPlacementTable({KEY: ROW + (E,)}, E, 1)
-
-
-def test_a_block_the_table_omits_raises_unless_the_table_allows_it():
-    table = ExpertPlacementTable({KEY: ROW}, E, 1)
-    with pytest.raises(ValueError, match="no row for MoE block"):
-        table.resolve("model.layers.9.mixer")
-    allowed = ExpertPlacementTable({KEY: ROW}, E, 1, unlisted_contiguous=True)
-    assert allowed.resolve("model.layers.9.mixer") is None
+@pytest.mark.parametrize("row", [(0, 1, 2, 3, 4, 5, 6, 6), ROW + (E,)])
+def test_invalid_placement_rows_are_refused(row):
+    with pytest.raises(ValueError, match="permute"):
+        ExpertPlacement(row, 2)

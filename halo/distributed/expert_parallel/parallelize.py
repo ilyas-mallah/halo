@@ -41,7 +41,7 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
             ep_config.finalize_expert_assignment(layer_cls.detect_num_experts(block))
         if is_global_main_process():
             logger.info(f"Patched {path} ({type(block).__name__}) -> {layer_cls.__name__}")
-        return layer_cls(block, ep_config, weights_already_sharded=weights_already_sharded, layer_key=path)
+        return layer_cls(block, ep_config, weights_already_sharded=weights_already_sharded)
 
     # No descent into a wrapped block: Gemma4 registers the expert tensors on the mapped class
     # itself, so walking a match's subtree would re-match what was just wrapped.

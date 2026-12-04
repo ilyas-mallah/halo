@@ -197,6 +197,9 @@ class DistributedTrainerMixin(
     and ``_configure_distributed_modes()`` after it. No trainer refuses EP, ETP or TP; CP and PP run only where
     declared below. ``cp_config`` is set only under CP, ``_ep_config`` whenever the model carries EP layers."""
 
+    _ep_placement_finalized = False
+    _ep_placement_fit_at: int | None = None
+
     # CP and PP are declare-to-enable: both fail silently on a loss nobody verified under them.
     SUPPORTS_CP: ClassVar[bool] = False
     SUPPORTS_HYBRID_CP: ClassVar[bool] = False
@@ -630,12 +633,13 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
-        if (
-            self._ep_config is not None
-            and self._ep_config.warmup_placement_steps > 0
-            and self.state.global_step == self._ep_config.warmup_placement_steps
-        ):
-            finalize_expert_placement(self._ep_layers())
+        ep_config = getattr(self, "_ep_config", None)
+        if ep_config is not None and ep_config.warmup_placement_steps > 0 and not self._ep_placement_finalized:
+            if self._ep_placement_fit_at is None:
+                self._ep_placement_fit_at = self.state.global_step + ep_config.warmup_placement_steps
+            if self.state.global_step == self._ep_placement_fit_at:
+                finalize_expert_placement(self._ep_layers(), self.optimizer)
+                self._ep_placement_finalized = True
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:

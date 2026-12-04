@@ -6,10 +6,12 @@ import logging
 from collections.abc import Callable
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -19,7 +21,6 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
-from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,8 @@ class EPExpertComputeMixin:
     _expert_adapters_enabled: bool
     expert_lora_scaling: float
     expert_lora_dropout: nn.Module
+    expert_named_params: Callable[[], list]
+    training: bool
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
@@ -97,40 +100,38 @@ class EPExpertComputeMixin:
         """This rank's ``[start, end)`` in the HF expert container: all of it once the lazy loader sliced it."""
         return (0, self.experts_per_rank) if weights_already_sharded else (self.expert_start, self.expert_end)
 
-    def _expert_container_rows(self, weights_already_sharded: bool):
-        """The container rows this rank's own slots take: its contiguous range, or the placement table's experts.
-        The lazy loader already wrote the placed rows in slot order, so a sliced container needs no reorder."""
-        start, end = self._local_expert_range(weights_already_sharded)
-        if self._placement is None or weights_already_sharded:
-            return slice(start, end)
-        if self.frozen_expert_banks():
-            raise NotImplementedError(
-                f"{type(self).__name__}: a frozen quantized expert bank keeps its contiguous range, so expert "
-                f"placement cannot move its experts between ranks."
-            )
-        return torch.tensor(self._placement.local_rows(start))
-
-    def redistribute_expert_weights(self, placement) -> None:
-        """Move this rank's expert weights to the rows ``placement`` assigns its slots, once, at the end of warm-up.
-        COLLECTIVE over the dispatch group: every rank all-gathers each expert-axis parameter and copies its placed
-        rows back in place, so the parameter identity (and the optimizer state keyed to it) survives. This runs only
-        on the lazy, ``ep_size > 1`` path; an eager single-rank layer adopts its rows at construction instead."""
-        if self.ep_size <= 1 or self.ep_config.dispatch_ep_group is None:
-            return
-        if self.expert_tp_size > 1:
-            raise NotImplementedError(
-                f"{type(self).__name__}: expert placement cannot redistribute expert-TP-sharded weights; run the fit "
-                f"with expert_tensor_parallel_size=1 or unset the placement switch."
-            )
-        if self.frozen_expert_banks():
-            raise NotImplementedError(
-                f"{type(self).__name__}: a frozen quantized expert bank keeps its contiguous range, so expert "
-                f"placement cannot move its experts between ranks."
-            )
-        rows = torch.tensor(placement.local_rows(self.expert_start), dtype=torch.long, device="cpu")
-        for name, param in self._base_expert_named_params():
-            full = all_gather_cat(param.detach(), 0, self.ep_config.dispatch_ep_group, self.ep_size)
-            param.data.copy_(full.index_select(0, rows.to(full.device)).contiguous())
+    @torch.no_grad()
+    def redistribute_expert_rows(self, placement: ExpertPlacement, optimizer, *, move_weights: bool = True) -> None:
+        """Move expert rows in place, after agreeing on which optimizer tensors each rank holds."""
+        if self.expert_tp_size > 1 or self.frozen_expert_banks():
+            raise NotImplementedError("Expert placement requires unquantized banks and expert TP size 1.")
+        group = self.ep_config.dispatch_ep_group
+        params = self.expert_named_params()
+        tensors = []
+        schema = {}
+        valid = True
+        for name, param in params:
+            if move_weights:
+                valid &= param.grad is None and param.shape[0] == self.experts_per_rank
+                schema[name, None] = (param.shape, param.dtype)
+                tensors.append((param, param.device))
+            state = optimizer.state.get(param, {}) if optimizer is not None else {}
+            for key, value in sorted(state.items()):
+                if isinstance(value, torch.Tensor) and value.ndim:
+                    valid &= value.layout == torch.strided and value.shape[0] == self.experts_per_rank
+                    schema[name, key] = (value.shape, value.dtype)
+                    tensors.append((value, param.device))
+                else:
+                    scalar = value.item() if isinstance(value, torch.Tensor) else value
+                    valid &= isinstance(scalar, (int, float, bool))
+                    schema[name, key] = scalar if isinstance(scalar, (int, float, bool)) else None
+        peers = [(valid, schema)] * self.ep_size
+        if self.ep_size > 1:
+            dist.all_gather_object(peers, (valid, schema), group=group)
+        if not valid or any(peer != (True, schema) for peer in peers):
+            raise RuntimeError("Expert placement requires cleared gradients and matching expert optimizer state.")
+        for tensor, device in tensors:
+            tensor.copy_(placement.exchange(tensor.to(device), self.expert_start, group))
 
     @staticmethod
     def _require_fused_experts(experts: nn.Module) -> nn.Module:
@@ -378,7 +379,12 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """The per-expert loop: :meth:`_expert_forward` per expert, outputs weighted and accumulated."""
         if tokens.shape[0] == 0:
-            return torch.zeros((0, tokens.shape[-1]), device=tokens.device, dtype=output_dtype)
+            output = torch.zeros((0, tokens.shape[-1]), device=tokens.device, dtype=output_dtype)
+            if self.training and self.ep_size > 1 and self.ep_config.warmup_placement_steps:
+                # Empty banks take a zero-gradient update just like unused rows in nonempty banks.
+                for _, param in self.expert_named_params():
+                    output = output + param[:0].sum().to(output_dtype)
+            return output
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         output = torch.zeros(tokens.shape, device=tokens.device, dtype=output_dtype)
