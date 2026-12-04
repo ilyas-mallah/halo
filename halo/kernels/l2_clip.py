@@ -13,8 +13,6 @@ from halo.kernels._rowwise import Rowwise, RowwiseSpec
 
 # Rows whose fp32 products the scale's gradient holds at once.
 _SCALE_GRAD_ROWS = 4096
-# Upstream's offset in ``threshold / (norm + 1e-6)``.
-_NORM_EPS = 1e-6
 
 
 def _require_dim(dim: int) -> None:
@@ -116,6 +114,7 @@ def _scaled_clip_grads(grad_out, x, scale, norm, h_grad, needs_scale):
 
 
 _CLIP = RowwiseSpec(_l2_clip_fwd_kernel, _l2_clip_bwd_kernel, reduction=(False,))
+# Keep dh in fp32 for both gradients through x.float() * scale.float().
 _SCALED_CLIP = RowwiseSpec(
     _l2_clip_fwd_kernel, _l2_clip_bwd_kernel, reduction=(True,), grad_dtype=torch.float32, finish=_scaled_clip_grads
 )
