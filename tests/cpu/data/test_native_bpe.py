@@ -777,5 +777,19 @@ def test_the_class_table_is_the_one_a_whole_range_scan_gives():
     assert np.array_equal(union, direct)
 
 
+
+def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, caplog):
+    monkeypatch.setattr(native_bpe, "_ARROW_WINDOW_IDS", 8192)
+    backend = _tokenizer(_O200K, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    rows = ["a" * 400 if i == 127 else f"sample row {i}" for i in range(1300)]
+    column = pa.chunked_array([pa.array(rows)])
+    table = native.encode_arrow(column, 21, 17, 4, with_mask=True)
+    expected = [e.ids[:21] + [17] for e in backend.encode_batch_fast(rows, add_special_tokens=False)]
+    assert table["input_ids"].to_pylist() == expected
+    assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
+    assert "stock fallback" not in caplog.text
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
