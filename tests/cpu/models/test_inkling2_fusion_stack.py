@@ -91,5 +91,31 @@ def test_residual_warmup_finds_full_and_sliding_layers(tiny):
     assert family._residual_add_layouts(model) == {(torch.device("cpu"), model.dtype, model.config.hidden_size)}
 
 
+def test_warmup_routes_only_cuda_layouts(monkeypatch):
+    cuda = torch.device("cuda")
+    cpu = torch.device("cpu")
+    warmups = (
+        ("rms_norm", (torch.bfloat16, torch.float32, 16, 1e-5)),
+        ("l2_clip", (torch.bfloat16, torch.float32, 8, 2.0)),
+        ("swiglu", (torch.bfloat16, 16, 3.0, 4.0)),
+        ("gate_lerp", (torch.float32, 32)),
+        ("gated_output", (torch.bfloat16, 64)),
+        ("residual_add", (torch.bfloat16, 32)),
+    )
+    reached = []
+    for name, args in warmups:
+        kernel = "softcapped_swiglu" if name == "swiglu" else name
+        monkeypatch.setattr(family, f"_{name}_layouts", lambda model, a=args: {(cuda, *a), (cpu, *a)})
+        monkeypatch.setattr(family, f"warm_fused_{kernel}_kernels", lambda *a, k=name: reached.append((k, a)))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    family._warm_inkling2_kernels(object())
+    assert reached == []
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    family._warm_inkling2_kernels(object())
+    assert reached == [(name, (cuda, *args)) for name, args in warmups]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

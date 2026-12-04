@@ -660,14 +660,6 @@ def _rms_norm_layouts(model) -> set[tuple]:
     }
 
 
-def _warm_inkling2_rms_norms(model) -> None:
-    if not torch.cuda.is_available():
-        return
-    for device, x_dtype, weight_dtype, hidden, eps in sorted(_rms_norm_layouts(model), key=str):
-        if device.type == "cuda":
-            warm_fused_rms_norm_kernels(device, x_dtype, weight_dtype, hidden, eps)
-
-
 _CLIP_CLASSES = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
 _LOG_SCALED_CLASSES = (inkling2_modeling.Inkling2LogScaledL2Clip, inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip)
 
@@ -688,14 +680,6 @@ def _l2_clip_layouts(model) -> set[tuple]:
     return scaled | inner
 
 
-def _warm_inkling2_l2_clips(model) -> None:
-    if not torch.cuda.is_available():
-        return
-    for device, x_dtype, scale_dtype, dim, threshold in sorted(_l2_clip_layouts(model), key=str):
-        if device.type == "cuda":
-            warm_fused_l2_clip_kernels(device, x_dtype, scale_dtype, dim, threshold)
-
-
 _SWIGLU_CLASSES = (inkling2_modeling.Inkling2Experts, inkling2_loop_modeling.Inkling2LoopExperts)
 
 
@@ -714,22 +698,12 @@ def _swiglu_layouts(model) -> set[tuple]:
     }
 
 
-def _warm_inkling2_swiglus(model) -> None:
-    if not torch.cuda.is_available():
-        return
-    for device, x_dtype, width, gate_softcap, up_softcap in sorted(_swiglu_layouts(model), key=str):
-        if device.type == "cuda":
-            warm_fused_softcapped_swiglu_kernels(device, x_dtype, width, gate_softcap, up_softcap)
-
-
-def _warm_inkling2_gate_lerps(model) -> None:
-    if not torch.cuda.is_available():
-        return
-    for module in model.modules():
-        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate):
-            device = module.forget_gate_proj.weight.device
-            if device.type == "cuda":
-                warm_fused_gate_lerp_kernels(device, torch.float32, module.message_gate_proj.out_features)
+def _gate_lerp_layouts(model) -> set[tuple]:
+    return {
+        (module.forget_gate_proj.weight.device, torch.float32, module.message_gate_proj.out_features)
+        for module in model.modules()
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
+    }
 
 
 _DECODER_LAYER_CLASSES = (
@@ -765,30 +739,25 @@ def _residual_add_layouts(model) -> set[tuple]:
     }
 
 
-def _warm_inkling2_gated_outputs(model) -> None:
+def _warm_inkling2_kernels(model) -> None:
     if not torch.cuda.is_available():
         return
-    for device, dtype, width in sorted(_gated_output_layouts(model), key=str):
-        if device.type == "cuda":
-            warm_fused_gated_output_kernels(device, dtype, width)
-
-
-def _warm_inkling2_residual_adds(model) -> None:
-    if not torch.cuda.is_available():
-        return
-    for device, dtype, width in sorted(_residual_add_layouts(model), key=str):
-        if device.type == "cuda":
-            warm_fused_residual_add_kernels(device, dtype, width)
+    for layouts, warm in (
+        (_rms_norm_layouts, warm_fused_rms_norm_kernels),
+        (_l2_clip_layouts, warm_fused_l2_clip_kernels),
+        (_swiglu_layouts, warm_fused_softcapped_swiglu_kernels),
+        (_gate_lerp_layouts, warm_fused_gate_lerp_kernels),
+        (_gated_output_layouts, warm_fused_gated_output_kernels),
+        (_residual_add_layouts, warm_fused_residual_add_kernels),
+    ):
+        for device, *args in sorted(layouts(model), key=str):
+            if device.type == "cuda":
+                warm(device, *args)
 
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
-    register_kernel_warmup(_warm_inkling2_rms_norms)
-    register_kernel_warmup(_warm_inkling2_l2_clips)
-    register_kernel_warmup(_warm_inkling2_swiglus)
-    register_kernel_warmup(_warm_inkling2_gate_lerps)
-    register_kernel_warmup(_warm_inkling2_gated_outputs)
-    register_kernel_warmup(_warm_inkling2_residual_adds)
+    register_kernel_warmup(_warm_inkling2_kernels)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
