@@ -153,9 +153,11 @@ class NativeBpe:
         """Lengths and ids, None marking a rejected row, or None, announced, when the batch needs stock encoding."""
         if special and (post := self.backend.post_processor) and post.num_special_tokens_to_add(False):
             return _stock("special tokens a post-processor adds come from the stock way")
-        if self.serialized is None and not self._adopt(*self._own_tables()):
-            return _stock("the encoder does not cover this tokenizer configuration")
         try:
+            if self.serialized is None:
+                with self.lock:
+                    if self.serialized is None and not self._adopt(*self._own_tables()):
+                        return _stock("the encoder does not cover this tokenizer configuration")
             texts, stock = texts_in, []
             try:
                 array = pa.array(texts, pa.string())
@@ -197,6 +199,7 @@ class NativeBpe:
             ids = ids[:total]
             rows = stock + long
             if rows:
+                logger.info("The stock tokenizer encodes %d of this batch's rows", len(rows))
                 lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in rows], rows, cap, eos)
             return lengths, ids
         except Exception as error:
@@ -211,6 +214,10 @@ class NativeBpe:
             if eos is not None and not 0 <= eos <= max_tokens:
                 return _stock("direct Arrow text encoding requires a nonnegative 32-bit EOS token id")
             limit = max_tokens if cap is None else max(0, min(cap, max_tokens))
+            if self.serialized is None:
+                # The first call may replace the model. Hold off other callers until the native workers join.
+                with self.lock:
+                    return self._encode_arrow(column, limit, eos, workers, with_mask)
             return self._encode_arrow(column, limit, eos, workers, with_mask)
         except (MemoryError, OverflowError, TypeError, ValueError, pa.ArrowException) as error:
             return _stock(f"{type(error).__name__} on the Arrow text column: {error}")
