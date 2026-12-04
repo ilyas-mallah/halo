@@ -1,0 +1,144 @@
+"""Fused E4M3 casts for the FP8 decoder linears: one read of a BF16 tensor writes the row major operand, its
+transposed copy, the dequantization scale of this call and the abs-max the next call's delayed scale divides by.
+
+The eager chain this replaces runs one kernel a stage (``aminmax``, ``abs``, ``maximum``, the divide, the clamp, ``to``
+and ``contiguous``), 79 aten ops against four for BF16 in the same forward, and it moves about 21 bytes an element
+through FP32 temporaries for a 2 byte result. One launch here reads the BF16 source once and writes both FP8 copies,
+4 to 6 bytes an element, which the S4 shape sweep on one H200 timed at 20x the eager chain at every Qwen3-4B shape and
+at 0.42 ms against 8.47 ms of eager casts a step at 4096 tokens.
+
+The scale of a call is the abs-max of the tensor's previous call, the delayed scaling this row's sweep measured, so an
+activation casts in one launch and carries the abs-max it measures here into the next one. A weight quantizes once per
+optimizer step by its own abs-max, two launches. A non-SM90 device and the CPU the tests run on take the eager
+equivalent, :func:`_eager_pair`, the same arithmetic without the fusion.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from halo.kernels.lowp.quantization import E4M3_MAX
+
+FP8_DTYPE = torch.float8_e4m3fn
+# One program per 64 x 128 block: 16 KB of BF16 in, 8 KB an orientation out, the block the S4 sweep on one H200 found
+# fastest at every Qwen3-4B shape it timed.
+BLOCK_ROWS = 64
+BLOCK_COLS = 128
+# Elements per program of the abs-max pass.
+AMAX_CHUNK = 8192
+# The compute capability whose MMA these casts feed.
+MIN_CAPABILITY = 9
+_TINY = torch.finfo(torch.float32).tiny
+# Smallest abs-max a cast carries forward: the largest magnitude that still scales to 448 without overflowing the
+# reciprocal, so an all-zero tensor leaves a floor a later one can divide by instead of an infinity.
+AMAX_FLOOR = E4M3_MAX * _TINY
+
+
+@triton.jit
+def _amax_kernel(x_ptr, amax_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs, mask=offs < n, other=0.0).to(tl.float32)
+    tl.atomic_max(amax_ptr, tl.max(tl.abs(x), axis=0))
+
+
+@triton.jit
+def _cast_kernel(
+    x_ptr,
+    row_ptr,
+    tr_ptr,
+    amax_in_ptr,
+    amax_out_ptr,
+    deq_ptr,
+    rows,
+    cols,
+    TRACK: tl.constexpr,
+    WRITE_T: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    amax = tl.maximum(tl.load(amax_in_ptr), 1e-30)
+    tl.store(deq_ptr, amax / E4M3_MAX, mask=(pid_r == 0) & (pid_c == 0))
+    offs_r = pid_r.to(tl.int64) * BR + tl.arange(0, BR)
+    offs_c = pid_c.to(tl.int64) * BC + tl.arange(0, BC)
+    mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
+    x = tl.load(x_ptr + offs_r[:, None] * cols + offs_c[None, :], mask=mask, other=0.0).to(tl.float32)
+    if TRACK:
+        # The next call's delayed scale, so this launch is the only one the tensor costs
+        tl.atomic_max(amax_out_ptr, tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 448.0 * 1.1754944e-38))
+    y = tl.minimum(tl.maximum(x * (E4M3_MAX / amax), -E4M3_MAX), E4M3_MAX).to(tl.float8e4nv)
+    tl.store(row_ptr + offs_r[:, None] * cols + offs_c[None, :], y, mask=mask)
+    if WRITE_T:
+        tl.store(tr_ptr + offs_c[None, :] * rows + offs_r[:, None], y, mask=mask)
+
+
+def fused_casts(x: torch.Tensor) -> bool:
+    """Whether ``x`` takes the fused Triton casts: a contiguous 2D BF16 tensor on an SM90 or newer device."""
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.is_contiguous()
+        and torch.cuda.get_device_capability(x.device)[0] >= MIN_CAPABILITY
+    )
+
+
+def scalar(value: float, like: torch.Tensor) -> torch.Tensor:
+    """A 0-dim FP32 tensor on ``like``'s device, the shape every scale here and ``torch._scaled_mm`` take."""
+    return torch.tensor(value, dtype=torch.float32, device=like.device)
+
+
+def _eager_pair(x: torch.Tensor, deq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The fused casts' arithmetic without the fusion: ``x / deq`` clamped to the E4M3 range, in both orientations."""
+    quantized = (x.float() / deq).clamp_(-E4M3_MAX, E4M3_MAX).to(FP8_DTYPE)
+    return quantized, quantized.t().contiguous()
+
+
+def abs_max(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Write the largest magnitude of ``x`` into 0-dim FP32 ``out``, in one launch on a fused device."""
+    out.zero_()
+    if not fused_casts(x):
+        return out.copy_(x.abs().amax().float())
+    _amax_kernel[(triton.cdiv(x.numel(), AMAX_CHUNK),)](x, out, x.numel(), BLOCK=AMAX_CHUNK, num_warps=8)
+    return out
+
+
+def cast(
+    x: torch.Tensor, amax: torch.Tensor, *, carried: torch.Tensor | None = None, extended: bool = True
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Cast ``x`` to E4M3 by ``amax`` and return ``(row major, transposed, dequantization scale)``.
+
+    ``amax`` is the abs-max to normalize by, the previous call's with a delayed scale or a fresh :func:`abs_max`. When
+    ``carried``, a 0-dim tensor distinct from ``amax``, the cast also tracks this call's abs-max there for the next one,
+    in the same launch; without it the caller already knows the scale. ``extended`` false skips the transposed copy.
+    """
+    if not fused_casts(x):
+        deq = (amax.float() / E4M3_MAX).clamp_min(_TINY)
+        if carried is not None:
+            abs_max(x, carried).clamp_min_(AMAX_FLOOR)
+        quantized, transposed = _eager_pair(x, deq)
+        return quantized, (transposed if extended else None), deq
+
+    rows, cols = x.shape
+    quantized = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
+    transposed = torch.empty((cols, rows), dtype=FP8_DTYPE, device=x.device) if extended else quantized
+    deq = torch.empty((), dtype=torch.float32, device=x.device)
+    _cast_kernel[(triton.cdiv(rows, BLOCK_ROWS), triton.cdiv(cols, BLOCK_COLS))](
+        x,
+        quantized,
+        transposed,
+        amax,
+        carried if carried is not None else amax,
+        deq,
+        rows,
+        cols,
+        TRACK=carried is not None,
+        WRITE_T=extended,
+        BR=BLOCK_ROWS,
+        BC=BLOCK_COLS,
+        num_warps=8,
+    )
+    return quantized, (transposed if extended else None), deq
