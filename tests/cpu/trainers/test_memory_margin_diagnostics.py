@@ -55,6 +55,9 @@ def _oom_step():
     host._memory_margin_checked = True
     host._window_modules = []
     host.accelerator = types.SimpleNamespace(sync_gradients=True)
+    # An eager step, so the step-graph mixin hands the batch straight to the trainer's own step, which is the one that
+    # raises here; the graph only takes the step from EAGER_STEPS on and needs CUDA to capture.
+    host.state = types.SimpleNamespace(global_step=0)
     DistributedTrainerMixin.training_step(host, None, {})
 
 
