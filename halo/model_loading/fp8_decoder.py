@@ -31,16 +31,22 @@ def _projections(module: nn.Module, names: Sequence[str], where: str) -> list[nn
 
 
 def install_fp8_linears(
-    model: PreTrainedModel, group: str, *, fp8_backward: bool, retain_weight_transpose: bool = False
+    model: PreTrainedModel,
+    group: str,
+    *,
+    fp8_backward: bool,
+    retain_weight_transpose: bool = False,
+    include_boundary_blocks: bool = False,
 ) -> int:
-    """Retype the requested projections of every decoder block but the first and last, and return how many."""
+    """Retype the requested projections and return their count. The first and last blocks are opt-in."""
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
     layers = decoder_layers(model.get_decoder())
-    if layers is None or len(layers) <= 2:
-        raise ValueError("SFT FP8 linears require a decoder with at least three blocks to convert.")
+    selected = layers if include_boundary_blocks or layers is None else layers[1:-1]
+    if selected is None or not len(selected):
+        raise ValueError("SFT FP8 linears require a decoder with at least one selected block.")
     projections: list[nn.Linear] = []
-    for layer in layers[1:-1]:
+    for layer in selected:
         if group in ("attention", "all"):
             projections.extend(_projections(layer.self_attn, ATTENTION_PROJECTIONS, "self_attn"))
         if group in ("mlp", "all"):

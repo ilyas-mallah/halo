@@ -40,6 +40,15 @@ def test_another_dense_decoder_converts_by_its_projection_classes():
     assert type(model.model.layers[1].self_attn.q_proj) is nn.Linear
 
 
+def test_boundary_blocks_follow_the_projection_group():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    assert install_fp8_linears(model, "mlp", fp8_backward=True, include_boundary_blocks=True) == 9
+    for layer in model.model.layers:
+        assert type(layer.mlp.down_proj) is FP8Linear
+        assert type(layer.self_attn.q_proj) is nn.Linear
+
+
 def test_a_decoder_without_the_projection_names_says_which_is_missing():
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)

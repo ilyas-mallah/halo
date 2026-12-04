@@ -341,6 +341,11 @@ class SFTScriptArguments(
         metadata={"help": "Keep one FP8 weight layout per selected projection for backward to avoid recasting it."},
     )
 
+    sft_fp8_boundary_blocks: bool = field(
+        default=False,
+        metadata={"help": "Include the first and last decoder blocks in the selected FP8 projection groups."},
+    )
+
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
     generate_eval_examples: bool = field(default=False, metadata={"help": "Generate text examples during evaluation."})
     train_on_last_assistant_only: bool = field(

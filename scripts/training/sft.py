@@ -464,6 +464,7 @@ def main():
             fp8_group,
             fp8_backward=args.sft_fp8_backward == "fp8",
             retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
+            include_boundary_blocks=args.sft_fp8_boundary_blocks,
         )
         logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
     if is_vlm:
