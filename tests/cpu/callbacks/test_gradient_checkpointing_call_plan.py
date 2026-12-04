@@ -155,7 +155,10 @@ def test_a_measured_step_prices_every_call_and_the_prediction_holds_at_each_rung
     assert len(reading.call_recompute_bytes) == len(reading.call_input_bytes) == CALLS
     assert reading.step_tokens == SEQ
     # A call's recompute holds its saved set and output beyond the input it was handed, whatever its pass.
-    assert all(recompute > inputs for recompute, inputs in zip(reading.call_recompute_bytes, reading.call_input_bytes, strict=False))
+    assert all(
+        recompute > inputs
+        for recompute, inputs in zip(reading.call_recompute_bytes, reading.call_input_bytes, strict=False)
+    )
     assert _train_step(model, optimizer, tracker) == reading.peak
     for unchecked in candidate_call_policies(CALLS):
         apply_call_policy(model, unchecked, CALLS)
@@ -226,7 +229,10 @@ def test_a_replacement_policy_and_zero_restore_the_checkpoint_functions_the_enab
     assert all(now is not before for now, before in zip(first, installed, strict=False))
     apply_call_policy(model, 3, CALLS)
     # One dispatcher over the installed function, never one over another.
-    assert all(layer._gradient_checkpointing_func.__wrapped__ is before for layer, before in zip(layers, installed, strict=False))
+    assert all(
+        layer._gradient_checkpointing_func.__wrapped__ is before
+        for layer, before in zip(layers, installed, strict=False)
+    )
     apply_call_policy(model, 0, CALLS)
     assert [layer._gradient_checkpointing_func for layer in layers] == installed
     assert all(layer.gradient_checkpointing for layer in layers if isinstance(layer, GradientCheckpointingLayer))
@@ -358,3 +364,7 @@ def test_a_relaunch_after_an_unfinished_run_leaves_fewer_calls_unchecked(tmp_pat
         plans.append(callback.plan.unchecked_calls)
     ladder = candidate_call_policies(CALLS)
     assert plans == ladder[:3]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
