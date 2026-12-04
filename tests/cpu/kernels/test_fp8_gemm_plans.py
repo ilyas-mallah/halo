@@ -508,6 +508,7 @@ def test_the_probes_refuse_a_host_with_no_card_instead_of_reporting_nothing(monk
     assert probe.main(["--mode", "layers"]) == 2
     assert probe.main(["--mode", "host"]) == 2
     assert probe.main(["--mode", "confirm", "--shapes", "missing.json"]) == 2
+    assert probe.main(["--mode", "confirm", "--cold", "--shapes", "missing.json"]) == 2
 
 
 def test_the_difference_the_probe_reports_is_scale_free():

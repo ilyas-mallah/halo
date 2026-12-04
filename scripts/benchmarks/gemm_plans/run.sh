@@ -74,6 +74,11 @@ if [ "$dtype" != bfloat16 ]; then
     "$python" scripts/benchmarks/gemm_plans/fp8_probe.py --mode confirm --shapes "$shapes" \
         --workspace-bytes "$((tuned_kib * 1024))"
     cp "$(dirname "$shapes")/confirmed/table.json" "$out/final-table.json"
+    echo
+    echo "=== the same confirmation with every launch on a cold L2, which is what a product between a step's casts sees"
+    "$python" scripts/benchmarks/gemm_plans/fp8_probe.py --mode confirm --cold --confirm-rounds 40 --shapes "$shapes" \
+        --workspace-bytes "$((tuned_kib * 1024))"
+    cp "$(dirname "$shapes")/confirmed-cold/table.json" "$out/final-table-cold.json"
 fi
 
 echo
