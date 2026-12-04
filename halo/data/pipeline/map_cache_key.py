@@ -94,6 +94,7 @@ def _tokenizer_content_sig(val: Any, text: str | None = None) -> str | None:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
             text = backend.to_str() if text is None else text
+            assert text is not None
             # The serializer writes truncation and padding first, after the version: cutting them out keeps the hash
             # off the per-call state without parsing 10 MB. Any other layout takes the parse.
             head, cut, tail = text.find(',"truncation":'), text.find(',"padding":'), text.find(',"added_tokens":')

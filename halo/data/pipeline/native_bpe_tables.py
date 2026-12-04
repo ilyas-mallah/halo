@@ -130,7 +130,7 @@ def _tables(spec: dict) -> dict | None:
 
 
 # The tables native_bpe_open reads, in its order, then its counts.
-TABLES = "byte_ids merges words word_offsets word_ids added_text added_offsets added_ids buckets single".split()
+TABLES = "byte_ids merges words word_offsets word_ids added_text added_offsets added_ids buckets single".split()  # noqa: SIM905
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
 _TABLES_FORMAT = "native_bpe tables 5\n"  # names the layout below in the saved file's hash
 
