@@ -9,6 +9,7 @@ import torch
 from transformers.loss import loss_utils
 from transformers.modeling_utils import PreTrainedModel
 
+from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
 from halo.model_loading.liger.cross_entropy import (
     bf16_for_causal_lm_loss,
     patch_loss_utils_bf16_loss,
@@ -146,6 +147,27 @@ def test_the_forks_loss_and_plane_gradient_are_the_stock_ones_at_a_fixed_seed():
     # One bf16 ulp apart where they disagree, which is the interpreter's truncation against hardware rounding.
     gap = (fork_gradient.float() - stock_gradient.float()).abs()
     assert bool((gap[disagree] <= stock_gradient.float().abs()[disagree] * 2**-7).all())
+
+
+def test_the_item_count_is_one_the_step_does_not_have_to_build():
+    """The count reaches the kernel on the device it lives on: an int or a host tensor would need a device scalar
+    built, or a copy, inside the forward, which is the synchronisation the fold exists to remove. Stock takes those
+    calls, so nothing is built there either."""
+    logits, labels, count = _plain_batch(dtype=torch.bfloat16)
+    stock = loss_utils.ForCausalLMLoss(logits, labels, vocab_size=logits.shape[-1], num_items_in_batch=int(count))
+    loss = bf16_for_causal_lm_loss(logits, labels, vocab_size=logits.shape[-1], num_items_in_batch=int(count))
+    assert torch.equal(loss, stock), "an int item count did not take the stock loss"
+
+
+def test_the_folded_op_refuses_a_count_it_would_have_to_move():
+    """The op itself is strict where the wrapper falls back: a step that reaches it with a count it cannot read on the
+    logits' device has no correct silent behaviour."""
+    plane = torch.zeros((2, 4), dtype=torch.bfloat16)
+    targets = torch.zeros(2, dtype=torch.long)
+    with pytest.raises(ValueError, match="one count on the logits' device"):
+        bf16_cross_entropy_sum(plane, targets, 3)
+    with pytest.raises(ValueError, match="on the logits' device"):
+        bf16_cross_entropy_sum(plane, targets, torch.tensor(3, device="meta"))
 
 
 def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, processes):

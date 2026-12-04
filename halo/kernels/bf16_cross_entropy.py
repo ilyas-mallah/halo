@@ -161,25 +161,29 @@ def _check(logits: torch.Tensor, targets: torch.Tensor, num_items_in_batch) -> N
         )
     if logits.stride(-1) != 1 or targets.stride(-1) != 1:
         raise ValueError("bf16_cross_entropy takes logits and targets contiguous in their last dimension")
-    if (
-        not isinstance(num_items_in_batch, torch.Tensor | int)
-        or torch.is_tensor(num_items_in_batch)
-        and (num_items_in_batch.numel() != 1)
-    ):
+    if not torch.is_tensor(num_items_in_batch) or num_items_in_batch.numel() != 1:
         raise ValueError(
-            f"bf16_cross_entropy takes the batch's own normalisation as one item count, got {num_items_in_batch!r}"
+            "bf16_cross_entropy takes the batch's own normalisation as one count on the logits' device: an int or a "
+            f"host tensor here would have to be built or copied on a device mid step, which a captured step cannot "
+            f"do; got {num_items_in_batch!r}"
+        )
+    if num_items_in_batch.device != logits.device:
+        raise ValueError(
+            f"bf16_cross_entropy takes its item count on the logits' device {logits.device}, got it on "
+            f"{num_items_in_batch.device}: copying it there mid step is a synchronisation a captured step cannot hold"
         )
 
 
 def bf16_cross_entropy_sum(
-    logits: torch.Tensor, targets: torch.Tensor, num_items_in_batch: torch.Tensor | int
+    logits: torch.Tensor, targets: torch.Tensor, num_items_in_batch: torch.Tensor
 ) -> torch.Tensor:
     """The fp32 ``sum(-log p(target)) / num_items_in_batch`` over ``[rows, vocab]`` logits whose ignored rows
     (``LABEL_IGNORE_INDEX``) contribute nothing, and, when ``logits`` requires grad, the gradient divided by the same
     count in fp32 and rounded once into ``logits``.
 
     ``num_items_in_batch`` is read on the device inside the kernel, so the step scales its own gradient without a host
-    read, and it is the same count ``fixed_cross_entropy`` divides the loss by.
+    read, and it is the same count ``fixed_cross_entropy`` divides the loss by. It has to be a tensor already on the
+    logits' device: see ``_check``.
 
     Bit-identical to ``liger_cross_entropy`` over the fp32 upcast of the same logits, its sum divided by the same
     count, its fp32 gradient multiplied by that quotient's gradient and then cast to bf16: same values, same
@@ -187,11 +191,7 @@ def bf16_cross_entropy_sum(
     """
     _check(logits, targets, num_items_in_batch)
     device = logits.device
-    normalizer = (
-        num_items_in_batch.to(device)
-        if torch.is_tensor(num_items_in_batch)
-        else torch.tensor(num_items_in_batch, device=device)
-    )
+    normalizer = num_items_in_batch
     # The quotient's gradient, as autograd builds it for ``loss / num_items_in_batch``: one fp32 division of 1 by the
     # count.
     scale = torch.ones((), dtype=torch.float32, device=device) / normalizer

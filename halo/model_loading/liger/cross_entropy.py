@@ -116,12 +116,15 @@ def bf16_for_causal_lm_loss(
     The stock loss upcasts the plane (a second copy of the same values), streams the fp32 copy, scales it and casts it
     back; :func:`halo.kernels.bf16_cross_entropy.bf16_cross_entropy_sum` computes the same values from the bf16 plane
     in one rounding. Every call outside that path keeps the stock loss: logits that are not bf16, no
-    ``num_items_in_batch`` (the mean reduction needs the count on the host, which is the read this path removes), an
-    ``ignore_index`` other than the kit's, or a keyword the stock path would hand to ``torch``'s cross-entropy.
+    ``num_items_in_batch`` (the mean reduction needs the count on the host, which is the read this path removes), a
+    count that is not a tensor already on the logits' device (building or copying one mid step is the synchronisation
+    this path removes, and stock takes it instead), an ``ignore_index`` other than the kit's, or a keyword the stock
+    path would hand to ``torch``'s cross-entropy.
     """
     if (
         logits.dtype == torch.bfloat16
-        and num_items_in_batch is not None
+        and torch.is_tensor(num_items_in_batch)
+        and num_items_in_batch.device == logits.device
         and ignore_index == LABEL_IGNORE_INDEX
         and logits.stride(-1) == 1
         and not {"weight", "label_smoothing", "size_average", "reduce", "softcap"} & kwargs.keys()
