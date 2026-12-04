@@ -14,7 +14,14 @@ from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
-from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
+from halo.model_loading.liger.cross_entropy import (
+    LIGER_HEAD_CHUNK_BUDGET_ATTR,
+    LIGER_HEAD_CHUNK_BUDGET_KEY,
+    anchor_delegated_fused_head,
+    head_chunk_budget,
+    patch_loss_utils_cross_entropy,
+    resolve_head_chunk_budget,
+)
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
@@ -211,16 +218,21 @@ def sanitize_liger_config(
     rule at one site is undone by the other. Parallelism rules yield to an explicit ``swiglu``/``geglu``, which they
     make inert. It also pins the Liger implementations and supplies the output classes upstream's fused forwards
     import, as a model passed to the trainer reaches only the second site, where HF Trainer calls upstream's applier
-    itself."""
+    itself. The head chunk budget is not an applier flag, so it is popped here and stamped run-scoped on the config,
+    where the fused loss reads it."""
     pin_liger_impls()
     ensure_folded_output_classes()
+    config = dict(user_config)
+    chunk_budget = resolve_head_chunk_budget(config)
+    if chunk_budget is not None:
+        set_config_field_run_scoped(model_config, LIGER_HEAD_CHUNK_BUDGET_ATTR, chunk_budget)
     forced_off = liger_parallelism_overrides(
         has_ep_wrapped_experts=liger_ep_disables_fused_glu(needs_ep_layers, model_config),
         tp_size=tp_size,
         cp_size=cp_size,
         pp_size=pp_size,
     )
-    config = _force_off(user_config, forced_off, yields_to_request=("swiglu", "geglu"))
+    config = _force_off(config, forced_off, yields_to_request=("swiglu", "geglu"))
     if forced_off and is_global_main_process():
         logger.info(f"Liger disabled by parallelism: {', '.join(sorted(forced_off))}")
     routed_expert_overrides = liger_routed_expert_overrides(needs_ep_layers, model_config)
@@ -332,11 +344,19 @@ def _build_liger_config(
     return {k: v for k, v in config.items() if k in valid_params}
 
 
+def _delegates_fused_loss(model_type: str) -> bool:
+    """Whether the family's fused loss runs inside Liger's own training forward, which binds the kernel as a module
+    global and therefore has to be reached through a rebind rather than through this module's call site."""
+    applier = _TOOLKIT_LIGER_APPLIERS.get(model_type)
+    return isinstance(applier, LigerApplier) and applier.hands_upstream("fused_linear_cross_entropy")
+
+
 def _run_resolved_applier(
     model_type: str,
     user_overrides: dict,
     fallback_model_type: str | None = None,
     requested_kernels: frozenset[str] = frozenset(),
+    fused_head_budget: int | None = None,
 ) -> dict | None:
     """Apply the resolved applier; returns the applied config, or ``None`` when none ran. A family no applier covers
     warns, as ``use_liger_kernel`` defaults on, and raises when a specific kernel was requested."""
@@ -398,6 +418,15 @@ def _run_resolved_applier(
             f"run that class. Set the flag that installs it to false in liger_kernel_config, or set "
             f"use_liger_kernel: false."
         )
+    # A delegating family's fused loss is bound inside Liger's own forward, so the budget is applied there.
+    if call_config.get("fused_linear_cross_entropy") and _delegates_fused_loss(model_type):
+        anchored = anchor_delegated_fused_head(model_type, fused_head_budget)
+        if not anchored and fused_head_budget is not None and is_global_main_process():
+            logger.warning(
+                f"Liger's own forward for {model_type} was not found, so liger_kernel_config "
+                f"head_chunk_budget={fused_head_budget} does not reach its fused loss; that family keeps the "
+                f"kernel's own chunk budget."
+            )
     if is_global_main_process():
         logger.info(f"✓ Liger Kernel applied for {model_type}")
     return filtered_config
@@ -451,10 +480,25 @@ def apply_liger_kernel(
     )
 
     # The raw dict: the fold writes `swiglu: False` under EP, a toolkit decision that must not read as a user request.
-    requested = frozenset(key for key, value in (liger_kernel_config or {}).items() if value)
+    # The head chunk budget sizes the fused head rather than naming a kernel, so it is not part of that request.
+    requested = frozenset(
+        key for key, value in (liger_kernel_config or {}).items() if value and key != LIGER_HEAD_CHUNK_BUDGET_KEY
+    )
     _warn_remote_only_spec_on_native_config(model_type, fallback_type, model_config)
-    applied_config = _run_resolved_applier(model_type, user_overrides, fallback_type, requested)
+    chunk_budget = head_chunk_budget(model_config)
+    applied_config = _run_resolved_applier(
+        model_type, user_overrides, fallback_type, requested, fused_head_budget=chunk_budget
+    )
     set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, applied_config)
+    if (
+        chunk_budget is not None
+        and not (applied_config or {}).get("fused_linear_cross_entropy")
+        and is_global_main_process()
+    ):
+        logger.warning(
+            f"liger_kernel_config head_chunk_budget={chunk_budget} has no effect on model_type={model_type}: "
+            f"Liger's fused linear cross-entropy, the only loss that chunks the head, is off for this run."
+        )
     return applied_config
 
 

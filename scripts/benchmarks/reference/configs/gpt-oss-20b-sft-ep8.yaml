@@ -12,6 +12,9 @@ use_liger_kernel: true
 liger_kernel_config:
   cross_entropy: false
   fused_linear_cross_entropy: true
+  # Pins the fused head's chunk budget, 64 chunks down to 8: Liger's own default for GPT-OSS is the same 8, and
+  # this keeps a kernel that changes it from moving the measured head.
+  head_chunk_budget: 8
 chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
 force_chat_template: true
 assistant_message_template: <|start|>assistant<|channel|>final<|message|>
