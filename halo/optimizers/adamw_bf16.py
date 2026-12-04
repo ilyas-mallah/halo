@@ -67,8 +67,9 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+# across its blocks take 48, and an SM fits 5 programs instead of 8. Two blocks in flight hold their eight bf16 tiles
+# plus one block's fp32 working set: at the old cap of 32 ptxas spills 96 bytes, at 64 it takes 62 and spills none.
+_ADAM_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -102,6 +103,67 @@ def _program_blocks(
         n_elements = tl.multiple_of(n_elements, _DIVISIBILITY)
     first = (pid - tl.load(index_table + tensor)) * BLOCKS_PER_PROGRAM
     return tensor, n_elements, first, tl.minimum(first + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
+
+
+@triton.jit
+def _adam_bf16_sr_block(
+    block,
+    offsets,
+    mask,
+    lane,
+    p_tile,
+    grad_raw,
+    ea,
+    easq,
+    p_ptr,
+    ea_ptr,
+    easq_ptr,
+    hparam_table,
+    num_tensors,
+    tensor,
+    seed,
+    beta1,
+    beta2,
+    step_size,
+    bc2_sqrt,
+    eps,
+    wd_factor,
+    grad_scale_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    QUARTER: tl.constexpr,
+):
+    """One block of the fused step over its four streams, loaded and masked by the caller: the element code a lone
+    launch runs, so a block's bits cannot depend on which half of an iteration it is. The two ``1 - beta`` reads stay
+    inside the block: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel."""
+    p = p_tile.to(tl.float32)
+    grad = grad_raw.to(tl.float32)
+    if HAS_GRAD_SCALE:
+        scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+        grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+    ea = ea.to(tl.float32)
+    easq = easq.to(tl.float32)
+
+    one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+    one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+    ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+    easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
+
+    # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
+    tl.store(ea_ptr + offsets, ea.to(tl.bfloat16), mask=mask)
+
+    r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
+    bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+    easq_noise = (bits >> 16).to(tl.int32)
+    rand_noise = (bits & 0xFFFF).to(tl.int32)
+
+    # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of percent.
+    tl.store(easq_ptr + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
+
+    # The weight update reads the un-rounded second moment.
+    p = p * wd_factor
+    denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+    p = p - step_size * ea / denom
+    tl.store(p_ptr + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
 
 
 @triton.jit(do_not_specialize=["num_tensors"])
@@ -160,42 +222,82 @@ def _adam_bf16_sr_kernel(
     if EASQ_ALIGNED:
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
 
-    for block in range(first_block, end_block):
+    p_ptr = p_base + p_off
+    grad_ptr = grad_base + grad_off
+    ea_ptr = ea_base + ea_off
+    easq_ptr = easq_base + easq_off
+    # Two blocks an iteration: both blocks' eight loads are asked for before either block's arithmetic, which is the
+    # latency the single block body leaves on the table (the pair costs one block's fp32 working set more, hence the
+    # register cap above). A range of odd length ends on a tensor's last block, where the second block's offsets are
+    # all past n_elements: its own mask retires it, so neither the loop nor the block bound needs a second case.
+    for block in range(first_block, end_block, 2):
         lane = tl.arange(0, QUARTER)
         offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+        following = offsets + BLOCK_SIZE
         mask = offsets < n_elements
+        following_mask = following < n_elements
 
-        p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
-        grad = grad_raw.to(tl.float32)
-        if HAS_GRAD_SCALE:
-            scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
-            grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
+        p_first = tl.load(p_ptr + offsets, mask=mask)
+        grad_first = tl.load(grad_ptr + offsets, mask=mask)
+        ea_first = tl.load(ea_ptr + offsets, mask=mask)
+        easq_first = tl.load(easq_ptr + offsets, mask=mask)
+        p_next = tl.load(p_ptr + following, mask=following_mask)
+        grad_next = tl.load(grad_ptr + following, mask=following_mask)
+        ea_next = tl.load(ea_ptr + following, mask=following_mask)
+        easq_next = tl.load(easq_ptr + following, mask=following_mask)
 
-        # Read here: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel.
-        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
-        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
-        ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
-        easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
-
-        # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
-        tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
-
-        r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
-        bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
-        easq_noise = (bits >> 16).to(tl.int32)
-        rand_noise = (bits & 0xFFFF).to(tl.int32)
-
-        # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of percent.
-        tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
-
-        # The weight update reads the un-rounded second moment.
-        p = p * wd_factor
-        denom = tl.math.sqrt(easq) / bc2_sqrt + eps
-        p = p - step_size * ea / denom
-        tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
+        _adam_bf16_sr_block(
+            block,
+            offsets,
+            mask,
+            lane,
+            p_first,
+            grad_first,
+            ea_first,
+            easq_first,
+            p_ptr,
+            ea_ptr,
+            easq_ptr,
+            hparam_table,
+            num_tensors,
+            tensor,
+            seed,
+            beta1,
+            beta2,
+            step_size,
+            bc2_sqrt,
+            eps,
+            wd_factor,
+            grad_scale_ptr,
+            HAS_GRAD_SCALE,
+            QUARTER,
+        )
+        _adam_bf16_sr_block(
+            block + 1,
+            following,
+            following_mask,
+            lane,
+            p_next,
+            grad_next,
+            ea_next,
+            easq_next,
+            p_ptr,
+            ea_ptr,
+            easq_ptr,
+            hparam_table,
+            num_tensors,
+            tensor,
+            seed,
+            beta1,
+            beta2,
+            step_size,
+            bc2_sqrt,
+            eps,
+            wd_factor,
+            grad_scale_ptr,
+            HAS_GRAD_SCALE,
+            QUARTER,
+        )
 
 
 class _FusedUpdate(NamedTuple):

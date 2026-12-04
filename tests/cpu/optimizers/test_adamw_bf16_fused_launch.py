@@ -145,8 +145,9 @@ def _compiled_asm(
 
 
 def _store_dataflow(ttgir: str, interned: dict) -> list[int]:
-    """Each store as a graph of tensor ops with layouts resolved, since FMA association can differ between
-    registers. Hash-consed: same ids compute every element alike."""
+    """Each store's value as a graph of tensor ops with layouts resolved, since FMA association can differ between
+    registers. Hash-consed: same ids compute every element alike. A load is a leaf and a store's own pointer and mask
+    are left out, so that two blocks which run one block's code on separate slices intern alike."""
     layouts = dict(_LAYOUT_DEF.findall(ttgir))
     defs, stores = {}, []
     for line in ttgir.splitlines():
@@ -174,8 +175,15 @@ def _store_dataflow(ttgir: str, interned: dict) -> list[int]:
 
     def intern(node: tuple) -> int:
         op, attributes, types, operands = node
-        key = (op, attributes, types, tuple(value_id(name) for name in operands))
-        return interned.setdefault(key, len(interned))
+        if op == "tt.load":
+            # A load is a leaf: its pointer and mask name the block it reads.
+            names = ()
+        elif op == "tt.store":
+            # The stored value alone: the pointer and the mask are the block's address.
+            names = (value_id(operands[1]),)
+        else:
+            names = tuple(value_id(name) for name in operands)
+        return interned.setdefault((op, attributes, types, names), len(interned))
 
     def value_id(name: str) -> int:
         if name not in defs:
@@ -492,7 +500,8 @@ def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(mon
 )
 def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, divisible, has_skip, target):
     """The PTX schedule may place ops around the table loads and block loop; the skip flag adds its one read and
-    changes nothing else."""
+    changes nothing else. An iteration holds two blocks, so its body must be the lone launch's twice and its element
+    accesses twice the lone launch's, at the same widths."""
     scale_ptr = "*fp32" if has_scale else f"*{grad_dtype}"
     oracle_signature = {
         "p_ptr": "*bf16",
@@ -554,15 +563,23 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         )
 
     def float_ops(ptx: str) -> collections.Counter:
-        return collections.Counter(op for op in _FLOAT_OP.findall(ptx) if ".f32" in op or ".bf16" in op)
+        """Counted in lanes of work: a packed pair handles two elements as exactly as two single ops would, and the
+        two blocks of an iteration pack differently, so the histogram is compared after that weight."""
+        counter: collections.Counter = collections.Counter()
+        for op in _FLOAT_OP.findall(ptx):
+            if ".f32" in op or ".bf16" in op:
+                packed = op.endswith("x2")
+                counter[op[: -len("x2")] if packed else op] += 2 if packed else 1
+        return counter
 
     expected = data_accesses(oracle["ptx"])
     vectorized = divisible[0] and any(divisible[1:])
     assert any(".v" in op for op in expected) == vectorized, f"the oracle's specialization did not hold: {expected}"
     interned: dict = {}
-    assert _store_dataflow(fused["ttgir"], interned) == _store_dataflow(oracle["ttgir"], interned)
-    assert data_accesses(fused["ptx"]) == expected
-    assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
+    lone_stores = _store_dataflow(oracle["ttgir"], interned)
+    assert _store_dataflow(fused["ttgir"], interned) == lone_stores + lone_stores
+    assert data_accesses(fused["ptx"]) == expected + expected, "an iteration holds two blocks of the lone accesses"
+    assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"]) + float_ops(oracle["ptx"]), "two blocks' arithmetic"
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
 
 
