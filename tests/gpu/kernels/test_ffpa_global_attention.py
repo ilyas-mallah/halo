@@ -114,8 +114,10 @@ def test_ffpa_matches_fp64_no_worse_than_sdpa():
             reference[2].expand(-1, GROUP, -1, -1),
             attn_mask=mask,
             scale=scale,
-        ).transpose(1, 2)
-    ref_out.backward(grad)
+        )
+    # SDPA answers in the head-major layout of the reference and the kernel answers in the row's, so the cotangent is
+    # transposed here rather than the output: read against the reference the two outputs must have the same shape.
+    ref_out.backward(grad.transpose(1, 2))
     sdpa = _errors(ref_out, [t.grad for t in reference], expected, expected_grads)
 
     for label, got, floor in zip(("output", "dq", "dk", "dv"), ffpa, sdpa, strict=True):
@@ -168,10 +170,12 @@ def test_gemma4_packed_matches_sdpa_on_both_kernels(lengths: list[int]):
 
     assert len(windowed) == SLIDING_LAYERS, f"{len(windowed)} windowed flash calls, want {SLIDING_LAYERS}"
     assert len(ffpa) == GLOBAL_LAYERS, f"{len(ffpa)} FFPA calls, want {GLOBAL_LAYERS}"
-    assert fro_rel_err(loss, ref_loss) < 1e-2, "the loss moved more than the kernels' own arithmetic"
+    loss_error = fro_rel_err(loss, ref_loss)
+    assert loss_error < 1e-2, f"the loss moved {loss_error:.2e}, past the kernels' own arithmetic"
     assert grads.keys() == ref_grads.keys()
     for key in ref_grads:
-        assert fro_rel_err(grads[key], ref_grads[key]) < 5e-2, key
+        gradient_error = fro_rel_err(grads[key], ref_grads[key])
+        assert gradient_error < 5e-2, f"{key}: {gradient_error:.2e} against the 5e-2 band"
 
 
 def test_the_warmup_reaches_both_kernels():
