@@ -118,6 +118,29 @@ def _record_loss_metrics(
         metrics.sum(MTP_SCORED_POSITIONS, acceptance.positions)
 
 
+def _hf_loss_scale(args, accelerator, tp_size: int | None) -> int | None:
+    """The factor ``Trainer.compute_loss`` multiplies a ``num_items_in_batch`` loss by after the head, or None where the
+    step's arguments do not say. One statement of HF's branch for both readers: the settle that decides whether the
+    folded bf16 loss may keep the batch's own scale, and the router weighting that has to divide out that same factor.
+    None is not 1: an unknown factor keeps the stock plane rather than printing a second scale."""
+    average_tokens = getattr(args, "average_tokens_across_devices", None)
+    if average_tokens is None:
+        return None
+    if not average_tokens:
+        return 1
+    # > 1 in the one-process DataParallel case, where HF multiplies by the devices sharing the batch.
+    n_gpu = getattr(args, "n_gpu", None)
+    if n_gpu is None:
+        return None
+    if n_gpu > 1:
+        return n_gpu
+    processes = getattr(accelerator, "num_processes", None)
+    # TP ranks see replicated batches, so HF divides by ``num_processes`` and multiplies by ``processes // tp_size``.
+    if processes is None or not tp_size:
+        return None
+    return processes // tp_size
+
+
 class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     SUPPORTS_CP = True
     SUPPORTS_HYBRID_CP = True
@@ -157,24 +180,32 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     def _settle_folded_bf16_loss(self) -> None:
         """Keep the folded bf16 loss only for a step that leaves the loss alone after the head's own. It returns the
         gradient the kernel wrote, with the batch's scale already in it, so HF's division by the accumulation steps
-        (on a loss it did not normalize by ``num_items_in_batch``) or its multiplication by the processes sharing a
-        batch would have printed a scale the plane cannot carry. Those runs score over the stock fp32 plane instead.
+        (on a loss it did not normalize by ``num_items_in_batch``) or the factor ``Trainer.compute_loss`` multiplies
+        by after the head would have printed a scale the plane cannot carry. Those runs score over the stock fp32
+        plane instead.
         """
         # Both flags come from the base trainer's init, and both are read as unset when it did not run (a construction
         # that stubs it) or when HF's own version does not have them: unset means the step's scaling is unknown, and an
         # unknown scaling keeps the stock plane rather than printing a second one.
-        processes = getattr(getattr(self, "accelerator", None), "num_processes", 1)
         if (
             getattr(self, "loss_is_scaled_for_ga", False) is False
             or not getattr(self, "model_accepts_loss_kwargs", False)
-            or (getattr(getattr(self, "args", None), "average_tokens_across_devices", False) and processes > 1)
+            or (
+                _hf_loss_scale(
+                    getattr(self, "args", None),
+                    getattr(self, "accelerator", None),
+                    self.get_tp_size() if hasattr(self, "get_tp_size") else None,
+                )
+                != 1
+            )
         ):
             unpatch_loss_utils_bf16_loss()
             if is_global_main_process():
                 logger.info(
                     "Scoring the loss over the stock fp32 logits plane: this step rescales the loss after the head's "
-                    "(gradient accumulation on a loss HF divides, or tokens averaged across processes), and the "
-                    "folded bf16 loss carries the batch's own scale into the gradient it returns."
+                    "(gradient accumulation on a loss HF divides, or the device factor HF multiplies by on the "
+                    "averaged-token path), and the folded bf16 loss carries the batch's own scale into the gradient "
+                    "it returns."
                 )
         else:
             # The step's own scaling is the identity, so the folded loss can store the gradient it wrote instead of
@@ -259,13 +290,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
         target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
-        # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
-        if not self.args.average_tokens_across_devices:
+        # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path: the same statement the
+        # settle reads. It resolves to a number here, since args and the device graph are built before a loss is
+        # computed, so the fallback only keeps the weighting finite.
+        hf_loss_scale = _hf_loss_scale(self.args, self.accelerator, self.get_tp_size())
+        if hf_loss_scale is None:
             hf_loss_scale = 1
-        elif self.args.n_gpu > 1:
-            hf_loss_scale = self.args.n_gpu
-        else:
-            hf_loss_scale = self.accelerator.num_processes // self.get_tp_size()
         return loss - forward_added * hf_loss_scale + target
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
