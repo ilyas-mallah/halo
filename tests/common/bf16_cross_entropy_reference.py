@@ -3,13 +3,15 @@ of the kernel execute on CPU.
 
 The plain head path holds the head's bf16 logits and, in ``ForCausalLMLoss``, an fp32 copy of them; the cross-entropy
 streams the fp32 copy twice, the scale multiplies it a third time and the downcast a fourth. The fork streams the bf16
-plane and folds the scale into the same store. Two things therefore have to be shown, and this module shows them on
+plane and folds the scale into the same store. Three things therefore have to be shown, and this module shows them on
 the two arms of one kernel:
 
 1. Reading bf16 and casting in registers computes exactly what reading the fp32 upcast computes: the arms agree bit
    for bit on the per-row losses and, value for value, on the gradient, with the planes' dtypes the only difference.
 2. Folding the scale into the store is the caller's ``element_mul`` and downcast: the folded arm's plane is the
    unfolded arm's plane multiplied by the same fp32 scalar, bit for bit.
+3. The plane the gradient lands in is the caller's to choose: ``keep_logits`` takes a second plane so the logits stay
+   the values the head wrote, and ``False`` reuses the logits' plot for a step that reads nothing else afterwards.
 
 An independent check rides along: the per-row loss and the gradient against Liger's own plain cross-entropy arithmetic,
 ``logsumexp - x_y`` per row and ``(softmax - onehot) / num_items``, evaluated in float64 so the comparison is against
@@ -51,13 +53,24 @@ def _targets(rows: int, vocab: int, seed: int) -> torch.Tensor:
     return targets
 
 
-def _run(plane: torch.Tensor, targets: torch.Tensor, scale: torch.Tensor, *, gradients: bool) -> torch.Tensor:
-    """The kernel in one configuration, its per-row losses; ``plane`` holds the gradient times ``scale`` after it."""
+def _run(
+    plane: torch.Tensor,
+    targets: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    gradients: bool,
+    gradient_plane: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The kernel in one configuration, its per-row losses; with ``gradients`` the gradient times ``scale`` lands in
+    ``gradient_plane`` (the logits' own plane when the caller passes none)."""
     rows, vocab = plane.shape
     loss_1d = torch.zeros(rows, dtype=torch.float32, device=plane.device)
+    gradient_plane = plane if gradient_plane is None else gradient_plane
     bf16_cross_entropy_kernel[(rows,)](
         X_ptr=plane,
         X_stride=plane.stride(-2),
+        G_ptr=gradient_plane,
+        G_stride=gradient_plane.stride(-2),
         Y_ptr=targets,
         loss_ptr=loss_1d,
         scale_ptr=scale,
@@ -121,38 +134,52 @@ def interpreted_findings() -> list[str]:
     targets = _targets(rows, vocab, seed=0)
     logits = _logits(rows, vocab, seed=0)
     num_items = int((targets != LABEL_IGNORE_INDEX).sum())
+    count = torch.tensor(num_items)
+    ignored = targets == LABEL_IGNORE_INDEX
 
-    # Base: the fp32 upcast, no fold, then the caller's element_mul and downcast.
+    # Base: the fp32 upcast, no fold, its own gradient plane, then the caller's element_mul and downcast.
     base_plane = logits.float()
-    base_loss_1d = _run(base_plane, targets, torch.ones(()), gradients=True)
-    base_gradient_fp32 = base_plane.clone() * (torch.ones(()) / num_items)
+    base_gradient_plane = torch.empty_like(base_plane)
+    base_loss_1d = _run(base_plane, targets, torch.ones(()), gradients=True, gradient_plane=base_gradient_plane)
+    base_gradient_fp32 = base_gradient_plane.clone() * (torch.ones(()) / num_items)
 
-    # Fork: the bf16 plane, the scale in the store.
+    # Fork: the bf16 plane, the scale in the store, the gradient in a plane of its own.
     fork_logits = logits.clone().requires_grad_(True)
-    fork_loss = bf16_cross_entropy_sum(fork_logits, targets, num_items)
+    fork_loss = bf16_cross_entropy_sum(fork_logits, targets, count)
     (fork_gradient,) = torch.autograd.grad(fork_loss, fork_logits)
 
     # 1. The loss, bit for bit, from the bf16 plane and from its fp32 upcast.
     _mismatches("summed loss", fork_loss.detach(), base_loss_1d.sum() / num_items, findings)
     _mismatches("per-row loss", _run(logits.clone(), targets, torch.ones(()), gradients=False), base_loss_1d, findings)
-    if not torch.equal(fork_logits.detach().float(), _truncated_to_bf16(base_gradient_fp32)):
-        differing = (fork_logits.detach().float() != _truncated_to_bf16(base_gradient_fp32)).sum().item()
-        findings.append(f"gradient plane: {differing} of {fork_logits.numel()} values differ from the fp32 arm's")
 
-    # 2. The fold: the same fp32 multiply element_mul applies, in the same place.
+    # 2. The logits are still the values the head wrote, and the gradient is its own plane: the truncation of the
+    # fp32 arm's gradient. The logits feed metrics (token accuracy, entropy) in the same step, so a gradient written
+    # over them would be read as logits.
+    _mismatches("logits after the loss", fork_logits.detach(), logits, findings)
+    _mismatches("gradient plane", fork_gradient, _truncated_to_bf16(base_gradient_fp32), findings)
+
+    # 3. The fold: the same fp32 multiply element_mul applies, in the same place.
     folded_plane = logits.float()
+    folded_gradient_plane = torch.empty_like(folded_plane)
     folded_scale = torch.ones(()) / num_items
-    _run(folded_plane, targets, folded_scale, gradients=True)
-    _mismatches("folded gradient", folded_plane, base_gradient_fp32, findings)
+    _run(folded_plane, targets, folded_scale, gradients=True, gradient_plane=folded_gradient_plane)
+    _mismatches("folded gradient", folded_gradient_plane, base_gradient_fp32, findings)
 
-    # 3. Ignored rows contribute nothing, in the loss and in the gradient.
-    ignored = targets == LABEL_IGNORE_INDEX
+    # 4. The slot reuse the caller may ask for: with keep_logits=False the gradient is written over the logits, the
+    # same values as the plane above, and nothing else reads them.
+    reused_logits = logits.clone().requires_grad_(True)
+    reused_loss = bf16_cross_entropy_sum(reused_logits, targets, count, keep_logits=False)
+    (reused_gradient,) = torch.autograd.grad(reused_loss, reused_logits)
+    _mismatches("reused plane", reused_logits.detach(), fork_gradient, findings)
+    _mismatches("reused gradient", reused_gradient, fork_gradient, findings)
+
+    # 5. Ignored rows contribute nothing, in the loss and in the gradient.
     if not bool((base_loss_1d[ignored] == 0).all()):
         findings.append("ignored rows carry a loss")
-    if not bool((fork_logits.detach()[ignored] == 0).all()):
+    if not bool((fork_gradient[ignored] == 0).all()):
         findings.append("ignored rows carry a gradient")
 
-    # 4. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
+    # 6. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
     # configuration computes from the upcast. Evaluated in float64, so the bound is the exact value rather than another
     # fp32 route. Both this kernel and torch's own fp32 cross-entropy land under one fp32 ulp of it, and the stored
     # plane is the truncation of a value under a quarter of an ulp away, which is the bf16 the head hands back.
@@ -164,11 +191,11 @@ def interpreted_findings() -> list[str]:
         if worst > LOSS_ULPS:
             findings.append(f"{name}: per-row loss {worst:.2f} fp32 ulps from the exact value, bound {LOSS_ULPS}")
     quantized = _truncated_to_bf16(exact_gradient.float())
-    worst = _worst_ulps(fork_logits.detach().float()[supervised], quantized[supervised])
+    worst = _worst_ulps(fork_gradient.float()[supervised], quantized[supervised])
     if worst > GRADIENT_ULPS:
         findings.append(f"stored gradient: {worst:.2f} fp32 ulps from the truncation of the exact value")
 
-    # 5. No host read on the step: neither pass may drain the device.
+    # 7. No host read on the step: neither pass may drain the device.
     def _no_host_read(*_args, **_kwargs):
         raise AssertionError("the loss read a device value on the host")
 
@@ -178,7 +205,7 @@ def interpreted_findings() -> list[str]:
     torch.equal = _no_host_read
     try:
         silent = logits.clone().requires_grad_(True)
-        silent_loss = bf16_cross_entropy_sum(silent, targets, num_items)
+        silent_loss = bf16_cross_entropy_sum(silent, targets, count)
         torch.autograd.grad(silent_loss, silent)
     except AssertionError as exc:
         findings.append(str(exc))

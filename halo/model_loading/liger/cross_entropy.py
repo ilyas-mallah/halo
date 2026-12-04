@@ -96,6 +96,7 @@ def patch_loss_utils_cross_entropy() -> None:
 
 
 _STOCK_FOR_CAUSAL_LM_LOSS = loss_utils.ForCausalLMLoss
+
 # Every mapping entry the stock causal-LM loss serves, so the replacement covers a family declared as
 # ``ForConditionalGeneration`` as well as one declared as ``ForCausalLM``.
 _CAUSAL_LM_LOSS_KEYS = tuple(key for key, loss in loss_utils.LOSS_MAPPING.items() if loss is _STOCK_FOR_CAUSAL_LM_LOSS)
@@ -135,7 +136,14 @@ def bf16_for_causal_lm_loss(
             labels = F.pad(labels, (0, 1), value=ignore_index)
             shift_labels = labels[..., 1:].contiguous()
         targets = shift_labels.reshape(-1).to(logits.device).contiguous()
-        return bf16_cross_entropy_sum(logits.reshape(-1, vocab_size), targets, num_items_in_batch)
+        # ``keep_logits``: this family's metrics read ``outputs.logits`` back for token accuracy, so the gradient gets
+        # its own plane and the logits stay the values the head wrote.
+        return bf16_cross_entropy_sum(
+            logits.reshape(-1, vocab_size),
+            targets,
+            num_items_in_batch,
+            keep_logits=True,
+        )
     return _STOCK_FOR_CAUSAL_LM_LOSS(
         logits=logits,
         labels=labels,

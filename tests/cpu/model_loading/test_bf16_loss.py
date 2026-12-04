@@ -170,6 +170,30 @@ def test_the_folded_op_refuses_a_count_it_would_have_to_move():
         bf16_cross_entropy_sum(plane, targets, torch.tensor(3, device="meta"))
 
 
+def test_the_gradient_never_lands_on_the_logits_the_metrics_read():
+    """The review's case: one row whose logits are ``[8, 0, 0]`` against target 0. The row's gradient is negative in
+    column 0 and positive in the others, so a gradient written over the logits would move the argmax to column 1 and
+    report the row as wrong; the logits have to survive the loss for the accuracy to be the argmax of what the head
+    wrote."""
+    logits = torch.tensor([[[8.0, 0.0, 0.0], [0.0, 8.0, 0.0]]], dtype=torch.bfloat16, requires_grad=True)
+    written = logits.detach().clone()
+    # Only position 0 is supervised: its shifted label is 0, and the logits' argmax there is 0 too.
+    labels = torch.tensor([[-100, 0]])
+    count = torch.tensor(1)
+    loss = bf16_for_causal_lm_loss(logits, labels, vocab_size=3, num_items_in_batch=count)
+    loss.backward()
+    assert logits.grad is not None
+    assert torch.equal(logits.detach(), written), "the loss wrote over the logits the metrics read"
+    assert int(written[0, 0].argmax()) == 0
+    gradient = logits.grad[0, 0].float()
+    assert float(gradient[0]) < 0, f"the target's slot is not the row's negative one: {gradient.tolist()}"
+    assert bool((gradient[1:] > 0).all()), f"the other slots are not positive: {gradient.tolist()}"
+    # The defect this test pins: those values as logits would predict column 1, and the row would score wrong.
+    assert int(gradient.argmax()) == 1
+    # The ignored row carries nothing, in the gradient or in the loss.
+    assert torch.equal(logits.grad[0, 1], torch.zeros(3, dtype=logits.dtype))
+
+
 def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, processes):
     patch_loss_utils_bf16_loss()
     trainer = cast(
