@@ -112,6 +112,29 @@ def test_carried_abs_max_is_what_the_next_call_divides_by():
     torch.testing.assert_close(deq, torch.tensor(2.0 / 448))
 
 
+def test_fused_cast_replaces_delayed_amax_at_fixed_replay_addresses(monkeypatch):
+    class AtomicCast:
+        def __getitem__(self, _grid):
+            return self
+
+        def __call__(self, x, row, _t, amax, carried, deq, _used, *_dims, **_flags):
+            carried.copy_(torch.maximum(carried, x.abs().amax().float()))
+            deq.copy_(amax / fp8_cast.E4M3_MAX)
+            row.copy_(fp8_cast._eager_cast(x, deq))
+
+    monkeypatch.setattr(fp8_cast, "fused_casts", lambda _x: True)
+    monkeypatch.setattr(fp8_cast, "_cast_kernel", AtomicCast())
+    x = torch.empty(1, 2, dtype=torch.bfloat16)
+    amax = torch.ones(())
+    carried = torch.ones(())
+    for value, previous, quantized in ((64.0, 1.0, 448.0), (1.0, 64.0, 7.0), (1.0, 1.0, 448.0)):
+        x.fill_(value)
+        row, _, deq = fp8_cast.cast(x, amax, carried=carried, extended=False)
+        torch.testing.assert_close(deq, torch.tensor(previous / fp8_cast.E4M3_MAX))
+        torch.testing.assert_close(row.float(), torch.full_like(x, quantized, dtype=torch.float32))
+        amax.copy_(carried)
+
+
 def test_abs_max_leaves_a_floor_a_later_tensor_can_divide_by():
     carried = _state(torch.empty(0))
     fp8_cast.cast(torch.zeros(2, 2, dtype=torch.bfloat16), torch.tensor(1.0), carried=carried)
