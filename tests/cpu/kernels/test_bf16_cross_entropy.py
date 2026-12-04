@@ -22,7 +22,8 @@ print({_MARKER!r} + "|".join(interpreted_findings()))
 def test_the_bf16_plane_and_the_folded_scale_reproduce_the_fp32_path():
     """Both arms of the kernel, in a fresh interpreter: the per-row losses of a bf16 plane against its fp32 upcast,
     bit for bit; the folded gradient against the fp32 gradient times the same scalar, bit for bit; ignored rows zero in
-    both; the values against torch's own cross-entropy; and no host read on the step."""
+    both; the values against Liger's plain cross-entropy arithmetic in float64 and against torch's own fp32
+    cross-entropy, within two fp32 ulps on the loss and one on the stored plane; and no host read on the step."""
     assert probe_findings(_PROBE, _MARKER) == []
 
 
