@@ -264,6 +264,45 @@ def fused_kernel_mismatches(device: str, *, seed_shift: int = 0) -> list[str]:
     return mismatches
 
 
+# One block past a full program, at a block boundary and then partial: the second program's range is a single block
+# there, so an iteration which runs two blocks ends holding one past ``n_elements``, which must retire.
+ODD_TAILS = (17 * SR_BLOCK_SIZE, _BLOCKS_PER_PROGRAM * SR_BLOCK_SIZE + 7)
+_ODD_TAIL_GROUP = {"betas": BETAS, "lr": LR, "eps": EPS, "weight_decay": 0.1}
+_ODD_TAIL_STEP = 3
+
+
+def _odd_tail_roles(n: int, seed: int) -> list[Tensor]:
+    """``[p, grad, exp_avg, exp_avg_sq]`` of ``n`` elements; two calls at one seed give one list's values twice."""
+    generator = torch.Generator().manual_seed(seed)
+    return [
+        torch.randn(n, generator=generator).bfloat16(),
+        torch.randn(n, generator=generator).bfloat16(),
+        (torch.randn(n, generator=generator) * 1e-3).bfloat16(),
+        (torch.rand(n, generator=generator) * 1e-6).bfloat16(),
+    ]
+
+
+def odd_tail_mismatches() -> list[str]:
+    """Each :data:`ODD_TAILS` size stepped through the fused kernel and the oracle, with and without a grad scale."""
+    findings = []
+    for n in ODD_TAILS:
+        blocks = triton.cdiv(n, SR_BLOCK_SIZE)
+        if blocks % 2 == 0 or blocks <= _BLOCKS_PER_PROGRAM:
+            findings.append(f"{n} elements is {blocks} blocks: no odd tail after one program")
+        for scale in (None, torch.tensor(0.3)):
+            oracle, fused = _odd_tail_roles(n, 7), _odd_tail_roles(n, 7)
+            beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(_ODD_TAIL_GROUP, _ODD_TAIL_STEP)
+            hparams = (beta1, beta2, step_size, bc2_sqrt, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
+            seed = sr_seed_pair(_SR_KEY, _ODD_TAIL_STEP, sr_param_index("odd"))[0]
+            per_parameter_step(*oracle, step_size, bc2_sqrt, eps, wd_factor, beta1, beta2, seed, scale)
+            update = _FusedUpdate(fused[0], tuple(fused), hparams, seed, _divisibility(tuple(fused)))
+            _launch_fused([update], *_launch_tables([update]), scale, None, 1)
+            for role, name in enumerate(("param", "exp_avg", "exp_avg_sq")):
+                if not torch.equal(oracle[role], fused[role]):
+                    findings.append(f"{n} elements, scale={scale is not None}: {name} differs across the odd tail")
+    return findings
+
+
 # Step 1 from zero moments with eps 0 and no decay moves a weight by lr * m_hat / sqrt(v_hat) = lr * sign(grad) in
 # float64, so p = -lr under a negative gradient lands on 0, and a relative error r in the step leaves r * lr.
 FIRST_STEP_LR = 2.0**-10
