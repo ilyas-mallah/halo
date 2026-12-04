@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.grad_norm import grouped_grad_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -47,9 +48,14 @@ def local_grad_shards(params) -> list[torch.Tensor]:
 
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
-    empty list returns a zero, since every caller reduces the result across ranks."""
+    empty list returns a zero, since every caller reduces the result across ranks. One grouped launch reads the shards
+    in place where every one is a contiguous CUDA tensor, as a step's gradients are; the per-tensor reduction it falls
+    back to costs a kernel and a host call per shard."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    grouped = grouped_grad_norm_sq(shards)
+    if grouped is not None:
+        return grouped.to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -83,6 +89,18 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 
 
 class GradientClippingMixin:
+    def _install_single_rank_clip(self) -> None:
+        """One rank holds every gradient, so the norm needs no collective and no grad sweep. The coefficient goes to
+        the optimizer, which scales each gradient as it reads it, in place of a ``_foreach_mul_`` over all of them.
+        Like the accelerate method it replaces, it unscales the GradScaler's gradients first (a no-op without one).
+        The norm and the coefficient are fp32, where accelerate's are bf16 on bf16 gradients, so the two clips can
+        differ by one bf16 step in the coefficient."""
+
+        def sync(params: list) -> None:
+            self.accelerator.unscale_gradients()
+
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip("Single-rank", sync, defer_to_optimizer=True)
+
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
         at install, as does a missing EP config."""

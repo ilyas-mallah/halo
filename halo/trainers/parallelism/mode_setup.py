@@ -19,7 +19,7 @@ from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.consensus import reject_across_ranks
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.trainer_rules import (
     reject_cp_trainer_args,
     reject_ep_layers_under_accelerate,
@@ -146,6 +146,9 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+        elif not is_multi_rank_run():
+            # Nothing else installed a clip, so the run would take accelerate's per-tensor norm and scale pass.
+            self._install_single_rank_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 
