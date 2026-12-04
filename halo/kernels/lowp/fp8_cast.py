@@ -129,6 +129,8 @@ def _fused_cast(
     allocates one FP8 tensor and not both. ``carried`` takes the abs-max this call measures, ``used_amax`` the abs-max
     it divides by, which is what lets a backward replay the forward's exact quantization.
     """
+    if carried is not None:
+        carried.zero_()
     rows, cols = x.shape
     _cast_kernel[(triton.cdiv(rows, BLOCK_ROWS), triton.cdiv(cols, BLOCK_COLS))](
         x,
