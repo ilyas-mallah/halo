@@ -336,6 +336,11 @@ class SFTScriptArguments(
         metadata={"help": "Backward GEMM precision for projections selected by sft_fp8_linears."},
     )
 
+    sft_fp8_retain_weight_transpose: bool = field(
+        default=False,
+        metadata={"help": "Keep one FP8 weight layout per selected projection for backward to avoid recasting it."},
+    )
+
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
     generate_eval_examples: bool = field(default=False, metadata={"help": "Generate text examples during evaluation."})
     train_on_last_assistant_only: bool = field(

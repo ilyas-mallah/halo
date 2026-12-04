@@ -1,5 +1,5 @@
 """Tensor scaled E4M3FN GEMMs for the bias free BF16 decoder projections of one step, ``x @ W.T``, ``g @ W`` and
-``g.T @ x``, each operand cast by a fused Triton kernel, and nothing FP8 held across the backward.
+``g.T @ x``, with fused Triton casts and optional retention of the transposed FP8 weight for backward.
 
 An activation scales by its previous call's abs-max, a weight by its own. The gate is a cost model over the sweep's
 measured rates, and the workspace guards price a projection's scratch against free memory before it is allocated.
@@ -44,7 +44,9 @@ def _unsupported(error: RuntimeError) -> bool:
     return isinstance(error, NotImplementedError) or any(marker in text for marker in _UNSUPPORTED_MARKERS)
 
 
-def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool) -> bool:
+def _cost_wins(
+    rows: int, contraction: int, cols: int, fp8_backward: bool, *, retain_weight_transpose: bool = False
+) -> bool:
     """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
     The GEMM's own time is the operand count over a measured rate, FP8 discounted by how narrow the projection is. The
@@ -60,8 +62,8 @@ def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool) -> bo
     fp8_time = flops / (_FP8_FLOPS * width_efficiency)
     # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
     if fp8_backward:
-        cast_bytes = 8 * weights + 6 * inputs + 4 * gradients
-        launches = 7
+        cast_bytes = (6 if retain_weight_transpose else 8) * weights + 6 * inputs + 4 * gradients
+        launches = 6 if retain_weight_transpose else 7
     else:
         cast_bytes = 5 * weights + 3 * inputs
         launches = 4
@@ -77,11 +79,16 @@ def _workspace_fits(like: torch.Tensor, needed: int) -> bool:
     return needed <= free + cached
 
 
-# What a step holds is one projection's own cast scratch and nothing across the backward: 0.53 GiB at 16384 tokens a
-# micro batch and 1.98 GiB at 65536, against 4.48 GiB measured added at 4096x4 while the weight cache was held, and 17.22
-# at the start. Nothing here grows with the number of micro batches, so no point of the sweep prices higher than another
-# except through its own batch.
-def _backward_bytes(rows: int, contraction: int, cols: int, *, dgrad: bool, wgrad: bool, copy_grad: bool) -> int:
+def _backward_bytes(
+    rows: int,
+    contraction: int,
+    cols: int,
+    *,
+    dgrad: bool,
+    wgrad: bool,
+    copy_grad: bool,
+    retain_weight_transpose: bool = False,
+) -> int:
     """The most a backward holds at once, in bytes: the gradient pair and one GEMM's operand casts.
 
     The dgrad cast is dropped before the wgrad cast is made, and the BF16 input and weight are the forward's own. A
@@ -90,7 +97,7 @@ def _backward_bytes(rows: int, contraction: int, cols: int, *, dgrad: bool, wgra
     gradient = rows * cols
     inputs = rows * contraction
     weights = contraction * cols
-    dgrad_bytes = gradient + weights + 2 * inputs if dgrad else 0
+    dgrad_bytes = gradient + (0 if retain_weight_transpose else weights) + 2 * inputs if dgrad else 0
     wgrad_bytes = gradient + inputs + 2 * weights if wgrad else 0
     return (2 * gradient if copy_grad else 0) + max(
         2 * gradient if wgrad else gradient,
@@ -99,12 +106,20 @@ def _backward_bytes(rows: int, contraction: int, cols: int, *, dgrad: bool, wgra
     )
 
 
-def _forward_bytes(rows: int, contraction: int, cols: int) -> int:
-    """What a forward holds at once, in bytes: the input's cast, the weight's, and the BF16 output the GEMM writes."""
-    return rows * contraction + contraction * cols + 2 * rows * cols
+def _forward_bytes(rows: int, contraction: int, cols: int, *, retain_weight_transpose: bool = False) -> int:
+    """What a forward holds at once, in bytes: the casts plus the BF16 output the GEMM writes."""
+    return rows * contraction + (2 if retain_weight_transpose else 1) * contraction * cols + 2 * rows * cols
 
 
-def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor, *, fp8_backward: bool = True) -> bool:
+def eligible(
+    rows: int,
+    contraction: int,
+    cols: int,
+    like: torch.Tensor,
+    *,
+    fp8_backward: bool = True,
+    retain_weight_transpose: bool = False,
+) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
     own requirements, and the cost model's verdict."""
     return (
@@ -114,7 +129,7 @@ def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor, *, fp8_
         and cols % _ALIGNMENT == 0
         and (not fp8_backward or rows % _ALIGNMENT == 0)
         and fused_casts(like)
-        and _cost_wins(rows, contraction, cols, fp8_backward)
+        and _cost_wins(rows, contraction, cols, fp8_backward, retain_weight_transpose=retain_weight_transpose)
     )
 
 
@@ -167,24 +182,25 @@ class FP8State:
 
 def _bf16_grads(
     needs_input: list[bool], ctx_shape: torch.Size, flat: torch.Tensor, weight: torch.Tensor, grad: torch.Tensor
-) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None]:
     grad_x = (grad @ weight).reshape(ctx_shape) if needs_input[0] else None
     grad_weight = grad.t() @ flat if needs_input[1] else None
-    return grad_x, grad_weight, None, None
+    return grad_x, grad_weight, None, None, None
 
 
 class _FP8LinearFunction(torch.autograd.Function):
     """One projection's forward and backward on FP8 operands, keeping the BF16 operands and the scales only."""
 
     @staticmethod
-    def forward(ctx, x, weight, state, fp8_backward):
+    def forward(ctx, x, weight, state, fp8_backward, retain_weight_transpose=False):
         flat = x.reshape(-1, weight.shape[1])
         ctx.input_shape = x.shape
         ctx.state = state
         ctx.fp8_backward = False
         weight_amax = scalar(0.0, weight)
         abs_max(weight, weight_amax)
-        w8, _w8t, sw = cast(weight, weight_amax, extended=False)
+        ctx.retain_weight_transpose = retain_weight_transpose and ctx.needs_input_grad[0]
+        w8, w8t, sw = cast(weight, weight_amax, extended=ctx.retain_weight_transpose)
         input_amax = torch.empty_like(weight_amax) if fp8_backward else None
         x8, _x8t, sx = state.activation.cast(flat, extended=False, used_amax=input_amax)
         try:
@@ -199,13 +215,12 @@ class _FP8LinearFunction(torch.autograd.Function):
                 weight.shape[1],
             )
             del x8, w8
+            w8t = None
             out = flat @ weight.t()
         else:
             ctx.fp8_backward = fp8_backward
         if ctx.fp8_backward:
-            # The BF16 operands autograd already keeps, the abs-max each forward cast used, and the two scales: the
-            # transposed operands the backward GEMMs need are cast again from the first two.
-            ctx.save_for_backward(x, weight, input_amax, weight_amax, sx, sw)
+            ctx.save_for_backward(x, weight, input_amax, w8t if ctx.retain_weight_transpose else weight_amax, sx, sw)
         else:
             ctx.save_for_backward(x, weight)
         return out.reshape(*x.shape[:-1], weight.shape[0])
@@ -218,7 +233,7 @@ class _FP8LinearFunction(torch.autograd.Function):
         grad = grad.reshape(-1, weight.shape[0])
         if not ctx.fp8_backward:
             # The forward GEMM itself was declined, so the BF16 operands are what it saved.
-            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
+            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
         if grad.is_cuda and not _workspace_fits(
             grad,
             _backward_bytes(
@@ -228,30 +243,40 @@ class _FP8LinearFunction(torch.autograd.Function):
                 dgrad=needs[0],
                 wgrad=needs[1],
                 copy_grad=not grad.is_contiguous(),
+                retain_weight_transpose=ctx.retain_weight_transpose,
             ),
         ):
             logger.debug("FP8 backward workspace exceeds available memory. Using BF16 for this projection.")
-            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
+            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
 
-        input_amax, weight_amax, sx, sw = scales
+        input_amax, weight_amax_or_transpose, sx, sw = scales
         try:
             g8, g8t, sg = ctx.state.gradient.cast(grad.contiguous(), extended=needs[1])
-            # The transposes are the ones the forward's casts would have written, replayed at the amax they used.
-            grad_x = _scaled(g8, cast_transposed(weight, weight_amax).t(), sg, sw) if needs[0] else None
+            grad_x = None
+            if needs[0]:
+                w8t = (
+                    weight_amax_or_transpose
+                    if ctx.retain_weight_transpose
+                    else cast_transposed(weight, weight_amax_or_transpose)
+                )
+                grad_x = _scaled(g8, w8t.t(), sg, sw)
+                del w8t
             del g8
             grad_weight = _scaled(g8t, cast_transposed(flat, input_amax).t(), sg, sx) if needs[1] else None
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
             logger.warning("FP8 scaled matmul rejected in backward. Using BF16 for this projection.")
-            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
-        return (grad_x.reshape(ctx.input_shape) if grad_x is not None else None), grad_weight, None, None
+            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
+        grads = (grad_x.reshape(ctx.input_shape) if grad_x is not None else None), grad_weight, None, None, None
+        return grads[: len(ctx.needs_input_grad)]
 
 
 class FP8Linear(nn.Linear):
     """Retype an existing linear without replacing any parameters or adding checkpoint state."""
 
     fp8_backward: bool = False
+    retain_weight_transpose: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
@@ -260,20 +285,29 @@ class FP8Linear(nn.Linear):
         flat = x.reshape(-1, weight.shape[1])
         rows, contraction = flat.shape
         cols = weight.shape[0]
-        if not weight.is_contiguous() or not eligible(rows, contraction, cols, flat, fp8_backward=self.fp8_backward):
+        retain = self.fp8_backward and self.retain_weight_transpose and torch.is_grad_enabled() and x.requires_grad
+        if not weight.is_contiguous() or not eligible(
+            rows, contraction, cols, flat, fp8_backward=self.fp8_backward, retain_weight_transpose=retain
+        ):
             return F.linear(x, weight, self.bias)
-        if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols)):
-            logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
-            return F.linear(x, weight, self.bias)
+        if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols, retain_weight_transpose=retain)):
+            if not retain or not (
+                _cost_wins(rows, contraction, cols, self.fp8_backward)
+                and _workspace_fits(flat, _forward_bytes(rows, contraction, cols))
+            ):
+                logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
+                return F.linear(x, weight, self.bias)
+            retain = False
         state = self.__dict__.get("_fp8_state")
         if state is None:
             state = FP8State(activation=_DelayedScale.like(flat), gradient=_DelayedScale.like(flat))
             self.__dict__["_fp8_state"] = state
-        return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward)  # type: ignore[return-value]
+        return _FP8LinearFunction.apply(x, weight, state, self.fp8_backward, retain)  # type: ignore[return-value]
 
     @classmethod
-    def convert_(cls, linear: nn.Linear, *, fp8_backward: bool) -> None:
+    def convert_(cls, linear: nn.Linear, *, fp8_backward: bool, retain_weight_transpose: bool = False) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
         linear.__class__ = cls
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
+        linear.retain_weight_transpose = retain_weight_transpose  # type: ignore[union-attr]

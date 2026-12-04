@@ -128,6 +128,31 @@ def test_the_backward_replays_the_forward_scales_without_saving_fp8_operands(mon
     torch.testing.assert_close(torch.tensor(replayed[1][1]), x.abs().amax().float())
 
 
+def test_retaining_the_weight_transpose_matches_recasting(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(23)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
+    recast = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False)
+    expected = torch.autograd.grad(recast, (x, w), g)
+    real = fp8_linear.cast_transposed
+
+    def record(operand, amax):
+        assert operand.shape == x.shape
+        return real(operand, amax)
+
+    monkeypatch.setattr(fp8_linear, "cast_transposed", record)
+    retained = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, True)
+    torch.testing.assert_close(retained, recast, rtol=0, atol=0)
+    for actual, reference in zip(torch.autograd.grad(retained, (x, w), g), expected, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    assert fp8_linear._forward_bytes(16, 32, 48, retain_weight_transpose=True) == (
+        fp8_linear._forward_bytes(16, 32, 48) + w.numel()
+    )
+
+
 def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
     def rejected(*args, **kwargs):
         raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")

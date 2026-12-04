@@ -459,7 +459,12 @@ def main():
     )
     model = policy.model
     if fp8_group != "off":
-        converted = install_fp8_linears(model, fp8_group, fp8_backward=args.sft_fp8_backward == "fp8")
+        converted = install_fp8_linears(
+            model,
+            fp8_group,
+            fp8_backward=args.sft_fp8_backward == "fp8",
+            retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
+        )
         logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)

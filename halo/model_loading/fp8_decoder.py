@@ -30,7 +30,9 @@ def _projections(module: nn.Module, names: Sequence[str], where: str) -> list[nn
     return found
 
 
-def install_fp8_linears(model: PreTrainedModel, group: str, *, fp8_backward: bool) -> int:
+def install_fp8_linears(
+    model: PreTrainedModel, group: str, *, fp8_backward: bool, retain_weight_transpose: bool = False
+) -> int:
     """Retype the requested projections of every decoder block but the first and last, and return how many."""
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
@@ -44,5 +46,5 @@ def install_fp8_linears(model: PreTrainedModel, group: str, *, fp8_backward: boo
         if group in ("mlp", "all"):
             projections.extend(_projections(layer.mlp, MLP_PROJECTIONS, "mlp"))
     for linear in projections:
-        FP8Linear.convert_(linear, fp8_backward=fp8_backward)
+        FP8Linear.convert_(linear, fp8_backward=fp8_backward, retain_weight_transpose=retain_weight_transpose)
     return len(projections)
