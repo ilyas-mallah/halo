@@ -218,6 +218,39 @@ def query_summation_findings(positions: int = 4096) -> list[str]:
     return _differences("long sequence", (("query gradient", gradient, expected),))
 
 
+def query_single_stage_findings() -> list[str]:
+    """A sequence inside one chunk stages no buffer and launches no reduce, and still matches the eager chain.
+
+    The reduce launch is counted by swapping the kernel module attribute the backward reads, so a staged path shows up as
+    a finding whether or not the numbers agree.
+    """
+    launches = []
+
+    class _Counted:
+        def __init__(self, kernel):
+            self._kernel = kernel
+
+        def __getitem__(self, grid):
+            launches.append(grid)
+            return self._kernel[grid]
+
+    findings = []
+    staged_kernel = block_residual._block_residual_dquery_reduce_kernel
+    block_residual._block_residual_dquery_reduce_kernel = _Counted(staged_kernel)
+    try:
+        for positions, expected_launches in ((8, 0), (40, 1)):
+            launches.clear()
+            (_, _, _, got_query), (_, _, _, ref_query) = _forward_and_gradients(positions, 3, 64, 2)
+            if len(launches) != expected_launches:
+                findings.append(
+                    f"{positions} positions launched the reduce {len(launches)} times, expected {expected_launches}"
+                )
+            findings += _differences(f"{positions} positions", (("query gradient", got_query, ref_query),))
+    finally:
+        block_residual._block_residual_dquery_reduce_kernel = staged_kernel
+    return findings
+
+
 def control_findings() -> list[str]:
     """The comparison on a backward that omits the unweighted norm's mean shift (``dx = rstd * ds`` without the
     ``- x * rstd^3 * mean(ds * x)`` term): the block and partial gradients are each caught by name."""

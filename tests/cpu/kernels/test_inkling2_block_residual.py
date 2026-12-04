@@ -81,6 +81,11 @@ def test_the_query_gradient_spreads_positions_over_programs():
     assert grid[2] * block_residual._QUERY_CHUNK >= positions
 
 
+def test_the_query_gradient_stages_nothing_when_one_chunk_holds_the_sequence():
+    probe = _PROBE.format(check="query_single_stage_findings", marker=_MARKER, args="")
+    assert probe_findings(probe, _MARKER) == []
+
+
 def test_the_comparison_catches_a_backward_that_drops_the_mean_shift():
     probe = _PROBE.format(check="control_findings", marker=_MARKER, args="")
     findings = probe_findings(probe, _MARKER)

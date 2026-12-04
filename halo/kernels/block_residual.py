@@ -464,7 +464,15 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
         if ctx.needs_input_grad[2]:
             dquery = torch.empty_like(query)
             grid = _query_grid(positions, hidden, num_queries)
-            partials = torch.empty((grid[2], num_queries, hidden), device=block_states.device, dtype=torch.float32)
+            # One chunk writes its sum where the gradient goes: the first stage's index is
+            # ``(chunk * num_queries + query) * hidden``, so ``chunk == 0`` lands on ``dquery``'s own row, and the sum of
+            # one row is that row. A sequence inside one chunk therefore stages no buffer and launches no reduce.
+            single_stage = grid[2] == 1 and dquery.dtype == torch.float32
+            partials = (
+                dquery
+                if single_stage
+                else torch.empty((grid[2], num_queries, hidden), device=block_states.device, dtype=torch.float32)
+            )
             cast(JITFunction, _block_residual_dquery_partial_kernel)[grid](
                 block_states,
                 partial,
@@ -480,15 +488,16 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
                 BLOCK_SLOTS=_MAX_SLOTS,
                 QUERY_CHUNK=_QUERY_CHUNK,
             )
-            cast(JITFunction, _block_residual_dquery_reduce_kernel)[grid[:2]](
-                partials,
-                dquery,
-                grid[2],
-                hidden,
-                num_queries,
-                BLOCK_HIDDEN=_block(hidden),
-                BLOCK_CHUNKS=_QUERY_REDUCE_BLOCK,
-            )
+            if not single_stage:
+                cast(JITFunction, _block_residual_dquery_reduce_kernel)[grid[:2]](
+                    partials,
+                    dquery,
+                    grid[2],
+                    hidden,
+                    num_queries,
+                    BLOCK_HIDDEN=_block(hidden),
+                    BLOCK_CHUNKS=_QUERY_REDUCE_BLOCK,
+                )
         return dblocks, dpartial, dquery
 
 
