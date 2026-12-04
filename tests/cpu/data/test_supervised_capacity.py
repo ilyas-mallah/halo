@@ -35,7 +35,9 @@ def _rows(lengths: list[int], seed: int = 0) -> list[dict]:
 def test_each_row_selects_its_trained_next_token_positions_in_order():
     labels = torch.tensor([[IGNORE, 4, IGNORE, 6, 7], [3, IGNORE, IGNORE, 8, IGNORE]])
 
-    positions, targets = find_capacity_selection(labels, 4)
+    selection = find_capacity_selection(labels, 4)
+    assert selection is not None
+    positions, targets = selection
 
     # Row 0 trains positions 0, 2 and 3 (labels 4, 6, 7); row 1 trains position 2 (label 8).
     assert positions[0, :3].tolist() == [0, 2, 3] and targets[0, :3].tolist() == [4, 6, 7]
@@ -46,7 +48,9 @@ def test_each_row_selects_its_trained_next_token_positions_in_order():
 def test_the_padding_slots_name_untrained_positions_and_score_nothing():
     labels = torch.tensor([[IGNORE, 4, IGNORE, 6, 7], [3, IGNORE, IGNORE, 8, IGNORE]])
 
-    positions, targets = find_capacity_selection(labels, 5)
+    selection = find_capacity_selection(labels, 5)
+    assert selection is not None
+    positions, targets = selection
 
     assert targets[0, 3:].tolist() == [IGNORE, IGNORE] and targets[1, 1:].tolist() == [IGNORE] * 4
     # Every row's positions are distinct, so a gather's backward scatters each position once.
@@ -56,7 +60,9 @@ def test_the_padding_slots_name_untrained_positions_and_score_nothing():
 
 def test_the_last_position_of_a_row_is_never_trained():
     labels = torch.tensor([[5, 6, 7], [8, 9, 10]])
-    positions, targets = find_capacity_selection(labels, 2)
+    selection = find_capacity_selection(labels, 2)
+    assert selection is not None
+    positions, targets = selection
     assert positions.tolist() == [[0, 1], [0, 1]]
     assert targets.tolist() == [[6, 7], [9, 10]]
 
@@ -91,12 +97,12 @@ def test_a_collated_batch_selects_what_its_own_labels_train(batch_size):
     for start in range(0, len(rows), batch_size):
         batch = collator(rows[start : start + batch_size])
         labels = batch["labels"]
-        selection = (batch.get(SUPERVISED_POSITIONS_KEY), batch.get(SUPERVISED_TARGETS_KEY))
-        if capacity > labels.shape[1]:
+        if SUPERVISED_POSITIONS_KEY not in batch:
             # A short batch holds no position count the capacity could name.
-            assert selection == (None, None)
+            assert capacity > labels.shape[1]
+            assert SUPERVISED_TARGETS_KEY not in batch
             continue
-        positions, targets = selection
+        positions, targets = batch[SUPERVISED_POSITIONS_KEY], batch[SUPERVISED_TARGETS_KEY]
         assert positions.shape == targets.shape == (labels.shape[0], capacity)
         shifted = torch.nn.functional.pad(labels, (0, 1), value=IGNORE)[..., 1:]
         # The kept slots are exactly the batch's trained targets, so no trained row is left out.

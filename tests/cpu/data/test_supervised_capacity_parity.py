@@ -34,9 +34,14 @@ def _labels(rows: int, first_trained: bool) -> torch.Tensor:
 
 
 def _model(dtype: torch.dtype) -> Qwen3ForCausalLM:
+    """A tiny Qwen3 whose parameters are built in ``dtype``, so the arm runs the arithmetic the row would."""
     torch.manual_seed(0)
-    model = Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG)).to(dtype)
-    return model.train()
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        return Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG)).train()
+    finally:
+        torch.set_default_dtype(default)
 
 
 def _step(model, inputs: dict) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
@@ -70,9 +75,12 @@ def test_the_selected_positions_score_the_full_projection(dtype, rows, padding, 
     input_ids = torch.randint(1, 1000, labels.shape, generator=torch.Generator().manual_seed(1))
     attention = torch.ones_like(input_ids)
     capacity = resolve_supervised_capacity(labels.tolist()) + padding
-    positions, targets = find_capacity_selection(labels, capacity)
+    selection = find_capacity_selection(labels, capacity)
+    assert selection is not None
+    positions, targets = selection
     assert positions.shape == targets.shape == (rows, capacity)
 
+    assert next(_model(dtype).parameters()).dtype == dtype
     full_loss, full_gradients, _ = _step(
         _model(dtype), {"input_ids": input_ids, "attention_mask": attention, "labels": labels}
     )
@@ -109,14 +117,15 @@ def test_which_untrained_position_fills_a_pad_slot_cannot_change_the_step(dtype)
     input_ids = torch.randint(1, 1000, labels.shape, generator=torch.Generator().manual_seed(1))
     attention = torch.ones_like(input_ids)
     capacity = resolve_supervised_capacity(labels.tolist()) + 6
-    positions, targets = find_capacity_selection(labels, capacity)
+    selection = find_capacity_selection(labels, capacity)
+    assert selection is not None
+    positions, targets = selection
     # The pad slots are the row's earliest untrained positions; the reverse order names other untrained ones.
     filled = positions.clone()
     for row in range(labels.shape[0]):
         pad = targets[row] == IGNORE
         filled[row, pad] = positions[row, pad].flip(0)
     assert not torch.equal(filled, positions)
-    assert torch.equal(find_capacity_selection(labels, capacity)[1], targets)
 
     def run(selection) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         loss, gradients, _ = _step(

@@ -109,11 +109,12 @@ def test_the_installed_collator_adds_the_selection_and_the_run_logs_that_the_hea
 def test_the_head_stays_off_where_the_batches_or_the_loss_forbid_it(overrides, reason, caplog):
     trainer = make_trainer(**overrides)
     original = trainer.data_collator
-    assert reason in trainer._supervised_capacity_off_reason()
+    off_reason = trainer._supervised_capacity_off_reason()
+    assert off_reason is not None and reason in off_reason
     with caplog.at_level(logging.INFO, logger="halo.trainers.sft"):
         trainer._install_supervised_capacity()
     assert trainer.data_collator is original
-    assert f"Supervised head off: {trainer._supervised_capacity_off_reason()}" in caplog.text
+    assert f"Supervised head off: {off_reason}" in caplog.text
 
 
 @pytest.mark.parametrize("mode", ["is_cp_mode", "is_pp_mode"])
