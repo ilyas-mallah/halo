@@ -6,7 +6,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers.models.qwen3_5 import modeling_qwen3_5
 
 from halo.distributed.context_parallel.all_to_all import UlyssesAllToAll, heads_to_sequence
 from halo.distributed.context_parallel.config import CPConfigError
@@ -49,6 +48,8 @@ class Qwen3_5UlyssesGatedDelta(UlyssesSequenceLayerBase):
 
     def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         """COLLECTIVE over the CP group: return this rank's sequence chunk, refusing caches and packed rows."""
+        from transformers.models.qwen3_5 import modeling_qwen3_5  # noqa: PLC0415
+
         if (
             cache is not None
             or any(kwargs.get(key) is not None for key in ("past_key_value", "past_key_values"))

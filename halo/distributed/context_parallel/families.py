@@ -5,8 +5,6 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from transformers.models.cohere2_moe.modeling_cohere2_moe import rotate_half as rotate_interleaved_pairs
-from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scale
 
 from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta as Qwen3_5UlyssesGatedDelta
 from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
@@ -62,6 +60,10 @@ class BailingMoeV2UlyssesAttention(UlyssesAttention):
 
 def _apply_interleaved_rope_fp32(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Cohere2 MoE's ``apply_rotary_pos_emb`` on one tensor: interleaved rotary computed in fp32."""
+    from transformers.models.cohere2_moe.modeling_cohere2_moe import (  # noqa: PLC0415
+        rotate_half as rotate_interleaved_pairs,
+    )
+
     dtype = x.dtype
     x = x.float()
     rotated = rotate_interleaved_pairs(x)
@@ -187,6 +189,8 @@ class Mistral4UlyssesAttention(MLAUlyssesAttention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """MLA's RoPE, then Q scaled by the llama-4 factor of each position (upstream's ``[B, 1, S, 1]``, moved
         to ``[B, S, 1, 1]``)."""
+        from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scale  # noqa: PLC0415
+
         q, k = super()._apply_rotary(q, k, cos, sin, position_ids)
         scale = get_llama_4_attn_scale(position_ids, self._llama_4_scaling_beta, self._llama_4_original_max_pe)
         return q * scale.transpose(1, 2).to(q.dtype), k

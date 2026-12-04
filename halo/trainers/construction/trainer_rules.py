@@ -9,7 +9,6 @@ from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.packing import DataCollatorWithFlattening, DataCollatorWithPacking
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.distributed.context_parallel.config import CPConfigError
-from halo.distributed.context_parallel.families import ULYSSES_GATED_DELTA_MAP
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.model_loading.parallel.lowp_compute import lowp_computing_modules, lowp_converted_modules
@@ -126,6 +125,9 @@ def reject_hybrid_cp_training(model, training_args, config, *, supported: bool, 
     if not config.is_cp_mode or not isinstance(model, nn.Module):
         return
     model_config = model.config
+    # The Ulysses table's module imports every family's modeling module; CP is on, so pay it here and not at import.
+    from halo.distributed.context_parallel.families import ULYSSES_GATED_DELTA_MAP  # noqa: PLC0415
+
     if not any(
         type(module).__name__ in ULYSSES_GATED_DELTA_MAP or type(module) in ULYSSES_GATED_DELTA_MAP.values()
         for module in model.modules()
