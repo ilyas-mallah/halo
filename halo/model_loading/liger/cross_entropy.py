@@ -9,6 +9,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from liger_kernel.backends.dispatch import resolve_impl
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -17,6 +18,7 @@ from transformers.loss import loss_utils
 
 from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.model_loading.liger.sync_free_cross_entropy import sync_free_cross_entropy_sum, uses_sync_free_cross_entropy
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -24,6 +26,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# The Liger implementation of cross-entropy whose kernels the sync-free sum replays.
+_LIGER_TRITON_IMPL = "nvidia-triton"
 
 
 @functools.lru_cache(maxsize=1)
@@ -42,7 +46,7 @@ def liger_cross_entropy(
     label_smoothing: float = 0.0,
 ) -> torch.Tensor:
     """Drop-in ``F.cross_entropy`` backed by Liger; CPU tensors and deprecated ``size_average``/``reduce`` stay on
-    torch, as Liger is Triton/CUDA-only."""
+    torch, as Liger is Triton/CUDA-only. A plain sum takes the sync-free kernels while a captured step graph runs."""
     if not input.is_cuda or size_average is not None or reduce is not None:
         return _TORCH_CROSS_ENTROPY(
             input,
@@ -54,6 +58,13 @@ def liger_cross_entropy(
             reduction=reduction,
             label_smoothing=label_smoothing,
         )
+    if (
+        uses_sync_free_cross_entropy()
+        and weight is None
+        and (ignore_index, reduction, label_smoothing) == (LABEL_IGNORE_INDEX, "sum", 0.0)
+        and resolve_impl("cross_entropy", device=input.device).impl_name == _LIGER_TRITON_IMPL
+    ):
+        return sync_free_cross_entropy_sum(input, target)
     if weight is not None or (ignore_index, reduction, label_smoothing) != (LABEL_IGNORE_INDEX, "mean", 0.0):
         return LigerCrossEntropyLoss(
             weight=weight,
