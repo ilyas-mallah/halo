@@ -195,6 +195,79 @@ def _adam_bf16_sr_kernel(
         tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_tensors"])
+def _adam_fp32_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Fused AdamW for contiguous fp32 shards."""
+    tensor, n_elements, first_block, end_block = _program_blocks(
+        index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+    )
+    if HAS_SKIP:
+        end_block = tl.where(tl.load(skip_ptr), first_block, end_block)
+    p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+    grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+    ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+    easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+    beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+    beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+    step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+    inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+    eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+    wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+    if P_ALIGNED:
+        p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+    if GRAD_ALIGNED:
+        grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+    if EA_ALIGNED:
+        ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+    if EASQ_ALIGNED:
+        easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+    one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+    one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+
+    for block in range(first_block, end_block):
+        offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        p = tl.load(p_base + p_off + offsets, mask=mask)
+        grad = tl.load(grad_base + grad_off + offsets, mask=mask)
+        if HAS_GRAD_SCALE:
+            grad = grad * tl.load(grad_scale_ptr)
+        ea = tl.load(ea_base + ea_off + offsets, mask=mask)
+        easq = tl.load(easq_base + easq_off + offsets, mask=mask)
+
+        # Match the CUDA ATen add, addcmul and addcdiv kernels' rounding.
+        ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+        if one_minus_beta2 == 1.0:
+            easq = tl.fma(grad, grad, beta2 * easq)
+        else:
+            easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+        denom = tl.math.sqrt_rn(easq) * inv_bc2_sqrt + eps
+        p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p * wd_factor)
+        tl.store(ea_base + ea_off + offsets, ea, mask=mask)
+        tl.store(easq_base + easq_off + offsets, easq, mask=mask)
+        tl.store(p_base + p_off + offsets, p, mask=mask)
+
+
 class _FusedUpdate(NamedTuple):
     param: Tensor
     tensors: tuple[Tensor, Tensor, Tensor, Tensor]  # local p, grad, exp_avg, exp_avg_sq
@@ -245,13 +318,25 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
-    tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+def _local_shards(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    grad = p.grad
+    assert grad is not None
+    return to_local(p), to_local(grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"])
+
+
+def _fused_update(
+    p: Tensor, name: str, state: dict, group: dict, tensors: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
+) -> _FusedUpdate:
+    if tensors is None:
+        tensors = _local_shards(p, state)
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    fp32 = p.dtype == torch.float32
+    seed = 0 if fp32 else sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+    beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
+    # CUDA ATen implements division by a host scalar with a rounded reciprocal.
+    bc2 = 1.0 / bc2_sqrt if fp32 else bc2_sqrt
+    hparams = (beta1, beta2, step_size, bc2, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
@@ -301,7 +386,9 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
-    _adam_bf16_sr_kernel[(num_programs,)](
+    kernel = _adam_fp32_kernel if p.dtype == torch.float32 else _adam_bf16_sr_kernel
+    options = {"enable_fp_fusion": False} if p.dtype == torch.float32 else {}
+    kernel[(num_programs,)](
         p,
         grad,
         exp_avg,
@@ -318,6 +405,7 @@ def _launch_fused(
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
         maxnreg=_ADAM_MAX_REGISTERS,
+        **options,
         **_specialization(update.divisible for update in updates),
     )
 
@@ -386,8 +474,7 @@ def _eager_adam_bf16_step(
 
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
-    """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    """AdamW with stochastic rounding for bf16 and a fused step for contiguous CUDA shards."""
 
     def __init__(
         self,
@@ -449,9 +536,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
-                if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
+                tensors = None
+                if self._use_triton and p.is_cuda and p.dtype in (torch.bfloat16, torch.float32):
+                    tensors = _local_shards(p, state)
+                    local_shape = tensors[0].shape
+                    if p.dtype == torch.float32 and not all(
+                        t.dtype == p.dtype and t.device == p.device and t.shape == local_shape and t.is_contiguous()
+                        for t in tensors
+                    ):
+                        tensors = None
+                if tensors is not None:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    update = _fused_update(p, name, state, group, tensors)
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]
