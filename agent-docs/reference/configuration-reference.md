@@ -601,6 +601,8 @@ Base shared by all training scripts, mixing in `TorchProfilerArguments` (`enable
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
+| `sft_fp8_linears` | `"auto" \| "off" \| "attention" \| "mlp" \| "all"` | `"auto"` | On one Hopper GPU, use native FP8 projections in the middle blocks of compatible dense decoders during full BF16 training. Explicit projection groups require the corresponding bias-free linears. |
+| `sft_fp8_backward` | `"fp8" \| "bf16"` | `"fp8"` | Backward GEMM precision for projections selected by `sft_fp8_linears`. |
 | `token_sources` | `list[dict] \| None` | `None` | datatrove `DocumentTokenizer` folders to train on in place of `dataset`, each `{name, path, weight}` with `path` local or `s3://` and `weight` optional and relative (on every source or none), mixed into packed windows of `max_length`. What a token run needs and refuses: [Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders). |
 | `eval_token_sources` | `list[dict] \| None` | `None` | Held-out folders of a `token_sources` run, each `{name, path}`, read whole as one eval split per name (`eval_<name>_loss`); how an evaluation's last, uneven round is scored: [Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders). |
 | `conversation_field` | `str` | `"prompt"` | Dataset field with conversations; a null or blank value is refused. |

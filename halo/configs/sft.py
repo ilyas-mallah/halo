@@ -327,9 +327,9 @@ class SFTScriptArguments(
 ):
     PROJECT_NAME: ClassVar[str] = "sft-tuning"
 
-    sft_fp8_linears: Literal["off", "attention", "mlp", "all"] = field(
-        default="off",
-        metadata={"help": "Use native FP8 for selected Qwen3 decoder projections on one Hopper GPU."},
+    sft_fp8_linears: Literal["auto", "off", "attention", "mlp", "all"] = field(
+        default="auto",
+        metadata={"help": "Use native FP8 for compatible dense decoders during full BF16 SFT on one Hopper GPU."},
     )
     sft_fp8_backward: Literal["fp8", "bf16"] = field(
         default="fp8",

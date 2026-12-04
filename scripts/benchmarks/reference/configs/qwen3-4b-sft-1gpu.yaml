@@ -5,9 +5,6 @@ model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
 assistant_message_template: "<|im_start|>assistant\n"
 use_liger_kernel: true
 use_peft: false
-# S4 measurement switch for this branch's A/B only, not the row's default: native FP8 on the decoder projections whose
-# shapes the S4 sweep won at, BF16 kept for the rest.
-sft_fp8_linears: all
 learning_rate: 2.0e-05
 gradient_checkpointing: false
 max_length: ${REF_SEQ}

@@ -9,7 +9,8 @@ from halo.model_loading.fp8_decoder import install_fp8_linears
 
 
 @pytest.mark.parametrize(
-    ("group", "attention", "mlp"), [("all", True, True), ("attention", True, False), ("mlp", False, True)]
+    ("group", "attention", "mlp"),
+    [("auto", True, True), ("all", True, True), ("attention", True, False), ("mlp", False, True)],
 )
 def test_fp8_decoder_only_converts_requested_middle_block_projections(group, attention, mlp):
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=4, vocab_size=128)
@@ -44,12 +45,14 @@ def test_a_decoder_without_the_projection_names_says_which_is_missing():
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)
     model.model.layers[1].mlp.down_proj = nn.Linear(64, 32, bias=True, dtype=torch.bfloat16)
+    assert install_fp8_linears(model, "auto", fp8_backward=False) == 0
+    assert type(model.model.layers[1].self_attn.q_proj) is nn.Linear
     with pytest.raises(TypeError, match="mlp.down_proj"):
         install_fp8_linears(model, "mlp", fp8_backward=False)
 
 
-def test_sft_fp8_is_disabled_by_default():
-    assert SFTScriptArguments.__dataclass_fields__["sft_fp8_linears"].default == "off"
+def test_sft_fp8_selects_compatible_decoders_by_default():
+    assert SFTScriptArguments.__dataclass_fields__["sft_fp8_linears"].default == "auto"
 
 
 if __name__ == "__main__":
