@@ -205,6 +205,36 @@ def test_every_rung_gives_the_loss_of_full_checkpointing_exactly_and_its_gradien
             assert all(torch.equal(grads[name], grads_full[name]) for name in grads_full)
 
 
+def _training_losses(unchecked: int, steps: int, lr: float = 1e-3) -> list[float]:
+    """The losses of ``steps`` optimizer steps over the row's trainable slice (attention projections), one batch each."""
+    model = _looped_model()
+    for name, param in model.named_parameters():
+        param.requires_grad_("self_attn" in name and "proj" in name)
+    apply_call_policy(model, unchecked, CALLS)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, foreach=True)
+    losses = []
+    for seed in range(steps):
+        ids = torch.randint(0, VOCAB, (1, SEQ), generator=torch.Generator().manual_seed(seed))
+        loss = model(input_ids=ids, labels=ids).loss
+        loss.backward()
+        losses.append(loss.item())
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+    return losses
+
+
+def test_a_call_plan_trains_the_loss_series_of_full_checkpointing_over_optimizer_steps():
+    """Skipping a recompute changes no value, so the series follows full checkpointing to the gradients' summation
+    order, a few fp32 ulps a step; a plan that cut one call's gradient or reordered the loop would leave it."""
+    steps = 6
+    full = _training_losses(0, steps)
+    assert full[-1] != full[0]
+    assert max(abs(a - b) / b for a, b in zip(_training_losses(0, steps, lr=1.5e-3), full, strict=True)) > 1e-3
+    for unchecked in (4, 9, CALLS):
+        series = _training_losses(unchecked, steps)
+        assert max(abs(a - b) / b for a, b in zip(series, full, strict=True)) < 1e-5, unchecked
+
+
 def test_the_loop_draws_nothing_from_the_generator_so_a_replay_needs_no_stash():
     """The checkpoint's generator stash only replays a draw the forward made. A training forward through the whole
     looped tower leaves the generator where it found it and holds no dropout or stochastic depth."""
