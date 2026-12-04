@@ -4,12 +4,12 @@ since upstream installs both process-wide."""
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 from collections.abc import Callable
 
 import torch
-from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
@@ -17,7 +17,6 @@ from halo.kernels.rms_norm_backward import patch_liger_rms_norm_backward
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
 from halo.models.introspection.model_classes import is_remote_code_class
@@ -38,28 +37,138 @@ LIGER_CP_FUSED_LOSS_ATTR = "_halo_liger_cp_fused_loss"
 # (a partial, mrope or YARN rotary; GptOss's clamped experts), honored over the shared default-on.
 _APPLIER_DEFAULT_OFF_FLAGS = ("rope", "swiglu", "geglu")
 
-# Every family the toolkit patches. A family registered into Liger's own dict instead would resolve on the
-# upstream branch and miss the rules this module derives from this registry.
-_TOOLKIT_LIGER_APPLIERS = build_liger_appliers(LIGER_FAMILY_SPECS)
-
 # Model types whose fused GLU survives an EP layer: a toolkit spec names the dense and shared-expert
 # MLPs, which every EP layer adopts unchanged; a spec naming none has at most upstream's routed-expert swap.
 _TOOLKIT_GLU_SURVIVES_EP = frozenset(
     model_type for spec in LIGER_FAMILY_SPECS if spec.glu_mlp for model_type in spec.model_types
 )
 
-# Per-family loss defaults, read off each toolkit applier's own signature so the two stay in sync.
-_PER_MODEL_DEFAULTS = {
-    model_type: {
-        name: param.default
-        for name, param in inspect.signature(applier).parameters.items()
-        if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
-    }
-    for model_type, applier in _TOOLKIT_LIGER_APPLIERS.items()
-}
 
-# Applier lookup order: a toolkit applier wins over Liger's own entry, for either spelling of the family.
-_APPLIER_REGISTRIES = (_TOOLKIT_LIGER_APPLIERS, MODEL_TYPE_TO_APPLY_LIGER_FN)
+# Built on first read rather than at import: an applier delegating to upstream reads Liger's own registry, and both
+# that registry and the applier instances import every family's modeling module. Nothing before a load needs them, and
+# `use_liger_kernel` defaults on, so every run would otherwise pay for it at startup.
+@functools.cache
+def _build_toolkit_liger_appliers() -> dict[str, Callable]:
+    """Every family the toolkit patches. A family registered into Liger's own dict instead would resolve on the
+    upstream branch and miss the rules this module derives from this registry."""
+    return build_liger_appliers(LIGER_FAMILY_SPECS)
+
+
+@functools.cache
+def _build_per_model_defaults() -> dict[str, dict[str, object]]:
+    """Per-family loss defaults, read off each toolkit applier's own signature so the two stay in sync."""
+    return {
+        model_type: {
+            name: param.default
+            for name, param in inspect.signature(applier).parameters.items()
+            if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
+        }
+        for model_type, applier in _build_toolkit_liger_appliers().items()
+    }
+
+
+class _DeferredTable(dict):
+    """A table built by the first read or write of it, not by this module's import. It is a dict, under the name it
+    always had, so a test that patches an entry or replaces the module name is what the code here then reads; the
+    build runs before any of those, so a patched entry survives it."""
+
+    def __init__(self, build: Callable[[], dict]) -> None:
+        super().__init__()
+        self._build = build
+        self._built = False
+
+    def _ensure(self) -> None:
+        if not self._built:
+            self._built = True
+            super().update(self._build())
+
+    def __getitem__(self, key):
+        self._ensure()
+        return super().__getitem__(key)
+
+    def __setitem__(self, key, value) -> None:
+        self._ensure()
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key) -> None:
+        self._ensure()
+        super().__delitem__(key)
+
+    def __contains__(self, key) -> bool:
+        self._ensure()
+        return super().__contains__(key)
+
+    def __iter__(self):
+        self._ensure()
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        self._ensure()
+        return super().__len__()
+
+    def __eq__(self, other) -> bool:
+        self._ensure()
+        return super().__eq__(other)
+
+    def __repr__(self) -> str:
+        self._ensure()
+        return super().__repr__()
+
+    def get(self, key, default=None):
+        self._ensure()
+        return super().get(key, default)
+
+    def keys(self):
+        self._ensure()
+        return super().keys()
+
+    def values(self):
+        self._ensure()
+        return super().values()
+
+    def items(self):
+        self._ensure()
+        return super().items()
+
+    def copy(self) -> dict:
+        self._ensure()
+        return super().copy()
+
+    def setdefault(self, key, default=None):
+        self._ensure()
+        return super().setdefault(key, default)
+
+    def pop(self, key, *args):
+        self._ensure()
+        return super().pop(key, *args)
+
+    def update(self, *args, **kwargs) -> None:
+        self._ensure()
+        super().update(*args, **kwargs)
+
+    def clear(self) -> None:
+        self._ensure()
+        super().clear()
+
+
+_TOOLKIT_LIGER_APPLIERS = _DeferredTable(_build_toolkit_liger_appliers)
+_PER_MODEL_DEFAULTS = _DeferredTable(_build_per_model_defaults)
+
+
+@functools.cache
+def _upstream_appliers() -> dict[str, Callable]:
+    """Liger's own ``model_type`` → applier registry, imported on the first application: importing it loads every
+    family's modeling module. The registry itself, not a copy, since upstream registers into it as it is patched."""
+    from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN  # noqa: PLC0415
+
+    return MODEL_TYPE_TO_APPLY_LIGER_FN
+
+
+@functools.cache
+def _applier_registries() -> tuple[dict[str, Callable], ...]:
+    """Applier lookup order: a toolkit applier wins over Liger's own entry, for either spelling of the family."""
+    return (_TOOLKIT_LIGER_APPLIERS, _upstream_appliers())
+
 
 # Per-family and user overrides layer on top of a fresh copy.
 _LIGER_DEFAULTS = {
@@ -90,7 +199,7 @@ def _liger_model_types(model_config) -> tuple[str | None, str | None]:
 def _resolve_applier(model_type: str | None, fallback_type: str | None) -> tuple[str | None, Callable | None]:
     """``(model_type, applier)``: the toolkit's for either spelling, else upstream's, as an upstream wrapper applier
     (Gemma 4's) would replace the roles the tower's spec takes over."""
-    for registry in _APPLIER_REGISTRIES:
+    for registry in _applier_registries():
         for candidate in (model_type, fallback_type):
             if candidate in registry:
                 return candidate, registry[candidate]
@@ -214,6 +323,10 @@ def sanitize_liger_config(
     and binds the RMSNorm backward, as a model passed to the trainer reaches only the second site, where HF Trainer
     calls upstream's applier itself."""
     pin_liger_impls()
+    from halo.model_loading.liger.upstream_outputs import (  # noqa: PLC0415 — binds Liger's family output classes
+        ensure_folded_output_classes,
+    )
+
     ensure_folded_output_classes()
     patch_liger_rms_norm_backward()
     forced_off = liger_parallelism_overrides(
@@ -240,7 +353,7 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
     if toolkit is None:
         return applied
-    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
+    reapplier = _upstream_appliers().get(getattr(model_config, "model_type", None))
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
     return {**applied, **dict.fromkeys(sorted(owned), False)}

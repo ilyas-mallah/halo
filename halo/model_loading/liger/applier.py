@@ -11,12 +11,9 @@ import sys
 from collections.abc import Callable
 from types import ModuleType
 
-from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
-
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.model_loading.liger.fused_modules import GLU_FLAGS, apply_fused_modules, apply_fused_modules_to_model
-from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.model_loading.remote_code import register_remote_class_hook
 from halo.runtime.ranks import is_global_main_process
 
@@ -29,6 +26,10 @@ _armed: list[tuple[tuple[str, ...], Callable[[ModuleType], object]]] = []
 def _upstream_applier(spec: LigerFamilySpec) -> Callable:
     """The upstream Liger applier a delegating spec extends. Two distinct appliers mean the spec groups separate
     upstream families, one of which would be patched with the other's applier."""
+    # Liger's registry module imports every family's modeling module and its appliers, none of which a spec that
+    # declares its own roles needs.
+    from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN  # noqa: PLC0415
+
     appliers = {model_type: MODEL_TYPE_TO_APPLY_LIGER_FN.get(model_type) for model_type in spec.model_types}
     missing = sorted(model_type for model_type, applier in appliers.items() if applier is None)
     if missing:
@@ -113,6 +114,10 @@ class LigerApplier:
         if self.upstream is not None:
             # Upstream keeps every declared role except the withheld ones; the scoped CE patch below serves the loss.
             upstream_flags = {**flags, **dict.fromkeys(self.withheld, False)}
+            from halo.model_loading.liger.upstream_outputs import (  # noqa: PLC0415 — binds Liger's family outputs
+                ensure_folded_output_classes,
+            )
+
             ensure_folded_output_classes()
             self.upstream(model=model, **upstream_flags)
             on = sorted(name for name, enabled in upstream_flags.items() if enabled)
