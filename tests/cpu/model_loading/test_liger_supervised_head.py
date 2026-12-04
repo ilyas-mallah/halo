@@ -115,6 +115,23 @@ def test_supervised_rows_select_each_rows_own_targets():
     assert supervised_rows(hidden, None, labels[:, 1:], IGNORE)[1].tolist() == [6, 8, 9]
 
 
+def test_supervised_rows_keeps_final_positions_with_full_length_shift_labels():
+    hidden = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+    shift_labels = torch.tensor([[IGNORE, 6, IGNORE, 8], [9, IGNORE, IGNORE, 10]])
+
+    rows, targets = supervised_rows(hidden, None, shift_labels, IGNORE)
+
+    torch.testing.assert_close(rows, hidden[shift_labels.ne(IGNORE)])
+    assert targets.tolist() == [6, 8, 9, 10]
+
+
+def test_supervised_rows_rejects_misaligned_shift_labels():
+    hidden = torch.zeros(2, 4, 3)
+
+    with pytest.raises(ValueError, match=r"expects shift_labels with shape .*got"):
+        supervised_rows(hidden, None, torch.zeros(1, 8, dtype=torch.long), IGNORE)
+
+
 def test_supervised_rows_of_an_ignored_batch_is_empty():
     hidden = torch.randn(2, 3, 4)
     rows, targets = supervised_rows(hidden, torch.full((2, 3), IGNORE), None, IGNORE)
@@ -134,3 +151,7 @@ def test_the_kernel_receives_supervised_rows_only(monkeypatch):
     model(input_ids=input_ids, labels=labels, skip_logits=True, supervised_head=True, num_items_in_batch=count)
     model(input_ids=input_ids, labels=labels, skip_logits=True, num_items_in_batch=count)
     assert seen == [count, labels.numel()]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

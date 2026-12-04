@@ -128,17 +128,27 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 def supervised_rows(
-    hidden_states: torch.Tensor, labels: torch.Tensor, shift_labels: torch.Tensor | None, ignore_index: int
+    hidden_states: torch.Tensor, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The rows of ``hidden_states`` ``[B, S, H]` whose next-token target is trained, and those targets: position
-    ``t`` of a row scores label ``t + 1`` of the same row, so the last position of each row has none. Each position
-    of every batch beyond the first keeps its own row's label, which the flattened shifted label vector of
-    ``LigerForCausalLMLoss`` does not give. ``shift_labels``, where the caller supplies it, is taken per row as
-    given. The hidden gradient of a dropped row is zero, since the gather has no edge to it."""
+    """Gather the supervised rows of ``hidden_states`` with shape ``[B, S, H]`` and their targets.
+    Unshifted labels score the next token in the same row. Pre-shifted labels with shape ``[B, S]`` are used as given;
+    with shape ``[B, S-1]``, the final position in each row is ignored. Dropped rows receive zero gradient."""
     if shift_labels is None:
-        row_targets = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].reshape(-1)
+        if labels is None:
+            raise ValueError("supervised_rows requires labels or shift_labels")
+        row_targets = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
     else:
-        row_targets = F.pad(shift_labels, (0, 1), value=ignore_index).reshape(-1)
+        batch, sequence, _ = hidden_states.shape
+        if shift_labels.shape == (batch, sequence - 1):
+            row_targets = F.pad(shift_labels, (0, 1), value=ignore_index)
+        elif shift_labels.shape == (batch, sequence):
+            row_targets = shift_labels
+        else:
+            raise ValueError(
+                f"supervised_rows expects shift_labels with shape {(batch, sequence)} or {(batch, sequence - 1)}, "
+                f"got {tuple(shift_labels.shape)}"
+            )
+    row_targets = row_targets.reshape(-1)
     rows = hidden_states.reshape(-1, hidden_states.shape[-1])
     keep = row_targets != ignore_index
     return rows[keep], row_targets[keep]
