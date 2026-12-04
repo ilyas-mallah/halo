@@ -1,6 +1,7 @@
 """TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss and its own loss
 metrics, folded across the world once per log."""
 
+import gc
 import inspect
 import logging
 from functools import cached_property
@@ -10,12 +11,20 @@ import datasets
 import torch
 from transformers import Trainer
 from trl import SFTTrainer
-from trl.trainer.utils import entropy_from_logits
+from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 
+from halo.data.collators.supervised_capacity import (
+    SUPERVISED_POSITIONS_KEY,
+    SUPERVISED_TARGETS_KEY,
+    SupervisedCapacityCollator,
+    resolve_supervised_capacity,
+)
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import (
     declare_folded_bf16_loss_unit_upstream_scale,
+    takes_shift_labels,
+    token_accuracy_count,
     unpatch_loss_utils_bf16_loss,
 )
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -33,6 +42,13 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+
+
+def _forward_slices_by_position(model) -> bool:
+    """Whether the model's own forward cuts its hidden states by ``logits_to_keep`` through transformers'
+    ``slice_logits_to_keep``, which takes per-row positions; a forward that indexes a tensor itself reads them as one
+    position list for every row."""
+    return "slice_logits_to_keep" in inspect.unwrap(type(model).forward).__code__.co_names
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -75,13 +91,43 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    selected_targets: torch.Tensor | None = None,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
-    a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
+    a non-final rank's last position then predicts the next chunk's first token, as in the loss.
+    ``selected_targets`` are the targets of a forward whose logits cover only the selected positions, slot for slot.
+
+    Token accuracy is the only read of the logits, and only when the loss did not count it: the per-step entropy
+    diagnostic that streamed the plane a second time is gone, since nothing in a run reads it.
+    """
     logits = getattr(outputs, "logits", None)
-    if labels is not None and logits is not None:
-        if cp_shard is not None:
+    # The rank's own targets, which a forward that projects selected positions hands over itself.
+    if selected_targets is not None:
+        targets = selected_targets
+    elif labels is None:
+        targets = None
+    else:
+        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+    # Accuracy, cheapest source first. The bf16 fork counts the rows whose prediction is their target in the pass that
+    # scores them and hands the count back on the loss; a fused head reports its own; only a loss that does neither
+    # costs an argmax over this rank's logits plane.
+    counted = token_accuracy_count(getattr(outputs, "loss", None))
+    if targets is not None and counted is not None:
+        metrics.fraction("mean_token_accuracy", counted, (targets != LABEL_IGNORE_INDEX).sum())
+    elif targets is not None and getattr(outputs, "token_accuracy", None) is not None:
+        tokens = (targets != LABEL_IGNORE_INDEX).sum()
+        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+    elif labels is not None and logits is not None:
+        if selected_targets is not None:
+            shift_logits, shift_labels = logits, selected_targets
+        elif cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
         else:
             # Prompt-learning adapters prepend virtual-token logits the labels do not cover.
@@ -89,11 +135,6 @@ def _record_loss_metrics(
         mask = shift_labels != LABEL_IGNORE_INDEX
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
-        metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
-    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
-        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
-        tokens = (targets != LABEL_IGNORE_INDEX).sum()
-        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
@@ -176,6 +217,18 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
         self._settle_folded_bf16_loss()
+        self._install_supervised_capacity()
+        self._freeze_loaded_objects()
+
+    def _freeze_loaded_objects(self) -> None:
+        """Move what the run has loaded into the collector's permanent generation, once the model, tokenizer, dataset
+        and this trainer's own trees exist and before the first step.
+
+        Nothing moves those objects out of the young generations otherwise, so every gen-2 collection walks the whole
+        run on a step. The collector stays enabled: the closures, hooks and loader iterators a step does build are
+        cyclic, and disabling it would trade a per-step scan for memory the long points need.
+        """
+        gc.freeze()
 
     def _settle_folded_bf16_loss(self) -> None:
         """Keep the folded bf16 loss only for a step that leaves the loss alone after the head's own. It returns the
@@ -218,6 +271,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
+        # Both selection keys leave the batch here, before any forward or loss sees them. A batch without them, and an
+        # eval pass, keep every position.
+        positions = inputs.pop(SUPERVISED_POSITIONS_KEY, None)
+        targets = inputs.pop(SUPERVISED_TARGETS_KEY, None)
+        training = bool(getattr(getattr(self, "model", None), "training", False))
+        selection = (positions, targets) if positions is not None and training else None
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
@@ -229,6 +288,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
+            if selection is not None:
+                # The forward projects these positions alone and the loss scores their targets, as a collator's
+                # ``shift_labels`` would.
+                inputs["logits_to_keep"], inputs["shift_labels"] = selection
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
@@ -237,13 +300,19 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            selected_targets=None if selection is None else selection[1],
         )
         return (loss, outputs) if return_outputs else loss
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
-        Liger, the skip-logits verdict, token accuracy and DFT's token scaling."""
+        Liger, the skip-logits verdict, token accuracy, DFT's token scaling and the supervised-only head."""
         if self.aux_loss_enabled:
             inputs["output_router_logits"] = True
         if self.args.use_liger_kernel:
@@ -258,6 +327,57 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             )
             inputs["return_token_accuracy"] = True
             inputs["use_token_scaling"] = self.args.loss_type == "dft"
+            # The fused loss projects the head on supervised positions alone; a collator's own ``shift_labels`` and
+            # DFT's token scaling keep every row, as does a forward without the parameter.
+            if (
+                inputs["skip_logits"]
+                and "labels" in inputs
+                and "shift_labels" not in inputs
+                and not inputs["use_token_scaling"]
+                and self._forward_accepts_supervised_head
+            ):
+                inputs["supervised_head"] = True
+
+    def _supervised_capacity_off_reason(self) -> str | None:
+        """Why the training batches cannot carry a fixed count of supervised positions, which the forward projects
+        alone; None where they can. The count is read off the dataset's labels, so the batches must be its first rows
+        in order, scored as given, and the forward and loss must take positions and targets in place of every row."""
+        config, args = self.parallelism_config, self.args
+        model = self._top_level_model()
+        if config.is_cp_mode or config.is_pp_mode or getattr(args, "world_size", None) != 1:
+            return "the batches are split across ranks or stages"
+        if args.loss_type != "nll" or self.LOSS_READS_LOGITS:
+            return f"the loss reads every position's logits (loss_type {args.loss_type})"
+        if not _forward_slices_by_position(model):
+            return f"{type(model).__name__}'s forward does not slice its hidden states by logits_to_keep"
+        if not takes_shift_labels(model.loss_function):
+            return "the model's loss is not the causal LM loss, which takes shift_labels"
+        if args.train_sampling_strategy != "sequential" or args.max_steps <= 0:
+            return "the batches are not the first rows in order for a set number of steps"
+        if not isinstance(self.train_dataset, datasets.Dataset) or "labels" not in self.train_dataset.column_names:
+            return "the dataset holds no baked labels"
+        collator = self.data_collator
+        if not isinstance(collator, TRLDataCollatorForLanguageModeling) or collator.padding_free:
+            return f"{type(collator).__name__} masks, flattens or packs rows"
+        return None
+
+    def _install_supervised_capacity(self) -> None:
+        """Wrap the collator so each batch carries its supervised positions at the largest count a row of the run holds,
+        where the batches are known in advance: the head then runs one shape every step. Logs which head runs."""
+        if getattr(self, "args", None) is None or getattr(self, "data_collator", None) is None:
+            # A construction that stubs the base init, as the trainer's own tests do, has no run to size a head from.
+            return
+        reason = self._supervised_capacity_off_reason()
+        if reason is not None:
+            if is_global_main_process():
+                logger.info(f"Supervised head off: {reason}")
+            return
+        rows = self.args.max_steps * self.args.gradient_accumulation_steps * self._train_batch_size
+        labels = self.train_dataset.select(range(min(rows, len(self.train_dataset)))).select_columns(["labels"])
+        capacity = resolve_supervised_capacity(row["labels"] for row in labels.with_format("numpy"))
+        self.data_collator = SupervisedCapacityCollator(self.data_collator, capacity)
+        if is_global_main_process():
+            logger.info(f"Supervised head on: {capacity} positions per row, the most any row of the run trains")
 
     def _pad_to_cp_multiple(self, inputs) -> None:
         """Pad sequence columns in place to a multiple of ``cp_size``, with the tokenizer's pad id (never vocabulary
@@ -326,6 +446,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         model = self._top_level_model()
         try:
             return "skip_logits" in inspect.signature(model.forward).parameters
+        except (TypeError, ValueError):
+            return False
+
+    @cached_property
+    def _forward_accepts_supervised_head(self) -> bool:
+        """Whether forward is Halo's ``lce_forward`` that gathers supervised rows on request; read at the first
+        forward that asks, so both the class-level patch and TRL's instance-level re-application are visible."""
+        model = self._top_level_model()
+        try:
+            return "supervised_head" in inspect.signature(model.forward).parameters
         except (TypeError, ValueError):
             return False
 

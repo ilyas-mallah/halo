@@ -538,9 +538,12 @@ applies once for every trainer that declares it. It also sets `loss_is_scaled_fo
 `DistributedSFTTrainer` calls base `Trainer.compute_loss`, not `SFTTrainer.compute_loss`, which gathers and reads
 its metrics on every micro-batch and assumes the logits cover the whole sequence. It forwards the inputs TRL's
 version prepares (`_add_trl_forward_inputs`; `tests/cpu/trainers/test_sft_trl_loss_inputs.py` pins them to the
-installed TRL) and records accuracy and entropy over the supervised tokens, Liger's fused token accuracy, the
-attended tokens and the router aux loss into a per-mode `WorldMetrics` window (`_record_loss_metrics`) that
-flushes once per log. Under CP, `UlyssesModel.forward()` owns the boundary handling and the globally-normalized
+installed TRL) and records token accuracy over the supervised tokens, the attended tokens and the router aux loss into
+a per-mode `WorldMetrics` window (`_record_loss_metrics`) that flushes once per log. Accuracy comes from whichever
+source the loss already holds: the bf16 cross-entropy counts it in the pass that scores each row and returns the count
+on the loss, a fused head reports its own `token_accuracy`, and only a loss that does neither costs an argmax over the
+rank's logits plane. No per-step entropy diagnostic is recorded: it streamed the whole plane a second time and nothing
+in a run reads it. Under CP, `UlyssesModel.forward()` owns the boundary handling and the globally-normalized
 sum loss ([the two corrections](../parallelism/context-parallelism.md)), and the recorder mirrors the boundary
 handling on the rank's chunk; under its [fused head loss](../parallelism/context-parallelism.md#fused-head-loss) it
 weighs the chunk's `token_accuracy` by the chunk's own supervised targets. A run with an [MTP head](../optimization/mtp-heads.md#objective) also records `ntp_ce` and `mtp_ce`, and at an evaluation [its acceptance](../optimization/mtp-heads.md#acceptance). Every rank records its whole batch's attended tokens, and the flush divides the

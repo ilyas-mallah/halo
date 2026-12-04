@@ -14,6 +14,9 @@ the two arms of one kernel:
    ``keep_logits`` takes a second plane so the logits stay the values the head wrote, and the caller's scalar is
    applied unless the caller declared it proved the scalar is ``1.0``.
 
+The token-accuracy count the op optionally returns rides the same reduction: it is compared against ``torch``'s argmax
+over the same plane, ties included, since a metric that disagrees with the one it replaces is a silent change.
+
 An independent check rides along: the per-row loss and the gradient against Liger's own plain cross-entropy arithmetic,
 ``logsumexp - x_y`` per row and ``(softmax - onehot) / num_items``, evaluated in float64 so the comparison is against
 the exact value rather than a second fp32 route, and against ``torch``'s fp32 cross-entropy, so a
@@ -64,8 +67,21 @@ def _run(
 ) -> torch.Tensor:
     """The kernel in one configuration, its per-row losses; with ``gradients`` the gradient times ``scale`` lands in
     ``gradient_plane`` (the logits' own plane when the caller passes none)."""
+    return _run_with_accuracy(plane, targets, scale, gradients=gradients, gradient_plane=gradient_plane)[0]
+
+
+def _run_with_accuracy(
+    plane: torch.Tensor,
+    targets: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    gradients: bool,
+    gradient_plane: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The per-row losses, and the per-row 1.0 or 0.0 the kernel writes for a row whose argmax is its target."""
     rows, vocab = plane.shape
     loss_1d = torch.zeros(rows, dtype=torch.float32, device=plane.device)
+    accuracy_1d = torch.zeros(rows, dtype=torch.float32, device=plane.device)
     gradient_plane = plane if gradient_plane is None else gradient_plane
     bf16_cross_entropy_kernel[(rows,)](
         X_ptr=plane,
@@ -75,13 +91,15 @@ def _run(
         Y_ptr=targets,
         loss_ptr=loss_1d,
         scale_ptr=scale,
+        accuracy_ptr=accuracy_1d,
         N_COLS=vocab,
         IGNORE_INDEX=LABEL_IGNORE_INDEX,
         BLOCK_SIZE=min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab)),
         HAS_GRADIENTS=gradients,
+        RETURN_TOKEN_ACCURACY=True,
         num_warps=32,
     )
-    return loss_1d
+    return loss_1d, accuracy_1d
 
 
 # The fork's fp32 arithmetic against the exact value, as a multiple of the fp32 ulp at the loss's or the gradient's
@@ -137,6 +155,7 @@ def interpreted_findings() -> list[str]:
     num_items = int((targets != LABEL_IGNORE_INDEX).sum())
     count = torch.tensor(num_items)
     ignored = targets == LABEL_IGNORE_INDEX
+    supervised = targets != LABEL_IGNORE_INDEX
 
     # Base: the fp32 upcast, no fold, its own gradient plane, then the caller's element_mul and downcast.
     base_plane = logits.float()
@@ -193,19 +212,39 @@ def interpreted_findings() -> list[str]:
     (declared_gradient,) = torch.autograd.grad(declared_loss, declared_logits)
     _mismatches("declared gradient", declared_gradient, plain_gradient, findings)
 
-    # 7. Ignored rows contribute nothing, in the loss and in the gradient.
+    # 7. Token accuracy: the rows whose argmax is their target, counted in the pass that already holds each row. It has
+    # to agree with torch's argmax on the same plane, including where two classes tie, since the metric's value is what
+    # the stock metric logged before this path existed.
+    _, row_accuracy = _run_with_accuracy(logits.clone(), targets, torch.ones(()), gradients=False)
+    expected_rows = ((logits.float().argmax(dim=-1) == targets) & supervised).float()
+    _mismatches("row accuracy", row_accuracy, expected_rows, findings)
+    # The count the op hands back is the same number, from the same pass.
+    _, counted = bf16_cross_entropy_sum(logits.clone(), targets, count, return_token_accuracy=True)
+    if float(counted) != float(expected_rows.sum()):
+        findings.append(f"accuracy count: {float(counted)} against {float(expected_rows.sum())}")
+    # A tie is resolved to the lowest index, as torch's argmax does, inside one block and across block boundaries.
+    for vocab, tied_at, expected_hit in ((32, (5, 9), (True, False)), (40_000, (7, 33_000), (True, False))):
+        tied = _logits(2, vocab, seed=vocab)
+        top = tied[0].max()
+        tied[0, tied_at[0]] = top
+        tied[0, tied_at[1]] = top
+        tied_targets = torch.tensor([tied_at[0], tied_at[1]])
+        _, tie_accuracy = _run_with_accuracy(tied.clone(), tied_targets, torch.ones(()), gradients=False)
+        if tuple(bool(hit) for hit in tie_accuracy) != expected_hit:
+            findings.append(f"a tie at columns {tied_at}: {tuple(tie_accuracy.tolist())} against {expected_hit}")
+
+    # 8. Ignored rows contribute nothing, in the loss and in the gradient.
     if not bool((base_loss_1d[ignored] == 0).all()):
         findings.append("ignored rows carry a loss")
     if not bool((fork_gradient[ignored] == 0).all()):
         findings.append("ignored rows carry a gradient")
 
-    # 8. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
+    # 9. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
     # configuration computes from the upcast. Evaluated in float64, so the bound is the exact value rather than another
     # fp32 route. Both this kernel and torch's own fp32 cross-entropy land under one fp32 ulp of it, and the stored
     # plane is the truncation of a value under a quarter of an ulp away, which is the bf16 the head hands back.
     exact_loss_1d, exact_gradient = _plain_cross_entropy_values(logits, targets, num_items)
     torch_loss_1d = F.cross_entropy(logits.float(), targets, ignore_index=LABEL_IGNORE_INDEX, reduction="none")
-    supervised = targets != LABEL_IGNORE_INDEX
     for name, loss_1d in (("this kernel", base_loss_1d), ("torch's fp32 cross-entropy", torch_loss_1d)):
         worst = _worst_ulps(loss_1d[supervised], exact_loss_1d[supervised])
         if worst > LOSS_ULPS:
@@ -215,7 +254,7 @@ def interpreted_findings() -> list[str]:
     if worst > GRADIENT_ULPS:
         findings.append(f"stored gradient: {worst:.2f} fp32 ulps from the truncation of the exact value")
 
-    # 9. No host read on the step: neither pass may drain the device.
+    # 10. No host read on the step: neither pass may drain the device.
     def _no_host_read(*_args, **_kwargs):
         raise AssertionError("the loss read a device value on the host")
 

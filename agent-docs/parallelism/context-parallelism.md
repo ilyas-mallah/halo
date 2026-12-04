@@ -89,8 +89,8 @@ verified head transform (`fused_head_ce_sum` in `halo/model_loading/liger/cross_
 folded onto the hidden states, softcap in the kernel, vocabulary cut on the weight).
 
 No logits plane is built under the fused loss, and the weight gradient accumulates in fp32. The boundary pairing, the token normalization and the aux term are the
-logits loss's. The forward returns `logits=None` and the chunk's `token_accuracy`, so SFT logs accuracy but no
-entropy, as FLCE does without CP. On GLM-4.7-Flash at ep8 × cp4 and 65,536 tokens (1.2.0) the peak falls from 53.30 to
+logits loss's. The forward returns `logits=None` and the chunk's `token_accuracy`, so SFT logs accuracy and reads no
+plane for it, as FLCE does without CP. On GLM-4.7-Flash at ep8 × cp4 and 65,536 tokens (1.2.0) the peak falls from 53.30 to
 46.99 GiB (−11.8%), step-1 loss within 7e-8 relative.
 
 Eval forwards keep the logits loss. A training forward without labels returns the full logits, with one warning:
@@ -305,7 +305,7 @@ alone shards experts and not activations, so it runs out of memory at the long s
 | `reset_sinks: false` on GPT-OSS | rejected at model load — the CP attention kernels drop the sink column, so live sinks would misnormalize the softmax in every layer | `reject_unsupported_model`, re-checked in `GptOssUlyssesAttention` |
 | `label_smoothing_factor > 0`, `loss_type: dft` | rejected — the Trainer pops `labels` and pairs full labels with this rank's chunk logits | `reject_cp_trainer_args` |
 | `compute_metrics`, `preprocess_logits_for_metrics` | rejected whenever set, not gated on `eval_strategy` (a direct `evaluate()`/`predict()` reaches the same misaligned chunk-logits path) — eval under CP is loss-only | same |
-| SFT's metrics (`mean_token_accuracy`, `entropy`, `aux_loss`, `num_attended_tokens_seen`) | scored on the rank's chunk against the full labels, accumulated locally per micro-batch and reduced once per log, as in every mode ([SFT loss and metrics](../reference/trainer-architecture.md#sft-loss-and-metrics)); under the [fused head loss](#fused-head-loss), accuracy from the chunk's `token_accuracy` weighed by its supervised targets, and no entropy | `halo/trainers/sft.py` (`_record_loss_metrics`) |
+| SFT's metrics (`mean_token_accuracy`, `aux_loss`, `num_attended_tokens_seen`) | scored on the rank's chunk against the full labels, accumulated locally per micro-batch and reduced once per log, as in every mode ([SFT loss and metrics](../reference/trainer-architecture.md#sft-loss-and-metrics)); under the [fused head loss](#fused-head-loss), accuracy from the chunk's `token_accuracy` weighed by its supervised targets. No entropy: no mode logs one | `halo/trainers/sft.py` (`_record_loss_metrics`) |
 | multimodal inputs (`pixel_values`) | rejected — text-only | `context_parallel/ulysses_model.py` |
 | `fsdp_shard_ep1_experts: false` | rejected — the CP path shards `ep1` experts unconditionally, so the flag would be a silent no-op | `_reject_fsdp_settings` |
 | `accelerate launch` | rejected — CP requires `torchrun` | `reject_unsupported_run` and `reject_custom_parallelism_under_accelerate` |

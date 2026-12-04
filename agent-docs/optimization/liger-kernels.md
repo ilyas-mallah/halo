@@ -329,9 +329,11 @@ no gradient is needed ([Liger-Kernel#1594](https://github.com/linkedin/Liger-Ker
 calls `logits.float()` first, so bf16 logits hand the kernel a copy and fp32 logits hand it the model's own tensor.
 
 So on a training step under Liger with a forward that returns fp32 logits, such as the
-[Nemotron-H composite](../models/nemotron-h.md#images), the logged `mean_token_accuracy` and `entropy` are not
-meaningful. Eval metrics that mask label -100, the loss and the gradients are right, while a `compute_metrics` reading
-logits at ignored positions sees zeros in eval too.
+[Nemotron-H composite](../models/nemotron-h.md#images), a logged `mean_token_accuracy` computed off those logits is not
+meaningful. That is now the only metric affected: SFT logs no per-step entropy, and a forward whose loss reports its own
+`token_accuracy` (the fused head loss) never reads the plane for accuracy at all. Eval metrics that mask label -100,
+the loss and the gradients are right, while a `compute_metrics` reading logits at ignored positions sees zeros in eval
+too.
 
 ## EP / CP / TP / PP behavior
 

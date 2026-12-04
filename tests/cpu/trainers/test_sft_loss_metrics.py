@@ -9,7 +9,6 @@ from unittest import mock
 import pytest
 import torch
 from transformers import Trainer
-from trl.trainer.utils import entropy_from_logits
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.metrics import world_metrics
@@ -128,7 +127,7 @@ def test_ranks_sharing_a_batch_count_it_once(replication):
 
 
 def test_ratio_metrics_match_the_per_microbatch_formulation_on_equal_token_counts():
-    """Accuracy and entropy are token-weighted over the log window, which equals the unweighted mean only here."""
+    """Accuracy is token-weighted over the log window, which equals the unweighted mean only here."""
     batches = [_microbatch(seed, aux_loss=0.1 * seed) for seed in range(4)]
 
     batched = [_rank(0), _rank(1)]
@@ -136,7 +135,7 @@ def test_ratio_metrics_match_the_per_microbatch_formulation_on_equal_token_count
     per_microbatch = [_rank(0), _rank(1)]
     _run(per_microbatch, batches, drain_every_microbatch=True)
 
-    for key in ("mean_token_accuracy", "entropy", "aux_loss"):
+    for key in ("mean_token_accuracy", "aux_loss"):
         new = _metric(batched[0], key)
         old = _metric(per_microbatch[0], key)
         assert len(new) == 1 and len(old) == len(batches)
@@ -152,8 +151,8 @@ def test_ratio_metrics_are_token_weighted_when_microbatches_differ_in_length():
     per_microbatch = [_rank(cp=False)]
     _run(per_microbatch, batches, drain_every_microbatch=True)
 
-    entropies = _metric(per_microbatch[0], "entropy")
-    assert min(entropies) <= _metric(batched[0], "entropy")[0] <= max(entropies)
+    accuracies = _metric(per_microbatch[0], "mean_token_accuracy")
+    assert min(accuracies) <= _metric(batched[0], "mean_token_accuracy")[0] <= max(accuracies)
     # The token counter is a sum, so it stays exact even here.
     assert batched[0]._total_train_tokens == per_microbatch[0]._total_train_tokens
 
@@ -175,18 +174,20 @@ def test_drain_folds_once_per_log_on_every_rank_however_many_microbatches(cp):
 
 
 def _oracle(logits, labels):
-    """TRL's ``SFTTrainer.compute_loss`` metrics: accuracy and entropy over the supervised next-token positions."""
+    """The accuracy the trainer logs over the supervised next-token positions, recomputed independently.
+
+    The per-step entropy diagnostic is gone: it streamed the whole logits plane a second time and nothing in a run reads
+    it, so this oracle has one quantity to recompute.
+    """
     shift_labels = labels[:, 1:]
     loss_mask = shift_labels != LABEL_IGNORE_INDEX
-    accuracy = (((logits.argmax(-1) == shift_labels) & loss_mask).sum() / loss_mask.sum()).item()
-    entropy = ((entropy_from_logits(logits) * loss_mask).sum() / loss_mask.sum()).item()
-    return accuracy, entropy
+    return (((logits.argmax(-1) == shift_labels) & loss_mask).sum() / loss_mask.sum()).item()
 
 
 @pytest.mark.parametrize("cp", [True, False], ids=["cp", "no-cp"])
 def test_records_carry_the_quantities_their_names_claim(cp):
     """An independent recomputation: two passes of the same code would miss attended tokens swapped for the loss-token
-    count, or entropy weighted by the attended tokens."""
+    count, or accuracy weighted by the attended tokens."""
     chunk = SEQ // CP_SIZE if cp else SEQ
     outputs, labels, mask = _microbatch(0, rows=2, attended=SEQ - 1, cp=cp)
     # Row 0 skips two ignored labels: accuracy covers the loss tokens alone, while the attended tokens count them.
@@ -204,9 +205,9 @@ def test_records_carry_the_quantities_their_names_claim(cp):
     # Rank 0 of a CP pair is not the last rank: every local logit is scored, its last one against chunk 1's first
     # token. Without CP the last logit predicts nothing and is dropped.
     shift_logits = outputs.logits if cp else outputs.logits[:, :-1]
-    accuracy, entropy = _oracle(shift_logits, labels[:, : chunk + 1])
+    accuracy = _oracle(shift_logits, labels[:, : chunk + 1])
     assert _metric(rank, "mean_token_accuracy")[0] == pytest.approx(accuracy, rel=1e-6)
-    assert _metric(rank, "entropy")[0] == pytest.approx(entropy, rel=1e-6)
+    assert "entropy" not in rank._metrics["train"], "a step logs no entropy diagnostic"
     assert "aux_loss" not in rank._metrics["train"], "a forward without an aux loss logs none"
 
 
