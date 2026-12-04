@@ -35,6 +35,11 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Query rows each chunk of the chunked global backward covers; its fp32 score plane is rows x kv_len, in place of the
+# full [heads, S, S] plane the mem-efficient backward saves.
+_CHUNKED_GLOBAL_ROWS = 128
+# The head width the chunked global backward is proven and gated to: Gemma 4's full-attention layers.
+_CHUNKED_GLOBAL_HEAD_DIM = 512
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -275,6 +280,110 @@ def _matmul_global_attention(
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
+class _ChunkedGlobalAttention(torch.autograd.Function):
+    """Causal single-document attention for a wide-head global layer, computed in query-row chunks so no full
+    ``[heads, S, S]`` score plane is materialized. The backward recomputes each chunk's fp32 softmax from the saved
+    per-row max and sum, and folds the stored ``grad`` through it on cuBLAS, matching the mem-efficient path's fp32
+    logits and 16-bit weights within bf16 tolerance."""
+
+    @staticmethod
+    def forward(ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float) -> torch.Tensor:
+        batch, heads, seq, dim = query.shape
+        kv_heads = key.shape[1]
+        group = heads // kv_heads
+        q = to_autocast_dtype(query.reshape(batch * heads, seq, dim))[0]
+        k = to_autocast_dtype(key.repeat_interleave(group, 1).reshape(batch * heads, seq, dim))[0]
+        v = to_autocast_dtype(value.repeat_interleave(group, 1).reshape(batch * heads, seq, dim))[0]
+        out = torch.empty_like(q)
+        row_max = torch.empty(batch * heads, seq, dtype=torch.float32, device=q.device)
+        row_sum = torch.empty_like(row_max)
+        keys = torch.arange(seq, device=q.device)
+        for start in range(0, seq, _CHUNKED_GLOBAL_ROWS):
+            stop = min(start + _CHUNKED_GLOBAL_ROWS, seq)
+            scores = bmm_fp32(q[:, start:stop], k.transpose(1, 2))
+            if scaling != 1.0:
+                scores.mul_(scaling)
+            positions = torch.arange(start, stop, device=q.device)
+            scores = scores.masked_fill(keys[None, :] > positions[:, None], torch.finfo(scores.dtype).min)
+            maximum = scores.amax(dim=-1)
+            weights = (scores - maximum[:, :, None]).exp()
+            total = weights.sum(dim=-1)
+            row_max[:, start:stop] = maximum
+            row_sum[:, start:stop] = total
+            out[:, start:stop] = torch.bmm((weights / total[:, :, None]).to(q.dtype), v)
+        ctx.save_for_backward(q, k, v, row_max, row_sum)
+        ctx.shape = batch, heads, kv_heads, seq, dim, group
+        ctx.scaling = scaling
+        return out.view(batch, heads, seq, dim).transpose(1, 2).contiguous()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        q, k, v, row_max, row_sum = ctx.saved_tensors
+        batch, heads, kv_heads, seq, dim, group = ctx.shape
+        scaling = ctx.scaling
+        needs_query, needs_key, needs_value = ctx.needs_input_grad[:3]
+        dout = to_autocast_dtype(grad_out.transpose(1, 2).contiguous().reshape(batch * heads, seq, dim))[0]
+        grad_query = torch.empty_like(q) if needs_query else None
+        grad_key = q.new_zeros(batch * heads, seq, dim, dtype=torch.float32) if needs_key else None
+        grad_value = q.new_zeros(batch * heads, seq, dim, dtype=torch.float32) if needs_value else None
+        keys = torch.arange(seq, device=q.device)
+        for start in range(0, seq, _CHUNKED_GLOBAL_ROWS):
+            stop = min(start + _CHUNKED_GLOBAL_ROWS, seq)
+            chunk = q[:, start:stop]
+            scores = bmm_fp32(chunk, k.transpose(1, 2))
+            if scaling != 1.0:
+                scores.mul_(scaling)
+            positions = torch.arange(start, stop, device=q.device)
+            scores = scores.masked_fill(keys[None, :] > positions[:, None], torch.finfo(scores.dtype).min)
+            shifted = (scores - row_max[:, start:stop][:, :, None]).exp()
+            weights = shifted / row_sum[:, start:stop][:, :, None]
+            dout_chunk = dout[:, start:stop]
+            if needs_value:
+                bmm_fp32(weights.to(q.dtype).transpose(1, 2), dout_chunk, out=grad_value)
+            d_probs = bmm_fp32(dout_chunk, v.transpose(1, 2))
+            d_scores = weights * (d_probs - (d_probs * weights).sum(-1, keepdim=True))
+            if scaling != 1.0:
+                d_scores.mul_(scaling)
+            wide = d_scores.to(q.dtype)
+            if needs_query:
+                grad_query[:, start:stop] = torch.bmm(wide, k)
+            if needs_key:
+                bmm_fp32(wide.transpose(1, 2), chunk, out=grad_key)
+        query_grad = grad_query.view(batch, heads, seq, dim) if needs_query else None
+        key_grad = grad_key.view(batch, kv_heads, group, seq, dim).sum(dim=2).to(q.dtype) if needs_key else None
+        value_grad = grad_value.view(batch, kv_heads, group, seq, dim).sum(dim=2).to(q.dtype) if needs_value else None
+        return query_grad, key_grad, value_grad, None
+
+
+def chunked_global_backward_enabled() -> bool:
+    return env_flag("HALO_CHUNKED_GLOBAL_BWD", False)
+
+
+def _chunked_global_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    is_causal: bool | None,
+    module: torch.nn.Module,
+) -> bool:
+    """The chunked backward runs only where it is proven: a causal single-document global layer at Gemma 4's head
+    width 512, on CUDA in a half dtype. Every other shape stays on its stock path."""
+    causal = module.is_causal if is_causal is None else is_causal
+    return (
+        chunked_global_backward_enabled()
+        and causal
+        and sliding_window is None
+        and attention_mask is None
+        and query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-1] == value.shape[-1] == key.shape[-1] == _CHUNKED_GLOBAL_HEAD_DIM
+        and query.shape[1] % key.shape[1] == 0
+    )
+
+
 class _VarlenCausalAttention(torch.autograd.Function):
     """The kernel SDPA runs these heads on, causal within each ``cu_seqlens`` document, over their own tiles."""
 
@@ -438,6 +547,8 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if _chunked_global_serves(query, key, value, attention_mask, sliding_window, is_causal, module):
+        return _ChunkedGlobalAttention.apply(query, key, value, scale), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
