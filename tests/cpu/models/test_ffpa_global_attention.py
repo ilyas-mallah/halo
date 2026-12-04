@@ -3,15 +3,23 @@
 the autocast dtype, and every guard that keeps a call on the path it takes today."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from halo.models.attention import sdpa_flex_sliding as attention
+from halo.models.attention.layout import AttentionCall
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, warm_flex_sliding_kernels
 from tests.common.attention_stubs import causal_attention, install_ffpa_stub
 from tests.common.fake_cuda import CudaLike
+from tests.common.numerics import fro_rel_err
+from tests.common.sliding_reference import fp64_documents_reference
 
 HEAD_DIM = 512
+
+# Two rows of two documents each, one of them uneven: the packing whose documents the parity check rebuilds.
+PACKED_ROWS = [[0, 0, 0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1, 1, 1]]
 
 
 @pytest.fixture
@@ -34,6 +42,72 @@ def _documents(rows: list[list[int]]) -> torch.Tensor:
     """The mask transformers builds for a packed row: each query attends its own document, causally."""
     documents = torch.tensor(rows)
     return (documents[:, :, None] == documents[:, None, :]).tril().unsqueeze(1)
+
+
+def _boundaries(rows: list[list[int]]) -> list[int]:
+    """The document starts a packing's ids state, read off the token axis the mask packs."""
+    ids = [document for row in rows for document in row]
+    return [0, *[index + 1 for index in range(len(ids) - 1) if ids[index] != ids[index + 1]], len(ids)]
+
+
+def _assert_matches_the_documents() -> None:
+    """The call's output and all three of its gradients against an independent fp64 build of the same documents."""
+    module = causal_attention(4, 2, HEAD_DIM, scaling=HEAD_DIM**-0.5)
+    query, key, value = _inputs(seq=len(PACKED_ROWS[0]))
+    out, _ = attention.flex_sliding_attention(module, query, key, value, _documents(PACKED_ROWS))
+    batch, heads, seq, dim = query.shape
+    # The layer answers in the attention interface's layout, the tokens before the heads, as the SDPA branch does.
+    assert out.shape == (batch, seq, heads, dim)
+    grad = torch.randn(out.shape, dtype=torch.bfloat16)
+    out.backward(grad)
+    expected, gradients = fp64_documents_reference(
+        query, key, value, grad.transpose(1, 2), _boundaries(PACKED_ROWS), scaling=module.scaling
+    )
+
+    assert fro_rel_err(out.transpose(1, 2), expected) < 2e-2, "the output is not the attention of these documents"
+    for name, got, want in zip(("query", "key", "value"), (query.grad, key.grad, value.grad), gradients, strict=True):
+        assert got is not None, f"the {name} gradient never left the kernel"
+        assert fro_rel_err(got, want) < 5e-2, f"the {name} gradient is not the one these documents carry"
+
+
+def test_the_kernel_call_is_the_attention_of_its_documents(ffpa):
+    _assert_matches_the_documents()
+
+
+def _keys_and_values_swapped(query, args):
+    """K and V the wrong way round: the shapes agree, so only the numbers say so."""
+    return query, (args[1], args[0], *args[2:])
+
+
+def _keys_and_values_cut_from_the_gradient(query, args):
+    """K and V handed over detached: the forward's numbers stand, the backward's do not."""
+    return query, (args[0].detach(), args[1].detach(), *args[2:])
+
+
+def _kv_head_order_reversed(query, args):
+    """K and V's heads reversed, every query group then reading another group's keys and values."""
+    return query, (args[0].flip(1), args[1].flip(1), *args[2:])
+
+
+def _mount_mutant(monkeypatch, calls, mutate) -> None:
+    """The kernel FFPA loads, with one of its arguments broken on the way in."""
+
+    def kernel(query, *args, **kwargs):
+        broken_query, broken_args = mutate(query, args)
+        return calls(broken_query, *broken_args, **kwargs)
+
+    monkeypatch.setattr(attention, "load_ffpa_varlen_kernel", lambda: kernel)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_keys_and_values_swapped, _keys_and_values_cut_from_the_gradient, _kv_head_order_reversed],
+    ids=["keys_and_values_swapped", "keys_and_values_detached", "kv_head_order_reversed"],
+)
+def test_a_broken_kernel_call_fails_the_documents_check(ffpa, monkeypatch, mutate):
+    _mount_mutant(monkeypatch, ffpa, mutate)
+    with pytest.raises(AssertionError):
+        _assert_matches_the_documents()
 
 
 @pytest.mark.parametrize(
@@ -61,7 +135,8 @@ def test_the_kernel_receives_the_packed_documents_and_the_native_kv_heads(ffpa, 
     assert weights is None
     assert out.shape == query.shape
     out.sum().backward()
-    torch.testing.assert_close(query.grad, torch.ones_like(query), rtol=0, atol=0)
+    # The stub computes the documents, so the query's gradient is not ones; what the layer's inputs keep is the point.
+    assert all(t.grad is not None for t in (query, key, value)), "the kernel's output has to reach every input"
 
 
 def test_the_layer_scale_is_the_default_when_the_call_passes_none(ffpa):
@@ -203,6 +278,55 @@ def test_a_failed_ffpa_import_discards_its_partial_modules(monkeypatch, tmp_path
         attention.load_ffpa_varlen_kernel()
     assert "ffpa_attn" not in sys.modules
     assert "ffpa_attn.kernel" not in sys.modules
+
+
+def _ffpa_call(window: int | None = None, head_dim: int = HEAD_DIM, v_head_dim: int = HEAD_DIM, softcap=None):
+    return AttentionCall(4, 2, head_dim, v_head_dim, window, HEAD_DIM**-0.5, softcap)
+
+
+def _one_call_model() -> torch.nn.Module:
+    """A model whose layers are whatever the test says, on this implementation."""
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(_attn_implementation=SDPA_FLEX_SLIDING)
+    return model
+
+
+def test_only_the_wide_global_calls_are_ffpa_calls(monkeypatch):
+    """A window, a narrower head, key and value of different widths, or a softcap keeps a call on its own path."""
+    wide = _ffpa_call()
+    calls = {
+        wide,
+        _ffpa_call(window=2),
+        _ffpa_call(head_dim=256, v_head_dim=256),
+        _ffpa_call(v_head_dim=256),
+        _ffpa_call(softcap=30.0),
+    }
+    monkeypatch.setattr(attention, "attention_calls", lambda model: calls)
+    assert attention.ffpa_attention_calls(_one_call_model()) == {wide}
+
+
+def test_the_ffpa_kernel_is_warm_at_load(ffpa, monkeypatch):
+    """The entry point is called at load, trained and forward only, so the JIT builds its kernels and loads its library
+    before the first long global step rather than inside it."""
+    monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
+    warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+
+    assert len(ffpa.calls) == 2, "the warm-up has to reach the training call and the forward-only one"
+    q, k, v, cu_q, cu_k, max_q, max_k = (ffpa.calls[0][0],) + ffpa.calls[0][1]
+    seq = 2 * attention._TILE + 3
+    assert (q.shape, k.shape, v.shape) == ((seq, 4, HEAD_DIM), (seq, 2, HEAD_DIM), (seq, 2, HEAD_DIM))
+    torch.testing.assert_close(cu_q, torch.tensor([0, attention._TILE, seq], dtype=torch.int32))
+    assert (max_q, max_k) == (seq - attention._TILE, seq - attention._TILE)
+    assert [call[0].requires_grad for call in ffpa.calls] == [True, False]
+    assert ffpa.calls[1][2]["softmax_scale"] == pytest.approx(HEAD_DIM**-0.5)
+
+
+def test_a_load_where_ffpa_cannot_run_warms_nothing(ffpa, monkeypatch):
+    """Blackwell keeps these layers on the chunked kernel, so the warm-up asks for no FFPA call there."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
+    warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert ffpa.calls == []
 
 
 if __name__ == "__main__":

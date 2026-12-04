@@ -220,15 +220,25 @@ def install_compile_counting_cute(monkeypatch) -> CompileCountingCute:
 
 
 class FfpaCalls:
-    """``ffpa_attn``'s THD entry point: each call's arguments, and an output that keeps the query in the graph, as the
-    kernel's own autograd function does."""
+    """``ffpa_attn``'s THD entry point: each call's arguments, and the documents' exact attention over them in fp64,
+    returned in the query's dtype and differentiable into the query, key and value. A stub that handed back the query
+    would pass with the keys and values swapped, detached or reordered, which is what this stands in for."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[torch.Tensor, tuple, dict]] = []
 
     def __call__(self, query: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         self.calls.append((query, args, kwargs))
-        return query.clone()
+        key, value, cu_seqlens = args[0], args[1], args[2]
+        group = query.shape[1] // key.shape[1] if kwargs.get("enable_gqa") else 1
+        q = query.transpose(0, 1).to(torch.float64)
+        k, v = (t.transpose(0, 1).to(torch.float64).repeat_interleave(group, dim=0) for t in (key, value))
+        outs = []
+        for start, stop in zip(cu_seqlens.tolist()[:-1], cu_seqlens.tolist()[1:], strict=True):
+            scores = q[:, start:stop] @ k[:, start:stop].transpose(-1, -2) * kwargs["softmax_scale"]
+            allowed = torch.ones(stop - start, stop - start, dtype=torch.bool, device=q.device).tril()
+            outs.append(torch.softmax(scores.masked_fill(~allowed, float("-inf")), -1) @ v[:, start:stop])
+        return torch.cat(outs, dim=1).transpose(0, 1).to(query.dtype)
 
 
 def install_ffpa_stub(monkeypatch) -> FfpaCalls:

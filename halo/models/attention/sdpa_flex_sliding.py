@@ -893,18 +893,57 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     return {call for call in attention_calls(model) if _flex_runs(call)}
 
 
+def ffpa_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
+    """The calls FFPA takes: the 512-wide causal global ones, their key and value of the query's own width, no logit
+    softcap."""
+    return {
+        call
+        for call in attention_calls(model)
+        if call.window is None
+        and call.head_dim == _FFPA_HEAD_DIM
+        and call.v_head_dim == call.head_dim
+        and call.softcap is None
+    }
+
+
+def _warm_ffpa(call: AttentionCall, device: torch.device, dtype: torch.dtype) -> None:
+    """One two-document row past a tile, trained and forward only, so the entry point's JIT builds its kernels and loads
+    its library at load rather than inside the first long global step."""
+    span = _TILE
+    seq = 2 * span + 3
+    positions = torch.arange(seq, device=device)
+    document = positions >= span
+    mask = ((positions[None] <= positions[:, None]) & (document[None] == document[:, None]))[None, None]
+    scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
+    shapes = (
+        (1, call.heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.v_head_dim),
+    )
+    for records_grad in (True, False):
+        query, key, value = (
+            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
+        )
+        out = _ffpa_global_attention(query, key, value, mask, scale)
+        if out is None:  # a call this hardware or dtype keeps off FFPA, as the run's own calls will
+            return
+        if records_grad:
+            out.sum().backward()
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, and run the windowed flash entry over each
-    sliding call, so no rank builds one mid-run, and record the deterministic mode they compiled under. Rank-local;
-    the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call, run the windowed flash entry over each sliding
+    call and FFPA over each 512-wide global one, so no rank builds one mid-run, and record the deterministic mode they
+    compiled under. Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
+    ffpa = ffpa_attention_calls(model) if ffpa_attention_enabled() and is_hopper_gpu() else set()
     windowed = set() if not sliding_flash_enabled() or _window_flash_kernel() is None else windowed_flash_calls(model)
-    if not calls and not windowed:  # no graph for a later mode to miss
+    if not calls and not windowed and not ffpa:  # no graph for a later mode to miss
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -928,10 +967,12 @@ def warm_flex_sliding_kernels(
                 out.sum().backward()
     for call in sorted(windowed, key=str):
         _warm_windowed_flash(call, device, dtype)
+    for call in sorted(ffpa, key=str):
+        _warm_ffpa(call, device, dtype)
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only), "
-        f"and ran the windowed flash entry over {len(windowed)}"
+        f"ran the windowed flash entry over {len(windowed)}, and warmed FFPA on {len(ffpa)}"
     )
 
 
