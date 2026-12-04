@@ -159,3 +159,7 @@ def test_finalize_leaves_an_armed_or_idle_layer_alone():
 def test_invalid_placement_rows_are_refused(row):
     with pytest.raises(ValueError, match="permute"):
         ExpertPlacement(row, 2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -275,3 +275,7 @@ def _empty_receive(directory):
 @pytest.mark.parametrize("scenario", [_training, _checkpoint, _cache, _empty_receive], ids=lambda run: run.__name__)
 def test_gptoss_placement_training(tmp_path, scenario):
     spawn(_worker, args=(tmp_path / "rendezvous", scenario), nprocs=WORLD)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
