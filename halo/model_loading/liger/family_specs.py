@@ -117,8 +117,8 @@ class LigerFamilySpec:
 
 # A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one
 # whose tower may be either of two siblings resolves through `text_config.model_type` instead. GLM-5 Next
-# and Step-3.7 define no `*ForCausalLM`, and both Inklings' heads truncate the vocabulary, so they keep the
-# unfused head.
+# and Step-3.7 define no `*ForCausalLM`, so they keep the unfused head. Inkling 2's composite is listed under
+# its own `model_type`, as both releases load as it and it runs the same head as the text-only class.
 LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # Mistral 4, the text tower of `mistral3` checkpoints such as Mistral Small 4. Rotary is
     # interleaved (`rope_interleave`) YARN; the llama-4 log scale is applied to the queries after it.
@@ -286,21 +286,29 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary.
+    # half, and positions enter as learned relative logits, so there is no rotary. The head casts its projection to
+    # fp32 and softcaps it there, which is what Liger's fused loss does with the cap; FLCE by default, as the
+    # `[B*S, 200058]` fp32 plane binds.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and the same head.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a

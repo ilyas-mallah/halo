@@ -345,14 +345,20 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
 
 
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
-    """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
+    """Specs resolve by class name, so a bare class of that name stands in for the native or remote head. A softcap
+    rides the fused loss, whose kernel caps in fp32."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    declared = set()
+    if transform.logit_scale is not None:
+        declared.add("logit_scale")
+    if transform.softcap is not None:
+        declared.add("logit_softcap")
+    return declared
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
-    """The fused loss replaces both calls, so anything applied in between vanishes."""
+    """The fused loss replaces both calls, so anything applied in between vanishes, bar the declared transform."""
     specs = [s for s in NATIVE_SPECS if s.causal_lm]
     assert specs, "no native Liger spec declares a causal LM head"
     for spec in specs:
@@ -364,6 +370,11 @@ def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
                 assert between <= allowed, (
                     f"{name}.forward applies {sorted(between - allowed)} between lm_head and the loss; the "
                     f"fused loss replaces both and would drop it. Declare it on the spec or drop causal_lm."
+                )
+                softcap = _declared_head_attributes(spec, name) & {"logit_softcap"}
+                assert not softcap or spec.fp32_logits, (
+                    f"{name}'s head is served a softcap the kernel applies in fp32, so it must cast its logits to "
+                    f"fp32 before its own cap; declare fp32_logits or drop the cap from its transform."
                 )
 
 
@@ -434,6 +445,7 @@ import inspect, sys, torch
 from transformers import AutoModelForCausalLM
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from tests.common.inkling2 import TINY_INKLING2_TEXT
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
@@ -443,17 +455,20 @@ from tests.common.models import (
 )
 
 failures = []
+# Inkling 2's cap is low enough to act on a random-init model; its head holds only the unpadded rows.
+INKLING2 = {**TINY_INKLING2_TEXT, "final_logit_softcapping": 0.02}
 for model_type, tiny in (
     ("cohere2_moe", TINY_COHERE2_MOE_CONFIG),
     ("glm4_moe_lite", TINY_GLM4_MOE_LITE_CONFIG),
     ("nemotron_h", TINY_NEMOTRON_H_CONFIG),
     ("qwen4_exp_text", TINY_QWEN4_EXP_CONFIG),
+    ("inkling2_text", INKLING2),
 ):
     config = CONFIG_MAPPING[model_type](**{**tiny, "attn_implementation": "eager"})
     torch.manual_seed(0)
     reference = AutoModelForCausalLM.from_config(config).float()
     reference.train()
-    input_ids = torch.randint(0, config.vocab_size, (2, 16))
+    input_ids = torch.randint(0, getattr(config, "unpadded_vocab_size", None) or config.vocab_size, (2, 16))
     reference_out = reference(input_ids=input_ids, labels=input_ids.clone())
     reference_out.loss.backward()
     reference_grads = {n: p.grad.clone() for n, p in reference.named_parameters() if p.grad is not None}
