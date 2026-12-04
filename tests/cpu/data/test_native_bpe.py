@@ -426,7 +426,7 @@ def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(librar
     compiled_library.report_unavailable.cache_clear()
     backend = _tokenizer(_O200K, True)
     native = native_bpe.build_native_bpe(backend, str(library))
-    at_cap = "a" * 1024
+    at_cap = "a" * 384
     stock = backend.encode(at_cap, add_special_tokens=False).ids
     assert native.encode([at_cap], None, None, None)[1].tolist() == stock
     over = at_cap + "a"
@@ -439,7 +439,7 @@ def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(librar
     lengths, ids = native.encode(batch, None, None, None)
     for text, row in zip(batch, np.split(ids, np.cumsum(lengths)[:-1]), strict=True):
         assert row.tolist() == backend.encode(text, add_special_tokens=False).ids
-    assert "a long piece" not in capsys.readouterr().err
+    assert "the native encoder refused this batch" not in capsys.readouterr().err
 
 
 def test_bytes_that_are_not_utf8_stay_inside_the_row(library):

@@ -16,7 +16,7 @@ typedef struct {
     int32_t id;
 } Word;
 
-enum { MAX_PIECE = 1 << 10 }; /* a longer piece sends its batch the stock way */
+enum { MAX_PIECE = 384 };
 typedef struct {
     int32_t id, prev, next; /* prev and next are -1 at the ends */
     int32_t rank, joined;   /* rank and result of the merge with the next symbol, rank INT32_MAX when none */
@@ -30,7 +30,6 @@ typedef struct {
     Word *words; /* whole piece lookup, only when the model skips merges for known words */
     size_t word_mask;
     const uint8_t *spellings;
-    /* Added tokens, leftmost longest: bucket by the first two bytes, longest first, then single byte tokens. */
     uint8_t added_first[256];
     const int32_t *added_single;
     const uint32_t *added_buckets; /* ADDED_BUCKETS (65537, native_bpe_tables.py) spelling indices */
@@ -47,16 +46,13 @@ static size_t table_size(size_t count) {
         size *= 2;
     return size;
 }
-
 static uint32_t hash_bytes(const uint8_t *text, size_t length) {
     uint32_t hash = 2166136261u;
     for (size_t i = 0; i < length; ++i)
         hash = (hash ^ text[i]) * 16777619u;
     return hash;
 }
-
 static uint64_t pair_key(int32_t left, int32_t right) { return (uint64_t)(uint32_t)left << 32 | (uint32_t)right; }
-
 static size_t mix(uint64_t key) {
     key ^= key >> 31;
     key *= UINT64_C(0x9e3779b97f4a7c15);
@@ -68,9 +64,6 @@ void native_bpe_free(Model *model) {
     free(model->words);
     free(model);
 }
-
-/* The caller owns the arrays in TABLES order (native_bpe_tables.py), the counts in COUNTS order. Merges are rank
-   ordered. */
 enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, SINGLE };
 enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT, STYLE, CONTRACTIONS, MAX_DIGITS };
 
@@ -300,7 +293,6 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
             ++at;
         return at;
     }
-    /* Whitespace: through the last newline of the run, else the run less its last character before a non space. */
     const uint8_t *newline = first & NEWLINE ? after : NULL, *last = start;
     at = after;
     for (unsigned cls; at < end && ((cls = class_at(model, at, end, &next)) & SPACE); at = next) {
@@ -312,8 +304,6 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
         return newline;
     return at == end || last == start ? at : last;
 }
-
-/* Leftmost longest added token at or after at, end when none starts before it. */
 static const uint8_t *next_added(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **stop,
                                  int32_t *id) {
     for (; at < end; ++at) {

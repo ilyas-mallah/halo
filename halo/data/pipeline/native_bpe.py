@@ -96,7 +96,7 @@ class NativeBpe:
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
             if total < 0:  # the C refused the batch without saying which rows, so the batch encodes the stock way
-                return _stock("a long piece (over 1 KiB), this batch encodes the stock way")
+                return _stock("the native encoder refused this batch")
             long = np.flatnonzero(lengths < 0).tolist()  # lengths -1: the row holds a piece over MAX_PIECE bytes
             lengths[lengths < 0] = 0
             ids = ids[:total]
