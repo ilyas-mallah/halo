@@ -551,10 +551,8 @@ def warm_fused_short_convolution_kernels(
     states = torch.zeros(1, length, width, device=device, dtype=dtype, requires_grad=True)
     weight = torch.zeros(width, kernel_size, device=device, dtype=dtype, requires_grad=True)
     positions = _window_positions(length, kernel_size, device)
-    torch.autograd.grad(
-        fused_short_convolution(states, weight, positions, None, scale=1.0 / math.sqrt(kernel_size + 1)),
-        (states, weight),
-    )
+    out = fused_short_convolution(states, weight, positions, None, scale=1.0 / math.sqrt(kernel_size + 1))
+    torch.autograd.grad(out, (states, weight), grad_outputs=torch.ones_like(out))
 
 
 def warm_fused_dynamic_short_convolution_kernels(
@@ -567,9 +565,7 @@ def warm_fused_dynamic_short_convolution_kernels(
     weight = torch.zeros(width, kernel_size, device=device, dtype=dtype, requires_grad=True)
     plane = torch.zeros(1, length, heads, kernel_size, device=device, dtype=torch.float32, requires_grad=True)
     positions = _window_positions(length, kernel_size, device)
-    torch.autograd.grad(
-        fused_dynamic_short_convolution(
-            states, weight, plane, positions, None, scale=1.0 / math.sqrt(2 * kernel_size + 1)
-        ),
-        (states, weight, plane),
+    out = fused_dynamic_short_convolution(
+        states, weight, plane[0], positions, None, scale=1.0 / math.sqrt(2 * kernel_size + 1)
     )
+    torch.autograd.grad(out, (states, weight, plane), grad_outputs=torch.ones_like(out))

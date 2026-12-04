@@ -13,7 +13,12 @@ import math
 
 import torch
 
-from halo.kernels.short_convolution import fused_dynamic_short_convolution, fused_short_convolution
+from halo.kernels.short_convolution import (
+    fused_dynamic_short_convolution,
+    fused_short_convolution,
+    warm_fused_dynamic_short_convolution_kernels,
+    warm_fused_short_convolution_kernels,
+)
 from tests.common.numerics import fro_rel_err
 
 # One order of fp32 adds and multiplies against another: the window sum's order and the chain's own rounding.
@@ -248,6 +253,25 @@ def packed_findings(
         ),
         _FP32,
     )
+
+
+def warmup_findings(
+    width: int = 64, heads: int = 4, kernel_size: int = 4, dtype: torch.dtype = torch.bfloat16
+) -> list[str]:
+    """Both load-time warm-ups run once at these widths and window, where a raise is the load that fails: the static
+    kernel's forward and its two gradients, and the dynamic one's forward and its three. The warm-up is what compiles a
+    device's binary before a step runs, so a warm-up that raises is a model that never loads, whatever the switch."""
+    device = torch.device("cpu")
+    findings = []
+    for name, call in (
+        ("static", lambda: warm_fused_short_convolution_kernels(device, dtype, width, kernel_size)),
+        ("dynamic", lambda: warm_fused_dynamic_short_convolution_kernels(device, dtype, width, heads, kernel_size)),
+    ):
+        try:
+            call()
+        except Exception as error:  # noqa: BLE001, the raise is the finding
+            findings.append(f"{name} warm-up: {type(error).__name__}: {error}")
+    return findings
 
 
 def control_findings() -> list[str]:

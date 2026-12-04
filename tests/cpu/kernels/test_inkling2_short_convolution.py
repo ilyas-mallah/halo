@@ -57,6 +57,12 @@ def test_a_packed_row_equals_its_documents_read_alone():
     assert _run("packed_findings") == []
 
 
+def test_both_load_time_warmups_run_the_kernels_they_compile():
+    """The warm-ups the load runs before a step, at the judged dtype: each one compiles the forward and every backward
+    kernel once. A warm-up that raises is a model that never loads, which no forward-only case can show."""
+    assert _run("warmup_findings") == []
+
+
 def test_the_comparison_catches_the_leaking_taps_and_the_missing_residual():
     findings = _run("control_findings")
     assert sorted(finding.split(": ")[1].split(" differs")[0] for finding in findings) == [
