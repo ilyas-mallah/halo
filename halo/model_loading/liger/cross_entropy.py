@@ -9,7 +9,6 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from liger_kernel.backends.dispatch import resolve_impl
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -18,14 +17,11 @@ from transformers.loss import loss_utils
 
 from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
-from halo.model_loading.liger.sync_free_cross_entropy import sync_free_cross_entropy_sum, uses_sync_free_cross_entropy
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
-# The Liger implementation of cross-entropy whose kernels the sync-free sum replays.
-_LIGER_TRITON_IMPL = "nvidia-triton"
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 
@@ -46,7 +42,7 @@ def liger_cross_entropy(
     label_smoothing: float = 0.0,
 ) -> torch.Tensor:
     """Drop-in ``F.cross_entropy`` backed by Liger; CPU tensors and deprecated ``size_average``/``reduce`` stay on
-    torch, as Liger is Triton/CUDA-only. A plain sum takes the sync-free kernels while a captured step graph runs."""
+    torch, as Liger is Triton/CUDA-only."""
     if not input.is_cuda or size_average is not None or reduce is not None:
         return _TORCH_CROSS_ENTROPY(
             input,
@@ -58,13 +54,6 @@ def liger_cross_entropy(
             reduction=reduction,
             label_smoothing=label_smoothing,
         )
-    if (
-        uses_sync_free_cross_entropy()
-        and weight is None
-        and (ignore_index, reduction, label_smoothing) == (LABEL_IGNORE_INDEX, "sum", 0.0)
-        and resolve_impl("cross_entropy", device=input.device).impl_name == _LIGER_TRITON_IMPL
-    ):
-        return sync_free_cross_entropy_sum(input, target)
     if weight is not None or (ignore_index, reduction, label_smoothing) != (LABEL_IGNORE_INDEX, "mean", 0.0):
         return LigerCrossEntropyLoss(
             weight=weight,
@@ -107,6 +96,30 @@ def patch_loss_utils_cross_entropy() -> None:
 
 
 _STOCK_FOR_CAUSAL_LM_LOSS = loss_utils.ForCausalLMLoss
+
+# Whether the caller above the folded bf16 loss proved it hands the op exactly ``1.0``. False until a trainer that
+# checked its own step says so (:func:`declare_folded_bf16_loss_unit_upstream_scale`), so a step whose scaling is
+# unknown still gets its scalar applied.
+_UPSTREAM_SCALE_IS_UNIT = False
+
+
+def declare_folded_bf16_loss_unit_upstream_scale() -> None:
+    """Tell the folded bf16 loss that the step above it hands it exactly ``1.0``, so its backward stores the plane it
+    wrote instead of multiplying it by the caller's scalar.
+
+    The SFT trainer calls this once it has proved its step's scaling (``_settle_folded_bf16_loss``), and
+    :func:`unpatch_loss_utils_bf16_loss` takes it back. The declaration is process-wide, as the patch is: one trainer
+    whose step is proved holds for the process.
+    """
+    global _UPSTREAM_SCALE_IS_UNIT
+    _UPSTREAM_SCALE_IS_UNIT = True
+
+
+def _reset_folded_bf16_loss_declarations() -> None:
+    global _UPSTREAM_SCALE_IS_UNIT
+    _UPSTREAM_SCALE_IS_UNIT = False
+
+
 # Every mapping entry the stock causal-LM loss serves, so the replacement covers a family declared as
 # ``ForConditionalGeneration`` as well as one declared as ``ForCausalLM``.
 _CAUSAL_LM_LOSS_KEYS = tuple(key for key, loss in loss_utils.LOSS_MAPPING.items() if loss is _STOCK_FOR_CAUSAL_LM_LOSS)
@@ -127,12 +140,15 @@ def bf16_for_causal_lm_loss(
     The stock loss upcasts the plane (a second copy of the same values), streams the fp32 copy, scales it and casts it
     back; :func:`halo.kernels.bf16_cross_entropy.bf16_cross_entropy_sum` computes the same values from the bf16 plane
     in one rounding. Every call outside that path keeps the stock loss: logits that are not bf16, no
-    ``num_items_in_batch`` (the mean reduction needs the count on the host, which is the read this path removes), an
-    ``ignore_index`` other than the kit's, or a keyword the stock path would hand to ``torch``'s cross-entropy.
+    ``num_items_in_batch`` (the mean reduction needs the count on the host, which is the read this path removes), a
+    count that is not a tensor already on the logits' device (building or copying one mid step is the synchronisation
+    this path removes, and stock takes it instead), an ``ignore_index`` other than the kit's, or a keyword the stock
+    path would hand to ``torch``'s cross-entropy.
     """
     if (
         logits.dtype == torch.bfloat16
-        and num_items_in_batch is not None
+        and torch.is_tensor(num_items_in_batch)
+        and num_items_in_batch.device == logits.device
         and ignore_index == LABEL_IGNORE_INDEX
         and logits.stride(-1) == 1
         and not {"weight", "label_smoothing", "size_average", "reduce", "softcap"} & kwargs.keys()
@@ -143,7 +159,15 @@ def bf16_for_causal_lm_loss(
             labels = F.pad(labels, (0, 1), value=ignore_index)
             shift_labels = labels[..., 1:].contiguous()
         targets = shift_labels.reshape(-1).to(logits.device).contiguous()
-        return bf16_cross_entropy_sum(logits.reshape(-1, vocab_size), targets, num_items_in_batch)
+        # ``keep_logits``: this family's metrics read ``outputs.logits`` back for token accuracy, so the gradient gets
+        # its own plane and the logits stay the values the head wrote.
+        return bf16_cross_entropy_sum(
+            logits.reshape(-1, vocab_size),
+            targets,
+            num_items_in_batch,
+            keep_logits=True,
+            unit_upstream_scale=_UPSTREAM_SCALE_IS_UNIT,
+        )
     return _STOCK_FOR_CAUSAL_LM_LOSS(
         logits=logits,
         labels=labels,
@@ -168,9 +192,11 @@ def patch_loss_utils_bf16_loss() -> None:
 
 def unpatch_loss_utils_bf16_loss() -> None:
     """Restore the stock causal-LM loss, for a run whose backward would scale the loss after the head's: the folded
-    gradient carries the batch's own scale, so a second one would have nowhere to land."""
+    gradient carries the batch's own scale, so a second one would have nowhere to land. Clears the unit-scale
+    declaration too, so a later install starts from the safe default."""
     for key in _CAUSAL_LM_LOSS_KEYS:
         loss_utils.LOSS_MAPPING[key] = _STOCK_FOR_CAUSAL_LM_LOSS
+    _reset_folded_bf16_loss_declarations()
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
