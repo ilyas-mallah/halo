@@ -72,6 +72,8 @@ def run(ctx):
         for positions, blocks, hidden, num_queries in (
             (7, 1, 64, 1),
             (7, 8, 128, 3),
+            (1024, 8, 128, 1),
+            (2048, 8, 128, 1),
             (_SEQ, 8, 128, 1),
             (_SEQ, 8, 128, 3),
         ):
