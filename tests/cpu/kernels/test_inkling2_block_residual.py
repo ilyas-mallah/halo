@@ -73,7 +73,8 @@ def test_the_query_gradient_holds_the_fp32_bound_over_a_whole_sequence():
 
 
 def test_the_query_gradient_spreads_positions_over_programs():
-    """One program per chunk of positions: at the shape the H200 probe timed, the whole launch grew with the sequence."""
+    """The launch arithmetic alone: one program per chunk of positions. The numerical shapes past one chunk are what
+    catch a program that walks the whole sequence."""
     positions = 4096
     grid = block_residual._query_grid(positions, 128, 1)
     assert grid[0] * grid[1] * grid[2] >= 128, grid

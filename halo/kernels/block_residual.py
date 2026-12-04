@@ -383,7 +383,7 @@ def _block_residual_dquery_reduce_kernel(
             mask=(rows < chunks)[:, None] & col_in[None, :],
             other=0.0,
         )
-        # A tree over the chunk partials, so the order the first stage split on does not accumulate rounding.
+        # A plain fp32 sum of the compensated chunk partials: about twice one compensated chain's error, inside 1e-6.
         total += tl.sum(partials, axis=0)
     tl.store(dquery_ptr + query * hidden + cols, total, mask=col_in)
 
