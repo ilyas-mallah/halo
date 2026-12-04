@@ -13,28 +13,27 @@ ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
 _GIB = 1024**3
 
 
-# Measured placement head reserved peaks of the gpt-oss-20b-sft-ep8 row, keyed by shape: 24.0 GiB at 1024x1 and
-# 123.2 at 8192x2 (the A/B fits), 132.6 at 2048x8 (94.1 percent of the 141 GiB card, the tightest measured fit), and
-# the 4096x5 OOM (three of three repeats against a base fit of one of three at 118.7 GiB), whose reserved has no
-# reading, so the shape is refused.
-_HEAD_MEASURED_GIB = ((1024, 1, 24.0), (8192, 2, 123.2), (2048, 8, 132.6), (4096, 5, None))
-# The pessimistic reserved bound an unmeasured shape takes, keyed by tokens per rank and ascending: 24.0 GiB at 1,024
-# and 132.6 up to 16,384 (the largest measured fit). A point past the last fit has no reserved upper bound and refuses.
-_HEAD_TOKEN_BOUND_GIB = ((1024, 24.0), (16384, 132.6))
+# The head's peak allocated on the gpt-oss-20b-sft-ep8 row, as a constant and a growth with the tokens one rank
+# trains. Both are the row's own measurements, read as one line rather than per shape: the batch-1 readings of the
+# placement run, 23.98 GiB at 1,024 tokens a rank, 29.27 at 2,048, 41.25 at 4,096, 63.88 at 8,192 and 109.86 at
+# 16,384, and the batch-many readings beside them, 109.22 at 1,024x16, 110.25 at 2,048x8 and 109.82 at 8,192x2, all
+# land within 1.1 GiB of 18.3 GiB fixed plus 5.75 GiB for every 1,024 tokens. The row has
+# gradient_checkpointing false, so ``predict_peak`` of halo.models.gradient_checkpointing_plan hands this peak back
+# unchanged for every policy and adds nothing the line does not already carry.
+_HEAD_FIXED_GIB = 18.3
+_HEAD_GIB_PER_1K_TOKENS = 5.75
+# The share of the card the allocator reserves above the head's allocated peak: the widest gap a reserved reading
+# showed beside its own allocated peak is 22.3 GiB at 2,048x8 (132.6 reserved over 110.25 allocated), 16 percent of
+# the 140.4 GiB H200. A share of the card, not of the point, so nothing here is keyed on a shape.
+_RESERVE_SHARE_PERCENT = 16
 
 
-def _head_bound(width: int, rows: int) -> float | None:
-    """The head reserved a point is held to, in GiB. A measured shape stands at its own reserved or OOM; an
-    unmeasured shape takes the pessimistic bound of the nearest measured anchor at or above its tokens, and a point
-    past the last measured fit has no reserved upper bound, so the plan refuses it."""
-    for known_width, known_rows, peak in _HEAD_MEASURED_GIB:
-        if (known_width, known_rows) == (width, rows):
-            return peak
-    tokens = width * rows
-    for known, peak in _HEAD_TOKEN_BOUND_GIB:
-        if tokens <= known:
-            return peak
-    return None
+def _head_reserved_bytes(tokens: int, total: int) -> int:
+    """The head reserved peak a point holding ``tokens`` per rank is held to, in bytes: the line above for its
+    allocated peak, plus the allocator's share of ``total`` above it. Every shape at the same tokens per rank gets
+    the same number, which is what makes the fit a function of the point rather than a lookup of the judged one."""
+    allocated = (_HEAD_FIXED_GIB + _HEAD_GIB_PER_1K_TOKENS * tokens / 1024) * _GIB
+    return int(allocated) + total * _RESERVE_SHARE_PERCENT // 100
 
 
 def placement_memory_plan(
@@ -44,13 +43,12 @@ def placement_memory_plan(
     limit = total * 95 // 100
     if min(width, rows, total) <= 0:
         return False, 0, limit
-    # Head term: the measured reserved bound at the point's shape. A past reserved peak lifts it from below; reserve
-    # slack reached 18.1 GiB. The measured fits peak at 132.6 of 141 GiB (94.1 percent), so the 95 percent line keeps
-    # that whole margin on the card and refuses every point at or past the measured OOM.
-    bound = _head_bound(width, rows)
-    if bound is None:
-        return False, total, limit
-    predicted = max(int(bound * _GIB), peak_reserved) + external + exchange
+    # Head term: the reserved peak the line prices this point's tokens per rank at. A past reserved peak lifts it from
+    # below; reserve slack reached 22.3 GiB. A point the line prices at or over the 95 percent limit refuses, which on
+    # the 8x H200 row is every point past about 16,500 tokens a rank, 4096x5 and 32768x1 among them. A refusal keeps
+    # the contiguous layout, so it costs the placement's gain and never the launch.
+    bound = _head_reserved_bytes(width * rows, total)
+    predicted = max(bound, peak_reserved) + external + exchange
     return predicted < limit, predicted, limit
 
 

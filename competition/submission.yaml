@@ -40,9 +40,10 @@ description: >-
   HALO_EP_PLACEMENT_WARMUP set, this branch counts routed tokens per expert per layer over the first four
   steps, fits an equal size permutation of the expert to slot map per layer by sending the busiest remaining
   expert to the least loaded rank, and moves the expert weights and optimizer rows once. The router's expert
-  ids stay stable behind the map, so the routing code is untouched. A memory gate holds each shape to its
-  measured head reserve and refuses the shapes past it, which leaves the contiguous layout in place instead of
-  failing the launch.
+  ids stay stable behind the map, so the routing code is untouched. A memory gate prices every point off one line in
+  the tokens a rank trains, the row's measured growth of its peak plus the allocator's share of the card, and
+  refuses a point it prices over 95 percent of the card. A refusal leaves the contiguous layout in place instead
+  of failing the launch.
 
   gpt-oss scores its loss inside Liger's own training forward, so the supervised row gather is bound there:
   halo/model_loading/liger/cross_entropy.py wraps the delegated loss and hands it only the rows that carry a
@@ -107,7 +108,7 @@ result:
     repeats a side, HALO_EP_PLACEMENT_WARMUP=4 on both launches, and the kit withheld its block, so it is not a
     result and it is not a headline here. The planned replacement, which fills these fields, is the
     gptoss-ep8-placement-final row on 2026-12-10, launched from  once its reserve releases, three repeats a
-    side plus one discarded warm-up a side, priced at $98 to $105 with a $140 cap, and gated on a CPU fit check at
+    side plus one discarded warm-up a side, priced at $98 to $105 with a $120 cap, and gated on a CPU fit check at
     every judged point first. Checks that passed on every P1 repeat: finite_loss, batch_digests, step1_loss,
     loss_mean. Peak allocated GiB, base/head: seq 8k, batch 2 98.59/109.82. Median seconds from launch to the start
     of the measured window, base/head: not recorded. Whole launch seconds, base/head: 79 to 82 a side at 8192x2, the
@@ -210,7 +211,7 @@ notes: >-          # free form: anything else the judges should know
   is the side that ran out of repeat to repeat room, 118.74 GiB allocated against a 140.40 GiB card whose limit
   is 133.38 GiB with a reserve that reached over it, and no head side lever reaches that. The planned run is
   the gptoss-ep8-placement-final row on 2026-12-10 from  once its reserve releases, $98 to $105 with a
-  $140 cap, three repeats a side, after a CPU fit check at every judged point.
+  $120 cap, three repeats a side, after a CPU fit check at every judged point.
 
   Levers on this branch, with the numbers that exist. Expert placement behind HALO_EP_PLACEMENT_WARMUP: the row
   result above, withheld; earlier A/Bs on the same shape gave 1.114x at 11,235 to 12,515 tokens/s/GPU and
@@ -241,10 +242,12 @@ notes: >-          # free form: anything else the judges should know
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   The judged row cannot produce a result block today: 4096x5 is a base side void, the base fitting 1 repeat of
   3 at 118.74 GiB and the head 0 of 3, and 32768x1 fits on neither side, so section 3 stays empty until an
-  administrator answer or an idle node changes that. Placement is calibrated on one row and one model: it
-  refuses every shape past 16,384 tokens a rank, and it prices pressure against 95 percent of the H200 card,
-  so a larger card buys nothing unless the anchors are remeasured. The four warm-up steps it counts cost launch
-  time that was never timed and that sits outside the measured window. The bias fold has no device number and
+  administrator answer or an idle node changes that. Placement is calibrated on one row and one model: one line in
+  the tokens a rank trains, the row's measured growth of its peak plus the allocator's 16 percent share of the
+  card, so it admits a point it prices under 95 percent of the card, about 16,500 tokens a rank on the H200, and a
+  second model or a different card needs its own two numbers rather than a new table. The four warm-up steps it
+  counts cost launch time that was never timed and that sits outside the measured window. The bias fold has no
+  device number and
   its GPU parity test has not been run, so its bit for bit claim rests on the CPU interpreter and on three
   layouts of layer level equality. The shard group lever is in the code and off. Measured on H200 at 8 GPUs
   only, and the launch range is a recorded figure at one shape rather than a per launch reading, with the

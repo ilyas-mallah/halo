@@ -1,8 +1,7 @@
-"""GPT OSS expert placement admission over the shape grid a judged point reaches: the memory plan over every width,
-row count and card, against the head reserved measured on the row (the plan refuses where the head OOMed and holds
-every unmeasured point to the pessimistic bound of its nearest measured anchor above); and through the real trainer
-boundary on two Gloo ranks, where an admitted point moves the expert rows and a refused one keeps the stock path
-output for output."""
+"""GPT OSS expert placement admission: the memory plan over every width, row count and card, as a line in the tokens
+a rank trains rather than a lookup of the judged shapes, and through the real trainer boundary on two Gloo ranks,
+where an admitted point moves the expert rows and a refused one keeps the stock path output for output.
+"""
 
 from __future__ import annotations
 
@@ -15,14 +14,34 @@ import torch
 import torch.distributed as dist
 from torch.multiprocessing.spawn import spawn
 
-from halo.distributed.expert_parallel.placement import placement_memory_plan
+from halo.distributed.expert_parallel.placement import (
+    _HEAD_FIXED_GIB,
+    _HEAD_GIB_PER_1K_TOKENS,
+    _RESERVE_SHARE_PERCENT,
+    placement_memory_plan,
+)
 from tests.cpu.parallelism import test_ep_expert_placement_training as training
 
 GIB = 1024**3
+CARD = 143771 * 1024**2  # the 8x H200 node's reported total, 140.40 GiB; the limit is 133.38 GiB
 # The judged sequence lengths, the batch range of the kit (1 to 12) and the two cards of the row.
-_WIDTHS = (1, 7, 512, 1024, 1537, 2048, 4096, 8192, 16384, 32768, 49152, 65535, 65536)
+_WIDTHS = (1, 7, 512, 1000, 1024, 1537, 2048, 2880, 3000, 4096, 5120, 6144, 8192, 16384, 32768, 49152, 65535, 65536)
 _ROWS = range(1, 13)
 _CARDS = (141, 268)
+# The row's ten judged points and the verdict each one keeps: admitted up to 16,384 tokens a rank, refused above it.
+# These are the decisions the shape table gave, so the line changes no verdict on the judged row.
+_JUDGED = (
+    (1024, 1, True),
+    (1024, 16, True),
+    (2048, 1, True),
+    (2048, 8, True),
+    (4096, 1, True),
+    (4096, 5, False),
+    (8192, 1, True),
+    (8192, 2, True),
+    (16384, 1, True),
+    (32768, 1, False),
+)
 
 
 def _plan(width, rows, card_gib, peak_reserved=0, external=0, exchange=0):
@@ -39,35 +58,72 @@ def test_the_plan_over_the_judged_grid(width, rows, card_gib):
     assert ok is (predicted < limit)
 
 
+@pytest.mark.parametrize(("width", "rows", "admitted"), _JUDGED)
+def test_the_judged_points_keep_their_verdicts(width, rows, admitted):
+    """Every judged point admits or refuses as the measured shape table had it, on the row's own 8x H200 card: the
+    eight points at or under 16,384 tokens a rank admit, 4096x5 at 20,480 and 32768x1 at 32,768 refuse."""
+    assert placement_memory_plan(width, rows, CARD, 0, 0, 0)[0] is admitted, (width, rows)
+
+
 @pytest.mark.parametrize("card_gib", _CARDS)
-def test_every_point_past_the_measured_fit_refuses(card_gib):
-    """The head OOMed at 20,480 tokens and nothing past the 16,384 token fit is measured, so the pessimistic
-    bound refuses every point above 16,384 tokens per rank on both cards: a refusal scores 1.0, an OOM voids."""
+def test_every_shape_at_the_same_tokens_gets_the_same_plan(card_gib):
+    """The plan is a function of the tokens a rank trains and the card, never of the shape that holds them: shapes at
+    one token count get one prediction and one verdict, neighbours the table never listed included. A plan that named
+    a judged shape, or looked its reserved peak up by width and rows, splits one of these groups."""
+    groups = {
+        4608: ((1536, 3), (2304, 2), (4608, 1)),
+        12288: ((1536, 8), (2048, 6), (4096, 3), (12288, 1)),
+        16384: ((1024, 16), (2048, 8), (8192, 2), (16384, 1)),
+        20480: ((4096, 5), (5120, 4), (10240, 2), (2048, 10)),
+        32768: ((16384, 2), (8192, 4), (32768, 1)),
+    }
+    for tokens, shapes in groups.items():
+        plans = {_plan(width, rows, card_gib) for width, rows in shapes}
+        assert len(plans) == 1, (tokens, shapes, plans)
+
+
+def test_the_h200_card_admits_up_to_16384_tokens_a_rank():
+    """On the row's own card one verdict covers every shape: 16,384 tokens a rank admits and 20,480 refuses,
+    whatever width and row count hold them."""
+    for width, rows in ((1024, 16), (2048, 8), (8192, 2), (16384, 1), (4096, 4), (5120, 3)):
+        assert placement_memory_plan(width, rows, CARD, 0, 0, 0)[0], (width, rows)
+    for width, rows in ((4096, 5), (5120, 4), (8192, 3), (16384, 2)):
+        assert not placement_memory_plan(width, rows, CARD, 0, 0, 0)[0], (width, rows)
+
+
+def test_neighbouring_shapes_the_table_never_listed():
+    """Shapes no reading ever priced follow the line on the H200 card: 5120x3 at 15,360 tokens, 3000x5 at 15,000,
+    1000x16 at 16,000 and 1537x10 at 15,370 admit with room, while 5120x4 at 20,480 refuses exactly as 4096x5 does,
+    and 6144x3 at 18,432 refuses where 5120x3 admits."""
+    for width, rows in ((5120, 3), (3000, 5), (1000, 16), (1537, 10)):
+        ok, predicted, limit = placement_memory_plan(width, rows, CARD, 0, 0, 0)
+        assert ok and predicted < limit, (width, rows)
+    for width, rows in ((5120, 4), (6144, 3), (2880, 6), (1024, 17)):
+        ok, predicted, limit = placement_memory_plan(width, rows, CARD, 0, 0, 0)
+        assert not ok and predicted >= limit, (width, rows)
+
+
+def test_the_line_holds_the_measured_anchors():
+    """The allocated part of the line stands at the head peaks the placement run measured, and the reserved part never
+    under the widest reserved reading at that token count: 23.98 allocated at 1,024 tokens a rank, 63.88 at 8,192 and
+    109.86 at 16,384, against 24.0 GiB reserved at 1,024 tokens and 132.6 at 16,384 (the 2,048x8 reading, above the
+    123.2 GiB one at 8,192x2). The line is the row's measurement, not a shape's."""
+    share = CARD * _RESERVE_SHARE_PERCENT // 100
+    for tokens, allocated in ((1024, 23.98), (8192, 63.88), (16384, 109.86)):
+        modeled = (_HEAD_FIXED_GIB + _HEAD_GIB_PER_1K_TOKENS * tokens / 1024) * GIB
+        assert abs(modeled / GIB - allocated) < 1.1, (tokens, modeled / GIB, allocated)
+    for tokens, reserved in ((1024, 24.0), (16384, 132.6)):
+        modeled = (_HEAD_FIXED_GIB + _HEAD_GIB_PER_1K_TOKENS * tokens / 1024) * GIB
+        assert (modeled + share) / GIB >= reserved, (tokens, (modeled + share) / GIB, reserved)
+
+
+def test_every_point_past_the_line_refuses():
+    """Past the token count the line prices at the limit, about 16,500 a rank on the H200 card, every point refuses:
+    a refusal scores 1.0 and keeps the contiguous layout, an OOM voids the entry."""
     for width in _WIDTHS:
         for rows in _ROWS:
-            if width * rows > 16384:
-                ok, predicted, _ = _plan(width, rows, card_gib)
-                assert not ok and predicted >= card_gib * GIB, (width, rows, card_gib)
-
-
-@pytest.mark.parametrize("card_gib", _CARDS)
-def test_the_measured_fit_points_admit(card_gib):
-    """Every judged point at or under 16,384 tokens per rank admits at its measured bound: 24.0 GiB at 1,024
-    tokens, 123.2 at the measured 8192x2 fit, and the pessimistic 132.6 above (the 2048x8 fit, 94.1 percent of the
-    141 GiB card)."""
-    for width, rows, held in (
-        (1024, 1, 24.0),
-        (1024, 16, 132.6),
-        (1537, 5, 132.6),
-        (2048, 1, 132.6),
-        (2048, 8, 132.6),
-        (4096, 1, 132.6),
-        (8192, 1, 132.6),
-        (8192, 2, 123.2),
-        (16384, 1, 132.6),
-    ):
-        ok, predicted, limit = _plan(width, rows, card_gib)
-        assert ok and int(held * GIB) <= predicted < limit, (width, rows, card_gib)
+            if width * rows > 16600:
+                assert not placement_memory_plan(width, rows, CARD, 0, 0, 0)[0], (width, rows)
 
 
 @pytest.mark.parametrize("card_gib", _CARDS)
@@ -97,35 +153,16 @@ def test_a_past_reserve_lifts_the_prediction_and_never_lowers_it():
     assert not refused[0] and refused[1] == 134 * GIB
 
 
-def test_the_measured_oom_point_refuses_on_every_card():
-    """4096x5 holds 20,480 tokens, the measured OOM anchor where the head failed three of three repeats: the plan
-    refuses it on both cards, and the unseen 5120x4 at the same tokens with it."""
-    for card_gib in _CARDS:
-        for width, rows in ((4096, 5), (5120, 4)):
-            ok, predicted, _ = _plan(width, rows, card_gib)
-            assert not ok and predicted >= card_gib * GIB, (width, rows, card_gib)
-
-
-@pytest.mark.parametrize(("width", "rows"), ((4096, 6), (3072, 7), (8192, 3)))
-def test_an_unseen_shape_past_the_measured_fit_refuses(width, rows):
-    """The unseen shapes hold 21,504 to 24,576 tokens per rank, past the last measured fit: the pessimistic bound
-    prices them at the measured OOM and refuses on both cards."""
-    for card_gib in _CARDS:
-        ok, predicted, _ = _plan(width, rows, card_gib)
-        assert not ok and predicted >= card_gib * GIB, (width, rows, card_gib)
-
-
-def test_the_line_holds_the_measured_fit_margin():
-    """The measured fits peak at 132.6 of 141 GiB, 94.1 percent: the 95 percent line the gate refuses at sits just
-    past the measurement, so the fraction is justified by the data and the fits keep their margin."""
-    for width, rows, held in ((1024, 1, 24.0), (2048, 8, 132.6)):
-        ok, predicted, limit = _plan(width, rows, 141)
-        assert ok and int(held * GIB) <= predicted < limit, (width, rows)
-        assert held / 141 < 0.95
+def test_the_line_holds_the_fit_margin_on_h200():
+    """At 16,384 tokens a rank the line prices 132.8 of 140.40 GiB, just over the 132.6 GiB reserved peak measured
+    there and inside the 133.38 GiB limit: the 95 percent line keeps the margin the measurement showed."""
+    ok, predicted, limit = placement_memory_plan(16384, 1, CARD, 0, 0, 0)
+    assert ok and 132.6 * GIB <= predicted < limit
+    assert predicted / CARD < 0.95
 
 
 def test_the_grid_never_prices_a_point_below_a_smaller_one():
-    """Across the whole grid the prediction never falls as the point grows: no sawtooth from the table lookup."""
+    """Across the whole grid the prediction never falls as the point grows: no sawtooth from a table lookup."""
     seen = {}
     for width in _WIDTHS:
         for rows in _ROWS:
@@ -136,17 +173,18 @@ def test_the_grid_never_prices_a_point_below_a_smaller_one():
         assert ordered[index][1] >= ordered[index - 1][1], (ordered[index - 1], ordered[index])
 
 
-# (width, rows, card GiB, engaged): the fit at off block widths and odd batches, the reference point, the measured
-# OOM point on both cards, a batch heavy point past the measured fit, the 32k long sequence point and a point past
-# the card.
+# (width, rows, card GiB, engaged): the fit at off block widths and odd batches, the reference point, the refused
+# points of the row's own card, batch heavy and 32k points past the line on a larger one, and a point past the card.
 _POINTS = (
     (1024, 1, 141, True),
     (1537, 5, 141, True),
+    (5120, 3, 141, True),
     (8192, 2, 141, True),
     (4096, 5, 141, False),
-    (4096, 5, 268, False),
+    (6144, 3, 141, False),
+    (4096, 5, 268, True),
     (8192, 6, 268, False),
-    (32768, 1, 268, False),
+    (32768, 2, 268, False),
     (65535, 12, 268, False),
 )
 

@@ -2,8 +2,8 @@
 """Fit check for the gpt-oss-20b-sft-ep8 head at every point the judged sweep resolves, on CPU.
 
 Two predictors the code already ships price each point: the placement gate
-(``halo.distributed.expert_parallel.placement.placement_memory_plan``, whose bounds are the head's measured reserved
-peaks) admits or refuses the shape, and the checkpoint-plan predictor
+(``halo.distributed.expert_parallel.placement.placement_memory_plan``, whose bound is the row's own line in the tokens
+a rank trains plus the allocator's share of the card) admits or refuses the shape, and the checkpoint-plan predictor
 (``halo.models.gradient_checkpointing_plan``) prices a recompute policy from one fully checkpointed step. Nothing here
 runs a kernel: the inputs are the per-point peak allocated readings of the placement runs and the row's own measured
 growth of peak against tokens per rank, and every assumption is named where it is made.

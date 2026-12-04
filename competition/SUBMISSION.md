@@ -20,8 +20,9 @@ experts can share a rank and every rank pays for its busiest block. With `HALO_E
 branch counts routed tokens per expert per layer over the first four steps, fits an equal size permutation of the
 expert to slot map per layer by sending the busiest remaining expert to the least loaded rank, and moves the
 expert weights and optimizer rows once, with the router's expert ids held stable behind the map. A memory gate
-holds each shape to its measured head reserve and refuses the shapes past it, leaving the contiguous layout in
-place rather than failing the launch. gpt-oss scores its loss inside Liger's own training forward, so the
+prices every point off one line in the tokens a rank trains, the row's measured growth of its peak plus the
+allocator's share of the card, and refuses a point it prices over 95 percent of the card, which leaves the
+contiguous layout in place rather than failing the launch. gpt-oss scores its loss inside Liger's own training forward, so the
 supervised row gather is bound there: only the rows that carry a label reach the rows by vocabulary projection,
 which shrinks that projection and its chunk. The gpt-oss spec also makes the fused linear cross entropy its
 default, so the row reaches the fused head with no recipe key and the recipe file stays byte identical to the
@@ -55,8 +56,10 @@ here.
 ## Limits
 
 The row cannot produce a judged block today, because 4096x5 is a base side void and 32768x1 fits on neither side.
-Placement is calibrated on this row and this model, refuses every shape past 16,384 tokens a rank, and prices
-pressure against 95 percent of the H200 card. The four warm-up steps it counts cost launch time that was never
+Placement is calibrated on this row and this model: one line in the tokens a rank trains, the row's measured growth
+of its peak plus the allocator's 16 percent share of the card, so it admits a point it prices under 95 percent of
+the card, about 16,500 tokens a rank on the H200, and a second model or a different card needs its own two numbers.
+The four warm-up steps it counts cost launch time that was never
 timed. The bias fold has no device number and its GPU parity test has not been run, so its bit for bit claim rests
 on the CPU work. Measured on H200 at 8 GPUs only.
 

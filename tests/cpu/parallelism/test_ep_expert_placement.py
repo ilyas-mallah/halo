@@ -47,9 +47,14 @@ def test_placement_plan_uses_measured_reserve_and_refuses_at_limit():
 
 
 def test_placement_plan_admits_reference_and_refuses_edge_on_h200():
-    assert placement_memory_plan(8192, 2, 143771 * 1024**2, 0, 0, GIB)[0]
+    """The reference point keeps its margin with the exchange a launch carries, four banks of the row's expert plane
+    (4 x 5,760 x 2,880 x 2 bytes, 0.12 GiB): a whole gibibyte more than that prices it over the line, and so does
+    any point past 16,384 tokens a rank."""
+    card = 143771 * 1024**2
+    assert placement_memory_plan(8192, 2, card, 0, 0, 4 * 5760 * 2880 * 2)[0]
+    assert not placement_memory_plan(8192, 2, card, 0, 0, GIB)[0]
     for width, rows in [(8192, 3), (4096, 6), (2048, 12)]:
-        assert not placement_memory_plan(width, rows, 143771 * 1024**2, 0, 0, GIB)[0]
+        assert not placement_memory_plan(width, rows, card, 0, 0, GIB)[0]
 
 
 def _wrapped(dtype: torch.dtype, row: tuple[int, ...] = ROW) -> tuple[EPGptOssMoELayer, EPGptOssMoELayer]:
