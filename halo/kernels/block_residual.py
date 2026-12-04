@@ -3,13 +3,15 @@ unweighted norm, block matmuls and block softmax as one Triton kernel pair per p
 that returns the block, partial and query gradients. Shape and device gates live on
 ``supports_fused_block_attention_residual``; the eager chain stays the fallback."""
 
-
 from __future__ import annotations
+
+from typing import cast
 
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.runtime.jit import JITFunction
 
 # The finished blocks of Inkling-2-Small's 48 layers in blocks of 6 peak at 8, so 9 stacked states; the tile is a power
 # of two as ``tl.arange`` takes.
@@ -24,7 +26,7 @@ _NORM_EPS = 1e-6
 
 
 def _block(hidden: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(hidden))
+    return min(_MAX_BLOCK, cast(int, triton.next_power_of_2(hidden)))
 
 
 def _shape_message(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> str | None:
@@ -39,7 +41,9 @@ def _shape_message(block_states: torch.Tensor, partial: torch.Tensor, query: tor
         return f"an attention residual reads at most {_MAX_SLOTS - 1} finished blocks, got {blocks}"
     expected_partial = (*block_states.shape[:-2], hidden)
     if partial.shape != expected_partial:
-        return f"partial states of shape {tuple(partial.shape)} do not match the block states' {tuple(expected_partial)}"
+        return (
+            f"partial states of shape {tuple(partial.shape)} do not match the block states' {tuple(expected_partial)}"
+        )
     if query.dim() != 2 or query.shape[1] != hidden:
         return f"queries of shape {tuple(query.shape)} do not read {hidden} features"
     if query.shape[0] < 1 or query.shape[0] > _MAX_QUERIES:
@@ -222,6 +226,7 @@ def _block_residual_bwd_kernel(
 
     # ``ds[b, h] = sum_q dscores[b, q] * scale * query[q, h] + sum_q weights[b, q] * dout[q, h]``, then the norm's
     # ``sum_h ds * x`` reduction.
+    # Keep queries on the last axis in both passes so Triton does not lower the sums to TF32 dots.
     norm_dot = tl.zeros((BLOCK_SLOTS,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_HIDDEN):
         cols = start + tl.arange(0, BLOCK_HIDDEN)
@@ -307,6 +312,7 @@ def _block_residual_dquery_kernel(
     col_in = cols < hidden
     slots = blocks + 1
     acc = tl.zeros((BLOCK_HIDDEN,), dtype=tl.float32)
+    correction = tl.zeros((BLOCK_HIDDEN,), dtype=tl.float32)
     for p in range(0, positions):
         rstd = tl.load(rstd_ptr + p * slots + slot_offs, mask=slot_offs < slots, other=0.0)
         pbase = p * blocks
@@ -323,7 +329,11 @@ def _block_residual_dquery_kernel(
             mask=slot_offs < slots,
             other=0.0,
         )
-        acc += tl.sum((x * rstd[:, None]) * dscores[:, None], axis=0)
+        # Compensate for rounding over long sequences.
+        contribution = tl.sum((x * rstd[:, None]) * dscores[:, None], axis=0) - correction
+        updated = acc + contribution
+        correction = (updated - acc) - contribution
+        acc = updated
     acc = acc * scale
     tl.store(dquery_ptr + q * hidden + cols, acc, mask=col_in)
 
@@ -344,7 +354,7 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
         out = torch.empty((*leading, num_queries, hidden), device=block_states.device, dtype=torch.float32)
         rstd = torch.empty((positions, slots), device=block_states.device, dtype=torch.float32)
         weights = torch.empty((positions, slots, num_queries), device=block_states.device, dtype=torch.float32)
-        _block_residual_fwd_kernel[(positions,)](
+        cast(JITFunction, _block_residual_fwd_kernel)[(positions,)](
             block_states,
             partial,
             query,
@@ -380,7 +390,7 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
         dblocks = torch.empty_like(block_states)
         dpartial = torch.empty_like(partial)
         dscores = torch.empty((positions, blocks + 1, num_queries), device=block_states.device, dtype=torch.float32)
-        _block_residual_bwd_kernel[(positions,)](
+        cast(JITFunction, _block_residual_bwd_kernel)[(positions,)](
             block_states,
             partial,
             query,
@@ -404,7 +414,7 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
         if ctx.needs_input_grad[2]:
             dquery = torch.empty_like(query)
             grid = (num_queries, triton.cdiv(hidden, _block(hidden)))
-            _block_residual_dquery_kernel[grid](
+            cast(JITFunction, _block_residual_dquery_kernel)[grid](
                 block_states,
                 partial,
                 rstd,

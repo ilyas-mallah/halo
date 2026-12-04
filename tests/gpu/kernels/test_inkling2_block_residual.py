@@ -1,8 +1,8 @@
-"""Inkling 2's fused block attention residual against the eager fp32 chain transformers ships for the module: forward
-and the block states', partial state's and query's gradients, fp32 and bf16, at one and three queries and up to the full
-eight-block stack, including the 4096-position shapes of the reference run. The fused form computes the same
-``softmax_blocks(rms_norm(cat(blocks, partial)) @ query.T / sqrt(hidden))`` and its analytic backward, so the difference
-is the reduction order and the bf16 casts, bounded well below what a wrong formula would give."""
+"""Inkling 2's fused block attention residual against the upstream eager formula evaluated in fp64.
+
+Check the forward and all three gradients with fp32 and bf16 states at one and three queries, through the full
+eight-block stack and 4096 positions.
+"""
 
 import torch
 
@@ -10,8 +10,7 @@ from halo.kernels.block_residual import fused_block_attention_residual
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
-# Forward and the query's gradient are always fp32 (the chain casts the states and the query is an fp32 parameter), so
-# their bound is the reduction's reorder alone.
+# Bound fp32 rounding in the forward and query gradient against the fp64 reference.
 _FP32 = 1e-6
 # bf16: the block and partial gradients store back into bf16 leaves, so a reduction reorder moves a value past a
 # rounding boundary in at most a few columns.
@@ -20,10 +19,10 @@ _SEQ = 4096
 
 
 def _eager(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> tuple[torch.Tensor, ...]:
-    stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).float()
+    stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).double()
     hidden = stacked.shape[-1]
     s = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + 1e-6)
-    q = query.float().view(-1, hidden)
+    q = query.double().view(-1, hidden)
     weights = (s @ q.T * hidden**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ s).unbind(-2)
 
@@ -50,18 +49,18 @@ def _residual(device, dtype, positions, blocks, hidden, num_queries) -> None:
     got_partial = partial.clone().requires_grad_(True)
     got_query = query.clone().requires_grad_(True)
     got = fused_block_attention_residual(got_block, got_partial, got_query)
-    sum((output * grad).sum() for output, grad in zip(got, grads, strict=False)).backward()
+    got_grads = torch.autograd.grad(got, (got_block, got_partial, got_query), grads)
 
     ref_block = block_states.clone().requires_grad_(True)
     ref_partial = partial.clone().requires_grad_(True)
     ref_query = query.clone().requires_grad_(True)
     reference = _eager(ref_block, ref_partial, ref_query)
-    sum((output * grad).sum() for output, grad in zip(reference, grads, strict=False)).backward()
+    ref_grads = torch.autograd.grad(reference, (ref_block, ref_partial, ref_query), grads)
 
     assert fro_rel_err(torch.stack(got), torch.stack(reference)) <= _FP32
-    assert fro_rel_err(got_block.grad, ref_block.grad) <= state_tol
-    assert fro_rel_err(got_partial.grad, ref_partial.grad) <= state_tol
-    assert fro_rel_err(got_query.grad, ref_query.grad) <= _FP32
+    assert fro_rel_err(got_grads[0], ref_grads[0]) <= state_tol
+    assert fro_rel_err(got_grads[1], ref_grads[1]) <= state_tol
+    assert fro_rel_err(got_grads[2], ref_grads[2]) <= _FP32
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual_kernel")
@@ -79,7 +78,9 @@ def run(ctx):
         ):
             name = f"{label}_{positions}x{blocks}x{hidden}_q{num_queries}"
             record_check(
-                checks, name, lambda d=dtype, p=positions, b=blocks, h=hidden, q=num_queries: _residual(device, d, p, b, h, q)
+                checks,
+                name,
+                lambda d=dtype, p=positions, b=blocks, h=hidden, q=num_queries: _residual(device, d, p, b, h, q),
             )
     return {"checks": checks}
 

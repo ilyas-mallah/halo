@@ -6,9 +6,12 @@ by a process that set ``TRITON_INTERPRET=1`` before ``halo.kernels.block_residua
 from __future__ import annotations
 
 import math
+from typing import cast
 
 import torch
+from triton.runtime.jit import JITFunction
 
+from halo.kernels import block_residual
 from halo.kernels.block_residual import fused_block_attention_residual
 
 # The GPU test's fp32 bound: the only difference is the reduction order over the features and the positions.
@@ -79,17 +82,17 @@ def _forward_and_gradients(positions: int, blocks: int, hidden: int, num_queries
     got_partial = partial.clone().requires_grad_(True)
     got_query = query.clone().requires_grad_(True)
     got = fused_block_attention_residual(got_block, got_partial, got_query)
-    sum((output * grad).sum() for output, grad in zip(got, grads, strict=False)).backward()
+    got_grads = torch.autograd.grad(got, (got_block, got_partial, got_query), grads)
 
     ref_block = block_states.clone().requires_grad_(True)
     ref_partial = partial.clone().requires_grad_(True)
     ref_query = query.clone().requires_grad_(True)
     reference = _eager(ref_block, ref_partial, ref_query)
-    sum((output * grad).sum() for output, grad in zip(reference, grads, strict=False)).backward()
+    ref_grads = torch.autograd.grad(reference, (ref_block, ref_partial, ref_query), grads)
 
     return (
-        (torch.stack(got), got_block.grad, got_partial.grad, got_query.grad),
-        (torch.stack(reference), ref_block.grad, ref_partial.grad, ref_query.grad),
+        (torch.stack(got), *got_grads),
+        (torch.stack(reference), *ref_grads),
     )
 
 
@@ -114,6 +117,24 @@ def gradient_findings(positions: int, blocks: int, hidden: int, num_queries: int
     )
 
 
+def query_accumulation_findings() -> list[str]:
+    """Keep contributions below one ULP of the running sum when the large terms cancel."""
+    tiny = 2.0**-26
+    terms = torch.tensor([1.0, *([tiny] * 8), -1.0])
+    positions = terms.numel()
+    hidden = 32
+    blocks = torch.zeros(positions, 1, hidden)
+    partial = torch.ones(positions, hidden)
+    rstd = torch.ones(positions, 2)
+    dscores = torch.stack((torch.zeros_like(terms), terms), dim=-1).unsqueeze(-1)
+    gradient = torch.empty(1, hidden)
+    cast(JITFunction, block_residual._block_residual_dquery_kernel)[(1, 1)](
+        blocks, partial, rstd, dscores, gradient, positions, hidden, 1, 1, 1.0, BLOCK_HIDDEN=hidden, BLOCK_SLOTS=16
+    )
+    expected = torch.full_like(gradient, terms.double().sum().item())
+    return _differences("long query sum", (("query gradient", gradient, expected),))
+
+
 def control_findings() -> list[str]:
     """The comparison on a backward that omits the unweighted norm's mean shift (``dx = rstd * ds`` without the
     ``- x * rstd^3 * mean(ds * x)`` term): the block and partial gradients are each caught by name."""
@@ -125,7 +146,7 @@ def control_findings() -> list[str]:
     got_partial = partial.clone().requires_grad_(True)
     got_query = query.clone().requires_grad_(True)
     got = fused_block_attention_residual(got_block, got_partial, got_query)
-    sum((output * grad).sum() for output, grad in zip(got, grads, strict=False)).backward()
+    block_grad, partial_grad = torch.autograd.grad(got, (got_block, got_partial), grads)
 
     # The correct gradient with respect to the normalized states, then scaled by rstd only.
     stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).float()
@@ -143,7 +164,7 @@ def control_findings() -> list[str]:
     return _differences(
         "control",
         (
-            ("block gradient", got_block.grad, wrong[:, :blocks]),
-            ("partial gradient", got_partial.grad, wrong[:, blocks]),
+            ("block gradient", block_grad, wrong[:, :blocks]),
+            ("partial gradient", partial_grad, wrong[:, blocks]),
         ),
     )

@@ -55,6 +55,11 @@ def test_the_gradients_match_the_eager_chain(positions, blocks, hidden, num_quer
     assert probe_findings(probe, _MARKER) == []
 
 
+def test_the_query_gradient_keeps_small_contributions_when_large_terms_cancel():
+    probe = _PROBE.format(check="query_accumulation_findings", marker=_MARKER, args="")
+    assert probe_findings(probe, _MARKER) == []
+
+
 def test_the_comparison_catches_a_backward_that_drops_the_mean_shift():
     probe = _PROBE.format(check="control_findings", marker=_MARKER, args="")
     findings = probe_findings(probe, _MARKER)
@@ -62,26 +67,6 @@ def test_the_comparison_catches_a_backward_that_drops_the_mean_shift():
         "block gradient",
         "partial gradient",
     ], findings
-
-
-def test_the_backward_reductions_keep_full_fp32_precision():
-    """The two query-direction reductions that feed the block and partial gradients must stay full fp32. Triton lowers a
-    broadcast multiply plus ``tl.sum`` over that axis to a tensor-core ``tt.dot`` at the default tf32 precision, which
-    drops the block and partial gradients to about 3e-4 relative error against the fp32 tolerance of 1e-6. The reductions
-    reduce over the last axis after a transpose so they stay elementwise, and this asserts the compiled backward carries
-    no tf32 dot. It fails on the buggy source and passes after the fix, without a GPU."""
-    shared = {
-        "BLOCK_HIDDEN": 128,
-        "BLOCK_SLOTS": block_residual._MAX_SLOTS,
-        "BLOCK_QUERIES": block_residual._MAX_QUERIES,
-    }
-    signature = _signature(block_residual._block_residual_bwd_kernel, shared, ("scale", "eps"))
-    target = GPUTarget("cuda", 90, 32)
-    ttgir = triton.compile(
-        ASTSource(fn=block_residual._block_residual_bwd_kernel, signature=signature, constexprs=shared),
-        target=target,
-    ).asm["ttgir"]
-    assert "inputPrecision = tf32" not in ttgir
 
 
 def _signature(kernel, constexprs: dict, floats: tuple[str, ...]) -> dict:
@@ -121,6 +106,8 @@ def test_the_kernels_compile_for_every_target(target):
         assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"], (
             f"{kernel.__name__} not compiled for sm_{target.arch}"
         )
+        if kernel is block_residual._block_residual_bwd_kernel:
+            assert "inputPrecision = tf32" not in asm["ttgir"], f"TF32 state gradient on sm_{target.arch}"
 
 
 if __name__ == "__main__":
