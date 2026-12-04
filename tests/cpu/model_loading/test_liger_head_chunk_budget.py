@@ -210,11 +210,15 @@ def test_the_delegated_forward_takes_the_budget(monkeypatch):
     capture = _Capture()
     monkeypatch.setattr(gpt_oss, "LigerForCausalLMLoss", capture)
     assert anchor_delegated_fused_head("gpt_oss", 8) is True
-    gpt_oss.LigerForCausalLMLoss(hidden_states=None, lm_head_weight=None, labels=None, chunk_mem_const=8)
+    gpt_oss.LigerForCausalLMLoss(
+        hidden_states=None, lm_head_weight=None, labels=None, hidden_size=None, chunk_mem_const=8
+    )
     assert capture.calls[-1]["chunk_mem_const"] == 8
     # Re-anchored from the original, so a second application does not stack another budget on the first.
     assert anchor_delegated_fused_head("gpt_oss", 4) is True
-    gpt_oss.LigerForCausalLMLoss(hidden_states=None, lm_head_weight=None, labels=None, chunk_mem_const=8)
+    gpt_oss.LigerForCausalLMLoss(
+        hidden_states=None, lm_head_weight=None, labels=None, hidden_size=None, chunk_mem_const=8
+    )
     assert capture.calls[-1]["chunk_mem_const"] == 4
     assert len(capture.calls) == 2
 

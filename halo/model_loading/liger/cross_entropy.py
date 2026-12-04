@@ -163,16 +163,85 @@ def head_chunk_budget(model_config) -> int | None:
     return getattr(model_config, LIGER_HEAD_CHUNK_BUDGET_ATTR, None)
 
 
+def _supervised_rows(
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    *,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    return_predicted_tokens: bool = False,
+    return_z_loss: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``(hidden_states, shift_labels)`` holding only the rows the loss scores, or ``None`` where the stock call has
+    to run as it stands. About a quarter of the tokens an SFT batch of this corpus carries are masked, and a masked
+    row enters neither the loss nor the head's gradient, so projecting it through ``[V, H]`` only costs the head's
+    chunk time: the gather is the same arithmetic over the same supervised rows, with the zeros removed. The stock
+    call stays for a forward with no labels to mask by, tensors the row mask cannot index, a batch with nothing
+    supervised (the kernel divides by its length), a per-row return whose shape the caller indexes (predicted
+    tokens), and a z loss whose own sum spans the masked rows."""
+    if return_predicted_tokens or return_z_loss:
+        return None
+    if shift_labels is None:
+        if labels is None:
+            return None
+        shift_labels = nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    rows = hidden_states.reshape(-1, hidden_states.shape[-1])
+    targets = shift_labels.reshape(-1).to(rows.device)
+    if targets.numel() != rows.shape[0]:
+        return None
+    supervised = targets != ignore_index
+    if not bool(supervised.any()):
+        return None
+    return rows[supervised], targets[supervised]
+
+
 def _anchored_fused_loss(loss_fn: Callable, budget: int | None) -> Callable:
-    """``loss_fn`` with this run's head chunk budget, overriding the budget its caller passes, as the kernel's own
-    default would otherwise win. Re-anchoring unwraps the previous wrapper, so two applications do not stack."""
+    """``loss_fn`` with this run's head chunk budget and only the supervised rows: the budget overrides the one its
+    caller passes, as the kernel's own default would otherwise win, and the gather keeps the masked rows off the
+    head. Re-anchoring unwraps the previous wrapper, so two applications do not stack. The parameters mirror
+    ``LigerForCausalLMLoss``, which is how Liger's own forward calls it."""
     original = getattr(loss_fn, _UNANCHORED_LOSS, loss_fn)
 
     @functools.wraps(original)
-    def fused_loss(*args, **kwargs) -> object:
+    def fused_loss(
+        hidden_states,
+        lm_head_weight,
+        labels,
+        hidden_size,
+        num_items_in_batch=None,
+        ignore_index: int = LABEL_IGNORE_INDEX,
+        shift_labels=None,
+        final_logit_softcapping=None,
+        return_token_accuracy: bool = False,
+        return_predicted_tokens: bool = False,
+        **kwargs,
+    ) -> object:
+        rows = _supervised_rows(
+            hidden_states,
+            labels,
+            shift_labels,
+            ignore_index=ignore_index,
+            return_predicted_tokens=return_predicted_tokens,
+            return_z_loss=kwargs.get("return_z_loss", False),
+        )
+        if rows is not None:
+            hidden_states, shift_labels = rows
+            labels = None
         if budget is not None:
             kwargs["chunk_mem_const"] = budget
-        return original(*args, **kwargs)
+        return original(
+            hidden_states=hidden_states,
+            lm_head_weight=lm_head_weight,
+            labels=labels,
+            hidden_size=hidden_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            final_logit_softcapping=final_logit_softcapping,
+            return_token_accuracy=return_token_accuracy,
+            return_predicted_tokens=return_predicted_tokens,
+            **kwargs,
+        )
 
     setattr(fused_loss, _UNANCHORED_LOSS, original)
     return fused_loss
@@ -197,7 +266,8 @@ def anchor_delegated_fused_head(model_type: str, budget: int | None) -> bool:
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them and the
+    supervised rows alone reaching the head."""
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -207,13 +277,24 @@ def _fused_causal_lm_loss(
         )
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel.
+    # use_liger_kernel. The masked rows leave before it, so they never reach the head's projection.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     budget = head_chunk_budget(model.config)
     if budget is not None:
         kwargs = {**kwargs, "chunk_mem_const": budget}
+    rows = _supervised_rows(
+        fused_hidden_states,
+        labels,
+        shift_labels,
+        ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
+        return_predicted_tokens=kwargs.get("return_predicted_tokens", False),
+        return_z_loss=kwargs.get("return_z_loss", False),
+    )
+    if rows is not None:
+        fused_hidden_states, shift_labels = rows
+        labels = None
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
