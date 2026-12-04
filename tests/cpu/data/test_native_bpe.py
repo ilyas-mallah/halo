@@ -10,8 +10,10 @@ import pickle
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -485,7 +487,7 @@ def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(library, monkeypatch):
+def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(library, monkeypatch, caplog):
     backend = _tokenizer(_O200K, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     at_cap = "a" * 384
@@ -503,7 +505,9 @@ def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(librar
         return stock_rows(lengths, ids, texts, rows, cap, eos)
 
     monkeypatch.setattr(native, "_stock_rows", check_stock_rows)
-    lengths, ids = native.encode(batch, None, None, None)
+    with caplog.at_level("INFO", logger=native_bpe.__name__):
+        lengths, ids = native.encode(batch, None, None, None)
+    assert caplog.messages.count("The stock tokenizer encodes 1 of this batch's rows") == 1
     for text, row in zip(batch, np.split(ids, np.cumsum(lengths)[:-1]), strict=True):
         assert row.tolist() == backend.encode(text, add_special_tokens=False).ids
 
@@ -769,6 +773,45 @@ def test_a_backend_that_changed_after_its_file_was_read_encodes_with_its_own_tab
         assert native.encode(rows, None, None, None)[1].tolist() == sum(stock, [])
     assert "differs from its tokenizer.json" in caplog.text
     assert native.serialized == backend.to_str()
+
+
+def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(library, monkeypatch):
+    backend = _tokenizer(_TEKKEN, True)
+    ahead = native_bpe.build_native_bpe(backend, str(library))
+    assert ahead is not None
+    backend.add_special_tokens(["<|new|>"])
+    native = native_bpe.NativeBpe(ahead.library, backend, ahead.tables, None)
+    column = pa.chunked_array([pa.array(["quick<|new|>fox"])])
+    entered, release = threading.Event(), threading.Event()
+    encode = native.lib.native_bpe_encode_arrow
+
+    def pause_first(model, *args):
+        if not entered.is_set():
+            tables = native.tables
+            entered.set()
+            assert release.wait(5)
+            if tables is not native.tables:
+                return -1
+        return encode(model, *args)
+
+    def encode_rows():
+        return native.encode_arrow(column, None, None, 2, with_mask=False)
+
+    monkeypatch.setattr(native.lib, "native_bpe_encode_arrow", pause_first)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(encode_rows)
+        try:
+            assert entered.wait(5)
+            second = pool.submit(encode_rows)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.5)
+        finally:
+            release.set()
+    stock = backend.encode("quick<|new|>fox", add_special_tokens=False).ids
+    for future in (first, second):
+        result = future.result()
+        assert result is not None
+        assert result["input_ids"].to_pylist() == [stock]
 
 
 def test_a_backend_the_encoder_does_not_cover_after_its_file_was_read_goes_the_stock_way(
