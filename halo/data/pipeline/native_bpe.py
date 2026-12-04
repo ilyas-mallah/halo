@@ -25,7 +25,7 @@ _SOURCE = Path(__file__).with_suffix(".c")
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
 # The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
-_FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
+_FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-pthread", "-Wl,-z,defs")
 _ahead: list = []  # the builds this process started ahead of its loads
 
 
@@ -44,6 +44,21 @@ def build_ahead(*backend: Tokenizer) -> None:
         job.start()
         atexit.register(job.terminate)  # the end of the launch stops a build still running, and joins none for long
         _ahead.append(job)
+
+
+class _ArrowRange(ctypes.Structure):
+    _fields_ = [
+        ("offsets", ctypes.c_void_p),
+        ("text", ctypes.c_void_p),
+        ("valid", ctypes.c_void_p),
+        ("start", ctypes.c_size_t),
+        ("count", ctypes.c_size_t),
+        ("out", ctypes.c_void_p),
+        ("ends", ctypes.c_void_p),
+        ("refused", ctypes.c_void_p),
+        ("kept", ctypes.c_size_t),
+        ("n_refused", ctypes.c_size_t),
+    ]
 
 
 class NativeBpe:
@@ -105,6 +120,93 @@ class NativeBpe:
         except Exception as error:
             return _stock(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
 
+    def encode_arrow(
+        self, column: pa.ChunkedArray, cap: int | None, eos: int | None, workers: int, *, with_mask: bool
+    ) -> pa.Table | None:
+        """Encode plain text buffers and produce compact token columns in source order."""
+        try:
+            max_tokens = 2**31 - 1
+            if eos is not None and not 0 <= eos <= max_tokens:
+                return _stock("direct Arrow text encoding requires a nonnegative 32-bit EOS token id")
+            limit = max_tokens if cap is None else max(0, min(cap, max_tokens))
+            return self._encode_arrow(column, limit, eos, workers, with_mask)
+        except (MemoryError, OverflowError, TypeError, ValueError, pa.ArrowException) as error:
+            return _stock(f"{type(error).__name__} on the Arrow text column: {error}")
+
+    def _encode_arrow(
+        self, column: pa.ChunkedArray, cap: int, eos: int | None, workers: int, with_mask: bool
+    ) -> pa.Table | None:
+        if column.type != pa.string() or column.nbytes >= 1 << 30:
+            return _stock("direct Arrow text encoding requires a string column below 1 GiB")
+        inputs: list[pa.Array] = []
+        buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        ranges: list[_ArrowRange] = []
+        # A fixed row grain gives workers more ranges than threads, so the tail can consume uneven documents.
+        for chunk in column.chunks:
+            validity, offsets, data = chunk.buffers()
+            bounds = np.frombuffer(offsets, dtype=np.int32)
+            for base in range(0, len(chunk), 256):
+                start, count = chunk.offset + base, min(len(chunk) - base, 256)
+                capacity = int(bounds[start + count]) - int(bounds[start]) + count
+                ids = np.empty(capacity, dtype=np.int32)
+                ends = np.empty(count + 1, dtype=np.int32)
+                refused = np.empty((count, 2), dtype=np.int32)
+                inputs.append(chunk.slice(base, count))
+                buffers.append((ids, ends, refused))
+                ranges.append(
+                    _ArrowRange(
+                        *_addresses(offsets, data, validity),
+                        start,
+                        count,
+                        ids.ctypes.data,
+                        ends.ctypes.data,
+                        refused.ctypes.data,
+                    )
+                )
+        jobs = (_ArrowRange * len(ranges))(*ranges)
+        self.lib.native_bpe_encode_arrow(
+            self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos, self.normalize is not None
+        )
+
+        texts = [
+            chunk[int(row)].as_py()
+            for chunk, job, (_, _, refused) in zip(inputs, jobs, buffers, strict=True)
+            for row, _ in refused[: job.n_refused]
+        ]
+        if texts:
+            _stock("individual Arrow rows with NFC candidates or overlong pieces use stock encoding")
+        replacements = iter(self.backend.encode_batch_fast(texts, add_special_tokens=False) if texts else ())
+        arrays = []
+        for job, (ids, ends, refused) in zip(jobs, buffers, strict=True):
+            offsets = ends[: job.kept + 1]
+            array = pa.ListArray.from_arrays(pa.array(offsets), pa.array(ids[: offsets[-1]]))
+            if job.n_refused:
+                pieces = []
+                first = 0
+                for _, slot in refused[: job.n_refused]:
+                    slot = int(slot)
+                    if first < slot:
+                        pieces.append(array.slice(first, slot - first))
+                    stock = next(replacements).ids[:cap]
+                    if eos is not None:
+                        stock.append(eos)
+                    if stock:
+                        pieces.append(pa.array([stock], type=array.type))
+                    first = slot
+                if first < len(array):
+                    pieces.append(array.slice(first))
+                if pieces:
+                    array = pa.concat_arrays(pieces)
+            if len(array):
+                arrays.append(array)
+
+        columns = {"input_ids": pa.chunked_array(arrays, type=pa.list_(pa.int32()))}
+        if with_mask:
+            ones = pa.array(np.ones(max((len(array.values) for array in arrays), default=0), dtype=np.int8))
+            masks = [pa.ListArray.from_arrays(array.offsets, ones.slice(0, len(array.values))) for array in arrays]
+            columns["attention_mask"] = pa.chunked_array(masks, type=pa.list_(pa.int8()))
+        return pa.table(columns)
+
     def _nfc_candidates(self, array: pa.Array) -> list[int]:
         """The rows holding a code point NFC may change; every other row is NFC already."""
         validity, offsets, data = array.buffers()
@@ -132,6 +234,8 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_open.restype, lib.native_bpe_open.argtypes = p, [p, p, p]
     lib.native_bpe_free.restype, lib.native_bpe_free.argtypes = None, [p]
     lib.native_bpe_encode.restype, lib.native_bpe_encode.argtypes = i64, [p, p, p, p, n, i64, i32, i32, p, p]
+    lib.native_bpe_encode_arrow.restype = None
+    lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32, ctypes.c_int]
     lib.native_bpe_nfc_rows.restype, lib.native_bpe_nfc_rows.argtypes = None, [p, p, p, p, i64, p]
     return lib
 

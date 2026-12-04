@@ -17,11 +17,14 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
+from datasets import Dataset
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import compiled_library, native_bpe, native_bpe_classes, native_bpe_tables
 from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.data.preprocessed import tokenization
+from halo.data.preprocessed.metadata import PreprocessingConfig
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
@@ -570,6 +573,43 @@ def test_the_text_map_gives_the_stock_rows(library, monkeypatch, truncate, with_
     with pytest.raises(TypeError) as native_error:
         native_map(surrogate)
     assert str(native_error.value) == str(stock_error.value)
+
+
+@pytest.mark.parametrize("pack_sequences,max_length", [(True, 16), (False, 16), (False, 600)])
+def test_threaded_arrow_tokenization_matches_stock(library, monkeypatch, tmp_path, pack_sequences, max_length):
+    backend = _tokenizer(_QWEN, False, _NFC)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="</s>")
+    rows = (["", None, "ascii", "e\u0301", "x" * 1000, "x" * 1200, "", "last"] + _TEXTS) * 40
+    table = pa.table(
+        {
+            "document": pa.chunked_array([pa.array(["unused", *rows]).slice(1), pa.array(rows[:5])]),
+            "extra": np.zeros(len(rows) + 5, dtype=np.int8),
+        }
+    )
+    dataset = Dataset(table)
+    config = PreprocessingConfig(
+        model_name_or_path="local",
+        mode="text",
+        text_field="document",
+        pack_sequences=pack_sequences,
+        max_length=max_length,
+        num_proc=1,
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
+    stock = tokenization.tokenize_dataset(dataset, tokenizer, config)
+
+    def unexpected_map(*args, **kwargs):
+        pytest.fail("the Arrow path should not pass through a datasets map or filter")
+
+    monkeypatch.setenv(native_bpe.LIBRARY_ENV, str(library))
+    monkeypatch.setattr(tokenization, "coordinated_map", unexpected_map)
+    monkeypatch.setattr(tokenization, "coordinated_filter", unexpected_map)
+    config.num_proc = 4
+    direct = tokenization.tokenize_dataset(dataset, tokenizer, config)
+
+    assert direct.features == stock.features
+    assert direct[:] == stock[:]
 
 
 if __name__ == "__main__":
