@@ -298,7 +298,7 @@ class _ChunkedGlobalAttention(torch.autograd.Function):
         kv_heads = key.shape[1]
         group = heads // kv_heads
         rows = env_int("HALO_CHUNKED_GLOBAL_BWD_ROWS", _CHUNKED_GLOBAL_ROWS)
-        rows = rows if rows > 0 else _CHUNKED_GLOBAL_ROWS
+        rows = min(rows, _CHUNKED_GLOBAL_ROWS) if rows > 0 else _CHUNKED_GLOBAL_ROWS
         query, key, value = to_autocast_dtype(query, key, value)
         q = query.reshape(batch * kv_heads, group, seq, dim).transpose(1, 2).contiguous()
         k = key.reshape(batch * kv_heads, seq, dim)
@@ -354,13 +354,14 @@ class _ChunkedGlobalAttention(torch.autograd.Function):
                 d_scores = weights.mul_(d_probs)
                 if ctx.scaling != 1.0:
                     d_scores.mul_(ctx.scaling)
-                wide = d_scores.to(q.dtype)
+                # Keep the score gradient in fp32: casting it to fp16 here rounds the subnormal grades a
+                # saturated softmax produces to zero, so dQ loses them and the fp32 dK accumulator never sees them.
                 if grad_query is not None:
-                    dq = torch.bmm(wide, k[:, :stop])
+                    dq = bmm_fp32(d_scores, k[:, :stop]).to(q.dtype)
                     grad_query[:, start:stop] = dq.reshape(kv_batches, stop - start, group, dim)
                 if grad_key is not None:
                     chunk = q[:, start:stop].flatten(1, 2)
-                    grad_key[:, :stop].add_(bmm_fp32(wide.transpose(1, 2), chunk))
+                    grad_key[:, :stop].add_(bmm_fp32(d_scores.transpose(1, 2), chunk))
         dq = grad_query.transpose(1, 2).reshape(batch, heads, seq, dim) if grad_query is not None else None
         dk = grad_key.to(k.dtype).reshape(batch, heads // group, seq, dim) if grad_key is not None else None
         dv = grad_value.to(v.dtype).reshape(batch, heads // group, seq, dim) if grad_value is not None else None

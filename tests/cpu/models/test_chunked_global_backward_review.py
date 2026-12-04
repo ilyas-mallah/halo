@@ -4,6 +4,7 @@ from contextlib import nullcontext
 
 import pytest
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 from transformers.masking_utils import sdpa_mask
 
@@ -13,6 +14,7 @@ from tests.common.attention_stubs import causal_attention
 from tests.common.fake_cuda import CudaLike
 
 WIDTH = 512
+DEFAULT_ROWS = 256
 apply = attention._ChunkedGlobalAttention.apply
 
 
@@ -279,6 +281,46 @@ def test_cuda_accumulation_supports_meta(monkeypatch):
     out = apply(*data, 1.0)
     grads = torch.autograd.grad(out, data, torch.empty_like(out))
     assert [(t.shape, t.dtype) for t in grads] == [(t.shape, t.dtype) for t in data]
+
+
+def test_fp16_score_gradient_survives_accumulation():
+    dtype = torch.float16
+    seq = 259
+    query = torch.zeros(1, 1, seq, WIDTH, dtype=dtype)
+    key = torch.zeros_like(query).requires_grad_()
+    value = torch.zeros_like(query)
+    query[..., 0] = 1
+    value[..., 0, 0] = 1
+    upstream = torch.zeros(1, seq, 1, WIDTH, dtype=dtype)
+    upstream[:, 128:, :, 0] = 2**-20
+
+    out = apply(query, key, value, 1.0)
+    got = torch.autograd.grad(out, key, upstream)[0][0, 0, 0, 0]
+    with sdpa_kernel(SDPBackend.MATH):
+        stock = torch.nn.functional.scaled_dot_product_attention(query, key, value, is_causal=True, scale=1.0)
+    stock_grad = torch.autograd.grad(stock, key, upstream.transpose(1, 2))[0][0, 0, 0, 0]
+    key64 = key.detach().double().requires_grad_()
+    expected = reference(query.double(), key64, value.double(), 1.0)
+    grad64 = torch.autograd.grad(expected, key64, upstream.double())[0][0, 0, 0, 0]
+    scalar = grad64.to(dtype)
+    torch.testing.assert_close(stock_grad, scalar, atol=0, rtol=0)
+    torch.testing.assert_close(got, scalar, atol=0, rtol=0)
+
+
+def test_row_override_preserves_workspace_bound(monkeypatch):
+    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD_ROWS", "32768")
+    original = attention._chunked_scores
+    widths = []
+
+    def record(*args):
+        widths.append(args[4] - args[3])
+        return original(*args)
+
+    monkeypatch.setattr(attention, "_chunked_scores", record)
+    q, k, v = inputs(1, 2, 1, 513, torch.bfloat16)
+    out = apply(q, k, v, 1.0)
+    out.sum().backward()
+    assert max(widths) <= DEFAULT_ROWS, f"score chunks used {widths}"
 
 
 if __name__ == "__main__":
