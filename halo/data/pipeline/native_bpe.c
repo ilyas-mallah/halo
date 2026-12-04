@@ -1,3 +1,5 @@
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +39,6 @@ typedef struct {
     const int32_t *added_ids;
     const uint8_t *added_text;
     int style, contractions, max_digits;
-    Symbol symbols[MAX_PIECE];
 } Model;
 
 static size_t table_size(size_t count) {
@@ -154,10 +155,9 @@ static void merge_at(const Model *model, Symbol *symbols, int32_t at) {
 }
 
 /* One symbol per byte, merged lowest rank first, leftmost among equal ranks. */
-static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+static int merge_piece(const Model *model, Symbol *symbols, const uint8_t *text, size_t n, int32_t *out) {
     if (n > MAX_PIECE)
         return -1;
-    Symbol *symbols = model->symbols;
     for (size_t i = 0; i < n; ++i)
         symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1};
     for (size_t i = 0; i < n; ++i)
@@ -177,14 +177,14 @@ static int merge_piece(Model *model, const uint8_t *text, size_t n, int32_t *out
     return count;
 }
 
-static int encode_piece(Model *model, const uint8_t *text, size_t n, int32_t *out) {
+static int encode_piece(const Model *model, Symbol *symbols, const uint8_t *text, size_t n, int32_t *out) {
     if (n == 1) {
         out[0] = model->byte_ids[text[0]];
         return 1;
     }
     if (model->words && (out[0] = whole_word(model, text, n, hash_bytes(text, n))) >= 0)
         return 1; /* a known word is its one id */
-    return merge_piece(model, text, n, out);
+    return merge_piece(model, symbols, text, n, out);
 }
 
 static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **next) {
@@ -330,67 +330,146 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
     return end;
 }
 
-void native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
-                         int64_t count, uint8_t *marks) {
-    for (int64_t row = 0; row < count; ++row) {
-        marks[row] = 0;
-        if (valid && !(valid[row >> 3] >> (row & 7) & 1))
-            continue;
-        const uint8_t *at = text + offsets[row], *end = text + offsets[row + 1], *next;
-        for (; at < end && !marks[row]; at = next)
-            if (*at < 0x80)
-                next = at + 1;
-            else
-                marks[row] = (class_at(model, at, end, &next) & NFC_STOP) != 0;
+static int needs_nfc(const Model *model, const uint8_t *at, const uint8_t *end) {
+    for (const uint8_t *next; at < end; at = next) {
+        if (*at < 0x80)
+            next = at + 1;
+        else if (class_at(model, at, end, &next) & NFC_STOP)
+            return 1;
     }
+    return 0;
 }
 
-/* Output holds one id per byte plus one per row. Returns total ids; a row holding a piece over MAX_PIECE bytes writes
- * none and gets -1 in lengths, for the caller to encode the stock way. */
-int64_t native_bpe_encode(Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
+static int is_valid(const uint8_t *valid, size_t row) {
+    return !valid || (valid[row / 8] >> (row % 8) & 1);
+}
+
+void native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
+                         int64_t count, uint8_t *marks) {
+    for (int64_t row = 0; row < count; ++row)
+        marks[row] = is_valid(valid, row) && offsets[row] != offsets[row + 1]
+            && needs_nfc(model, text + offsets[row], text + offsets[row + 1]);
+}
+
+/* The output has room for one id per byte and EOS. A negative length sends the row to stock. */
+static int32_t encode_row(const Model *model, Symbol *symbols, const uint8_t *at, const uint8_t *end,
+                          int64_t cap, int32_t eos, int32_t *out) {
+    int64_t length = 0;
+    while (at < end && length < cap) {
+        const uint8_t *stop = end;
+        int32_t id = -1;
+        const uint8_t *until = next_added(model, at, end, &stop, &id);
+        while (at < until && length < cap) {
+            const uint8_t *next = piece_end(model, at, until);
+            int n = encode_piece(model, symbols, at, (size_t)(next - at), out + length);
+            if (n < 0)
+                return -1;
+            length += n;
+            at = next;
+        }
+        if (until < end && length < cap) {
+            out[length++] = id;
+            at = stop;
+        }
+    }
+    if (length > cap)
+        length = cap;
+    if (eos >= 0)
+        out[length++] = eos;
+    return (int32_t)length;
+}
+
+int64_t native_bpe_encode(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
                           size_t count, int64_t cap, int32_t eos, int32_t rejection, int32_t *lengths, int32_t *out) {
+    Symbol symbols[MAX_PIECE];
     int64_t total = 0;
     if (cap < 0)
         cap = 0;
     for (size_t row = 0; row < count; ++row) {
-        int64_t start = total;
-        if (valid && !(valid[row / 8] >> (row % 8) & 1)) {
+        int32_t length = 0;
+        if (!is_valid(valid, row)) {
             if (rejection >= 0)
-                out[total++] = rejection;
-            lengths[row] = (int32_t)(total - start);
-            continue;
+                out[total + length++] = rejection;
+        } else if (offsets[row] == offsets[row + 1]) {
+            if (eos >= 0)
+                out[total + length++] = eos;
+        } else {
+            length = encode_row(model, symbols, text + offsets[row], text + offsets[row + 1], cap, eos, out + total);
         }
-        const uint8_t *at = text + offsets[row], *end = text + offsets[row + 1];
-        int over = 0; /* a piece over MAX_PIECE, so this row alone goes the stock way and the rest stay here */
-        while (at < end && !over && total - start < cap) {
-            const uint8_t *stop = end;
-            int32_t id = -1;
-            const uint8_t *until = next_added(model, at, end, &stop, &id);
-            while (at < until && total - start < cap) {
-                const uint8_t *next = piece_end(model, at, until);
-                int n = encode_piece(model, at, (size_t)(next - at), out + total);
-                if (n < 0) {
-                    over = 1;
-                    break;
-                }
-                total += n;
-                at = next;
-            }
-            if (!over && until < end && total - start < cap) {
-                out[total++] = id;
-                at = stop;
-            }
-        }
-        if (over) {
-            total = start;
-            lengths[row] = -1;
-            continue;
-        }
-        if (total - start > cap) /* the ids written stay inside one per byte plus one per row */
-            total = start + cap;
-        if (eos >= 0)
-            out[total++] = eos;
-        lengths[row] = (int32_t)(total - start);
+        lengths[row] = length;
+        if (length > 0)
+            total += length;
     }
     return total;
+}
+
+typedef struct {
+    int32_t row, slot;
+} RefusedRow;
+
+/* One independent range in an Arrow string chunk. Each worker writes its final contiguous ids and list offsets. */
+typedef struct {
+    const int32_t *offsets;
+    const uint8_t *text, *valid;
+    size_t start, count;
+    int32_t *out, *ends;
+    RefusedRow *refused;
+    size_t kept, n_refused;
+} ArrowRange;
+
+typedef struct {
+    const Model *model;
+    ArrowRange *ranges;
+    size_t count;
+    _Atomic size_t next;
+    int64_t cap;
+    int32_t eos;
+    int nfc;
+} ArrowWork;
+
+static void *encode_ranges(void *arg) {
+    ArrowWork *work = arg;
+    Symbol symbols[MAX_PIECE];
+    for (;;) {
+        size_t index = atomic_fetch_add_explicit(&work->next, 1, memory_order_relaxed);
+        if (index >= work->count)
+            return NULL;
+        ArrowRange *range = &work->ranges[index];
+        int32_t total = 0;
+        range->ends[0] = 0;
+        for (size_t i = 0; i < range->count; ++i) {
+            size_t row = range->start + i;
+            int32_t start = range->offsets[row], end = range->offsets[row + 1];
+            if (start == end || !is_valid(range->valid, row))
+                continue;
+            const uint8_t *text = range->text;
+            int32_t length = work->nfc && needs_nfc(work->model, text + start, text + end) ? -1
+                : encode_row(work->model, symbols, text + start, text + end, work->cap, work->eos, range->out + total);
+            if (length < 0) {
+                range->refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
+            } else if (length > 0) {
+                total += length;
+                range->ends[++range->kept] = total;
+            }
+        }
+    }
+}
+
+void native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count, size_t workers,
+                             int64_t cap, int32_t eos, int nfc) {
+    enum { MAX_THREADS = 64 };
+    pthread_t threads[MAX_THREADS - 1];
+    ArrowWork work = {.model = model, .ranges = ranges, .count = count, .cap = cap, .eos = eos, .nfc = nfc};
+    atomic_init(&work.next, 0);
+    if (workers > MAX_THREADS)
+        workers = MAX_THREADS;
+    size_t started = 0;
+    while (started + 1 < workers && started + 1 < count) {
+        if (pthread_create(&threads[started], NULL, encode_ranges, &work))
+            break;
+        ++started;
+    }
+    encode_ranges(&work);
+    for (size_t i = 0; i < started; ++i)
+        pthread_join(threads[i], NULL);
 }
