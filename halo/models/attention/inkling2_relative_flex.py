@@ -14,6 +14,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from triton.runtime.errors import OutOfResources
 
 from halo.kernels.sink_rescale import fused_sink_rescale, supports_fused_sink_rescale
 from halo.kernels.unfused_kernels import is_kernel_fused
@@ -36,7 +37,8 @@ _ATTENTION_CLASSES = (
 
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
-_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# One tiling has served every signature and every device since they were pinned; a sweep measures per signature instead.
+_PINNED_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -60,6 +62,34 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+
+
+# Tiles a sweep timed faster than the pinned ones, keyed by the device's compute capability major and the call's
+# signature (`scripts/profiling/inkling2_flex_tiles.py` runs the sweep and prints the entry to paste here). A signature
+# with no entry keeps the pinned tiles, and the table holds none until a sweep fills it.
+_MEASURED_KERNEL_OPTIONS: dict[tuple[int, _WarmupCall], dict[str, int]] = {}
+
+# The (major, signature) pairs whose measured tiles this device refused at the warm-up, which keep the pinned tiles.
+_REFUSED_KERNEL_OPTIONS: set[tuple[int, _WarmupCall]] = set()
+
+
+def _device_major(device: torch.device) -> int:
+    """The compute capability major of a CUDA device, and 0 where there is none (a CPU, the meta device)."""
+    return torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 0
+
+
+def resolve_kernel_options(
+    query: torch.Tensor, key: torch.Tensor, extent: int, scaling: float
+) -> dict[str, int] | None:
+    """The FlexAttention tiles of one call: the sweep's entry for this device and signature where one was measured and
+    this device kept it, else the pinned tiles, and no option at all for an fp32 query."""
+    if query.dtype == torch.float32:
+        return None
+    signature = _WarmupCall(query.shape[1], key.shape[1], query.shape[3], extent, scaling)
+    entry = (_device_major(query.device), signature)
+    if entry in _REFUSED_KERNEL_OPTIONS:
+        return _PINNED_KERNEL_OPTIONS
+    return _MEASURED_KERNEL_OPTIONS.get(entry, _PINNED_KERNEL_OPTIONS)
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -225,7 +255,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=resolve_kernel_options(query, key, extent, scaling),
             )
             outputs.append(out)
             normalizers.append(aux.lse)
@@ -263,39 +293,60 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
+def _compile_signature(
+    call: _WarmupCall, device: torch.device, dtype: torch.dtype, position_ids: torch.Tensor
+) -> None:
+    """One signature's training and forward-only graphs, over zeros of the warmed length."""
+    seq = position_ids.shape[-1]
+    for records_grad in (True, False):
+
+        def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
+            return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+
+        out, _ = inkling2_relative_flex_attention(
+            None,
+            zeros(1, call.heads, seq, call.head_dim),
+            zeros(1, call.kv_heads, seq, call.head_dim),
+            zeros(1, call.kv_heads, seq, call.head_dim),
+            None,
+            call.scaling,
+            # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
+            position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
+            sinks=zeros(1, call.heads, seq, 1),
+            position_ids=position_ids,
+        )
+        if records_grad:
+            out.sum().backward()
+
+
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
     """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    so no rank compiles one mid-run. Rank-local; the caller fences it."""
+    so no rank compiles one mid-run. A signature whose measured tiles this device cannot hold keeps the pinned tiles,
+    decided here rather than at a step. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    major = _device_major(device)
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        for records_grad in (True, False):
-
-            def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
-                return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
-
-            out, _ = inkling2_relative_flex_attention(
-                None,
-                zeros(1, call.heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                None,
-                call.scaling,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
-                sinks=zeros(1, call.heads, seq, 1),
-                position_ids=position_ids,
+        measured = _MEASURED_KERNEL_OPTIONS.get((major, call))
+        try:
+            _compile_signature(call, device, dtype, position_ids)
+        except OutOfResources:
+            if measured is None or (major, call) in _REFUSED_KERNEL_OPTIONS:
+                raise
+            _REFUSED_KERNEL_OPTIONS.add((major, call))
+            logger.warning(
+                f"The swept tiles {measured} of {call} exceed this device's shared memory per block; "
+                "the run keeps the pinned tiles for that signature."
             )
-            if records_grad:
-                out.sum().backward()
+            _compile_signature(call, device, dtype, position_ids)
     logger.info(
         f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
         "forward-only)"

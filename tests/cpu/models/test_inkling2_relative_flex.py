@@ -22,6 +22,7 @@ from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     register_inkling2_relative_flex,
+    resolve_kernel_options,
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
@@ -80,14 +81,16 @@ def _packed_positions(documents=DOCUMENTS) -> torch.Tensor:
 
 
 @contextlib.contextmanager
-def kernel_on_cpu(calls: list | None = None):
+def kernel_on_cpu(calls: list | None = None, options: list | None = None):
     """The kernel on Dynamo's eager backend, which a CPU runs, with FlexAttention's refusal of a CPU backward lifted.
-    ``calls`` receives the ``(queries, keys)`` of each compiled call."""
+    ``calls`` receives the ``(queries, keys)`` of each compiled call and ``options`` its ``kernel_options``."""
     compiled = torch.compile(flex_attention, dynamic=True, backend="aot_eager")
 
     def traced(query, key, value, **kwargs):
         if calls is not None:
             calls.append((query.shape[2], key.shape[2]))
+        if options is not None:
+            options.append(kwargs["kernel_options"])
         return compiled(query, key, value, **kwargs)
 
     with (
@@ -475,6 +478,121 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                     if train:
                         logits.float().square().mean().backward()
                     assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+
+
+def _out_of_resources() -> kernel.OutOfResources:
+    """What a Triton launch raises when the tiles it was asked for do not fit the device's shared memory."""
+    return kernel.OutOfResources(required=232448, limit=232448 - 1024, name="shared memory")
+
+
+_SWEPT_TILES = {"BLOCK_M1": 128, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 128, "num_stages": 3, "num_warps": 8}
+
+
+def _signature(model) -> kernel._WarmupCall:
+    """The one attention signature the tiny model's layers share, read through the warm-up's own walk."""
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    (signature,) = kernel._warmup_calls(model)
+    return signature
+
+
+def _planes(signature, length: int = LENGTH, dtype: torch.dtype = torch.bfloat16):
+    """``(query, key)`` of the shapes a layer of this signature hands the kernel, which is all the resolution reads."""
+    return (
+        torch.zeros(1, signature.heads, length, signature.head_dim, dtype=dtype),
+        torch.zeros(1, signature.kv_heads, length, signature.head_dim, dtype=dtype),
+    )
+
+
+def test_a_swept_tile_serves_the_device_and_the_signature_it_was_measured_on(monkeypatch):
+    model = _model()
+    signature = _signature(model)
+    query, key = _planes(signature)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
+    assert resolve_kernel_options(query, key, signature.extent, signature.scaling) == _SWEPT_TILES
+    # Another relative extent is another signature, and it keeps the pinned tiles.
+    assert resolve_kernel_options(query, key, 2 * signature.extent, signature.scaling) == kernel._PINNED_KERNEL_OPTIONS
+
+
+def test_a_call_on_a_device_with_no_compute_capability_keeps_the_pinned_tiles(monkeypatch):
+    """A CPU measurement cannot select a CUDA sweep's tiles, and 0 is the major it resolves to."""
+    model = _model()
+    signature = _signature(model)
+    query, key = _planes(signature)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
+    assert kernel._device_major(query.device) == 0
+    assert resolve_kernel_options(query, key, signature.extent, signature.scaling) == kernel._PINNED_KERNEL_OPTIONS
+
+
+def test_an_fp32_query_takes_no_tiles_even_where_one_was_measured(monkeypatch):
+    model = _model()
+    signature = _signature(model)
+    query, key = _planes(signature, dtype=torch.float32)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
+    assert resolve_kernel_options(query, key, signature.extent, signature.scaling) is None
+
+
+def test_a_refused_tile_leaves_its_own_signature_on_the_pinned_one(monkeypatch):
+    model = _model()
+    signature = _signature(model)
+    other = signature._replace(extent=2 * signature.extent)
+    query, key = _planes(signature)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, other), _SWEPT_TILES)
+    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", {(9, signature)})
+    assert resolve_kernel_options(query, key, signature.extent, signature.scaling) == kernel._PINNED_KERNEL_OPTIONS
+    assert resolve_kernel_options(query, key, other.extent, signature.scaling) == _SWEPT_TILES
+
+
+def test_the_warm_up_keeps_the_pinned_tiles_when_the_device_refuses_the_measured_ones(monkeypatch, caplog):
+    model = _model()
+    signature = _signature(model)
+    query, key = _planes(signature)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
+    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", set())
+    compiled: list = []
+
+    def refuse_the_first_compile(call, device, dtype, position_ids):
+        compiled.append(resolve_kernel_options(query, key, signature.extent, signature.scaling))
+        if len(compiled) == 1:
+            raise _out_of_resources()
+
+    monkeypatch.setattr(kernel, "_compile_signature", refuse_the_first_compile)
+    with caplog.at_level("WARNING", logger=kernel.logger.name):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert compiled == [_SWEPT_TILES, kernel._PINNED_KERNEL_OPTIONS], "the retry compiles the pinned tiles"
+    assert kernel._REFUSED_KERNEL_OPTIONS == {(9, signature)}
+    assert "keeps the pinned tiles" in caplog.text
+
+
+def _raise_out_of_resources(*args):
+    raise _out_of_resources()
+
+
+def test_a_refusal_with_no_measured_tile_to_demote_reaches_the_join(monkeypatch):
+    model = _model()
+    _signature(model)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setattr(kernel, "_compile_signature", _raise_out_of_resources)
+    with pytest.raises(kernel.OutOfResources):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+
+
+@pytest.mark.parametrize(("dtype", "dict_tiles"), [(torch.bfloat16, True), (torch.float32, False)])
+def test_the_compiled_call_takes_the_resolved_tiles(dtype, dict_tiles):
+    """The forward passes the resolution's answer, which is the pinned tiles on a 16-bit row and none on an fp32 one."""
+    model = _model(dtype)
+    options: list = []
+    with kernel_on_cpu(options=options):
+        _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 1, LENGTH))
+    assert len(options) == model.config.num_hidden_layers
+    if dict_tiles:
+        assert all(option == kernel._PINNED_KERNEL_OPTIONS for option in options)
+    else:
+        assert all(option is None for option in options)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():
