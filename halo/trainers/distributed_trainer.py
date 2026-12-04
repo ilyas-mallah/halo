@@ -2,6 +2,7 @@
 module."""
 
 import logging
+from itertools import chain
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -10,13 +11,15 @@ import torch.nn as nn
 from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
+from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.expert_parallel.moe_layer.layer import finalize_expert_placement
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, finalize_expert_placement
+from halo.distributed.expert_parallel.placement import placement_memory_plan
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
@@ -50,12 +53,14 @@ from halo.models.introspection.config_access import (
 from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
+from halo.models.moe.family_specs import GPT_OSS
 from halo.models.moe.router_logits import mark_router_logits_forced_off
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
 )
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_consensus
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
@@ -199,6 +204,7 @@ class DistributedTrainerMixin(
 
     _ep_placement_finalized = False
     _ep_placement_fit_at: int | None = None
+    _ep_placement_peak_plan: tuple[int, int] | None = None
 
     # CP and PP are declare-to-enable: both fail silently on a loss nobody verified under them.
     SUPPORTS_CP: ClassVar[bool] = False
@@ -639,7 +645,7 @@ class DistributedTrainerMixin(
             if self._ep_placement_fit_at is None:
                 self._ep_placement_fit_at = step + ep_config.warmup_placement_steps
             if step == self._ep_placement_fit_at:
-                finalize_expert_placement(self._ep_layers(), self.optimizer)
+                self._finish_expert_placement_warmup(ep_config)
                 self._ep_placement_finalized = True
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
@@ -655,7 +661,76 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+            if self._ep_placement_peak_plan is not None:
+                predicted, limit = self._ep_placement_peak_plan
+                logger.info(
+                    "RANK %d: expert placement (bytes): predicted device peak=%d, limit=%d, "
+                    "measured forward/backward peak allocated=%d, reserved=%d",
+                    get_global_rank(),
+                    predicted,
+                    limit,
+                    torch.cuda.max_memory_allocated(),
+                    torch.cuda.max_memory_reserved(),
+                )
+                self._ep_placement_peak_plan = None
         return loss
+
+    def _expert_placement_memory_plan(
+        self, ep_config: EPConfig, layers: list[EPMoELayerBase]
+    ) -> tuple[bool, int, int]:
+        calibrated = (
+            ep_config.ep_size == ep_config.stage_world_size == 8
+            and ep_config.expert_tp_size == 1
+            and len(layers) == 24
+            and all(
+                layer.FAMILY is GPT_OSS and layer.hidden_dim == 2880 and layer.num_experts == 32 for layer in layers
+            )
+        )
+        args = getattr(self, "args", None)
+        if not calibrated or args is None or not torch.cuda.is_available():
+            return False, 0, 0
+        device = torch.cuda.current_device()
+        total = torch.cuda.get_device_properties(device).total_memory
+        free, _ = torch.cuda.mem_get_info(device)
+        rows = args.per_device_train_batch_size
+        width = self.declared_row_length(args) or 0
+        alignment = getattr(args, "pad_to_multiple_of", None) or 1
+        if uses_evaluation(args):
+            rows = max(rows, args.per_device_eval_batch_size)
+        params = [p for layer in layers for _, p in layer.expert_named_params()]
+        states = (value for param in params for value in self.optimizer.state.get(param, {}).values())
+        bank = max((t.nbytes for t in chain(params, states) if isinstance(t, torch.Tensor) and t.ndim), default=0)
+        # Exchange holds send, receive and selected output, plus a GPU copy for offloaded state.
+        return placement_memory_plan(
+            ((width + alignment - 1) // alignment) * alignment,
+            rows * self.FORWARD_ROWS_PER_EXAMPLE,
+            total,
+            torch.cuda.max_memory_reserved(device),
+            max(0, total - free - torch.cuda.memory_reserved(device)),
+            4 * bank,
+        )
+
+    def _finish_expert_placement_warmup(self, ep_config: EPConfig) -> None:
+        """Collective across all ranks before any layer can move its expert rows."""
+        layers = self._ep_layers()
+        local_ok, predicted, limit = self._expert_placement_memory_plan(ep_config, layers)
+        engage = rank_consensus(local_ok).all_ok
+        logger.info(
+            "RANK %d: expert placement %s (local admitted=%s, predicted device peak=%s bytes, limit=%s bytes)",
+            get_global_rank(),
+            "enabled" if engage else "refused",
+            local_ok,
+            predicted or None,
+            limit or None,
+        )
+        if predicted and torch.cuda.is_available():
+            self._ep_placement_peak_plan = predicted, limit
+        if engage:
+            finalize_expert_placement(layers, self.optimizer)
+        else:
+            ep_config.warmup_placement_steps = 0
+            for layer in layers:
+                layer._placement_loads = None
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

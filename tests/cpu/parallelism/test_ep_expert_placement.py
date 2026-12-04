@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import finalize_expert_placement
-from halo.distributed.expert_parallel.placement import ExpertPlacement, place_greedily
+from halo.distributed.expert_parallel.placement import ExpertPlacement, place_greedily, placement_memory_plan
 from tests.common.parallelism import single_process_ep_config
 from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import E, _block_inputs, _gpt_oss
 
@@ -19,6 +19,37 @@ ROW = tuple(reversed(range(E)))
 _DTYPE_IDS = {torch.float64: "fp64", torch.float32: "fp32"}
 # The sibling harness's band; only the order of the weighted sum moves under a placement.
 _RELATIVE_BAND = 2e-6
+GIB = 1024**3
+
+
+@pytest.mark.parametrize("width", [512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768])
+@pytest.mark.parametrize("rows", range(1, 13))
+@pytest.mark.parametrize("card_gib", [80, 141, 180])
+def test_placement_plan_grid(width, rows, card_gib):
+    ok, predicted, limit = placement_memory_plan(width, rows, card_gib * GIB, 0, 0, GIB)
+    assert limit == card_gib * GIB * 95 // 100
+    assert ok == (predicted < limit)
+    assert predicted > GIB
+
+
+@pytest.mark.parametrize("width,rows,total", [(0, 2, 141), (512, 0, 141), (512, 1, 0), (-1, 2, 141), (512, -1, 141)])
+def test_unknown_or_empty_placement_shape_refuses(width, rows, total):
+    assert not placement_memory_plan(width, rows, total * GIB, 0, 0, 0)[0]
+
+
+def test_placement_plan_uses_measured_reserve_and_refuses_at_limit():
+    total, runtime_reserve = 141 * GIB, 120 * GIB
+    ok, predicted, limit = placement_memory_plan(512, 1, total, runtime_reserve, GIB, GIB)
+    assert ok and predicted > runtime_reserve + 2 * GIB
+    exact = limit - predicted
+    assert placement_memory_plan(512, 1, total, runtime_reserve, GIB, GIB + exact - 1)[0]
+    assert not placement_memory_plan(512, 1, total, runtime_reserve, GIB, GIB + exact)[0]
+
+
+def test_placement_plan_admits_reference_and_refuses_edge_on_h200():
+    assert placement_memory_plan(8192, 2, 143771 * 1024**2, 0, 0, GIB)[0]
+    for width, rows in [(8192, 3), (4096, 6), (2048, 12)]:
+        assert not placement_memory_plan(width, rows, 143771 * 1024**2, 0, 0, GIB)[0]
 
 
 def _wrapped(dtype: torch.dtype, row: tuple[int, ...] = ROW) -> tuple[EPGptOssMoELayer, EPGptOssMoELayer]:

@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from math import ceil
 
 import torch
 import torch.distributed as dist
 
 # Number of warm-up steps whose routing loads are gathered to fit a per layer table; 0 keeps the contiguous layout.
 ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
+_GIB = 1024**3
+
+
+def placement_memory_plan(
+    width: int, rows: int, total: int, peak_reserved: int, external: int, exchange: int
+) -> tuple[bool, int, int]:
+    """Return admission, predicted device pressure and its limit in bytes for GPT-OSS 20B EP8."""
+    limit = total * 95 // 100
+    if min(width, rows, total) <= 0:
+        return False, 0, limit
+    # Stock A/B peaks: 23.8 and 98.6 GiB at 1024 and 16384 tokens per rank. Reserve slack reached 18.1 GiB.
+    tokens = width * rows
+    stock = max(38 * _GIB + tokens * 5 * 1024**2, peak_reserved)
+    # Placement added 11.2 GiB allocated at 16384 tokens per rank. Bank exchange is independent of tokens.
+    predicted = stock + external + tokens * ceil(11.2 * _GIB / 16384) + exchange
+    return predicted < limit, predicted, limit
 
 
 def placement_warmup_steps() -> int:

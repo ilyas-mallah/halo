@@ -17,6 +17,11 @@ Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-ma
 
     All three paths read `alpha`/`limit` off `GptOssExperts` and reproduce its one fixed formula, so none needs the activation probe that arms the plain-SwiGLU kernel ([GLM-4](glm4.md#fused-swiglu)). GptOss owns these compute paths and never reaches the base `_glu_combine` seam.
 
+With `HALO_EP_PLACEMENT_WARMUP` enabled, GPT-OSS 20B on EP8 changes expert placement only if every rank's memory plan
+fits under 95% of its device capacity. A refusal clears the warmup routing counts and keeps the original expert and
+optimizer rows. The gate logs the decision and compares the predicted device peak with the first gated step's
+allocated and reserved peaks through backward.
+
 ## Packing needs a flash backend
 
 `select_data_collator` refuses `packing: true` on eager, SDPA and flex attention for this family.
