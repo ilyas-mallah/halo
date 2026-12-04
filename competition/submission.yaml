@@ -54,11 +54,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-grpo-ep8 --point 6144x8"  # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/mistral-small-4-offline-grpo-ep8.yaml"
+  gpus: 8           # the row's EP8 layout: one node, one GPU per rank
+  hardware: "B300"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 11       # one execution, the slower base side: 652.6 s of launch, about 490 s of it the 95 measured steps; the bf16 conversion of the release is a one time step outside it
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
