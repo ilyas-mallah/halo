@@ -28,7 +28,7 @@ def test_the_bf16_plane_and_the_folded_scale_reproduce_the_fp32_path():
 
 def test_the_fork_names_the_liger_release_it_was_read_from():
     """The kernel is a fork, so a Liger bump has to be re-read rather than inherited: this fails first."""
-    assert importlib.metadata.version("liger-kernel") == LIGER_FORKED_FROM, (
+    assert importlib.metadata.version("liger-kernel") in LIGER_FORKED_FROM, (
         "re-read halo/kernels/bf16_cross_entropy.py against the installed liger_kernel/ops/cross_entropy.py, then set "
         "LIGER_FORKED_FROM to the release it now matches"
     )

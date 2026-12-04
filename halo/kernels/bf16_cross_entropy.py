@@ -33,8 +33,11 @@ import triton.language as tl
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# The liger_kernel release this file's kernel is forked from.
-LIGER_FORKED_FROM = "0.8.5"
+# The liger_kernel releases whose ``ops/cross_entropy.py`` this file's kernel is forked from: 0.8.5 is the dev venv the
+# fork was read in, 0.8.4 the release the kit's training image installs, and the two are the same file (sha256
+# 961f41ca7c06dab49be8182de1fed53165eb28ed87efaeed24afad1ecb0b78e8, 27,364 bytes), so the fork matches the release the
+# row trains on as well as the one it was read from.
+LIGER_FORKED_FROM = ("0.8.4", "0.8.5")
 
 # log2(e): the hardware ex2 instruction via e^x = 2^(x * LOG2_E), as the fork's source does.
 LOG2_E = tl.constexpr(1.4426950408889634)
