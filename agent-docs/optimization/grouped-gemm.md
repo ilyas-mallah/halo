@@ -63,6 +63,8 @@ Never let a duplicate-valued gather fall back to the default `index_add_` backwa
 
 The bias gather, `MoEExpertBiasGather` in `EPGptOssMoELayer`'s grouped path, computes `grad_bias` as one GEMM, `onehot(eids)ᵀ @ grad_out`, accumulated in fp32 on the tensor cores for a bf16 bias. It takes no atomic and is more accurate than the bf16 atomic add.
 
+`HALO_EP_FOLD_EXPERT_BIAS=1` skips the broadcast and its add: the GLU kernel adds the gate and up biases to each row and the weighted unpermute adds the down bias, each sum rounded to the bias dtype as the eager add rounds it, and the bias gradients stay the same one-hot GEMM. Outputs and gradients are bit for bit the unfolded ones. Per layer call it removes three `[slots, width]` broadcasts and three adds, about 4.5 GB of traffic at gpt-oss-20b ep8 with 16,384 tokens per rank. A bias whose dtype differs from the projection's (fp32 masters under `fp32_experts`) is added unfolded.
+
 On that gpt-oss-20b EP step the atomic-free path runs about 5× faster than the default backward, and board power rises from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM runs about 1.65× faster. The loss curve is identical.
 
 ### The atomic-free gather-reduce permute

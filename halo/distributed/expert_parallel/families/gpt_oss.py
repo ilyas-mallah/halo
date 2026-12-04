@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -26,6 +27,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
         are attributes, since a substituted default corrupts every expert's clamp."""
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
+        self._fold_expert_bias = env_flag("HALO_EP_FOLD_EXPERT_BIAS", False)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
@@ -144,12 +146,36 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
+        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias, which a
+        folded bias (:meth:`_folded_expert_bias`) leaves to the GLU kernel or the weighted unpermute."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        gated = self._gptoss_glu(gate, up)
+        gate_bias = self._folded_expert_bias(gate_attr, output_dtype)
+        up_bias = self._folded_expert_bias(up_attr, output_dtype)
+        if gate_bias is not None and up_bias is not None:
+            gated = self._gptoss_glu.with_expert_bias(
+                self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype),
+                self._expert_proj(sorted_tokens, up_attr, offs, output_dtype),
+                gate_bias,
+                up_bias,
+                sorted_expert_ids,
+            )
+        else:
+            gated = self._gptoss_glu(
+                self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids),
+                self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids),
+            )
+        if self._unpermute_bias(output_dtype) is not None:
+            return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+
+    def _folded_expert_bias(self, weight_attr: str, dtype: torch.dtype) -> torch.Tensor | None:
+        """The bias of ``weight_attr`` under ``HALO_EP_FOLD_EXPERT_BIAS`` when it has the projection's ``dtype``, the
+        one the kernels round the sum to; else None, and the projection adds its bias itself."""
+        bias = getattr(self, f"{weight_attr}_bias", None)
+        return bias if self._fold_expert_bias and bias is not None and bias.dtype == dtype else None
+
+    def _unpermute_bias(self, dtype: torch.dtype) -> torch.Tensor | None:
+        return self._folded_expert_bias("down_proj", dtype)
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor

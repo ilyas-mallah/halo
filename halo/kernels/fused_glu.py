@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.moe_permute import MoEExpertBiasGather, add_expert_bias, expert_bias_grad
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,16 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
     return activated, up_g, gate_a, s, glu
 
 
+@triton.jit
+def _add_row_biases(gate, up, gate_bias_ptr, up_bias_ptr, expert_ids_ptr, row, n_rows, width, cols):
+    """Both halves plus their row's expert bias, each sum rounded as the eager add before the activation is."""
+    in_rows = row < n_rows
+    expert = tl.load(expert_ids_ptr + row, mask=in_rows, other=0)
+    mask = (cols < width) & in_rows
+    gate = add_expert_bias(gate, gate_bias_ptr + expert * width, cols, mask)
+    return gate, add_expert_bias(up, up_bias_ptr + expert * width, cols, mask)
+
+
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
 @triton.jit(do_not_specialize=["n_rows"])
@@ -120,6 +131,9 @@ def _glu_fwd_kernel(
     gate_ptr,
     up_ptr,
     out_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    expert_ids_ptr,
     n_rows,
     width,
     stride_gate,
@@ -129,6 +143,7 @@ def _glu_fwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -141,6 +156,8 @@ def _glu_fwd_kernel(
         mask = col_mask & (row < n_rows)
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        if HAS_BIAS:
+            gate, up = _add_row_biases(gate, up, gate_bias_ptr, up_bias_ptr, expert_ids_ptr, row, n_rows, width, cols)
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
@@ -159,6 +176,9 @@ def _glu_bwd_kernel(
     dout_ptr,
     dgate_ptr,
     dup_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    expert_ids_ptr,
     n_rows,
     width,
     stride_gate,
@@ -170,6 +190,7 @@ def _glu_bwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -181,6 +202,8 @@ def _glu_bwd_kernel(
         mask = col_mask & (row < n_rows)
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        if HAS_BIAS:
+            gate, up = _add_row_biases(gate, up, gate_bias_ptr, up_bias_ptr, expert_ids_ptr, row, n_rows, width, cols)
         dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
@@ -221,11 +244,40 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _bias_args(gate: torch.Tensor, expert_bias: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    """The kernels' three bias pointers; unread placeholders without a bias."""
+    if not expert_bias:
+        return gate, gate, gate
+    gate_bias, up_bias, expert_ids = expert_bias
+    for bias in (gate_bias, up_bias):
+        if bias.dtype != gate.dtype or bias.shape[-1] != gate.shape[-1] or expert_ids.shape[0] != gate.shape[0]:
+            raise ValueError(
+                f"A folded GLU bias needs one bias row of the halves' dtype and width per row: halves "
+                f"{tuple(gate.shape)} {gate.dtype}, bias {tuple(bias.shape)} {bias.dtype}, expert_ids "
+                f"{tuple(expert_ids.shape)}. Add a bias of another dtype through MoEExpertBiasGather instead."
+            )
+    return gate_bias.contiguous(), up_bias.contiguous(), expert_ids.contiguous()
+
+
+def _glu_forward(
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, *expert_bias: torch.Tensor
+) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate,
+        up,
+        out,
+        *_bias_args(gate, expert_bias),
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        **_kernel_args(combine),
+        HAS_BIAS=bool(expert_bias),
+        **tile,
+    )
     return out
 
 
@@ -236,6 +288,7 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    *expert_bias: torch.Tensor,
 ) -> None:
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
@@ -245,6 +298,7 @@ def _glu_backward(
         grad_out.contiguous().view(n_rows, width),
         dgate,
         dup,
+        *_bias_args(gate, expert_bias),
         n_rows,
         width,
         gate.stride(0),
@@ -252,28 +306,38 @@ def _glu_backward(
         dgate.stride(0),
         dup.stride(0),
         **_kernel_args(combine),
+        HAS_BIAS=bool(expert_bias),
         **tile,
     )
 
 
 class _FusedGLU(torch.autograd.Function):
+    """``expert_bias``, empty or ``(gate_bias, up_bias, expert_ids)`` over 2-D halves, adds each row's expert bias to
+    both inside the kernels, bit for bit the eager sums, with neither broadcast nor sum materialized."""
+
     @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, *expert_bias) -> torch.Tensor:
         shape = gate.shape
         gate2d, up2d = _as_rows(gate), _as_rows(up)
-        ctx.save_for_backward(gate2d, up2d)
+        ctx.save_for_backward(gate2d, up2d, *expert_bias)
         ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine).view(shape)
+        return _glu_forward(gate2d, up2d, combine, *expert_bias).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        gate, up = ctx.saved_tensors
+        gate, up, *expert_bias = ctx.saved_tensors
         dgate, dup = (
             torch.empty_like(gate, memory_format=torch.contiguous_format),
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
-        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
-        return dgate.view(ctx.shape), dup.view(ctx.shape), None
+        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, *expert_bias)
+        grads = (dgate.view(ctx.shape), dup.view(ctx.shape), None)
+        if not expert_bias:
+            return grads
+        gate_bias, up_bias, expert_ids = expert_bias
+        gate_bias_grad = expert_bias_grad(dgate, expert_ids, gate_bias.shape[0]) if ctx.needs_input_grad[3] else None
+        up_bias_grad = expert_bias_grad(dup, expert_ids, up_bias.shape[0]) if ctx.needs_input_grad[4] else None
+        return *grads, gate_bias_grad, up_bias_grad, None
 
 
 class _FusedPackedGLU(torch.autograd.Function):
@@ -343,6 +407,23 @@ class GluCombine:
         if gate.is_cuda and fused_glu_enabled():
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
+
+    def with_expert_bias(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        gate_bias: torch.Tensor,
+        up_bias: torch.Tensor,
+        expert_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """``self(gate + gate_bias[expert_ids], up + up_bias[expert_ids])`` over 2-D halves, the fused kernels adding
+        the biases where they run."""
+        if gate.is_cuda and fused_glu_enabled():
+            return _FusedGLU.apply(gate, up, self, gate_bias, up_bias, expert_ids)
+        return self(
+            gate + MoEExpertBiasGather.apply(gate_bias, expert_ids),
+            up + MoEExpertBiasGather.apply(up_bias, expert_ids),
+        )
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
         if gate_up.is_cuda and fused_glu_enabled():
