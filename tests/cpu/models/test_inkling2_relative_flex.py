@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from torch._inductor.exc import InductorError
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
@@ -446,9 +447,7 @@ def test_an_unfused_short_convolution_keeps_the_tap_removal(monkeypatch):
     monkeypatch.setattr(family, "supports_fused_short_convolution", lambda *operands: True)
     monkeypatch.setattr(family, "fused_short_convolution", lambda *operands, **kwargs: pytest.fail("unfused"))
     monkeypatch.setattr(family, "supports_fused_dynamic_short_convolution", lambda *operands: True)
-    monkeypatch.setattr(
-        family, "fused_dynamic_short_convolution", lambda *operands, **kwargs: pytest.fail("unfused")
-    )
+    monkeypatch.setattr(family, "fused_dynamic_short_convolution", lambda *operands, **kwargs: pytest.fail("unfused"))
     try:
         actual = _logits(model, "eager", input_ids, position_ids=position_ids)
     finally:
@@ -601,7 +600,16 @@ def test_a_refused_tile_leaves_its_own_signature_on_the_pinned_one(monkeypatch):
     assert resolve_kernel_options(query, key, other.extent, signature.scaling) == _SWEPT_TILES
 
 
-def test_the_warm_up_keeps_the_pinned_tiles_when_the_device_refuses_the_measured_ones(monkeypatch, caplog):
+def _inductor_error(reason: str) -> InductorError:
+    """What the backward's autotune compile raises, its cause named in the message."""
+    return InductorError(RuntimeError(reason), None)
+
+
+_INDUCTOR_SHARED_MEMORY_REFUSAL = "No valid triton configs. OutOfMemoryError: out of resource: shared memory, Required: 329728, Hardware limit: 232448"
+
+
+@pytest.mark.parametrize("refusal", [_out_of_resources, lambda: _inductor_error(_INDUCTOR_SHARED_MEMORY_REFUSAL)])
+def test_the_warm_up_keeps_the_pinned_tiles_when_the_device_refuses_the_measured_ones(monkeypatch, caplog, refusal):
     model = _model()
     signature = _signature(model)
     query, key = _planes(signature)
@@ -613,7 +621,7 @@ def test_the_warm_up_keeps_the_pinned_tiles_when_the_device_refuses_the_measured
     def refuse_the_first_compile(call, device, dtype, position_ids):
         compiled.append(resolve_kernel_options(query, key, signature.extent, signature.scaling))
         if len(compiled) == 1:
-            raise _out_of_resources()
+            raise refusal()
 
     monkeypatch.setattr(kernel, "_compile_signature", refuse_the_first_compile)
     with caplog.at_level("WARNING", logger=kernel.logger.name):
@@ -634,6 +642,22 @@ def test_a_refusal_with_no_measured_tile_to_demote_reaches_the_join(monkeypatch)
     monkeypatch.setattr(kernel, "_compile_signature", _raise_out_of_resources)
     with pytest.raises(kernel.OutOfResources):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+
+
+def test_an_inductor_failure_that_is_not_a_shared_memory_refusal_reaches_the_join(monkeypatch):
+    model = _model()
+    signature = _signature(model)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
+    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", set())
+
+    def fail_the_compile(*args):
+        raise _inductor_error("CppCompileError: C++ compile error")
+
+    monkeypatch.setattr(kernel, "_compile_signature", fail_the_compile)
+    with pytest.raises(InductorError):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert not kernel._REFUSED_KERNEL_OPTIONS
 
 
 @pytest.mark.parametrize(("dtype", "dict_tiles"), [(torch.bfloat16, True), (torch.float32, False)])

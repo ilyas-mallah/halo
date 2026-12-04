@@ -11,6 +11,7 @@ from typing import NamedTuple, cast
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from torch._inductor.exc import InductorError
 from torch.nn.attention.flex_attention import (
     AuxOutput,
     AuxRequest,
@@ -281,6 +282,13 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
+def _is_shared_memory_refusal(error: BaseException) -> bool:
+    """Whether a compile failure is the device refusing a tiling for its shared memory: Triton's ``OutOfResources`` at a
+    launch, or Inductor's ``InductorError`` naming "out of resource" when the refusal happens inside the backward's
+    autotune compile. Every other ``InductorError`` is a defect and stays one."""
+    return isinstance(error, OutOfResources) or (isinstance(error, InductorError) and "out of resource" in str(error))
+
+
 def _compile_signature(
     call: _WarmupCall, device: torch.device, dtype: torch.dtype, position_ids: torch.Tensor
 ) -> None:
@@ -328,8 +336,8 @@ def warm_inkling2_relative_flex_kernels(
         try:
             _compile_signature(call, device, dtype, position_ids)
             _compile_signature(call, device, dtype, batched_positions)
-        except OutOfResources:
-            if measured is None or (major, call) in _REFUSED_KERNEL_OPTIONS:
+        except (OutOfResources, InductorError) as refusal:
+            if not _is_shared_memory_refusal(refusal) or measured is None or (major, call) in _REFUSED_KERNEL_OPTIONS:
                 raise
             _REFUSED_KERNEL_OPTIONS.add((major, call))
             logger.warning(
