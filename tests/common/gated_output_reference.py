@@ -1,6 +1,4 @@
-"""Inkling 2's fused gated output projection under Triton's interpreter on CPU: forward and both gradients against the
-eager fp32 chain the GPU test holds it to, in fp32 and bf16. Imported only by a process that set
-``TRITON_INTERPRET=1`` before ``halo.kernels.gated_output``."""
+"""Forward and gradient parity for Inkling 2's gated output projection under the Triton interpreter and on CUDA."""
 
 from __future__ import annotations
 
@@ -26,10 +24,12 @@ def _bound(name: str) -> float:
     return _FP32 if name == "fp32" else _BF16
 
 
-def _inputs(rows: int, width: int, dtype: torch.dtype, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(seed)
-    attn = torch.randn(rows, width, generator=gen, dtype=dtype)
-    gate = torch.randn(rows, width, generator=gen, dtype=dtype)
+def _inputs(
+    rows: int, width: int, dtype: torch.dtype, seed: int, device: torch.device | str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device=device).manual_seed(seed)
+    attn = torch.randn(rows, width, generator=gen, dtype=dtype, device=device)
+    gate = torch.randn(rows, width, generator=gen, dtype=dtype, device=device)
     # Row 0 saturates the sigmoid, row 1 keeps it near its half, row 2 holds zeros in both inputs.
     gate[0] *= 8.0
     gate[1] *= 0.01
@@ -38,8 +38,10 @@ def _inputs(rows: int, width: int, dtype: torch.dtype, seed: int) -> tuple[torch
     return attn, gate
 
 
-def _grad(rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
-    return torch.randn(rows, width, generator=torch.Generator().manual_seed(3), dtype=dtype)
+def _grad(rows: int, width: int, dtype: torch.dtype, device: torch.device | str) -> torch.Tensor:
+    return torch.randn(
+        rows, width, generator=torch.Generator(device=device).manual_seed(3), dtype=dtype, device=device
+    )
 
 
 def _eager(attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -50,16 +52,16 @@ def _differences(label: str, bound: float, pairs: tuple[tuple[str, torch.Tensor,
     return [
         f"{label}: {name} differs from the eager chain by {error:.2e} (bound {bound:.0e})"
         for name, actual, reference in pairs
-        if (error := fro_rel_err(actual, reference)) > bound
+        if not (error := fro_rel_err(actual, reference)) <= bound
     ]
 
 
-def gated_output_findings(rows: int, width: int, dtype_name: str) -> list[str]:
+def gated_output_findings(rows: int, width: int, dtype_name: str, device: torch.device | str = "cpu") -> list[str]:
     """Empty when the fused gated output's forward and both gradients match the eager chain within the bound."""
     dtype, bound = _dtype(dtype_name), _bound(dtype_name)
-    attn, gate = _inputs(rows, width, dtype, 0)
+    attn, gate = _inputs(rows, width, dtype, 0, device)
     attn, gate = attn.requires_grad_(True), gate.requires_grad_(True)
-    grad = _grad(rows, width, dtype)
+    grad = _grad(rows, width, dtype, device)
     out = fused_gated_output(attn, gate)
     out.backward(grad)
 
@@ -81,8 +83,9 @@ def gated_output_findings(rows: int, width: int, dtype_name: str) -> list[str]:
 def control_findings() -> list[str]:
     """The comparison on a backward that drops the sigmoid's ``(1 - sigmoid)`` factor; it must be caught."""
     rows, width = SHAPES[2]
-    attn, gate = _inputs(rows, width, torch.float64, 2)
-    dout = _grad(rows, width, torch.float64)
+    device = torch.device("cpu")
+    attn, gate = _inputs(rows, width, torch.float64, 2, device)
+    dout = _grad(rows, width, torch.float64, device)
     sigmoid = torch.sigmoid(gate)
     dgate_wrong = dout * attn * sigmoid  # the correct chain rule has an extra (1 - sigmoid) factor
     dgate = dout * attn * sigmoid * (1 - sigmoid)

@@ -1,6 +1,4 @@
-"""Inkling 2's fused residual adds under Triton's interpreter on CPU: the fp32 sum and the fp32-then-cast sum, each
-forward and both gradients against the eager chain the GPU test holds them to, in fp32 and bf16. Imported only by a
-process that set ``TRITON_INTERPRET=1`` before ``halo.kernels.residual_add``."""
+"""Forward and gradient parity for Inkling 2's residual adds under the Triton interpreter and on CUDA."""
 
 from __future__ import annotations
 
@@ -28,13 +26,20 @@ def _bound(name: str) -> float:
     return _FP32 if name == "fp32" else _BF16
 
 
-def _inputs(rows: int, width: int, dtype: torch.dtype, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(seed)
-    return torch.randn(rows, width, generator=gen, dtype=dtype), torch.randn(rows, width, generator=gen, dtype=dtype)
+def _inputs(
+    rows: int, width: int, dtype: torch.dtype, seed: int, device: torch.device | str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn(rows, width, generator=gen, dtype=dtype, device=device),
+        torch.randn(rows, width, generator=gen, dtype=dtype, device=device),
+    )
 
 
-def _grad(rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
-    return torch.randn(rows, width, generator=torch.Generator().manual_seed(3), dtype=dtype)
+def _grad(rows: int, width: int, dtype: torch.dtype, device: torch.device | str) -> torch.Tensor:
+    return torch.randn(
+        rows, width, generator=torch.Generator(device=device).manual_seed(3), dtype=dtype, device=device
+    )
 
 
 def _eager_add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -49,7 +54,7 @@ def _differences(label: str, bound: float, pairs: tuple[tuple[str, torch.Tensor,
     return [
         f"{label}: {name} differs from the eager chain by {error:.2e} (bound {bound:.0e})"
         for name, actual, reference in pairs
-        if (error := fro_rel_err(actual, reference)) > bound
+        if not (error := fro_rel_err(actual, reference)) <= bound
     ]
 
 
@@ -67,11 +72,11 @@ def _forward_and_gradients(
     return out, ref_out, a.grad, ref_a.grad, b.grad, ref_b.grad
 
 
-def residual_add_findings(rows: int, width: int, dtype_name: str) -> list[str]:
+def residual_add_findings(rows: int, width: int, dtype_name: str, device: torch.device | str = "cpu") -> list[str]:
     """Empty when the fused fp32 sum's forward and both gradients match the eager chain within the bound."""
     dtype, bound = _dtype(dtype_name), _bound(dtype_name)
-    a, b = _inputs(rows, width, dtype, 0)
-    grad = _grad(rows, width, torch.float32)  # the sum's output is always fp32, so its upstream gradient is too
+    a, b = _inputs(rows, width, dtype, 0, device)
+    grad = _grad(rows, width, torch.float32, device)
     out, ref_out, ga, gra, gb, grb = _forward_and_gradients(a, b, grad, fused_residual_add, _eager_add)
     return _differences(
         f"residual_add {dtype_name} {rows}x{width}",
@@ -80,12 +85,14 @@ def residual_add_findings(rows: int, width: int, dtype_name: str) -> list[str]:
     )
 
 
-def residual_downcast_findings(rows: int, width: int, dtype_name: str) -> list[str]:
+def residual_downcast_findings(
+    rows: int, width: int, dtype_name: str, device: torch.device | str = "cpu"
+) -> list[str]:
     """Empty when the fused fp32-then-cast sum's forward and both gradients match the eager chain within the bound."""
     dtype, bound = _dtype(dtype_name), _bound(dtype_name)
-    a, _ = _inputs(rows, width, torch.float32, 0)
-    _, b = _inputs(rows, width, dtype, 0)
-    grad = _grad(rows, width, dtype)
+    a, _ = _inputs(rows, width, torch.float32, 0, device)
+    _, b = _inputs(rows, width, dtype, 0, device)
+    grad = _grad(rows, width, dtype, device)
     fused = partial(fused_residual_downcast, dtype=dtype)
     out, ref_out, ga, gra, gb, grb = _forward_and_gradients(a, b, grad, fused, _eager_downcast)
     return _differences(
@@ -98,8 +105,9 @@ def residual_downcast_findings(rows: int, width: int, dtype_name: str) -> list[s
 def control_findings() -> list[str]:
     """The comparison on an add backward that drops the first input's gradient; it must be caught."""
     rows, width = SHAPES[2]
-    a, _ = _inputs(rows, width, torch.float32, 2)
-    dout = _grad(rows, width, torch.float32)
+    device = torch.device("cpu")
+    a, _ = _inputs(rows, width, torch.float32, 2, device)
+    dout = _grad(rows, width, torch.float32, device)
     da_wrong = torch.zeros_like(dout)  # the correct chain rule carries the whole dout through to a
     da = dout.to(a.dtype)
     return _differences("control", 1e-13, (("a gradient", da_wrong, da),))
