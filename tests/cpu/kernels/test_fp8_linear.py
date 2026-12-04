@@ -106,6 +106,22 @@ def test_a_weight_is_quantized_by_its_own_abs_max_every_call(monkeypatch):
     torch.testing.assert_close(state.activation.amax, torch.tensor(float(x.abs().amax())))
 
 
+def test_a_primed_linear_constructs_no_scalar_from_the_host(monkeypatch):
+    x = torch.ones(16, 32, dtype=torch.bfloat16)
+    w = torch.full((48, 32), 2.0, dtype=torch.bfloat16)
+    state = _state(x)
+    state.activation.cast(x, extended=False)
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+
+    def reject_host_scalar(*_args):
+        pytest.fail("The forward must allocate the weight amax on device.")
+
+    monkeypatch.setattr(fp8_linear, "scalar", reject_host_scalar)
+    output = fp8_linear._FP8LinearFunction.apply(x, w, state, False)
+    torch.testing.assert_close(output, F.linear(x, w), rtol=0, atol=0)
+
+
 def test_the_backward_replays_the_forward_scales_without_saving_fp8_operands(monkeypatch):
     monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
     _scaled_mm.calls = []

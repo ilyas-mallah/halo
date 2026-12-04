@@ -215,7 +215,7 @@ class _FP8LinearFunction(torch.autograd.Function):
         ctx.input_shape = x.shape
         ctx.state = state
         ctx.fp8_backward = False
-        weight_amax = scalar(0.0, weight)
+        weight_amax = torch.empty((), dtype=torch.float32, device=weight.device)
         abs_max(weight, weight_amax)
         ctx.retain_weight_transpose = retain_weight_transpose and ctx.needs_input_grad[0]
         w8, w8t, sw = cast(weight, weight_amax, extended=ctx.retain_weight_transpose)
