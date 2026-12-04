@@ -9,14 +9,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
-from halo.kernels._rowwise import row_grid
-
-
-def _require_shape(gate: torch.Tensor, up: torch.Tensor) -> None:
-    if gate.shape != up.shape:
-        raise ValueError(f"gate's {tuple(gate.shape)} does not match up's {tuple(up.shape)}")
+from halo.kernels._rowwise import Rowwise, RowwiseSpec, validate_same_shape
 
 
 @triton.jit
@@ -65,34 +59,7 @@ def _softcapped_swiglu_bwd_kernel(
     tl.store(dup_ptr + base + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
-class _FusedSoftcappedSwiGLU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
-        _require_shape(gate, up)
-        gate, up = gate.contiguous(), up.contiguous()
-        width = gate.shape[-1]
-        rows = gate.numel() // width
-        out = torch.empty_like(gate)
-        grid, block = row_grid(rows, width)
-        _softcapped_swiglu_fwd_kernel[grid](gate, up, out, width, gate_softcap, up_softcap, BLOCK=block)
-        ctx.save_for_backward(gate, up)
-        ctx.gate_softcap = float(gate_softcap)
-        ctx.up_softcap = float(up_softcap)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        gate, up = ctx.saved_tensors
-        width = gate.shape[-1]
-        rows = gate.numel() // width
-        grad_out = grad_out.contiguous()
-        dgate, dup = torch.empty_like(gate), torch.empty_like(up)
-        grid, block = row_grid(rows, width)
-        _softcapped_swiglu_bwd_kernel[grid](
-            grad_out, gate, up, dgate, dup, width, ctx.gate_softcap, ctx.up_softcap, BLOCK=block
-        )
-        return dgate, dup, None, None
+_SOFTCAPPED_SWIGLU = RowwiseSpec(_softcapped_swiglu_fwd_kernel, _softcapped_swiglu_bwd_kernel)
 
 
 def supports_fused_softcapped_swiglu(x: torch.Tensor) -> bool:
@@ -106,7 +73,8 @@ def fused_softcapped_swiglu(
     """``tanh(gate/gc)*gc * sigmoid(gate) * tanh(up/uc)*uc`` in fp32, stored in ``gate``'s dtype, one launch per
     row-column tile. ``gc`` and ``uc`` are the softcaps; the analytic backward is the chain rule through the softcaps
     and the sigmoid, in fp32, which is how upstream's autograd rounds its gradients too."""
-    return _FusedSoftcappedSwiGLU.apply(gate, up, gate_softcap, up_softcap)
+    validate_same_shape(gate, up)
+    return Rowwise.apply(_SOFTCAPPED_SWIGLU, (gate_softcap, up_softcap), None, gate, up)
 
 
 def warm_fused_softcapped_swiglu_kernels(

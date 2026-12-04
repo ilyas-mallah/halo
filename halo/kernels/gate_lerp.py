@@ -7,20 +7,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
-from halo.kernels._rowwise import row_grid
-
-
-def _require_shape(forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor) -> None:
-    for name, tensor in (
-        ("forget_gate", forget),
-        ("message_gate", gain),
-        ("hidden_states", hidden),
-        ("message", message),
-    ):
-        if tensor.shape != forget.shape:
-            raise ValueError(f"{name}'s {tuple(tensor.shape)} does not match forget_gate's {tuple(forget.shape)}")
+from halo.kernels._rowwise import Rowwise, RowwiseSpec, validate_same_shape
 
 
 @triton.jit
@@ -66,40 +54,7 @@ def _gate_lerp_bwd_kernel(
     tl.store(dmessage_ptr + base + cols, (gain * dout).to(dmessage_ptr.dtype.element_ty), mask=mask)
 
 
-class _FusedGateLerp(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx, forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor
-    ) -> torch.Tensor:
-        _require_shape(forget, gain, hidden, message)
-        forget, gain, hidden, message = (
-            forget.contiguous(),
-            gain.contiguous(),
-            hidden.contiguous(),
-            message.contiguous(),
-        )
-        width = forget.shape[-1]
-        rows = forget.numel() // width
-        out = torch.empty_like(hidden)
-        grid, block = row_grid(rows, width)
-        _gate_lerp_fwd_kernel[grid](forget, gain, hidden, message, out, width, BLOCK=block)
-        ctx.save_for_backward(forget, gain, hidden, message)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        forget, gain, hidden, message = ctx.saved_tensors
-        width = forget.shape[-1]
-        rows = forget.numel() // width
-        grad_out = grad_out.contiguous()
-        dforget, dgain = torch.empty_like(forget), torch.empty_like(gain)
-        dhidden, dmessage = torch.empty_like(hidden), torch.empty_like(message)
-        grid, block = row_grid(rows, width)
-        _gate_lerp_bwd_kernel[grid](
-            grad_out, forget, gain, hidden, message, dforget, dgain, dhidden, dmessage, width, BLOCK=block
-        )
-        return dforget, dgain, dhidden, dmessage
+_GATE_LERP = RowwiseSpec(_gate_lerp_fwd_kernel, _gate_lerp_bwd_kernel, like_input=2)
 
 
 def supports_fused_gate_lerp(x: torch.Tensor) -> bool:
@@ -112,7 +67,8 @@ def fused_gate_lerp(
 ) -> torch.Tensor:
     """``(1 - forget) * hidden + gain * message`` in fp32, stored in ``hidden``'s dtype, one launch per row-column
     tile. The analytic backward is the chain rule through the mix's four inputs."""
-    return _FusedGateLerp.apply(forget, gain, hidden, message)
+    validate_same_shape(forget, gain, hidden, message)
+    return Rowwise.apply(_GATE_LERP, (), None, forget, gain, hidden, message)
 
 
 def warm_fused_gate_lerp_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:

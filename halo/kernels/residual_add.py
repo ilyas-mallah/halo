@@ -9,14 +9,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
-from halo.kernels._rowwise import row_grid
-
-
-def _require_shape(a: torch.Tensor, b: torch.Tensor) -> None:
-    if a.shape != b.shape:
-        raise ValueError(f"the residual's {tuple(a.shape)} does not match {tuple(b.shape)}")
+from halo.kernels._rowwise import Rowwise, RowwiseSpec, validate_same_shape
 
 
 @triton.jit
@@ -41,30 +35,7 @@ def _residual_add_bwd_kernel(dout_ptr, da_ptr, db_ptr, width, BLOCK: tl.constexp
     tl.store(db_ptr + base + cols, dout.to(db_ptr.dtype.element_ty), mask=mask)
 
 
-class _FusedResidualAdd(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-        _require_shape(a, b)
-        a, b = a.contiguous(), b.contiguous()
-        width = a.shape[-1]
-        rows = a.numel() // width
-        out = torch.empty(a.shape, dtype=out_dtype, device=a.device)
-        grid, block = row_grid(rows, width)
-        _residual_add_fwd_kernel[grid](a, b, out, width, BLOCK=block)
-        ctx.a_dtype, ctx.b_dtype = a.dtype, b.dtype
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        width = grad_out.shape[-1]
-        rows = grad_out.numel() // width
-        grad_out = grad_out.contiguous()
-        da = torch.empty(grad_out.shape, dtype=ctx.a_dtype, device=grad_out.device)
-        db = torch.empty(grad_out.shape, dtype=ctx.b_dtype, device=grad_out.device)
-        grid, block = row_grid(rows, width)
-        _residual_add_bwd_kernel[grid](grad_out, da, db, width, BLOCK=block)
-        return da, db, None
+_RESIDUAL_ADD = RowwiseSpec(_residual_add_fwd_kernel, _residual_add_bwd_kernel, save_inputs=False)
 
 
 def supports_fused_residual_add(x: torch.Tensor) -> bool:
@@ -75,12 +46,13 @@ def supports_fused_residual_add(x: torch.Tensor) -> bool:
 def fused_residual_add(block_residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
     """``block_residual.float() + hidden_states.float()`` in fp32, one launch per row-column tile. Both inputs and
     the output round through fp32 exactly as upstream's two casts and add do."""
-    return _FusedResidualAdd.apply(block_residual, hidden_states, torch.float32)
+    return fused_residual_downcast(block_residual, hidden_states, torch.float32)
 
 
 def fused_residual_downcast(residual: torch.Tensor, hidden_states: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """``(residual + hidden_states).to(dtype)`` in fp32, one launch per row-column tile."""
-    return _FusedResidualAdd.apply(residual, hidden_states, dtype)
+    validate_same_shape(residual, hidden_states)
+    return Rowwise.apply(_RESIDUAL_ADD, (), dtype, residual, hidden_states)
 
 
 def warm_fused_residual_add_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:

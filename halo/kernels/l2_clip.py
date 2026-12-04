@@ -8,9 +8,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
-from halo.kernels._rowwise import row_block
+from halo.kernels._rowwise import Rowwise, RowwiseSpec
 
 # Rows whose fp32 products the scale's gradient holds at once.
 _SCALE_GRAD_ROWS = 4096
@@ -26,10 +25,6 @@ def _require_dim(dim: int) -> None:
 def _check_scale(x: torch.Tensor, scale: torch.Tensor) -> None:
     if x.numel() % scale.numel() or x.shape[-len(scale.shape) :] != scale.shape:
         raise ValueError(f"x's trailing shape {tuple(x.shape)} does not tile the scale's {tuple(scale.shape)}")
-
-
-def _heads(scale: torch.Tensor) -> int:
-    return scale.numel() // scale.shape[-1]
 
 
 @triton.jit
@@ -115,68 +110,15 @@ def _scale_gradient(h_grad: torch.Tensor, x: torch.Tensor, scale: torch.Tensor) 
     return dscale.to(scale.dtype)
 
 
-class _FusedL2Clip(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, threshold: float) -> torch.Tensor:
-        dim = x.shape[-1]
-        _require_dim(dim)
-        x = x.contiguous()
-        rows = x.numel() // dim
-        out = torch.empty_like(x)
-        norm = torch.empty(rows, device=x.device, dtype=torch.float32)
-        _l2_clip_fwd_kernel[(rows,)](x, x, out, norm, dim, 1, threshold, HAS_SCALE=False, BLOCK=row_block(dim))
-        ctx.save_for_backward(x, norm)
-        ctx.dim = dim
-        ctx.threshold = threshold
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x, norm = ctx.saved_tensors
-        dim = ctx.dim
-        grad_out = grad_out.contiguous()
-        dx = torch.empty_like(x)
-        _l2_clip_bwd_kernel[(norm.numel(),)](
-            grad_out, x, x, norm, dx, dim, 1, ctx.threshold, HAS_SCALE=False, BLOCK=row_block(dim)
-        )
-        return dx, None
+def _scaled_clip_grads(grad_out, x, scale, norm, h_grad, needs_scale):
+    dx = (h_grad * scale.float()).to(x.dtype)
+    return dx, _scale_gradient(h_grad, x, scale) if needs_scale else None
 
 
-class _FusedScaledL2Clip(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, scale: torch.Tensor, threshold: float) -> torch.Tensor:
-        dim = scale.shape[-1]
-        _require_dim(dim)
-        _check_scale(x, scale)
-        x, scale = x.contiguous(), scale.contiguous()
-        out = torch.empty_like(x)
-        rows = x.numel() // dim
-        norm = torch.empty(rows, device=x.device, dtype=torch.float32)
-        _l2_clip_fwd_kernel[(rows,)](
-            x, scale, out, norm, dim, _heads(scale), threshold, HAS_SCALE=True, BLOCK=row_block(dim)
-        )
-        ctx.save_for_backward(x, scale, norm)
-        ctx.dim = dim
-        ctx.threshold = threshold
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x, scale, norm = ctx.saved_tensors
-        dim = ctx.dim
-        heads = _heads(scale)
-        grad_out = grad_out.contiguous()
-        # The gradient wrt h stays fp32: the scale's gradient sums it and the input's is its product with the scale,
-        # both as upstream's autograd of ``x.float() * scale.float()`` before the cast back to ``x``'s dtype.
-        h_grad = torch.empty(x.shape, device=x.device, dtype=torch.float32)
-        _l2_clip_bwd_kernel[(norm.numel(),)](
-            grad_out, x, scale, norm, h_grad, dim, heads, ctx.threshold, HAS_SCALE=True, BLOCK=row_block(dim)
-        )
-        dx = (h_grad * scale.float()).to(x.dtype)
-        dscale = _scale_gradient(h_grad, x, scale) if ctx.needs_input_grad[1] else None
-        return dx, dscale, None
+_CLIP = RowwiseSpec(_l2_clip_fwd_kernel, _l2_clip_bwd_kernel, reduction=(False,))
+_SCALED_CLIP = RowwiseSpec(
+    _l2_clip_fwd_kernel, _l2_clip_bwd_kernel, reduction=(True,), grad_dtype=torch.float32, finish=_scaled_clip_grads
+)
 
 
 def supports_fused_l2_clip(x: torch.Tensor) -> bool:
@@ -191,14 +133,18 @@ def fused_l2_clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
     ``dx = g * grad - h * g * dot(grad, h) / (n * (n + 1e-6))`` on a clipped row (``g <= 1``) and ``grad`` on the rest;
     a zero-norm row gets no norm term, as in upstream's autograd. Tensors keep their stored dtypes.
     """
-    return _FusedL2Clip.apply(x, threshold)
+    _require_dim(x.shape[-1])
+    return Rowwise.apply(_CLIP, (1, threshold), None, x)
 
 
 def fused_scaled_l2_clip(x: torch.Tensor, scale: torch.Tensor, threshold: float) -> torch.Tensor:
     """``(x * scale).float() * clamp(threshold / (norm + 1e-6), max=1)`` in fp32, stored in ``x``'s dtype; ``scale``
     broadcasts over the leading dims. With ``dh`` the backward above on ``h = x * scale``, the input's gradient is
     ``dh * scale`` and the scale's ``sum_rows(dh * x)`` in fp32 chunks, each cast to its stored dtype."""
-    return _FusedScaledL2Clip.apply(x, scale, threshold)
+    dim = scale.shape[-1]
+    _require_dim(dim)
+    _check_scale(x, scale)
+    return Rowwise.apply(_SCALED_CLIP, (scale.numel() // dim, threshold), None, x, scale)
 
 
 def warm_fused_l2_clip_kernels(

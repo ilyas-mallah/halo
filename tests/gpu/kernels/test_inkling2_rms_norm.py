@@ -35,7 +35,7 @@ def _eager_unweighted(x: torch.Tensor, eps: float) -> torch.Tensor:
     return h.to(input_dtype)
 
 
-def _x(shape: tuple[int, int], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+def _x(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     return torch.randn(shape, generator=torch.Generator(device=device).manual_seed(0), device=device, dtype=dtype)
 
 
@@ -49,10 +49,10 @@ def _bounds(dtype: torch.dtype) -> tuple[float, float]:
     return (_FP32, _FP32) if dtype == torch.float32 else (_BF16_FWD, _BF16_GRAD)
 
 
-def _weighted(device: torch.device, dtype: torch.dtype, shape: tuple[int, int]) -> None:
+def _weighted(device: torch.device, dtype: torch.dtype, shape: tuple[int, ...]) -> None:
     fwd_tol, grad_tol = _bounds(dtype)
     x = _x(shape, dtype, device).requires_grad_(True)
-    weight = _weight(shape[1], dtype, device).requires_grad_(True)
+    weight = _weight(shape[-1], dtype, device).requires_grad_(True)
     actual = fused_rms_norm(x, weight, _EPS)
     actual.pow(2).sum().backward()
 
@@ -66,7 +66,7 @@ def _weighted(device: torch.device, dtype: torch.dtype, shape: tuple[int, int]) 
     assert fro_rel_err(weight.grad, rw.grad) <= grad_tol
 
 
-def _unweighted(device: torch.device, dtype: torch.dtype, shape: tuple[int, int]) -> None:
+def _unweighted(device: torch.device, dtype: torch.dtype, shape: tuple[int, ...]) -> None:
     fwd_tol, grad_tol = _bounds(dtype)
     x = _x(shape, dtype, device).requires_grad_(True)
     actual = fused_rms_norm_unweighted(x, _EPS)
@@ -91,6 +91,7 @@ def run(ctx):
     device = ctx.device
     checks: dict[str, bool] = {}
     for dtype, label in ((torch.float32, "fp32"), (torch.bfloat16, "bf16")):
+        record_check(checks, f"weighted_{label}_3x5x17", lambda d=dtype: _weighted(device, d, (3, 5, 17)))
         for rows, hidden in ((7, 48), (_SEQ, _HIDDEN)):
             record_check(
                 checks, f"weighted_{label}_{rows}x{hidden}", lambda d=dtype, s=(rows, hidden): _weighted(device, d, s)

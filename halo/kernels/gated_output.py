@@ -8,16 +8,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
-from halo.kernels._rowwise import row_grid
-
-
-def _require_shape(attn_output: torch.Tensor, gate: torch.Tensor) -> None:
-    if attn_output.shape != gate.shape:
-        raise ValueError(
-            f"the gated output's {tuple(attn_output.shape)} does not match its gate projection's {tuple(gate.shape)}"
-        )
+from halo.kernels._rowwise import Rowwise, RowwiseSpec, validate_same_shape
 
 
 @triton.jit
@@ -50,30 +42,7 @@ def _gated_output_bwd_kernel(dout_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr,
     )
 
 
-class _FusedGatedOutput(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        _require_shape(attn_output, gate)
-        attn_output, gate = attn_output.contiguous(), gate.contiguous()
-        width = attn_output.shape[-1]
-        rows = attn_output.numel() // width
-        out = torch.empty_like(attn_output)
-        grid, block = row_grid(rows, width)
-        _gated_output_fwd_kernel[grid](attn_output, gate, out, width, BLOCK=block)
-        ctx.save_for_backward(attn_output, gate)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        attn_output, gate = ctx.saved_tensors
-        width = attn_output.shape[-1]
-        rows = attn_output.numel() // width
-        grad_out = grad_out.contiguous()
-        dattn, dgate = torch.empty_like(attn_output), torch.empty_like(gate)
-        grid, block = row_grid(rows, width)
-        _gated_output_bwd_kernel[grid](grad_out, attn_output, gate, dattn, dgate, width, BLOCK=block)
-        return dattn, dgate
+_GATED_OUTPUT = RowwiseSpec(_gated_output_fwd_kernel, _gated_output_bwd_kernel)
 
 
 def supports_fused_gated_output(x: torch.Tensor) -> bool:
@@ -84,7 +53,8 @@ def supports_fused_gated_output(x: torch.Tensor) -> bool:
 def fused_gated_output(attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """``(attn_output.float() * sigmoid(gate.float())).to(attn_output.dtype)`` in fp32, one launch per row-column
     tile. The analytic backward is the chain rule through the sigmoid and the multiply."""
-    return _FusedGatedOutput.apply(attn_output, gate)
+    validate_same_shape(attn_output, gate)
+    return Rowwise.apply(_GATED_OUTPUT, (), None, attn_output, gate)
 
 
 def warm_fused_gated_output_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:

@@ -8,9 +8,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 
-from halo.kernels._rowwise import row_block
+from halo.kernels._rowwise import Rowwise, RowwiseSpec
 
 # Rows whose fp32 products the norm weight's gradient holds at once.
 _WEIGHT_GRAD_ROWS = 4096
@@ -82,6 +81,8 @@ def _weight_gradient(
     grad_out: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
     """``sum_rows(grad * x * rstd)`` accumulated in chunks, so the peak fp32 transients stay bounded at any row count."""
+    x = x.view(-1, weight.numel())
+    grad_out = grad_out.view_as(x)
     rows = x.shape[0]
     dweight = torch.zeros_like(weight, dtype=torch.float32)
     for start in range(0, rows, _WEIGHT_GRAD_ROWS):
@@ -91,60 +92,14 @@ def _weight_gradient(
     return dweight.to(weight.dtype)
 
 
-class _FusedRMSNorm(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-        _require_row(weight.numel())
-        x, weight = x.contiguous(), weight.contiguous()
-        if x.shape[-1] != weight.numel():
-            raise ValueError(f"x's {x.shape[-1]} features do not match the norm weight's {weight.numel()}")
-        hidden = weight.numel()
-        out = torch.empty_like(x)
-        rstd = torch.empty(x.numel() // hidden, device=x.device, dtype=torch.float32)
-        _rms_norm_fwd_kernel[(rstd.numel(),)](
-            x, weight, out, rstd, hidden, eps, HAS_WEIGHT=True, BLOCK=row_block(hidden)
-        )
-        ctx.save_for_backward(x, weight, rstd)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x, weight, rstd = ctx.saved_tensors
-        hidden = weight.numel()
-        grad_out = grad_out.contiguous()
-        dx = torch.empty_like(x)
-        _rms_norm_bwd_kernel[(rstd.numel(),)](
-            grad_out, x, weight, rstd, dx, hidden, HAS_WEIGHT=True, BLOCK=row_block(hidden)
-        )
-        dweight = _weight_gradient(grad_out, x, rstd, weight) if ctx.needs_input_grad[1] else None
-        return dx, dweight, None
+def _weighted_norm_grads(grad_out, x, weight, rstd, dx, needs_weight):
+    return dx, _weight_gradient(grad_out, x, rstd, weight) if needs_weight else None
 
 
-class _FusedUnweightedRMSNorm(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, eps: float) -> torch.Tensor:
-        hidden = x.shape[-1]
-        _require_row(hidden)
-        x = x.contiguous()
-        out = torch.empty_like(x)
-        rows = x.numel() // hidden
-        rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
-        _rms_norm_fwd_kernel[(rows,)](x, x, out, rstd, hidden, eps, HAS_WEIGHT=False, BLOCK=row_block(hidden))
-        ctx.save_for_backward(x, rstd)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x, rstd = ctx.saved_tensors
-        hidden = x.shape[-1]
-        grad_out = grad_out.contiguous()
-        dx = torch.empty_like(x)
-        _rms_norm_bwd_kernel[(rstd.numel(),)](
-            grad_out, x, x, rstd, dx, hidden, HAS_WEIGHT=False, BLOCK=row_block(hidden)
-        )
-        return dx, None
+_WEIGHTED = RowwiseSpec(
+    _rms_norm_fwd_kernel, _rms_norm_bwd_kernel, reduction=(True,), backward_scalars=False, finish=_weighted_norm_grads
+)
+_UNWEIGHTED = RowwiseSpec(_rms_norm_fwd_kernel, _rms_norm_bwd_kernel, reduction=(False,), backward_scalars=False)
 
 
 def supports_fused_rms_norm(x: torch.Tensor) -> bool:
@@ -157,12 +112,16 @@ def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
     read at its own dtype (bf16 under the 1gpu run, up-cast to fp32 exactly). The analytic gradient is
     ``dx = rstd * grad * weight - x * rstd^3 * mean(grad * weight * x)`` and ``dweight = sum_rows(grad * x * rstd)``,
     computed in fp32, which is how upstream's autograd rounds them too."""
-    return _FusedRMSNorm.apply(x, weight, eps)
+    _require_row(weight.numel())
+    if x.shape[-1] != weight.numel():
+        raise ValueError(f"x's {x.shape[-1]} features do not match the norm weight's {weight.numel()}")
+    return Rowwise.apply(_WEIGHTED, (eps,), None, x, weight)
 
 
 def fused_rms_norm_unweighted(x: torch.Tensor, eps: float) -> torch.Tensor:
     """``x * rsqrt(mean(x^2) + eps)`` in fp32, stored in ``x``'s dtype, one launch per row."""
-    return _FusedUnweightedRMSNorm.apply(x, eps)
+    _require_row(x.shape[-1])
+    return Rowwise.apply(_UNWEIGHTED, (eps,), None, x)
 
 
 def warm_fused_rms_norm_kernels(
