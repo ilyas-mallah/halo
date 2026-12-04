@@ -92,7 +92,9 @@ class GradientClippingMixin:
     def _install_single_rank_clip(self) -> None:
         """One rank holds every gradient, so the norm needs no collective and no grad sweep. The coefficient goes to
         the optimizer, which scales each gradient as it reads it, in place of a ``_foreach_mul_`` over all of them.
-        Like the accelerate method it replaces, it unscales the GradScaler's gradients first (a no-op without one)."""
+        Like the accelerate method it replaces, it unscales the GradScaler's gradients first (a no-op without one). The
+        norm and the coefficient are fp32, where accelerate's are bf16 on bf16 gradients, so the two clips can differ by
+        one bf16 step in the coefficient."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
             "Single-rank", lambda params: self.accelerator.unscale_gradients(), defer_to_optimizer=True
         )
