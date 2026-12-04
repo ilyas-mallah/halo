@@ -108,7 +108,7 @@ def _lists_with_content(array: pa.Array, *, any_nonzero: bool) -> bool:
     if not (pa.types.is_list(kind) or pa.types.is_large_list(kind)) or not pa.types.is_integer(kind.value_type):
         return False
     values = array.flatten()
-    if array.null_count or values.null_count or int(pc.min(pc.list_value_length(array)).as_py()) == 0:
+    if array.null_count or values.null_count or int(pc.min(pc.list_value_length(array)).as_py()) == 0:  # type: ignore[attr-defined]
         return False
     if not any_nonzero:
         return True
@@ -122,7 +122,7 @@ def has_only_valid_rows(dataset: Dataset, filter_field: str = "input_ids") -> bo
     columns = [filter_field, *(["attention_mask"] if "attention_mask" in dataset.column_names else [])]
     if len(dataset) == 0 or not set(columns) <= set(dataset.column_names):
         return False
-    tables = dataset.select_columns(columns).with_format("arrow").iter(batch_size=_VALIDITY_BATCH_ROWS)
+    tables: Any = dataset.select_columns(columns).with_format("arrow").iter(batch_size=_VALIDITY_BATCH_ROWS)
     return all(
         _lists_with_content(t[c].combine_chunks(), any_nonzero=c == "attention_mask") for t in tables for c in columns
     )
