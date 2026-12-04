@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 
+from halo.data.sources import parquet_stream_cache
 from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.paths import parse_dataset_source
 
@@ -77,16 +78,16 @@ def test_a_parquet_file_of_several_row_groups_loads_every_row_in_order(tmp_path)
 
 
 def test_two_threads_loading_one_cold_parquet_file_both_get_its_rows(tmp_path, monkeypatch):
-    """Both miss the cached copy, then each writes its own part file and renames it."""
+    """Both miss the cached copy, then each writes its own pieces and one rename wins."""
     path = tmp_path / "samples.parquet"
     Dataset.from_list(ROWS).to_parquet(str(path))
-    together, opened = threading.Barrier(2), pq.ParquetFile
+    together, opened = threading.Barrier(2), parquet_stream_cache.PageGroupReader
 
     def open_together(source):
         together.wait(30)
         return opened(source)
 
-    monkeypatch.setattr(loading.pq, "ParquetFile", open_together)
+    monkeypatch.setattr(parquet_stream_cache, "PageGroupReader", open_together)
     with ThreadPoolExecutor(2) as pool:
         loaded = list(pool.map(load_dataset_from_source, [str(path)] * 2))
     assert [each["train"].to_list() for each in loaded] == [ROWS, ROWS]

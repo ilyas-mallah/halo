@@ -6,8 +6,6 @@ import os
 import pickle
 from collections.abc import Mapping
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -21,6 +19,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
+from halo.data.sources.parquet_stream_cache import load_parquet_file
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -95,17 +94,7 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         try:
             if builder == "parquet" and os.path.isfile(key):  # one file; a selector of shards stays with the builder
                 with contextlib.suppress(OSError):  # a cache that cannot be written or read back: the builder loads
-                    stat, real = os.stat(key), os.path.realpath(key)
-                    name = hashlib.md5(f"{real}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
-                    os.makedirs(datasets_cache_dir(), exist_ok=True)
-                    cache = os.path.join(datasets_cache_dir(), f"{name}.arrow")
-                    if not os.path.exists(cache):
-                        file, part = pq.ParquetFile(key), f"{cache}.{os.urandom(8).hex()}"
-                        with pa.OSFile(part, "wb") as sink, pa.ipc.new_stream(sink, file.schema_arrow) as writer:
-                            for group in range(file.num_row_groups):  # one in memory at a time
-                                writer.write_table(file.read_row_group(group))
-                        os.replace(part, cache)
-                    return DatasetDict({"train": Dataset.from_file(cache)})
+                    return DatasetDict({"train": load_parquet_file(key)})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
