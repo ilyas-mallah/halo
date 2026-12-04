@@ -114,7 +114,9 @@ class NativeBpe:
         backend = self.backend
         *settings, nfc = (int(v) for v in tables["settings"])
         self.normalize = backend.normalizer.normalize_str if nfc else None
-        self.nfc_literals = tuple(token.content for token in backend.get_added_tokens_decoder().values()) if nfc else ()
+        self.nfc_literals = (
+            tuple(token.content for token in backend.get_added_tokens_decoder().values()) if nfc else ()
+        )
         self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
         counts = np.array([*(len(tables[name]) for name in COUNTS), *settings], dtype=np.int64)
