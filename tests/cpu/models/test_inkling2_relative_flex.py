@@ -190,6 +190,30 @@ def test_a_padded_batch_matches_eager():
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
 
+def test_the_epilogue_hands_the_fused_rescale_the_share_and_one_row_each(monkeypatch):
+    """The fused arm is CUDA's, so the gate is forced here: the epilogue must pass the sigmoid share and one row per
+    batch entry, the row longer than the share where the padding took the queries past a tile."""
+    model = _model()
+    input_ids = _ids(model, 2, LENGTH)
+    eager = _logits(model, "eager", input_ids)
+    seen: list = []
+
+    def recorder(share, rows):
+        seen.append((tuple(share.shape), [tuple(row.shape) for row in rows]))
+        out = torch.cat(rows)[:, :, : share.shape[-1]]
+        return (out.float() * share.unsqueeze(-1)).to(out.dtype).transpose(1, 2).contiguous()
+
+    monkeypatch.setattr(kernel, "supports_fused_sink_rescale", lambda x: True)
+    monkeypatch.setattr(kernel, "fused_sink_rescale", recorder)
+    with kernel_on_cpu():
+        flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
+    assert len(seen) == model.config.num_hidden_layers, "one call per layer, both rows at once"
+    (batch, heads, length), rows = seen[0]
+    assert (batch, length) == (2, LENGTH) and len(rows) == 2
+    assert all(row[0] == 1 and row[1] == heads and row[2] > length for row in rows), rows
+    assert _gap(flex, eager) < TOLERANCE
+
+
 def test_an_uncached_forward_builds_no_dense_relative_distance():
     """transformers 5.24 builds two int64 ``[q_len, kv_len]`` distance matrices per forward, of which the kernel reads
     the shape alone: every layer gets a zero-stride view."""
