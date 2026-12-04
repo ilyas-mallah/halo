@@ -11,15 +11,18 @@ the two arms of one kernel:
 2. Folding the scale into the store is the caller's ``element_mul`` and downcast: the folded arm's plane is the
    unfolded arm's plane multiplied by the same fp32 scalar, bit for bit.
 
-An independent check rides along: the per-row loss and the gradient against ``torch``'s own fp32 cross-entropy, so a
+An independent check rides along: the per-row loss and the gradient against Liger's own plain cross-entropy arithmetic,
+``logsumexp - x_y`` per row and ``(softmax - onehot) / num_items``, evaluated in float64 so the comparison is against
+the exact value rather than a second fp32 route, and against ``torch``'s fp32 cross-entropy, so a
 kernel that computes something other than cross-entropy fails here rather than on a GPU.
 
 What only a device can settle: Triton's interpreter truncates a bf16 store, while the hardware converts round to
 nearest even, so the final bf16 rounding is asserted as "the truncation of the fp32 arm's value" here and hashed
-against the shipped path by the A/B job. What this module cannot settle either is drift inside the kernel's
-arithmetic, since the base arm runs this fork's kernel in the base configuration rather than Liger's file: the fork is
-line for line ``liger_kernel`` 0.8.5's ``liger_cross_entropy_kernel`` with the edits its module docstring lists, and
-the CPU tier pins that version.
+against the shipped path by the A/B job. Nor can Liger's own file run here at all, since its kernel walks the vocabulary
+in a runtime loop bound that the interpreter does not compile, so arm 4 reproduces its arithmetic instead of importing
+it. What this module cannot settle either is drift inside the kernel's arithmetic, since the base arm runs this fork's
+kernel in the base configuration rather than Liger's file: the fork is line for line ``liger_kernel`` 0.8.5's
+``liger_cross_entropy_kernel`` with the edits its module docstring lists, and the CPU tier pins that version.
 """
 
 import torch
@@ -65,6 +68,37 @@ def _run(plane: torch.Tensor, targets: torch.Tensor, scale: torch.Tensor, *, gra
         num_warps=32,
     )
     return loss_1d
+
+
+# The fork's fp32 arithmetic against the exact value, as a multiple of the fp32 ulp at the loss's or the gradient's
+# largest magnitude. Measured on the batch below: 0.97 ulps for the loss from the bf16 plane, 0.66 from the fp32 upcast
+# by ``torch``, and 0.25 for the stored gradient plane, so the bounds sit just above what the arithmetic shows.
+LOSS_ULPS = 2.0
+GRADIENT_ULPS = 1.0
+ULP32 = 2.0**-24
+
+
+def _worst_ulps(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    """Worst deviation as a multiple of the fp32 ulp at ``expected``'s largest magnitude."""
+    scale = expected.double().abs().max()
+    return float(((actual.double() - expected.double()).abs() / scale).max() / ULP32)
+
+
+def _plain_cross_entropy_values(
+    logits: torch.Tensor, targets: torch.Tensor, num_items: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Liger's plain cross-entropy in float64: the per-row loss ``logsumexp - x_y`` and the gradient
+    ``(softmax - onehot) / num_items``, the two quantities its fp32 configuration computes from the upcast."""
+    wide = logits.double()
+    kept = targets != LABEL_IGNORE_INDEX
+    rows = wide.shape[0]
+    supervised = wide[kept]
+    loss = torch.zeros(rows, dtype=torch.float64)
+    loss[kept] = torch.logsumexp(supervised, -1) - supervised.gather(1, targets[kept].unsqueeze(1)).squeeze(1)
+    gradient = torch.zeros_like(wide)
+    gradient[kept] = supervised.softmax(-1)
+    gradient[torch.arange(rows)[kept], targets[kept]] -= 1.0
+    return loss, gradient / num_items
 
 
 def _truncated_to_bf16(values: torch.Tensor) -> torch.Tensor:
@@ -118,19 +152,21 @@ def interpreted_findings() -> list[str]:
     if not bool((fork_logits.detach()[ignored] == 0).all()):
         findings.append("ignored rows carry a gradient")
 
-    # 4. The values themselves, against torch's own fp32 cross-entropy.
-    reference_1d = F.cross_entropy(logits.float(), targets, ignore_index=LABEL_IGNORE_INDEX, reduction="none")
-    if not torch.allclose(base_loss_1d[~ignored], reference_1d[~ignored], rtol=1e-6, atol=1e-6):
-        worst = (base_loss_1d[~ignored] - reference_1d[~ignored]).abs().max().item()
-        findings.append(f"per-row loss against torch: worst {worst:.3e}")
-    softmax = logits.float().softmax(-1)
-    expected_gradient = softmax.clone()
-    expected_gradient[torch.arange(rows), targets.clamp(min=0)] -= 1.0
-    expected_gradient[ignored] = 0.0
-    expected_gradient = expected_gradient / num_items
-    if not torch.allclose(folded_plane[~ignored], expected_gradient[~ignored], rtol=1e-5, atol=1e-8):
-        worst = (folded_plane[~ignored] - expected_gradient[~ignored]).abs().max().item()
-        findings.append(f"gradient against torch's softmax: worst {worst:.3e}")
+    # 4. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
+    # configuration computes from the upcast. Evaluated in float64, so the bound is the exact value rather than another
+    # fp32 route. Both this kernel and torch's own fp32 cross-entropy land under one fp32 ulp of it, and the stored
+    # plane is the truncation of a value under a quarter of an ulp away, which is the bf16 the head hands back.
+    exact_loss_1d, exact_gradient = _plain_cross_entropy_values(logits, targets, num_items)
+    torch_loss_1d = F.cross_entropy(logits.float(), targets, ignore_index=LABEL_IGNORE_INDEX, reduction="none")
+    supervised = targets != LABEL_IGNORE_INDEX
+    for name, loss_1d in (("this kernel", base_loss_1d), ("torch's fp32 cross-entropy", torch_loss_1d)):
+        worst = _worst_ulps(loss_1d[supervised], exact_loss_1d[supervised])
+        if worst > LOSS_ULPS:
+            findings.append(f"{name}: per-row loss {worst:.2f} fp32 ulps from the exact value, bound {LOSS_ULPS}")
+    quantized = _truncated_to_bf16(exact_gradient.float())
+    worst = _worst_ulps(fork_logits.detach().float()[supervised], quantized[supervised])
+    if worst > GRADIENT_ULPS:
+        findings.append(f"stored gradient: {worst:.2f} fp32 ulps from the truncation of the exact value")
 
     # 5. No host read on the step: neither pass may drain the device.
     def _no_host_read(*_args, **_kwargs):
