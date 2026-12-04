@@ -1,9 +1,11 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+matmul attention, on FFPA's varlen kernel where it is installed, or, on packed rows past the budget, mem-efficient
+attention per document; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -12,7 +14,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag, env_int
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -38,6 +40,8 @@ _SAVED_BYTES_PER_SCORE = 6
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 _CHUNKED_GLOBAL_ROWS = 256
 _CHUNKED_GLOBAL_HEAD_DIM = 512
+# The width Gemma 4's global layers attend at, the one shape FFPA's varlen kernel was measured on.
+_FFPA_HEAD_DIM = 512
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -487,6 +491,72 @@ def _varlen_causal_attention(
     return out.view(batch, seq, heads, dim)
 
 
+def ffpa_attention_enabled() -> bool:
+    return env_flag("HALO_FFPA_ATTENTION", True)
+
+
+def _ffpa_global_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scale: float,
+) -> torch.Tensor | None:
+    """`ffpa-attn`'s varlen causal GQA kernel over the call's documents: one per row where the call carries no mask,
+    else the packed boundaries `causal_documents` proves. Returns ``[B, S, H, D]``, or ``None`` for anything that keeps
+    the call on the path below."""
+    # A call Dynamo is tracing stays below, as the chunked kernel's does: the graph would break, and a custom
+    # backward traced through Dynamo can produce zero gradients. A deterministic one keeps SDPA, whose kernels are.
+    if (
+        not ffpa_attention_enabled()
+        or not is_hopper_gpu()
+        or torch.compiler.is_compiling()
+        or torch.are_deterministic_algorithms_enabled()
+    ):
+        return None
+    tensors = query, key, value
+    if not all(t.ndim == 4 and t.layout == torch.strided and t.device == query.device for t in tensors):
+        return None
+    batch, heads, seq, dim = query.shape
+    if not (
+        batch
+        and heads
+        and seq
+        and key.shape == value.shape
+        and key.shape[0] == batch
+        and key.shape[2:] == (seq, dim)
+        and key.shape[1]
+        and heads % key.shape[1] == 0
+    ):
+        return None
+    # Under autocast the inputs take the autocast dtype, as SDPA's do, and the kernel runs on it. bf16 is the one dtype
+    # its output and gradients were checked in.
+    packed = to_autocast_dtype(*tensors)
+    if any(t.dtype != torch.bfloat16 for t in packed):
+        return None
+    try:
+        kernel = import_module("ffpa_attn").ffpa_attn_varlen_func
+    except (AttributeError, ImportError, OSError):  # not installed, missing its entry point, or unloadable
+        return None
+    if attention_mask is None:
+        cu_seqlens, max_len = torch.arange(batch + 1, dtype=torch.int32, device=query.device) * seq, seq
+    else:
+        if attention_mask.device != query.device or attention_mask.shape != (batch, 1, seq, seq):
+            return None
+        documents = causal_documents(attention_mask)
+        if documents is None:  # a padded query, a window or a bidirectional span is not one causal sequence
+            return None
+        cu_seqlens, max_len = documents
+    # The kernel takes the packed THD layout, with the native K/V head count: ``enable_gqa`` repeats each one itself.
+    q, k, v = (t.transpose(1, 2).reshape(batch * seq, t.shape[1], dim) for t in packed)
+    with torch.autocast(query.device.type, enabled=False):
+        out = kernel(
+            q, k, v, cu_seqlens, cu_seqlens, max_len, max_len, causal=True, softmax_scale=scale, enable_gqa=True
+        )
+    assert isinstance(out, torch.Tensor)
+    return out.view(batch, seq, heads, dim)
+
+
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
     return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
 
@@ -560,7 +630,7 @@ def flex_sliding_attention(
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    FlexAttention, wide-head ones on FFPA where it is installed, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -578,6 +648,10 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if eligible and sliding_window is None and is_causal is not False and query.shape[-1] == _FFPA_HEAD_DIM:
+        out = _ffpa_global_attention(query, key, value, attention_mask, scale)
+        if out is not None:
+            return out, None
     if eligible and _chunked_global_serves(query, key, value, attention_mask, sliding_window, is_causal, module):
         return _ChunkedGlobalAttention.apply(query, key, value, scale), None
     if (

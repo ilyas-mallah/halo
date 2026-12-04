@@ -217,3 +217,24 @@ def install_compile_counting_cute(monkeypatch) -> CompileCountingCute:
     flash_utils._loaded_implementation = None
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
     return fake
+
+
+class FfpaCalls:
+    """``ffpa_attn``'s THD entry point: each call's arguments, and an output that keeps the query in the graph, as the
+    kernel's own autograd function does."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[torch.Tensor, tuple, dict]] = []
+
+    def __call__(self, query: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        self.calls.append((query, args, kwargs))
+        return query.clone()
+
+
+def install_ffpa_stub(monkeypatch) -> FfpaCalls:
+    """``ffpa_attn`` importable, its entry point recording the call."""
+    calls = FfpaCalls()
+    fake = types.ModuleType("ffpa_attn")
+    fake.__dict__["ffpa_attn_varlen_func"] = calls
+    monkeypatch.setitem(sys.modules, "ffpa_attn", fake)
+    return calls
