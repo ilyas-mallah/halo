@@ -64,7 +64,7 @@ _O200K, _TEKKEN, _QWEN = (
 _NFC = {"type": "NFC"}
 
 
-def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None) -> Tokenizer:
+def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None, corpus=_CORPUS) -> Tokenizer:
     backend = Tokenizer(models.BPE())
     backend.pre_tokenizer = pre_tokenizers.Sequence(
         [
@@ -76,7 +76,7 @@ def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None) -> Tokenizer:
     trainer = trainers.BpeTrainer(
         vocab_size=700, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
     )
-    backend.train_from_iterator(_CORPUS, trainer)
+    backend.train_from_iterator(corpus, trainer)
     backend.add_special_tokens(_ADDED)
     spec = json.loads(backend.to_str())
     spec["model"]["ignore_merges"] = ignore_merges
@@ -103,6 +103,42 @@ def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, n
     stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
     assert lengths.tolist() == [len(row) for row in stock]
     assert ids.tolist() == [token for row in stock for token in row]
+
+
+@pytest.mark.parametrize(
+    ("behavior", "invert", "add_bos"),
+    [("Isolated", False, True), ("Isolated", False, False), ("Removed", True, False)],
+    ids=["llama3", "glm45", "olmo2"],
+)
+def test_letter_runs_with_three_digits(library, behavior, invert, add_bos):
+    pattern = (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
+        r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    digits = ["123456789" * 150, "٣٤٥٦٧٨٩" * 150]
+    backend = _tokenizer(pattern, False, corpus=[*_CORPUS, *digits])
+    spec = json.loads(backend.to_str())
+    spec["pre_tokenizer"]["pretokenizers"][0].update(behavior=behavior, invert=invert)
+    backend = Tokenizer.from_str(json.dumps(spec))
+    if not invert:
+        post: list[processors.PostProcessor] = [processors.ByteLevel()]
+        if add_bos:
+            bos = "<|start|>"
+            bos_id = backend.token_to_id(bos)
+            assert bos_id is not None
+            post.append(processors.TemplateProcessing(single=f"{bos} $A", special_tokens=[(bos, bos_id)]))
+        backend.post_processor = processors.Sequence(post)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native is not None
+    texts = [*_TEXTS, *digits, "<|start|>123456789<|end|>"]
+    encoded = native.encode(texts, cap=None, eos=None, rejection=None)
+    assert encoded is not None
+    lengths, ids = encoded
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    assert lengths.tolist() == [len(row) for row in stock]
+    assert ids.tolist() == [token for row in stock for token in row]
+    if add_bos:
+        assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
 
 
 def _nfc_stop() -> np.ndarray:
