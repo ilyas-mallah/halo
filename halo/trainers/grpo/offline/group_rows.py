@@ -4,7 +4,12 @@ row per completion, carrying its group-relative advantage."""
 import logging
 from typing import Any
 
-from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
+from datasets import DatasetDict
+
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_transform,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -12,6 +17,9 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
 
 logger = logging.getLogger(__name__)
+
+# How the two staged splits are named in a log line, keyed by their name in the prepared copy.
+_SPLIT_NAMES = {"train": "training", "eval": "evaluation"}
 
 
 def tokenize_offline_grpo_rows(
@@ -73,6 +81,8 @@ def tokenize_offline_grpo_rows(
 
 
 def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class, model_config, generation_config):
+    """COLLECTIVE: the row's tokenized splits, tokenized once and published, so a later launch of the same data and the
+    same tokenizer reads them back instead of expanding 8192 groups again."""
     num_proc = resolve_map_num_proc(args.dataset_num_proc)
     # In fn_kwargs, not closed over: the map fn must stay picklable, and the cache key fingerprints fn_kwargs.
     tokenize_kwargs = {
@@ -84,27 +94,48 @@ def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class,
         "eos_token_ids": resolve_eos_token_ids(resolve_tokenizer(processing_class), model_config, generation_config),
         "drop_degenerate_groups": args.drop_degenerate_groups,
     }
-
-    def tokenize_split(dataset, split: str):
-        num_groups_in = len(dataset) if args.drop_degenerate_groups else 0
-        tokenized = coordinated_map(
-            dataset,
-            tokenize_offline_grpo_rows,
-            num_proc=num_proc,
-            remove_columns=dataset.column_names,
-            desc=f"Tokenizing and expanding {split} dataset",
-            batched=True,
-            batch_size=32,
-            with_indices=True,
-            fn_kwargs=tokenize_kwargs,
-        )
-        verify_degenerate_drop(args, tokenized, num_groups_in, split)
-        return tokenized
-
-    train_dataset = tokenize_split(train_dataset, "training")
+    splits = {"train": train_dataset}
     if eval_dataset is not None:
-        eval_dataset = tokenize_split(eval_dataset, "evaluation")
-    return train_dataset, eval_dataset
+        splits["eval"] = eval_dataset
+    num_groups_in = {name: len(split) for name, split in splits.items()}
+
+    def tokenize_every_split():
+        return DatasetDict(
+            {
+                name: _tokenize_split(split, name, num_proc=num_proc, tokenize_kwargs=tokenize_kwargs)
+                for name, split in splits.items()
+            }
+        )
+
+    prepared = coordinated_dataset_transform(
+        DatasetDict(splits),
+        tokenize_every_split,
+        "offline GRPO tokenization",
+        cache_key_extras=tokenize_kwargs,
+    )
+    if not isinstance(prepared, DatasetDict):
+        raise TypeError(f"offline GRPO tokenization published {type(prepared).__name__}, not a DatasetDict.")
+    # Checked on the prepared copy, not only on the run that wrote it: a launch that reads it back must refuse an
+    # all-degenerate dataset the same way.
+    for name, split in prepared.items():
+        verify_degenerate_drop(
+            args, split, num_groups_in[name] if args.drop_degenerate_groups else 0, _SPLIT_NAMES[name]
+        )
+    return prepared["train"], prepared.get("eval")
+
+
+def _tokenize_split(dataset, name: str, *, num_proc: int, tokenize_kwargs: dict):
+    """One split's expansion, mapped plainly: the prepared copy is published, so this runs on the load rank alone."""
+    return dataset.map(
+        tokenize_offline_grpo_rows,
+        num_proc=num_proc if num_proc > 1 else None,
+        remove_columns=dataset.column_names,
+        desc=f"Tokenizing and expanding the {_SPLIT_NAMES[name]} dataset",
+        batched=True,
+        batch_size=32,
+        with_indices=True,
+        fn_kwargs=tokenize_kwargs,
+    )
 
 
 def verify_degenerate_drop(args, dataset, num_groups_in: int, what: str) -> None:
