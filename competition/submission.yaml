@@ -92,9 +92,12 @@ result:
     both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
     finite_loss, batch_digests, step1_loss, loss_mean. Peak allocated GiB, base/head: seq 6k, batch 8 240.8/233.2. Median
     seconds from launch to the end of step 1, base/head: seq 6k, batch 8 162.7/162.4. Median seconds from launch to the
-    start of the measured window, base/head: not recorded; the measured window ran 487.91 to 491.84 s base and 91.67 to
-    92.64 s head across repeats. Step-1 gradient norm, the base median and range and the head median, printed and not
-    judged: seq 6k, batch 8 2.4490 (no range recorded)/2.8622. The update record, printed and not judged: the fewest
+    start of the measured window, base/head: seq 6k, batch 8 183.4/166.6, which sits 20.7/4.2 s after the median to the
+    end of step 1, the seconds of the four steps 2 to 5 that the window leaves out, so these medians plus the window
+    read 20.7/4.2 s more than the whole launch below, whose 652.6/254.6 is the median to the end of step 1 plus the
+    window. The measured window ran 487.91 to 491.84 s base and 91.67 to 92.64 s head across repeats. Step-1 gradient
+    norm, printed and not judged: seq 6k, batch 8 2.4490/2.8622, a base range that collapses to the median and a head
+    range of 2.8598 to 2.8647. The update record, printed and not judged: the fewest
     parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat matched the
     first base repeat: seq 6k, batch 8 543/543, the match across repeats not recorded. Whole launch seconds, base/head:
     652.6/254.6, the median launch to the end of step 1 added to the measured window, and that window is 489.9/92.2 s
@@ -187,7 +190,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/20261204-070836-ab-b300/result.json"]       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. That entry commit is the head this branch submits: every code file here is the measured entry's, and the commits above it only fill in this manifest and add the run's result.json, so the step the judges rerun is the step that run measured."  # free form: anything else the judges should know
+notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. That entry commit is the head this branch submits: every code file here is the measured entry's, and the commits above it only fill in this manifest and add the run's result.json, so the step the judges rerun is the step that run measured. Its own record still carries kit_modified true, because the checkout it ran from held a different kit from the commit it measured, while this tree hashes all 74 kit entries as db5cca3f2 does, 72 files identical and 2 absent from both, so a rerun of this branch reads kit_modified false. The section 3 block is reconstructed from that run's judged point and notes, not text the tool printed."  # free form: anything else the judges should know
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
