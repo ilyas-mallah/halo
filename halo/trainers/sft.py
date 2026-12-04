@@ -10,8 +10,15 @@ import datasets
 import torch
 from transformers import Trainer
 from trl import SFTTrainer
+from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.supervised_capacity import (
+    SUPERVISED_POSITIONS_KEY,
+    SUPERVISED_TARGETS_KEY,
+    SupervisedCapacityCollator,
+    resolve_supervised_capacity,
+)
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -29,6 +36,13 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+
+
+def _forward_slices_by_position(model) -> bool:
+    """Whether the model's own forward cuts its hidden states by ``logits_to_keep`` through transformers'
+    ``slice_logits_to_keep``, which takes per-row positions; a forward that indexes a tensor itself reads them as one
+    position list for every row."""
+    return "slice_logits_to_keep" in inspect.unwrap(type(model).forward).__code__.co_names
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -71,13 +85,23 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    selected_targets: torch.Tensor | None = None,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
-    a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
+    a non-final rank's last position then predicts the next chunk's first token, as in the loss.
+    ``selected_targets`` are the targets of a forward whose logits cover only the selected positions, slot for slot."""
     logits = getattr(outputs, "logits", None)
     if labels is not None and logits is not None:
-        if cp_shard is not None:
+        if selected_targets is not None:
+            shift_logits, shift_labels = logits, selected_targets
+        elif cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
         else:
             # Prompt-learning adapters prepend virtual-token logits the labels do not cover.
@@ -148,6 +172,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._install_supervised_capacity()
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -155,6 +180,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
+        selection = self._pop_supervised_selection(inputs)
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
@@ -166,6 +192,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
+            if selection is not None:
+                # The forward projects these positions alone and the loss scores their targets, as a collator's
+                # ``shift_labels`` would.
+                inputs["logits_to_keep"], inputs["shift_labels"] = selection
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
@@ -174,7 +204,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            selected_targets=None if selection is None else selection[1],
         )
         return (loss, outputs) if return_outputs else loss
 
@@ -205,6 +241,51 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 and self._forward_accepts_supervised_head
             ):
                 inputs["supervised_head"] = True
+
+    def _pop_supervised_selection(self, inputs) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The batch's supervised positions and their targets, out of ``inputs`` so no forward sees the keys; ``None``
+        for a batch that has none or an eval pass, which keeps every position."""
+        positions = inputs.pop(SUPERVISED_POSITIONS_KEY, None)
+        targets = inputs.pop(SUPERVISED_TARGETS_KEY, None)
+        return (positions, targets) if positions is not None and self.model.training else None
+
+    def _supervised_capacity_off_reason(self) -> str | None:
+        """Why the training batches cannot carry a fixed count of supervised positions, which the forward projects
+        alone; None where they can. The count is read off the dataset's labels, so the batches must be its first rows
+        in order, scored as given, and the forward and loss must take positions and targets in place of every row."""
+        config, args = self.parallelism_config, self.args
+        model = self._top_level_model()
+        if config.is_cp_mode or config.is_pp_mode or args.world_size != 1:
+            return "the batches are split across ranks or stages"
+        if args.loss_type != "nll" or self.LOSS_READS_LOGITS:
+            return f"the loss reads every position's logits (loss_type {args.loss_type})"
+        if not _forward_slices_by_position(model):
+            return f"{type(model).__name__}'s forward does not slice its hidden states by logits_to_keep"
+        if getattr(model.loss_function, "__name__", None) != "ForCausalLMLoss":
+            return "the model's loss is not the causal LM loss, which takes shift_labels"
+        if args.train_sampling_strategy != "sequential" or args.max_steps <= 0:
+            return "the batches are not the first rows in order for a set number of steps"
+        if not isinstance(self.train_dataset, datasets.Dataset) or "labels" not in self.train_dataset.column_names:
+            return "the dataset holds no baked labels"
+        collator = self.data_collator
+        if not isinstance(collator, TRLDataCollatorForLanguageModeling) or collator.padding_free:
+            return f"{type(collator).__name__} masks, flattens or packs rows"
+        return None
+
+    def _install_supervised_capacity(self) -> None:
+        """Wrap the collator so each batch carries its supervised positions at the largest count a row of the run holds,
+        where the batches are known in advance: the head then runs one shape every step. Logs which head runs."""
+        reason = self._supervised_capacity_off_reason()
+        if reason is not None:
+            if is_global_main_process():
+                logger.info(f"Supervised head off: {reason}")
+            return
+        rows = self.args.max_steps * self.args.gradient_accumulation_steps * self._train_batch_size
+        labels = self.train_dataset.select(range(min(rows, len(self.train_dataset)))).select_columns(["labels"])
+        capacity = resolve_supervised_capacity(row["labels"] for row in labels.with_format("numpy"))
+        self.data_collator = SupervisedCapacityCollator(self.data_collator, capacity)
+        if is_global_main_process():
+            logger.info(f"Supervised head on: {capacity} positions per row, the most any row of the run trains")
 
     def _pad_to_cp_multiple(self, inputs) -> None:
         """Pad sequence columns in place to a multiple of ``cp_size``, with the tokenizer's pad id (never vocabulary
