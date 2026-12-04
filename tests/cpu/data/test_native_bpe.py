@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, processors, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import compiled_library, native_bpe, native_bpe_classes, native_bpe_tables
@@ -139,6 +139,29 @@ def test_letter_runs_with_three_digits(library, behavior, invert, add_bos):
     assert ids.tolist() == [token for row in stock for token in row]
     if add_bos:
         assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
+
+
+def test_sentencepiece_literal_space_markers_match_stock(library):
+    marker = "\u2581"
+    vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
+    vocab.update(
+        {token: i for i, token in enumerate(("<unk>", "a", "b", marker, marker * 2, marker * 3, marker + "b"), 256)}
+    )
+    merges = [(marker, marker), (marker * 2, marker), (marker, "b")]
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True))
+    backend.normalizer = normalizers.Replace(" ", marker)
+    backend.pre_tokenizer = pre_tokenizers.Split(" ", "merged_with_previous")
+    backend.post_processor = processors.TemplateProcessing(single="$A")
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native is not None
+
+    texts = ["a \u2581 b", "a\u2581 b", "\u2581 b", "a \u2581", "a\u2581\u2581 b", "\u2581\t", "\u2581\n", "\u2581"]
+    encoded = native.encode(texts, cap=None, eos=None, rejection=None)
+    assert encoded is not None
+    lengths, ids = encoded
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    assert lengths.tolist() == [len(row) for row in stock]
+    assert ids.tolist() == [token for row in stock for token in row]
 
 
 def _nfc_stop() -> np.ndarray:

@@ -302,10 +302,11 @@ static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
 }
 
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
-    if (model->style == SENTENCEPIECE) { /* a new piece starts at a space that follows a non space, but "> </" stays
-                                           whole: ">" merges with "▁</" (the one cross space merge in a SentencePiece BPE) */
+    if (model->style == SENTENCEPIECE) { /* A literal U+2581 extends a space run. Keep the > </ merge together. */
         const uint8_t *at = start + 1;
-        while (at < end && !(*at == ' ' && at[-1] != ' ' && !(at[-1] == '>' && at + 2 < end && at[1] == '<' && at[2] == '/')))
+        while (at < end && !(*at == ' ' && at[-1] != ' ' &&
+               !(at[-1] == 0x81 && at - start >= 3 && at[-2] == 0x96 && at[-3] == 0xe2) &&
+               !(at[-1] == '>' && end - at > 2 && at[1] == '<' && at[2] == '/')))
             ++at;
         return at;
     }

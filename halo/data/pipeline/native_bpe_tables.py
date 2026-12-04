@@ -31,7 +31,12 @@ GRAMMARS = {
 
 def _sentencepiece(spec: dict) -> bool:
     """The SentencePiece BPE signature: a Replace space normalizer, a bare Split pre tokenizer, byte fallback."""
-    model, pre, normalizer, post = spec.get("model") or {}, spec.get("pre_tokenizer") or {}, spec.get("normalizer"), spec.get("post_processor")
+    model, pre, normalizer, post = (
+        spec.get("model") or {},
+        spec.get("pre_tokenizer") or {},
+        spec.get("normalizer"),
+        spec.get("post_processor"),
+    )
     single = [p["Sequence"]["id"] for p in (post or {}).get("single", ()) if "Sequence" in p]
     added = spec.get("added_tokens", ())
     return (
@@ -129,7 +134,9 @@ def _chars_table(vocab: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     spelled = b"".join(encoded)
     byte_lengths = np.fromiter(map(len, encoded), dtype=np.int64, count=len(tokens))
     offsets = np.concatenate(([0], np.cumsum(byte_lengths))).astype(np.uint32)
-    ids = np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1) if tokens else np.zeros(0, np.int32)
+    ids = (
+        np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1) if tokens else np.zeros(0, np.int32)
+    )
     return np.frombuffer(spelled, dtype=np.uint8), offsets, ids
 
 
