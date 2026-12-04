@@ -1,27 +1,33 @@
-"""A CUDA graph over one optimizer step, replayed at a fixed batch shape: the host work of the step still runs, and the
-GPU runs the captured forward, backward, clip and optimizer launches with no launch gap between them. Where the step
-is not capturable the trainer runs as it does without this mixin, and logs why."""
+"""A CUDA graph over one optimizer step, replayed at a fixed batch layout: the forward, backward, clip and optimizer
+launches run with no launch gap between them, while the host keeps the eager step's bookkeeping. A trainer declares it
+(``SUPPORTS_STEP_GRAPH``); where the step is not capturable it runs eager, and the main process logs why."""
 
 import logging
 import types
+from typing import ClassVar
 
 import torch
 from torch import nn
 
-from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers
+from halo.model_loading.liger.sync_free_cross_entropy import configure_sync_free_cross_entropy
+from halo.models.segment_markers import is_single_row_varlen_batch
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
 
 # Steps that run eager first: the first compiles every kernel, the second shows the step's peak memory.
 EAGER_STEPS = 2
-# A graph holds its own memory pool beside the eager step's peak, so the peak must leave a third of the device.
-PEAK_SHARE = 2.0 / 3.0
+# The capture empties the allocator's cache first, so the graph's pool holds what the eager step held; the share keeps
+# a margin for the segments the cache cannot release.
+PEAK_SHARE = 0.75
 
 
 def unreplayable_reason(trainer) -> str | None:
     """Why this trainer's step cannot run as a replayed CUDA graph; None where it can."""
+    if not vars(type(trainer)).get("SUPPORTS_STEP_GRAPH", False):
+        return f"{type(trainer).__name__} does not declare SUPPORTS_STEP_GRAPH itself"
     if not torch.cuda.is_available():
         return "no CUDA device"
     optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
@@ -30,7 +36,7 @@ def unreplayable_reason(trainer) -> str | None:
     if trainer.args.gradient_accumulation_steps != 1:
         return (
             f"one optimizer step spans {trainer.args.gradient_accumulation_steps} micro-batches, so the step "
-            f"has no single batch shape to capture"
+            f"has no single batch layout to capture"
         )
     if getattr(trainer, "_pp_runner", None) is not None or trainer._ep_layers():
         return "a pipeline or expert-parallel step runs over stages and buffers a graph cannot hold"
@@ -42,135 +48,170 @@ def unreplayable_reason(trainer) -> str | None:
     return None
 
 
+def _unreplayable_batch_reason(inputs) -> str | None:
+    """Why a step over ``inputs`` cannot run as the graph: a host tensor (the captured forward would copy it in from
+    pageable memory) or padding, which the captured forward, taking no mask, would attend."""
+    on_host = sorted(key for key, value in inputs.items() if isinstance(value, torch.Tensor) and not value.is_cuda)
+    if on_host:
+        return f"the batch holds host tensors {on_host}"
+    mask = inputs.get("attention_mask")
+    # The one-document varlen set certifies its row unpadded; any other mask is read back, as transformers' own
+    # flash path reads it to drop an all-ones mask.
+    if mask is not None and not is_single_row_varlen_batch(inputs) and not bool(mask.all()):
+        return "the batch holds padding"
+    return None
+
+
+def _layout(inputs, num_items_in_batch) -> dict:
+    """What a replay must match: each tensor's shape and dtype, every other value as it is."""
+    layout = {
+        key: (value.shape, value.dtype) if isinstance(value, torch.Tensor) else value for key, value in inputs.items()
+    }
+    num_items = num_items_in_batch
+    layout[None] = (num_items.shape, num_items.dtype) if isinstance(num_items, torch.Tensor) else num_items
+    return layout
+
+
 class StepGraphMixin:
-    """Captures the step in a CUDA graph after :data:`EAGER_STEPS` eager steps, then replays it per step. The host
-    work of a replayed step is the eager step's own: the trainer's metrics, the clip norm's verdict and the optimizer's
-    step counts and tables. A batch of another shape runs eager, and a non-finite step's update is skipped
-    by the flag the graph itself computes."""
+    """Captures the step in a CUDA graph after :data:`EAGER_STEPS` eager steps, then replays it per step. A replay
+    keeps the eager step's host work: the trainer's loss and metric records, the clip norm's non-finite verdict, the
+    optimizer's step counts and skip bookkeeping. A batch the graph cannot replay frees it, and the run goes on
+    eager."""
+
+    # Declared on the trainer class itself, as a subclass's own loss may read the host between forward and step.
+    SUPPORTS_STEP_GRAPH: ClassVar[bool] = False
 
     _step_graph = None
+    # Why no step of this run replays; set once the optimizer exists, or at a capture that could not be taken.
+    _step_graph_off: str | None = None
     _step_graph_clip = None
+    _step_graph_layout: dict | None = None
+    # The captured forward's tensors, each overwritten by the replayed batch's.
     _step_graph_inputs: dict[str, torch.Tensor] = {}
     _step_graph_num_items: torch.Tensor | None = None
     _step_graph_loss: torch.Tensor | None = None
     _step_graph_norm: torch.Tensor | None = None
-    # Why no step of this run replays; set at the first step that could have been captured.
-    _step_graph_off: str | None = None
-    # This step runs eager though a graph exists, since its batch has another shape.
-    _step_graph_eager = False
-    _step_graph_shape_logged = False
+    # Per metric sink, the records the captured forward made, added again after each replay.
+    _step_graph_records: list[tuple[WorldMetrics, dict]] = []
+    # This step replayed the graph, so its gradients stay in place and its clip returns the captured norm.
+    _step_graph_replayed = False
+    # The highest eager step peak, read after each warm-up step's backward: a callback may reset the device's
+    # peak at every step begin.
+    _step_graph_peak = 0
 
     def _install_step_graph(self) -> None:
-        """Called once the optimizer exists. A trainer that can replay hands its optimizer's launches over from
-        then on; one that cannot logs why on the main process."""
+        """Called once the optimizer exists. A trainer that can replay takes the sync-free loss from its first step,
+        so the eager steps compile what the capture records; one that cannot logs why on the main process."""
         self._step_graph_off = unreplayable_reason(self)
         if self._step_graph_off is not None:
             if is_global_main_process():
                 logger.info(f"Step graph off: {self._step_graph_off}")
             return
-        self._step_graph_optimizer().replay_launches()
+        configure_sync_free_cross_entropy(True)
         self._step_graph_clip = self.accelerator.clip_grad_norm_
         self.accelerator.clip_grad_norm_ = self._clip_or_replayed_norm
         for model in {id(self.model): self.model, id(self.model_wrapped): self.model_wrapped}.values():
             if model is not None:
-                # The captured backward writes into the parameters' current grad storage.
-                model.zero_grad = types.MethodType(_keep_grad_storage, model)
+                model.zero_grad = types.MethodType(_zero_grad_unless_replayed(self), model)
+
+    def _step_graph_metric_sinks(self) -> tuple[WorldMetrics, ...]:
+        """The metric sinks the training forward records into, whose records each replay adds again."""
+        return ()
 
     def _clip_or_replayed_norm(self, parameters, max_norm, norm_type=2):
-        """The installed clip: a replayed step's norm is the captured one, and it issues no pass over the gradients;
-        any other step clips as the trainer installed it."""
-        if self._step_graph is None or self._step_graph_eager:
-            return self._step_graph_clip(parameters, max_norm, norm_type)
-        return self._step_graph_norm
+        """The installed clip: a replayed step's norm is the captured one and no pass over the gradients runs; any
+        other step clips as the trainer installed it."""
+        if self._step_graph_replayed:
+            return self._step_graph_norm
+        return self._step_graph_clip(parameters, max_norm, norm_type)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
-        """Replay the captured step over this batch's tensors, copied into the captured ones ahead of the replay."""
-        if self._step_graph_off is not None or self.state.global_step < EAGER_STEPS:
+        """From step :data:`EAGER_STEPS` on, the captured step replayed over this batch; the first such step captures
+        it. A batch of another layout runs eager."""
+        if self._step_graph_off is not None:
             return super().training_step(model, inputs, num_items_in_batch)
-        if self._step_graph is not None:
-            if self._step_runs_eager(inputs):
-                return super().training_step(model, inputs, num_items_in_batch)
-            if self._step_graph_eager:
-                self._step_graph_eager = False
-                self._step_graph_optimizer().replay_launches()
-            # The step's host work stays, as the eager step runs it past the forward and backward.
-            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
-            self._accumulate_attention_flops(inputs)
-            self._set_window_end(self.accelerator.sync_gradients)
-            self._copy_step_inputs(inputs, num_items_in_batch)
-            self._step_graph.replay()
-            self._finish_fsdp2_backward(model)
-            if self.accelerator.sync_gradients:
-                free_retired_ep_buffers()
-            return self._step_graph_loss
-        self._capture_step_graph(model, inputs, num_items_in_batch)
-        return super().training_step(model, inputs, num_items_in_batch)
+        if self.state.global_step < EAGER_STEPS:
+            loss = super().training_step(model, inputs, num_items_in_batch)
+            self._step_graph_peak = max(self._step_graph_peak, torch.cuda.max_memory_allocated())
+            return loss
+        if self._step_graph is None:
+            self._capture_step_graph(model, inputs, num_items_in_batch)
+        elif _layout(inputs, num_items_in_batch) != self._step_graph_layout:
+            self._turn_step_graph_off(f"step {self.state.global_step}'s batch has another layout")
+        elif (reason := _unreplayable_batch_reason(inputs)) is not None:
+            self._turn_step_graph_off(f"step {self.state.global_step}: {reason}")
+        if self._step_graph is None:
+            return super().training_step(model, inputs, num_items_in_batch)
+        return self._replay_step_graph(inputs, num_items_in_batch)
 
-    def _step_runs_eager(self, inputs) -> bool:
-        """A batch of another shape runs eager, as the graph holds one batch's. The optimizer launches again for
-        it, and hands its launches back to the graph at the next replay."""
-        if not self._batch_shape_differs(inputs):
-            return False
-        if is_global_main_process() and not self._step_graph_shape_logged:
-            logger.info(f"Step graph: step {self.state.global_step} runs eager, the batch has another shape")
-        self._step_graph_shape_logged = True
-        self._step_graph_eager = True
-        self._step_graph_optimizer().replay_launches(False)
-        return True
-
-    def _batch_shape_differs(self, inputs) -> bool:
-        return any(
-            not isinstance(inputs.get(key), torch.Tensor) or inputs[key].shape != static.shape
-            for key, static in self._step_graph_inputs.items()
-        )
-
-    def _copy_step_inputs(self, inputs, num_items_in_batch) -> None:
+    def _replay_step_graph(self, inputs, num_items_in_batch) -> torch.Tensor:
+        """Stage this batch and this step's optimizer tables, replay, and record the step's metrics. The previous
+        step's verdict settles first, so a skipped step's counts are back before its successor's tables are built."""
+        self._settle_device_verdict()
         for key, static in self._step_graph_inputs.items():
             static.copy_(inputs[key], non_blocking=True)
         if self._step_graph_num_items is not None:
             self._step_graph_num_items.copy_(num_items_in_batch, non_blocking=True)
+        optimizer = self._step_graph_optimizer()
+        optimizer.stage_graph_step()
+        optimizer.replay_graph_steps()
+        self._step_graph_replayed = True
+        self._step_graph.replay()
+        for sink, records in self._step_graph_records:
+            sink.add_records(records)
+        return self._step_graph_loss
 
     def _capture_step_graph(self, model, inputs, num_items_in_batch) -> None:
-        """Capture the step over this batch's tensors, at their fixed addresses, without executing it: the step
-        itself then runs eager. The capture advances the optimizer's step counts, which are returned afterwards."""
+        """Capture forward, backward, clip and the optimizer's launches over this batch's layout, executing nothing:
+        the replay that follows runs the step. Turns the graph off where the eager peak leaves no room for its pool, the
+        batch is not capturable, or the capture fails."""
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        peak = torch.cuda.max_memory_allocated()
-        if peak > PEAK_SHARE * total:
-            self._turn_step_graph_off(
-                f"the eager step peaks at {peak / 2**30:.0f} GiB of {total / 2**30:.0f} GiB, past "
-                f"{PEAK_SHARE:.0%}, so the graph's own memory pool would not fit"
+        peak = self._step_graph_peak
+        reason = _unreplayable_batch_reason(inputs)
+        if reason is None and peak > PEAK_SHARE * total:
+            reason = (
+                f"the eager step peaks at {peak / 2**30:.0f} GiB of {total / 2**30:.0f} GiB, past {PEAK_SHARE:.0%}, "
+                f"so the graph's memory pool could run out"
             )
+        if reason is not None:
+            self._turn_step_graph_off(reason)
             return
+        self._step_graph_layout = _layout(inputs, num_items_in_batch)
+        forward_inputs = dict(inputs)
+        # An all-ones mask, which transformers would read back only to drop.
+        forward_inputs.pop("attention_mask", None)
         self._step_graph_inputs = {
-            key: value.clone() for key, value in inputs.items() if isinstance(value, torch.Tensor)
+            key: value.clone() for key, value in forward_inputs.items() if isinstance(value, torch.Tensor)
         }
+        forward_inputs.update(self._step_graph_inputs)
+        num_items = num_items_in_batch
         if isinstance(num_items_in_batch, torch.Tensor):
-            self._step_graph_num_items = num_items_in_batch.clone()
+            num_items = self._step_graph_num_items = num_items_in_batch.clone()
+        # The captured step's counts are then exact; the eager step after each replay settles its own verdict.
+        self._settle_device_verdict()
+        sinks = self._step_graph_metric_sinks()
+        held = [sink.take_records() for sink in sinks]
         optimizer = self._step_graph_optimizer()
-        optimizer.replay_launches(False)
-        counts = [state["step"] for state in optimizer.state.values() if state]
-        # This step's verdict is the eager step's to hand over; the capture arms the graph's own flag instead.
-        armed, self._device_skip = self._device_skip, None
+        # The backward then allocates every gradient from the graph's pool, at the addresses each replay writes.
+        optimizer.zero_grad(set_to_none=True)
+        max_norm = self.args.max_grad_norm if self.args.max_grad_norm > 0 else float("inf")
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            optimizer.zero_grad(set_to_none=False)
-            self._step_graph_loss = (
-                super().training_step(model, self._step_graph_inputs, self._step_graph_num_items).detach()
-            )
-            self._step_graph_norm = (
-                self.accelerator.clip_grad_norm_(model.parameters(), self.args.max_grad_norm)
-                if self.args.max_grad_norm > 0
-                else self.accelerator.clip_grad_norm_(model.parameters(), float("inf"))
-            )
-            # The guard's device flag, taken inside the graph so the captured update skips a non-finite step
-            # itself, as the eager launch reads the flag the host arms.
-            optimizer.skip_next_step_if(torch.isfinite(self._step_graph_norm).logical_not_())
-            self.optimizer.step()
-        self._device_skip = armed
-        for state, count in zip((state for state in optimizer.state.values() if state), counts, strict=True):
-            state["step"] = count
-        optimizer.zero_grad(set_to_none=False)
-        optimizer.replay_launches()
+        try:
+            # Thread-local: the loader's pinning thread allocates host memory while the main thread captures.
+            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+                loss = super().training_step(model, forward_inputs, num_items).detach()
+                norm = self._step_graph_clip(model.parameters(), max_norm)
+                optimizer.capture_graph_step(torch.isfinite(norm).logical_not_())
+        except (RuntimeError, torch.AcceleratorError) as error:
+            for sink, records in zip(sinks, held, strict=True):
+                sink.take_records()
+                sink.add_records(records)
+            self._turn_step_graph_off(f"the capture failed: {type(error).__name__}: {error}")
+            return
+        self._step_graph_records = [(sink, sink.take_records()) for sink in sinks]
+        for sink, records in zip(sinks, held, strict=True):
+            sink.add_records(records)
+        self._step_graph_loss, self._step_graph_norm = loss, norm
         self._step_graph = graph
         if is_global_main_process():
             logger.info(
@@ -179,21 +220,33 @@ class StepGraphMixin:
             )
 
     def _turn_step_graph_off(self, reason: str) -> None:
-        """Give the launches back to the optimizer and the gradient storage to the trainer's own zero_grad."""
+        """Every following step runs eager: Liger's loss, the installed clip and the stock zero_grad. A captured graph
+        is dropped with every tensor of its pool, the gradients included, so its memory goes back to the allocator."""
         self._step_graph_off = reason
-        self._step_graph_optimizer().replay_launches(False)
+        optimizer = self._step_graph_optimizer()
+        optimizer.zero_grad(set_to_none=True)
+        optimizer.release_graph_step()
+        self._step_graph = self._step_graph_loss = self._step_graph_norm = self._step_graph_num_items = None
+        self._step_graph_inputs, self._step_graph_records = {}, []
+        self._step_graph_replayed = False
+        configure_sync_free_cross_entropy(False)
         self.accelerator.clip_grad_norm_ = self._step_graph_clip
         for model in (self.model, self.model_wrapped):
             if model is not None and "zero_grad" in vars(model):
                 del model.zero_grad
         if is_global_main_process():
-            logger.info(f"Step graph off: {reason}")
+            logger.warning(f"Step graph off: {reason}")
 
     def _step_graph_optimizer(self) -> AdamWBF16:
         """The optimizer that steps, inside accelerate's wrapper."""
         return getattr(self.optimizer, "optimizer", self.optimizer)
 
 
-def _keep_grad_storage(model: nn.Module, set_to_none: bool = True) -> None:
-    """``Module.zero_grad`` that keeps every gradient's storage, where a graph replays the backward into it."""
-    nn.Module.zero_grad(model, set_to_none=False)
+def _zero_grad_unless_replayed(trainer: StepGraphMixin):
+    """``Module.zero_grad`` that keeps a replayed step's gradients, which the next replay overwrites in place."""
+
+    def zero_grad(model: nn.Module, set_to_none: bool = True) -> None:
+        if not trainer._step_graph_replayed:
+            nn.Module.zero_grad(model, set_to_none=set_to_none)
+
+    return zero_grad
