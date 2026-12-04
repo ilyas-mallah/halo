@@ -201,24 +201,26 @@ def _encode_pages(path: str, identity: tuple, column: str, optional: bool, words
 def _fork_workers(run, runs: list, shards: list[str]) -> int:
     """One forked worker per run of pages, each writing the shard it encodes; nonzero when any of them failed."""
     pids = []
-    for work, shard in zip(runs, shards, strict=True):
-        if not (pid := os.fork()):
-            status = 1
-            try:
-                table = run({name: [value] for name, value in work.items()})
-                with (
-                    pa.OSFile(partial := f"{shard}.{os.getpid()}", "wb") as sink,
-                    pa.ipc.new_stream(sink, table.schema) as writer,
-                ):
-                    writer.write_table(table)
-                os.replace(partial, shard)
-                status = 0
-            except BaseException:
-                traceback.print_exc()
-            finally:
-                os._exit(status)
-        pids.append(pid)
-    statuses = [os.waitpid(pid, 0)[1] for pid in pids]  # every worker is waited for, failed or not
+    try:
+        for work, shard in zip(runs, shards, strict=True):
+            if not (pid := os.fork()):
+                status = 1
+                try:
+                    table = run({name: [value] for name, value in work.items()})
+                    with (
+                        pa.OSFile(partial := f"{shard}.{os.getpid()}", "wb") as sink,
+                        pa.ipc.new_stream(sink, table.schema) as writer,
+                    ):
+                        writer.write_table(table)
+                    os.replace(partial, shard)
+                    status = 0
+                except BaseException:
+                    traceback.print_exc()
+                finally:
+                    os._exit(status)
+            pids.append(pid)
+    finally:
+        statuses = [os.waitpid(pid, 0)[1] for pid in pids]
     return int(any(statuses))
 
 

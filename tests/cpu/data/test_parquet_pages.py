@@ -3,6 +3,8 @@
 is decoded, gives the stock map's rows in order, and reads a damaged file the stock way with a warning."""
 
 import collections
+import contextlib
+import errno
 import hashlib
 import os
 import shutil
@@ -126,10 +128,6 @@ def test_a_cut_header_is_refused_at_every_length(tmp_path):
     assert all(lib.pq_header(head[:n], n, header) == 0 for n in range(len(head)))
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_a_forking_child_that_fails_exits_and_runs_nothing_of_its_caller(tmp_path, monkeypatch):
     def no_more_processes(*args):
         raise OSError("fork: resource temporarily unavailable")
@@ -139,6 +137,32 @@ def test_a_forking_child_that_fails_exits_and_runs_nothing_of_its_caller(tmp_pat
         parquet_pages._forked_map(None, [{}], None, cache_file_name=str(tmp_path / "cache.arrow"))
     (tmp_path / f"after-{os.getpid()}").touch()  # a child that unwound would reach this line too
     assert len(list(tmp_path.glob("after-*"))) == 1
+
+
+def test_partial_worker_startup_reaps_the_started_worker(monkeypatch, tmp_path):
+    fork = os.fork
+    started = []
+
+    def fail_after_one_worker():
+        if started:
+            raise OSError(errno.EAGAIN, "could not fork another worker")
+        pid = fork()
+        if pid:
+            started.append(pid)
+        return pid
+
+    monkeypatch.setattr(parquet_pages.os, "fork", fail_after_one_worker)
+    shards = [str(tmp_path / f"worker-{rank}.arrow") for rank in range(2)]
+    try:
+        with pytest.raises(OSError, match="could not fork another worker"):
+            parquet_pages._fork_workers(lambda _: pa.table({"value": [1]}), [{}, {}], shards)
+        assert len(started) == 1
+        with pytest.raises(ChildProcessError):
+            os.waitpid(started[0], os.WNOHANG)
+    finally:
+        if started:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(started[0], 0)
 
 
 def _with_worker(rows: pa.Table) -> pa.Table:
@@ -223,3 +247,7 @@ def test_row_groups_of_dictionary_and_plain_pages_give_the_stock_rows(tmp_path):
             _utf8_ids, "text", desc="t", num_proc=7, cache_key_extras={}
         )
     assert fused["input_ids"] == _stock_ids(path, tmp_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
