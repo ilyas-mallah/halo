@@ -222,7 +222,8 @@ def query_single_stage_findings() -> list[str]:
     """A sequence inside one chunk stages no buffer and launches no reduce, and still matches the eager chain.
 
     The reduce launch is counted by swapping the kernel module attribute the backward reads, so a staged path shows up as
-    a finding whether or not the numbers agree.
+    a finding whether or not the numbers agree. 16 positions is the last length one chunk holds and 17 the first that
+    needs two, so both sides of the guard the shortcut is written on are driven.
     """
     launches = []
 
@@ -238,7 +239,7 @@ def query_single_stage_findings() -> list[str]:
     staged_kernel = block_residual._block_residual_dquery_reduce_kernel
     block_residual._block_residual_dquery_reduce_kernel = _Counted(staged_kernel)
     try:
-        for positions, expected_launches in ((8, 0), (40, 1)):
+        for positions, expected_launches in ((8, 0), (16, 0), (17, 1), (40, 1)):
             launches.clear()
             (_, _, _, got_query), (_, _, _, ref_query) = _forward_and_gradients(positions, 3, 64, 2)
             if len(launches) != expected_launches:
