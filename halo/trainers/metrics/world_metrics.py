@@ -99,6 +99,18 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
     )
 
 
+def _read_back(values: Sequence[Count]) -> list[float]:
+    """Single-rank decode of ``values``: the host numbers as floats, every tensor read in one copy, order kept. No
+    rank folds with this rank's numbers, so a column need not visit the device to be read back from it."""
+    tensors = [value for value in values if torch.is_tensor(value)]
+    read = (
+        iter(torch.stack([value.detach().reshape(()).to(torch.float64) for value in tensors]).tolist())
+        if tensors
+        else iter(())
+    )
+    return [next(read) if torch.is_tensor(value) else float(value) for value in values]
+
+
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
@@ -128,7 +140,15 @@ class _RankFold:
         for key, (kind, rows) in records.items():
             for column, fold in enumerate(_KINDS[kind][0] or ()):
                 values = [row[column] for row in rows]
-                if any(torch.is_tensor(value) for value in values):
+                if len(values) == 1 and torch.is_tensor(values[0]):
+                    # One record folds to itself on its device, from the fold's zero: the sum of one value is the
+                    # value added to +0.0, which alone turns a lone -0.0 into +0.0, and a max or a min of one value
+                    # is the value, negated here when a MAX all-reduce carries the min.
+                    value = values[0].to(torch.float64)
+                    if fold is sum:
+                        value = value + 0.0
+                    self._folded[(key, column)] = -value if fold is min else value
+                elif any(torch.is_tensor(value) for value in values):
                     on_device.append(((key, column), fold, values))
                 else:
                     folded = fold(float(value) for value in values)
@@ -224,15 +244,17 @@ def _all_reduce_columns(
     sums, maxes = rank_fold.columns(layout)
     if not (header or sums or maxes):
         return [], [], []
-    columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
+    values = header + sums + maxes
     summed = len(header) + len(sums)
-    if is_multi_rank_run():
-        columns = columns.to(collective_device(group))
+    if not is_multi_rank_run():
+        reduced = _read_back(values)
+    else:
+        columns = _column(values, rank_fold.device or collective_device(group)).to(collective_device(group))
         if summed:
             dist.all_reduce(columns[:summed], group=group)
         if maxes:
             dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
-    reduced = columns.tolist()
+        reduced = columns.tolist()
     return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
 
 
@@ -306,12 +328,13 @@ def _world_states(
 
 
 def world_sums(values: Sequence[Count]) -> list[float]:
-    """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
-    counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
-        local = local.to(collective_device())
-        dist.all_reduce(local)
+    """COLLECTIVE in a multi-rank run, one all-reduce read back once; every rank sends the same count, zeros with
+    nothing to report. One rank folds nothing, so the tensors come back in one copy and the numbers stay on the host.
+    For a counter kept across steps, read where TRL's ``log`` would report one rank's."""
+    if not is_multi_rank_run():
+        return _read_back(values)
+    local = _column(values, _home_device(values) or collective_device()).to(collective_device())
+    dist.all_reduce(local)
     return local.tolist()
 
 

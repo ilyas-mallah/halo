@@ -325,6 +325,59 @@ def test_world_sums_keeps_the_order_of_mixed_tensors_and_numbers():
     assert world_metrics.world_sums([1, 2]) == [1.0, 2.0]
 
 
+def test_a_single_rank_flush_stages_no_column_and_pins_nothing():
+    """One rank folds nothing with itself: its numbers are floats already and its tensors come back in one copy, with
+    no staged column between host and device to allocate, copy up and read back."""
+    world = WorldMetrics()
+    world.fraction("frac", torch.tensor(3.0), torch.tensor(4.0))
+    world.sum("count", 7)
+    staged = AssertionError("a staged column was built")
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(world_metrics, "_staged", side_effect=staged))
+        stack.enter_context(patch.object(world_metrics, "collective_device", side_effect=staged))
+        assert world.flush() == {"frac": 0.75, "count": 7.0}
+        assert world_metrics.world_sums([torch.tensor(2), 3]) == [2.0, 3.0]
+
+
+def test_a_single_rank_flush_logs_the_ranks_own_fold_exactly():
+    """The world of one rank is the rank: its flush must return the host fold of its own records bit for bit, the
+    sign of a zero included."""
+    world = WorldMetrics()
+    world.fraction("frac", torch.tensor(3.0, dtype=torch.float64), torch.tensor(4.0))
+    world.mean("mean", 1.5, 2)
+    world.maximum("max", -0.0)
+    world.sum("negzero", torch.tensor(-0.0, dtype=torch.float64))
+    reference = {}
+    for key, (kind, state) in rank_states(world._records).items():
+        reference.update(world_metrics._KINDS[kind][1](key, *state))
+    logged = {key: _identity(value) for key, value in world.flush().items()}
+    assert logged == {key: _identity(value) for key, value in reference.items()}
+
+
+def test_a_single_rank_flush_of_every_kind_matches_the_ranks_own_fold():
+    """Every kind through the single-rank decode: single-record columns pass through and multi-record ones fold on
+    the device, and both must return the host fold's bits."""
+    world = WorldMetrics()
+    _record_every_kind(world, 0)
+    reference = {}
+    for key, (kind, state) in rank_states(world._records).items():
+        reference.update(world_metrics._KINDS[kind][1](key, *state))
+    logged = {key: _identity(value) for key, value in world.flush().items()}
+    assert logged == {key: _identity(value) for key, value in reference.items()}
+
+
+def test_a_single_record_tensor_column_folds_without_the_grid():
+    """One tensor record per column is its own fold: the value passes through with no grid built, from the fold's
+    zero, where a lone -0.0 reads as +0.0."""
+    world = WorldMetrics()
+    world.fraction("frac", torch.tensor(3.0), torch.tensor(4.0))
+    world.sum("negzero", torch.tensor(-0.0, dtype=torch.float64))
+    world.maximum("max", torch.tensor(-0.0, dtype=torch.float64))
+    with patch.object(world_metrics._RankFold, "_fold_on_device", side_effect=AssertionError("the grid was built")):
+        logged = {key: _identity(value) for key, value in world.flush().items()}
+    assert logged == {"frac": _identity(0.75), "negzero": _identity(0.0), "max": _identity(-0.0)}
+
+
 def test_a_key_recorded_as_two_kinds_is_refused_on_a_rank():
     world = WorldMetrics()
     world.fraction("k", 1, 2)
