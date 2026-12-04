@@ -159,3 +159,7 @@ def test_patch_is_idempotent_and_exact_type_keyed(restore_decoder_layer):
         if f is None:
             break
     assert _fused_decoder_layer_forward in seen
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

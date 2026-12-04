@@ -10,6 +10,7 @@ the scale where the stock chain leaves it too.
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import halo.kernels.lowp.fp8_linear as fp8_linear
@@ -181,4 +182,4 @@ def test_the_consumers_forward_clears_a_stale_offer(monkeypatch):
 
 
 if __name__ == "__main__":
-    raise SystemExit(__import__("pytest").main([__file__, "-v"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))
