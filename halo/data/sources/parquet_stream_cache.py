@@ -1,5 +1,5 @@
 """The Arrow stream cache a local Parquet file loads through: the file decoded once into a directory of Arrow stream
-pieces under the datasets cache, keyed by the file's path, size and modification time, then mapped back as one
+pieces under the datasets cache, keyed by the file's path and stat identity, then mapped back as one
 ``Dataset``. Pieces are written in parallel, each through a memory map of its exact size."""
 
 import hashlib
@@ -26,12 +26,19 @@ WINDOW_BYTES = 1 << 30
 def load_parquet_file(path: str) -> Dataset:
     """``path``'s rows as a memory-mapped ``Dataset``, written to the cache first unless a complete one is there."""
     stat, real = os.stat(path), os.path.realpath(path)
-    name = hashlib.md5(f"{real}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+    identity = (real, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    name = hashlib.md5(repr(identity).encode()).hexdigest()
     os.makedirs(datasets_cache_dir(), exist_ok=True)
     cache = os.path.join(datasets_cache_dir(), f"{name}.arrow-stream")
-    if not os.path.isdir(cache):
+    reused = os.path.isdir(cache)
+    if not reused:
         _publish(path, cache)
-    pieces = [Dataset.from_file(os.path.join(cache, piece)) for piece in sorted(os.listdir(cache))]
+    try:
+        pieces = [Dataset.from_file(os.path.join(cache, piece)) for piece in sorted(os.listdir(cache))]
+    except (pa.ArrowException, ValueError) as error:
+        raise OSError(f"Cannot read the Arrow stream cache at {cache}") from error
+    if not pieces or (reused and sum(map(len, pieces)) != pq.read_metadata(path).num_rows):
+        raise OSError(f"The Arrow stream cache at {cache} is incomplete")
     return pieces[0] if len(pieces) == 1 else concatenate_datasets(pieces)
 
 
@@ -61,6 +68,8 @@ def _write_pieces(path: str, directory: str, threads: int) -> None:
             return
     except Uncovered as reason:
         logger.info(f"{path} is read row group by row group with pyarrow: {reason}")
+        for piece in os.listdir(directory):
+            os.unlink(os.path.join(directory, piece))
     file = pq.ParquetFile(path)
     sizes = [file.metadata.row_group(index).total_byte_size for index in range(file.num_row_groups)]
     _write_windows(directory, file.schema_arrow, (file.read_row_groups(window) for window in _windows(sizes)), threads)
