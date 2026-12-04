@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -10,6 +11,7 @@ import pytest
 from datasets import Dataset
 
 from halo.data.sources import parquet_page_groups, parquet_stream_cache
+from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.parquet_page_groups import PageGroupReader, Uncovered
 from halo.data.sources.parquet_stream_cache import load_parquet_file
 from halo.data.sources.thrift_compact import decode_struct, encode_struct
@@ -253,6 +255,55 @@ def test_a_second_load_maps_the_cache_without_writing_it(tmp_path, monkeypatch):
     first = load_parquet_file(str(path))
     monkeypatch.setattr(parquet_stream_cache, "_publish", lambda *args: pytest.fail("the cache was written again"))
     _assert_same_dataset(load_parquet_file(str(path)), first)
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated"])
+def test_a_damaged_stream_cache_loads_from_the_source(tmp_path, monkeypatch, damage):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "rows.parquet"
+    table = pa.table({"text": ["a", "b", "c"]})
+    pq.write_table(table, path, row_group_size=1)
+    dataset = load_parquet_file(str(path))
+    piece = Path(dataset.cache_files[-1]["filename"])
+    if damage == "missing":
+        piece.unlink()
+    else:
+        piece.write_bytes(b"")
+    assert list(load_dataset_from_source(str(path))["train"]["text"]) == ["a", "b", "c"]
+
+
+def test_replacing_parquet_with_the_same_size_and_mtime_reads_the_new_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.table({"text": ["abc"]}), path)
+    assert list(load_parquet_file(str(path))["text"]) == ["abc"]
+    stat = path.stat()
+    replacement = tmp_path / "replacement.parquet"
+    pq.write_table(pa.table({"text": ["xyz"]}), replacement)
+    assert replacement.stat().st_size == stat.st_size
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(path)
+    assert list(load_parquet_file(str(path))["text"]) == ["xyz"]
+
+
+def test_fallback_discards_pieces_from_earlier_windows(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(parquet_stream_cache, "available_cpu_count", lambda: 2)
+    monkeypatch.setattr(parquet_stream_cache, "WINDOW_BYTES", 1)
+    path = tmp_path / "rows.parquet"
+    rows = [f"row {i:03d}" for i in range(120)]
+    pq.write_table(pa.table({"text": rows}), path, row_group_size=40)
+
+    original = PageGroupReader.read
+
+    def read(self, groups, threads):
+        if 2 in groups:
+            raise Uncovered("the final window needs the stock reader")
+        table = original(self, groups, threads)
+        return pa.Table.from_batches(table.to_batches(max_chunksize=10), schema=table.schema)
+
+    monkeypatch.setattr(PageGroupReader, "read", read)
+    assert list(load_parquet_file(str(path))["text"]) == rows
 
 
 if __name__ == "__main__":
