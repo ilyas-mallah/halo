@@ -241,7 +241,7 @@ class StepGraphMixin:
             for sink, records in zip(sinks, held, strict=True):
                 sink.take_records()
                 sink.add_records(records)
-            self._turn_step_graph_off(f"the capture failed: {type(error).__name__}: {error}")
+            self._turn_step_graph_off(f"the capture failed: {type(error).__name__}: {error}", graph=graph)
             return
         self._step_graph_records = [(sink, sink.take_records()) for sink in sinks]
         for sink, records in zip(sinks, held, strict=True):
@@ -254,15 +254,17 @@ class StepGraphMixin:
                 f"{sum(value.numel() for value in self._step_graph_inputs.values())} input elements"
             )
 
-    def _turn_step_graph_off(self, reason: str) -> None:
+    def _turn_step_graph_off(self, reason: str, graph: torch.cuda.CUDAGraph | None = None) -> None:
         """Every following step runs eager: Liger's loss, the installed clip and the stock zero_grad. A captured graph
-        is dropped with every tensor of its pool, the gradients included, so its memory goes back to the allocator."""
+        is dropped with every tensor of its pool, the gradients included, and the pool goes back to the driver, so a
+        point near the card's limit falls back to a step the base would have fit."""
         self._step_graph_off = reason
         optimizer = self._step_graph_optimizer()
         optimizer.zero_grad(set_to_none=True)
         if _captures_step_graph(optimizer):
             optimizer.release_graph_step()
-        self._step_graph = self._step_graph_loss = self._step_graph_norm = self._step_graph_num_items = None
+        dropped, self._step_graph = graph if graph is not None else self._step_graph, None
+        self._step_graph_loss = self._step_graph_norm = self._step_graph_num_items = None
         self._step_graph_inputs, self._step_graph_records = {}, []
         self._step_graph_replayed = False
         configure_sync_free_cross_entropy(False)
@@ -272,6 +274,11 @@ class StepGraphMixin:
         for model in (self.model, self.model_wrapped):
             if model is not None and "zero_grad" in vars(model):
                 del model.zero_grad
+        # A capture reserves its own pool, and a capture that failed halfway still holds it: resetting the graph and
+        # emptying the cache gives that memory back before the eager step allocates its own.
+        if dropped is not None:
+            dropped.reset()
+        torch.cuda.empty_cache()
         if is_global_main_process():
             logger.warning(f"Step graph off: {reason}")
 

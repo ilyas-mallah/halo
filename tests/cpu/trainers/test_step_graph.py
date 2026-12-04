@@ -426,6 +426,36 @@ def test_a_replay_reports_the_loss_its_own_step_computed(cuda):
     assert float(first) == 6.0
 
 
+def test_a_failed_capture_returns_its_pool_before_the_eager_step(cuda, monkeypatch):
+    """A capture near the card's limit can fail halfway, and the pool it reserved is memory the eager fallback then
+    lacks, which would OOM at a point the base fits. The turn off resets the half captured graph and hands the cache
+    back to the driver, after the gradients that the failed backward put in the pool are cleared."""
+    events = []
+
+    class _Recording(_Graph):
+        def reset(self):
+            events.append("reset")
+            super().reset()
+
+    monkeypatch.setattr(step_graph.torch.cuda, "CUDAGraph", _Recording)
+    monkeypatch.setattr(step_graph.torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    trainer, calls = _installed(cuda)
+
+    @contextlib.contextmanager
+    def failing(graph, capture_error_mode="global"):
+        yield
+        raise torch.AcceleratorError("operation not permitted when stream is capturing")
+
+    monkeypatch.setattr(step_graph.torch.cuda, "graph", failing)
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert events == ["reset", "empty_cache"], "the pool goes back, and only after the graph holding it is reset"
+    assert ("zero_grad", True) in calls, "the gradients the failed capture left in the pool are cleared"
+    assert "release" in calls, "the optimizer's reserved tables go back too"
+    assert trainer._step_graph is None
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert trainer._step_graph_off is not None, "the run stays eager and never tries a second capture"
+
+
 def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkeypatch):
     trainer, calls = _installed(cuda)
     trainer.sink.fraction("accuracy", 1.0, 1)
