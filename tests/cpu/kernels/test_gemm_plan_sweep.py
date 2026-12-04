@@ -131,7 +131,7 @@ def test_the_workspace_matrix_names_the_fastest_value(tmp_path, capsys):
     for kib, factor in ((1024, 1.0), (32768, 0.97)):
         directory = tmp_path / f"stock-w{kib}k"
         directory.mkdir()
-        (directory / "stock.json").write_text(json.dumps({key: 100.0 * factor for key in counts}), encoding="utf-8")
+        (directory / "stock.json").write_text(json.dumps(dict.fromkeys(counts, 100.0 * factor)), encoding="utf-8")
 
     assert sweep.main(["--mode", "matrix", "--out", str(tmp_path)]) == 0
 

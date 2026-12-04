@@ -65,7 +65,9 @@ def install_fp8_linears(
             if group in ("attention", "all", "auto") or include_kv:
                 attention = layer.get_submodule("self_attn")
                 if group in ("attention", "all", "auto"):
-                    names = tuple(name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS)
+                    names = tuple(
+                        name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS
+                    )
                     projections.update(dict.fromkeys(_projections(attention, names, "self_attn"), False))
                 if include_kv:
                     projections.update(dict.fromkeys(_projections(attention, KV_PROJECTIONS, "self_attn"), True))
