@@ -127,7 +127,9 @@ class StepGraphMixin:
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """From step :data:`EAGER_STEPS` on, the captured step replayed over this batch; the first such step captures
-        it. A batch of another layout runs eager."""
+        it. A batch of another layout, or one the graph cannot take, runs eager and turns the graph off for the rest of
+        the run: a step whose batches differ has no single captured step to replay, and the trainer's own step, its
+        token and attention accounting included, ran before this one was reached."""
         if self._step_graph_off is not None:
             return super().training_step(model, inputs, num_items_in_batch)
         if self.state.global_step < EAGER_STEPS:
