@@ -160,7 +160,7 @@ def build_chat_row_processor(
 def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
     """Texts to token ids, no special tokens and no truncation. A fast tokenizer at default settings encodes through
     the Rust ``encode_batch_fast``, which skips the offsets the ids never read. Everything else is called text by text:
-    a slow tokenizer, the gigatoken proxy, a preset padding or truncation, the special-token splitting the wrapper syncs
+    a slow tokenizer, a tokenizer proxy, a preset padding or truncation, the special-token splitting the wrapper syncs
     from ``split_special_tokens`` before each encode, and a subclass that overrides a step of its call."""
     backend = _default_backend(tokenizer)
     if backend is None:
