@@ -44,7 +44,7 @@ def fake_l2norm(monkeypatch):
     """A module of two autotuned kernels keyed on ``D`` and ``NB``, as FLA's l2norm kernels are."""
     module = types.ModuleType("fla.modules.l2norm")
     module.l2norm_fwd_kernel, module.l2norm_bwd_kernel = _tuner(_ignores_nb), _tuner(_ignores_nb)
-    monkeypatch.setattr(fla_launch, "fla_l2norm", module)
+    monkeypatch.setattr(fla_launch, "_fla_l2norm", lambda: module)
     return module
 
 
@@ -143,7 +143,9 @@ def l2norm_launches(monkeypatch):
     def backward(y, rstd, x):
         launches.append(("bwd", x.shape[-1], x.dtype))
 
-    monkeypatch.setattr(fla_launch, "fla_l2norm", types.SimpleNamespace(l2norm_fwd=forward, l2norm_bwd=backward))
+    monkeypatch.setattr(
+        fla_launch, "_fla_l2norm", lambda: types.SimpleNamespace(l2norm_fwd=forward, l2norm_bwd=backward)
+    )
     monkeypatch.setattr(torch, "randn", lambda *shape, device, dtype: torch.zeros(shape, dtype=dtype))
     return launches
 

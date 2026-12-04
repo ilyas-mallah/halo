@@ -3,10 +3,17 @@ fla backend for exactly the calls fla refuses to run on its Triton kernel: SM90 
 Hopper codegen corrupts the kernel's ``dk`` and ``dg`` (fla #640). fla's TileLang backend, where it accepts the call,
 runs first; anywhere else fla's Triton kernel runs."""
 
+from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING, Any
+
 import torch
-from fla.backends import BaseBackend, register
-from fla.ops.common import chunk_o as fla_chunk_o
-from fla.ops.common.backends.tilelang import CommonTileLangBackend
+
+if (
+    TYPE_CHECKING
+):  # fla's kernels import torch, triton and every op module; a run without gated layers never launches one.
+    from fla.backends import BaseBackend
 
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
@@ -15,6 +22,8 @@ _CHUNKS_PER_SLICE = 64
 def uses_torch_gated_backward() -> bool:
     """Whether fla refuses its Triton kernel for a gated ``chunk_bwd_dqkwg`` in this process, read off the flags its own
     check reads: fla evaluates them once at import, on device 0."""
+    from fla.ops.common import chunk_o as fla_chunk_o  # noqa: PLC0415 — imports fla's op tree
+
     return fla_chunk_o.IS_NVIDIA_HOPPER and fla_chunk_o.TRITON_ABOVE_3_4_0 and not fla_chunk_o.TRITON_ABOVE_3_7_1
 
 
@@ -167,23 +176,45 @@ def _chunk_bwd_slice(flat, states, state_grads, rows, mask, group, scale, state_
     return result
 
 
-class TorchGatedBackwardBackend(BaseBackend):
-    """fla backend for ``chunk_bwd_dqkwg``: the torch implementation, after fla's TileLang backend in priority."""
+@functools.cache
+def torch_gated_backward_backend() -> type[BaseBackend]:
+    """The fla backend class, built on first use: it derives from fla's ``BaseBackend`` and orders itself after fla's
+    TileLang backend, so defining it imports fla's kernel tree. One class per process, since fla's registry and
+    ``isinstance`` checks key on it."""
+    from fla.backends import BaseBackend  # noqa: PLC0415 — imports fla's kernel tree
+    from fla.ops.common.backends.tilelang import CommonTileLangBackend  # noqa: PLC0415
 
-    backend_type = "halo_torch"
-    priority = CommonTileLangBackend.priority + 1
+    class TorchGatedBackwardBackend(BaseBackend):
+        """fla backend for ``chunk_bwd_dqkwg``: the torch implementation, after fla's TileLang backend in priority."""
 
-    def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
-        """Accepts the gated calls fla refuses, by fla's flags (device 0); a call with ``g_gamma`` too stays fla's."""
-        if g is None or g_gamma is not None:
-            return False, "the torch backward covers the per-token gate only"
-        if not uses_torch_gated_backward():
-            return False, "fla runs its Triton kernel on this device and Triton release"
-        return True, None
+        backend_type = "halo_torch"
+        priority = CommonTileLangBackend.priority + 1
 
-    chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_torch)
+        def chunk_bwd_dqkwg_verifier(self, q, k, v, do, h, dh, w=None, g=None, g_gamma=None, **kwargs):
+            """Accepts the gated calls fla refuses, by fla's flags (device 0); a call with ``g_gamma`` too stays fla's."""
+            if g is None or g_gamma is not None:
+                return False, "the torch backward covers the per-token gate only"
+            if not uses_torch_gated_backward():
+                return False, "fla runs its Triton kernel on this device and Triton release"
+            return True, None
+
+        chunk_bwd_dqkwg = staticmethod(chunk_bwd_dqkwg_torch)
+
+    TorchGatedBackwardBackend.__name__ = "TorchGatedBackwardBackend"
+    TorchGatedBackwardBackend.__qualname__ = "TorchGatedBackwardBackend"
+    return TorchGatedBackwardBackend
+
+
+def __getattr__(name: str) -> Any:
+    """``TorchGatedBackwardBackend`` resolves through :func:`torch_gated_backward_backend`, so importing this module
+    does not import fla."""
+    if name == "TorchGatedBackwardBackend":
+        return torch_gated_backward_backend()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register_torch_gated_backward() -> None:
     """Idempotent: fla's ``common`` registry keys a backend by its type."""
-    register("common")(TorchGatedBackwardBackend)
+    from fla.backends import register  # noqa: PLC0415 — imports fla's kernel tree
+
+    register("common")(torch_gated_backward_backend())
