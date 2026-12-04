@@ -56,6 +56,9 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
+# One staged table pair per launch group, 88 bytes at the one-tensor-per-launch layout. A run whose parameter objects
+# churn would otherwise grow the cache without bound, and dropping the set costs one step's staging.
+_MAX_STAGED_TABLES = 2048
 # H100/H200, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
 # TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
@@ -286,6 +289,67 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
     return index, hparams, num_programs
 
 
+class _StagedTables(NamedTuple):
+    """One launch group's tables: the host pair, pinned when the device needs staging, and their device twins.
+
+    ``copied`` is recorded after the twins' last copy, so a refill can tell whether its source has been read."""
+
+    host_index: Tensor
+    host_hparams: Tensor
+    index: Tensor
+    hparams: Tensor
+    copied: torch.cuda.Event | None
+
+
+def _stage(index: Tensor, hparams: Tensor, device: torch.device) -> _StagedTables:
+    """``index`` and ``hparams`` for ``device``. A pageable copy would synchronize the stream at the step's head."""
+    if device.type != "cuda":
+        return _StagedTables(index, hparams, index, hparams, None)
+    host_index, host_hparams = index.pin_memory(), hparams.pin_memory()
+    staged_index = host_index.to(device, non_blocking=True)
+    staged_hparams = host_hparams.to(device, non_blocking=True)
+    copied = torch.cuda.Event()
+    copied.record()
+    return _StagedTables(host_index, host_hparams, staged_index, staged_hparams, copied)
+
+
+class _LaunchTableCache:
+    """Every launch group's tables, staged once and refilled in place afterwards.
+
+    A group's tables keep their shape for as long as its parameters do, so the pinned pair and its device twin outlive
+    the step. The one-rank row spent 796 ``aten::pin_memory`` calls and 12 to 13 ms of host time per step allocating a
+    pair per group per step, which keeping them removes, and the twin keeps its address too, which is what a captured
+    step needs. A queued copy reads its source when it runs, so a block is refilled only once its own copy has run.
+    """
+
+    def __init__(self) -> None:
+        self._tables: dict[tuple, _StagedTables] = {}
+
+    def tables(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+        """The group's int64 index table and fp32 hparam table on its device, and the total program count."""
+        index, hparams, num_programs = _launch_tables(updates)
+        device = updates[0].tensors[0].device
+        # A group is the parameters it steps: the same ones come back every step under the same launch layout, so a
+        # recycled id only means a pair of the same shape is reused, and every value in it is rewritten below.
+        key = (device, *(id(update.param) for update in updates))
+        staged = self._tables.get(key)
+        if staged is None:
+            if len(self._tables) >= _MAX_STAGED_TABLES:
+                self._tables.clear()
+            staged = _stage(index, hparams, device)
+            self._tables[key] = staged
+            return staged.index, staged.hparams, num_programs
+        if staged.copied is not None and not staged.copied.query():
+            staged.copied.synchronize()
+        staged.host_index.copy_(index)
+        staged.host_hparams.copy_(hparams)
+        if staged.copied is not None:
+            staged.index.copy_(staged.host_index, non_blocking=True)
+            staged.hparams.copy_(staged.host_hparams, non_blocking=True)
+            staged.copied.record()
+        return staged.index, staged.hparams, num_programs
+
+
 def _launch_fused(
     updates: Sequence[_FusedUpdate],
     index: Tensor,
@@ -329,13 +393,12 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+def _fused_adam_bf16_step(
+    updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, tables: _LaunchTableCache
+) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
+    index, hparams, num_programs = tables.tables(updates)
     device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
@@ -411,6 +474,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._tables = _LaunchTableCache()
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -457,7 +521,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        _fused_adam_bf16_step(launch, grad_scale, skip, self._tables)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -503,7 +567,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                _fused_adam_bf16_step(launch, grad_scale, skip, self._tables)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
