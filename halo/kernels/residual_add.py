@@ -11,12 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes.
-_MAX_BLOCK = 512
-
-
-def _block(width: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(width))
+from halo.kernels._rowwise import row_grid
 
 
 def _require_shape(a: torch.Tensor, b: torch.Tensor) -> None:
@@ -46,10 +41,6 @@ def _residual_add_bwd_kernel(dout_ptr, da_ptr, db_ptr, width, BLOCK: tl.constexp
     tl.store(db_ptr + base + cols, dout.to(db_ptr.dtype.element_ty), mask=mask)
 
 
-def _grid(rows: int, width: int) -> tuple[tuple[int, int], int]:
-    return (rows, triton.cdiv(width, _block(width))), _block(width)
-
-
 class _FusedResidualAdd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
@@ -58,7 +49,7 @@ class _FusedResidualAdd(torch.autograd.Function):
         width = a.shape[-1]
         rows = a.numel() // width
         out = torch.empty(a.shape, dtype=out_dtype, device=a.device)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _residual_add_fwd_kernel[grid](a, b, out, width, BLOCK=block)
         ctx.a_dtype, ctx.b_dtype = a.dtype, b.dtype
         return out
@@ -71,7 +62,7 @@ class _FusedResidualAdd(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         da = torch.empty(grad_out.shape, dtype=ctx.a_dtype, device=grad_out.device)
         db = torch.empty(grad_out.shape, dtype=ctx.b_dtype, device=grad_out.device)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _residual_add_bwd_kernel[grid](grad_out, da, db, width, BLOCK=block)
         return da, db, None
 

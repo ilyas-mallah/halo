@@ -10,16 +10,12 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes.
-_MAX_BLOCK = 512
+from halo.kernels._rowwise import row_block
+
 # Rows whose fp32 products the scale's gradient holds at once.
 _SCALE_GRAD_ROWS = 4096
 # Upstream's offset in ``threshold / (norm + 1e-6)``.
 _NORM_EPS = 1e-6
-
-
-def _block(dim: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(dim))
 
 
 def _require_dim(dim: int) -> None:
@@ -128,7 +124,7 @@ class _FusedL2Clip(torch.autograd.Function):
         rows = x.numel() // dim
         out = torch.empty_like(x)
         norm = torch.empty(rows, device=x.device, dtype=torch.float32)
-        _l2_clip_fwd_kernel[(rows,)](x, x, out, norm, dim, 1, threshold, HAS_SCALE=False, BLOCK=_block(dim))
+        _l2_clip_fwd_kernel[(rows,)](x, x, out, norm, dim, 1, threshold, HAS_SCALE=False, BLOCK=row_block(dim))
         ctx.save_for_backward(x, norm)
         ctx.dim = dim
         ctx.threshold = threshold
@@ -142,7 +138,7 @@ class _FusedL2Clip(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         dx = torch.empty_like(x)
         _l2_clip_bwd_kernel[(norm.numel(),)](
-            grad_out, x, x, norm, dx, dim, 1, ctx.threshold, HAS_SCALE=False, BLOCK=_block(dim)
+            grad_out, x, x, norm, dx, dim, 1, ctx.threshold, HAS_SCALE=False, BLOCK=row_block(dim)
         )
         return dx, None
 
@@ -158,7 +154,7 @@ class _FusedScaledL2Clip(torch.autograd.Function):
         rows = x.numel() // dim
         norm = torch.empty(rows, device=x.device, dtype=torch.float32)
         _l2_clip_fwd_kernel[(rows,)](
-            x, scale, out, norm, dim, _heads(scale), threshold, HAS_SCALE=True, BLOCK=_block(dim)
+            x, scale, out, norm, dim, _heads(scale), threshold, HAS_SCALE=True, BLOCK=row_block(dim)
         )
         ctx.save_for_backward(x, scale, norm)
         ctx.dim = dim
@@ -176,7 +172,7 @@ class _FusedScaledL2Clip(torch.autograd.Function):
         # both as upstream's autograd of ``x.float() * scale.float()`` before the cast back to ``x``'s dtype.
         h_grad = torch.empty(x.shape, device=x.device, dtype=torch.float32)
         _l2_clip_bwd_kernel[(norm.numel(),)](
-            grad_out, x, scale, norm, h_grad, dim, heads, ctx.threshold, HAS_SCALE=True, BLOCK=_block(dim)
+            grad_out, x, scale, norm, h_grad, dim, heads, ctx.threshold, HAS_SCALE=True, BLOCK=row_block(dim)
         )
         dx = (h_grad * scale.float()).to(x.dtype)
         dscale = _scale_gradient(h_grad, x, scale) if ctx.needs_input_grad[1] else None

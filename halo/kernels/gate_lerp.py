@@ -9,12 +9,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes.
-_MAX_BLOCK = 512
-
-
-def _block(width: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(width))
+from halo.kernels._rowwise import row_grid
 
 
 def _require_shape(forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor) -> None:
@@ -71,10 +66,6 @@ def _gate_lerp_bwd_kernel(
     tl.store(dmessage_ptr + base + cols, (gain * dout).to(dmessage_ptr.dtype.element_ty), mask=mask)
 
 
-def _grid(rows: int, width: int) -> tuple[tuple[int, int], int]:
-    return (rows, triton.cdiv(width, _block(width))), _block(width)
-
-
 class _FusedGateLerp(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -90,7 +81,7 @@ class _FusedGateLerp(torch.autograd.Function):
         width = forget.shape[-1]
         rows = forget.numel() // width
         out = torch.empty_like(hidden)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _gate_lerp_fwd_kernel[grid](forget, gain, hidden, message, out, width, BLOCK=block)
         ctx.save_for_backward(forget, gain, hidden, message)
         return out
@@ -104,7 +95,7 @@ class _FusedGateLerp(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         dforget, dgain = torch.empty_like(forget), torch.empty_like(gain)
         dhidden, dmessage = torch.empty_like(hidden), torch.empty_like(message)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _gate_lerp_bwd_kernel[grid](
             grad_out, forget, gain, hidden, message, dforget, dgain, dhidden, dmessage, width, BLOCK=block
         )

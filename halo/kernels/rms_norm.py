@@ -10,14 +10,10 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes.
-_MAX_BLOCK = 512
+from halo.kernels._rowwise import row_block
+
 # Rows whose fp32 products the norm weight's gradient holds at once.
 _WEIGHT_GRAD_ROWS = 4096
-
-
-def _block(hidden: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(hidden))
 
 
 def _require_row(hidden: int) -> None:
@@ -105,7 +101,9 @@ class _FusedRMSNorm(torch.autograd.Function):
         hidden = weight.numel()
         out = torch.empty_like(x)
         rstd = torch.empty(x.numel() // hidden, device=x.device, dtype=torch.float32)
-        _rms_norm_fwd_kernel[(rstd.numel(),)](x, weight, out, rstd, hidden, eps, HAS_WEIGHT=True, BLOCK=_block(hidden))
+        _rms_norm_fwd_kernel[(rstd.numel(),)](
+            x, weight, out, rstd, hidden, eps, HAS_WEIGHT=True, BLOCK=row_block(hidden)
+        )
         ctx.save_for_backward(x, weight, rstd)
         return out
 
@@ -117,7 +115,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         dx = torch.empty_like(x)
         _rms_norm_bwd_kernel[(rstd.numel(),)](
-            grad_out, x, weight, rstd, dx, hidden, HAS_WEIGHT=True, BLOCK=_block(hidden)
+            grad_out, x, weight, rstd, dx, hidden, HAS_WEIGHT=True, BLOCK=row_block(hidden)
         )
         dweight = _weight_gradient(grad_out, x, rstd, weight) if ctx.needs_input_grad[1] else None
         return dx, dweight, None
@@ -132,7 +130,7 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         out = torch.empty_like(x)
         rows = x.numel() // hidden
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
-        _rms_norm_fwd_kernel[(rows,)](x, x, out, rstd, hidden, eps, HAS_WEIGHT=False, BLOCK=_block(hidden))
+        _rms_norm_fwd_kernel[(rows,)](x, x, out, rstd, hidden, eps, HAS_WEIGHT=False, BLOCK=row_block(hidden))
         ctx.save_for_backward(x, rstd)
         return out
 
@@ -143,7 +141,9 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         hidden = x.shape[-1]
         grad_out = grad_out.contiguous()
         dx = torch.empty_like(x)
-        _rms_norm_bwd_kernel[(rstd.numel(),)](grad_out, x, x, rstd, dx, hidden, HAS_WEIGHT=False, BLOCK=_block(hidden))
+        _rms_norm_bwd_kernel[(rstd.numel(),)](
+            grad_out, x, x, rstd, dx, hidden, HAS_WEIGHT=False, BLOCK=row_block(hidden)
+        )
         return dx, None
 
 

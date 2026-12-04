@@ -11,12 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes.
-_MAX_BLOCK = 512
-
-
-def _block(width: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(width))
+from halo.kernels._rowwise import row_grid
 
 
 def _require_shape(gate: torch.Tensor, up: torch.Tensor) -> None:
@@ -70,10 +65,6 @@ def _softcapped_swiglu_bwd_kernel(
     tl.store(dup_ptr + base + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
-def _grid(rows: int, width: int) -> tuple[tuple[int, int], int]:
-    return (rows, triton.cdiv(width, _block(width))), _block(width)
-
-
 class _FusedSoftcappedSwiGLU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
@@ -82,7 +73,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         width = gate.shape[-1]
         rows = gate.numel() // width
         out = torch.empty_like(gate)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _softcapped_swiglu_fwd_kernel[grid](gate, up, out, width, gate_softcap, up_softcap, BLOCK=block)
         ctx.save_for_backward(gate, up)
         ctx.gate_softcap = float(gate_softcap)
@@ -97,7 +88,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         rows = gate.numel() // width
         grad_out = grad_out.contiguous()
         dgate, dup = torch.empty_like(gate), torch.empty_like(up)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _softcapped_swiglu_bwd_kernel[grid](
             grad_out, gate, up, dgate, dup, width, ctx.gate_softcap, ctx.up_softcap, BLOCK=block
         )

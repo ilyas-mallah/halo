@@ -10,12 +10,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes.
-_MAX_BLOCK = 512
-
-
-def _block(width: int) -> int:
-    return min(_MAX_BLOCK, triton.next_power_of_2(width))
+from halo.kernels._rowwise import row_grid
 
 
 def _require_shape(attn_output: torch.Tensor, gate: torch.Tensor) -> None:
@@ -55,10 +50,6 @@ def _gated_output_bwd_kernel(dout_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr,
     )
 
 
-def _grid(rows: int, width: int) -> tuple[tuple[int, int], int]:
-    return (rows, triton.cdiv(width, _block(width))), _block(width)
-
-
 class _FusedGatedOutput(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -67,7 +58,7 @@ class _FusedGatedOutput(torch.autograd.Function):
         width = attn_output.shape[-1]
         rows = attn_output.numel() // width
         out = torch.empty_like(attn_output)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _gated_output_fwd_kernel[grid](attn_output, gate, out, width, BLOCK=block)
         ctx.save_for_backward(attn_output, gate)
         return out
@@ -80,7 +71,7 @@ class _FusedGatedOutput(torch.autograd.Function):
         rows = attn_output.numel() // width
         grad_out = grad_out.contiguous()
         dattn, dgate = torch.empty_like(attn_output), torch.empty_like(gate)
-        grid, block = _grid(rows, width)
+        grid, block = row_grid(rows, width)
         _gated_output_bwd_kernel[grid](grad_out, attn_output, gate, dattn, dgate, width, BLOCK=block)
         return dattn, dgate
 
