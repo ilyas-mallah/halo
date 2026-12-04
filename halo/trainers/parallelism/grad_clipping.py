@@ -75,10 +75,6 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
-def _no_grad_sweep(params: list[nn.Parameter]) -> None:
-    """A single rank synchronizes no gradients before its norm."""
-
-
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -95,9 +91,10 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 class GradientClippingMixin:
     def _install_single_rank_clip(self) -> None:
         """One rank holds every gradient, so the norm needs no collective and no grad sweep. The coefficient goes to
-        the optimizer, which scales each gradient as it reads it, in place of a ``_foreach_mul_`` over all of them."""
+        the optimizer, which scales each gradient as it reads it, in place of a ``_foreach_mul_`` over all of them.
+        Like the accelerate method it replaces, it unscales the GradScaler's gradients first (a no-op without one)."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Single-rank", _no_grad_sweep, defer_to_optimizer=True
+            "Single-rank", lambda params: self.accelerator.unscale_gradients(), defer_to_optimizer=True
         )
 
     def _install_ep_clip(self) -> None:

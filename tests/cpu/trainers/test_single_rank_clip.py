@@ -2,16 +2,17 @@
 it is going to step exactly the clipped parameters, in place otherwise. The mode ladder reaches it only where nothing
 else installed a clip."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from accelerate import Accelerator
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism import mode_setup
-from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, _no_grad_sweep, clip_coefficient
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, clip_coefficient
 
 MAX_NORM = 0.5
 
@@ -19,9 +20,9 @@ MAX_NORM = 0.5
 class _SingleRankTrainer(GradientClippingMixin):
     """One rank, no mesh, no FSDP wrap, no EP group: the state ``_compute_global_grad_norm`` reads on that path."""
 
-    def __init__(self, optimizer):
+    def __init__(self, optimizer, accelerator=None):
         self.optimizer = optimizer
-        self.accelerator = SimpleNamespace(clip_grad_norm_=None)
+        self.accelerator = accelerator or SimpleNamespace(clip_grad_norm_=None, unscale_gradients=lambda: None)
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._ep_config = None
@@ -147,12 +148,35 @@ def test_a_single_rank_clip_issues_no_collective(monkeypatch):
     trainer.accelerator.clip_grad_norm_(params, MAX_NORM)
 
 
-def test_the_sweep_a_single_rank_runs_touches_nothing():
-    params = _params()
+def _fp16_accelerator(optimizer, scale: float) -> SimpleNamespace:
+    """The state accelerate's own ``unscale_gradients`` reads under fp16: a GradScaler that has scaled a loss."""
+    scaler = torch.amp.GradScaler("cpu", init_scale=scale)
+    scaler.scale(torch.ones(()))
+    accelerator = SimpleNamespace(
+        clip_grad_norm_=None, native_amp=True, mixed_precision="fp16", scaler=scaler, _optimizers=[optimizer]
+    )
+    accelerator.unscale_gradients = MethodType(Accelerator.unscale_gradients, accelerator)
+    return accelerator
 
-    assert _no_grad_sweep(params) is None
+
+def test_the_gradscaler_scale_is_removed_before_the_norm_is_taken():
+    """The accelerate method this clip replaces unscales first; on the scaled gradients the norm and the coefficient
+    come out 1024 times off and the scaler then unscales gradients already clipped by that much."""
+    scale = 1024.0
+    params = _params()
+    true_norm = _reference_norm(params)
+    true_grads = [param.grad.clone() for param in params]
     for param in params:
-        assert param.grad.grad_fn is None
+        param.grad.mul_(scale)
+    optimizer = AdamWBF16(_named(params), lr=1e-2)
+    trainer = _SingleRankTrainer(optimizer, _fp16_accelerator(optimizer, scale))
+
+    norm = trainer.accelerator.clip_grad_norm_(params, MAX_NORM)
+
+    assert torch.equal(norm, true_norm)
+    assert torch.equal(optimizer._grad_scale, clip_coefficient(MAX_NORM, true_norm).reshape(()))
+    for param, want in zip(params, true_grads, strict=True):
+        assert torch.equal(param.grad, want)
 
 
 def test_an_unset_threshold_returns_the_norm_and_leaves_the_gradients():
