@@ -1,6 +1,7 @@
 """TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss and its own loss
 metrics, folded across the world once per log."""
 
+import gc
 import inspect
 import logging
 from functools import cached_property
@@ -150,6 +151,17 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
         self._settle_folded_bf16_loss()
+        self._freeze_loaded_objects()
+
+    def _freeze_loaded_objects(self) -> None:
+        """Move what the run has loaded into the collector's permanent generation, once the model, tokenizer, dataset
+        and this trainer's own trees exist and before the first step.
+
+        Nothing moves those objects out of the young generations otherwise, so every gen-2 collection walks the whole
+        run on a step. The collector stays enabled: the closures, hooks and loader iterators a step does build are
+        cyclic, and disabling it would trade a per-step scan for memory the long points need.
+        """
+        gc.freeze()
 
     def _settle_folded_bf16_loss(self) -> None:
         """Keep the folded bf16 loss only for a step that leaves the loss alone after the head's own. It returns the
