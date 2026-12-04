@@ -69,8 +69,20 @@ class _WarmupCall(NamedTuple):
 
 # Tiles a sweep timed faster than the pinned ones, keyed by the device's compute capability major and the call's
 # signature (`scripts/profiling/inkling2_flex_tiles.py` runs the sweep and prints the entry to paste here). A signature
-# with no entry keeps the pinned tiles, and the table holds none until a sweep fills it.
-_MEASURED_KERNEL_OPTIONS: dict[tuple[int, _WarmupCall], dict[str, int]] = {}
+# with no entry keeps the pinned tiles. An entry is one sweep's winner: faster than the pinned tiles by more than the
+# noise band its own repeated readings measured, with the output and every gradient identical.
+_MEASURED_KERNEL_OPTIONS: dict[tuple[int, _WarmupCall], dict[str, int]] = {
+    # H200, one row of 4096 tokens, forward and backward: 7.274 ms against the pinned tiles' 8.340 ms, where the repeated
+    # readings of the pinned tiles varied by 0.016 ms (0.19 percent); output and all four gradients were bit-identical.
+    (9, _WarmupCall(24, 8, 128, 1024, 0.08838834764831845)): {
+        "BLOCK_M1": 32,
+        "BLOCK_N1": 128,
+        "BLOCK_M2": 128,
+        "BLOCK_N2": 32,
+        "num_stages": 3,
+        "num_warps": 8,
+    },
+}
 
 # The (major, signature) pairs whose measured tiles this device refused at the warm-up, which keep the pinned tiles.
 _REFUSED_KERNEL_OPTIONS: set[tuple[int, _WarmupCall]] = set()
