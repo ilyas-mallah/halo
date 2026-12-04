@@ -95,11 +95,14 @@ class NativeBpe:
                     2**31 - 1 if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
-            if total < 0:  # a piece over MAX_PIECE bytes
+            if total < 0:  # the C refused the batch without saying which rows, so the batch encodes the stock way
                 return _stock("a long piece (over 1 KiB), this batch encodes the stock way")
+            long = np.flatnonzero(lengths < 0).tolist()  # lengths -1: the row holds a piece over MAX_PIECE bytes
+            lengths[lengths < 0] = 0
             ids = ids[:total]
-            if changed:
-                lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in changed], changed, cap, eos)
+            rows = changed + long
+            if rows:
+                lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in rows], rows, cap, eos)
             return lengths, ids
         except Exception as error:
             return _stock(f"{type(error).__name__} on a batch, which encodes the stock way: {error}")
