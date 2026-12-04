@@ -320,11 +320,11 @@ Upstream Liger's `MODEL_TYPE_TO_APPLY_LIGER_FN` doesn't cover every supported mo
 
     List a multimodal wrapper's `model_type` only when its text tower can be nothing but this family. Otherwise the dispatch resolves it through `text_config`, and the fused loss is forced off there because the wrapper's own head runs.
 
-2. **Declare a role only where the kernel is exact.** A clamped GLU, a trained output scale, a weightless or gated norm, a partial or interleaved rotary and a head that truncates the vocabulary would each compute a different function silently.
+2. **Declare a role only where the kernel is exact.** A clamped GLU, a trained output scale, a weightless or gated norm and a partial or interleaved rotary would each compute a different function silently.
 
     Leave it off and say why in the spec comment.
 
-3. **Set `flce_default=True`** only when the `[seq, vocab]` logits plane is the family's binding memory limit; the generic default keeps logits for metrics. **Set `fp32_logits=True`** where the head casts its logits to fp32, which `tests/cpu/model_loading/test_liger_family_coverage.py` reads off its forward.
+3. **Set `flce_default=True`** only when the `[seq, vocab]` logits plane is the family's binding memory limit; the generic default keeps logits for metrics. **Set `fp32_logits=True`** where the head casts its logits to fp32, which `tests/cpu/model_loading/test_liger_family_coverage.py` reads off its forward. A declared softcap rides the fused loss only under that flag: the kernel caps in fp32, so a head that caps its logits in the projection's own dtype is refused at the forward.
 4. **Set `delegates_to_upstream=True`** when upstream already covers the family and the spec only adds to it (dense Qwen3.5/3.6), or takes over a role upstream gets wrong (GptOss's norm casting, Gemma 4's EP-surviving dense MLP, the Qwen MoE `swiglu` that would also swap the routed experts). The withheld flag goes in `upstream_off`, and the spec must fill that role.
 
     A MoE family's routed experts never run Liger's fused MoE kernel (`LigerExperts`). Where upstream's `swiglu` could swap them and the spec does not withhold it, the dispatch forces the flag off whenever Halo does not wrap the experts ([Routed experts](../optimization/liger-kernels.md#routed-experts)).

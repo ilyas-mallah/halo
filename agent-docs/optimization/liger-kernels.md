@@ -43,7 +43,7 @@ and a dash is left unfused, with the reason.
 | Nemotron-H | `nemotron_h` (the `nemotron_h_omni` composite resolves here) | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not `NemotronHRMSNormGated`, grouped per Mamba group | — no gate half on the experts or `NemotronHMLP` | — its attention takes no rotary | ✅ | ✅ **default**, text-only; [forced off under the composite](#fused-loss-under-a-multimodal-wrapper) |
 | GLM-5.3-Flash | `glm5_next`, `glm5_next_text` | ✅ the two plain norms **+ the GDN gated norm** (fla) | — clamped at `swiglu_limit` | — NoPE text tower | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head adds the router aux loss after the projection |
 | Inkling | `inkling_text`, `inkling_mm_model` | ✅ | — trained `global_scale` on the MLP output | — no rotary (learned relative bias) | ✅ | — head divides by `logits_mup_width_multiplier` and truncates to `unpadded_vocab_size` |
-| Inkling 2, Inkling-2-Mini | `inkling2_text`, `inkling2`, `inkling2_loop_text`, `inkling2_loop` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not the weightless `Inkling2UnweightedRMSNorm` | — softcapped SwiGLU (`Inkling2SoftcappedSwiGLU`) | — no rotary (learned relative logits) | ✅ | — head softcaps the logits at `final_logit_softcapping` and truncates to `unpadded_vocab_size` |
+| Inkling 2, Inkling-2-Mini | `inkling2_text`, `inkling2`, `inkling2_loop_text`, `inkling2_loop` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not the weightless `Inkling2UnweightedRMSNorm` | — softcapped SwiGLU (`Inkling2SoftcappedSwiGLU`) | — no rotary (learned relative logits) | ✅ | ✅ the composite's head (both releases load as it): its softcap at `final_logit_softcapping` runs in Liger's cross-entropy kernel in fp32, as the head casts then caps; the cut to `unpadded_vocab_size` keeps the head's rows |
 | LFM-2 / LFM-2 MoE | `lfm2`, `lfm2_moe` | ✅ | — `w1`/`w3`/`w2`, no `act_fn` | ✅ **the only family whose rotary is Liger's** | ✅ | ✅ text-only; [forced off under `lfm2_vl`](#fused-loss-under-a-multimodal-wrapper) |
 | Cohere 2 / Cohere 2 MoE | `cohere2`, `cohere2_moe` | — dense: a mean-subtracting `LayerNorm` with no bias parameter; ✅ MoE `Cohere2MoeRMSNorm`, the live class when `rms_norm_eps` is set (`null` builds the LayerNorm) | ✅ | — GPT-J interleaved, on the sliding and `force_rope` layers | ✅ | ✅ text-only (`logit_scale` folded onto the hidden states); [forced off under `cohere2_vision`](#fused-loss-under-a-multimodal-wrapper) |
 | Step-3.7 Flash | `step3p7`, `step3p5` | ✅ Gemma-style (`offset=1.0`, fp32 weight) | — clamps the activated gate | — partial rotary + llama3 scaling | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head is the only one |
@@ -105,11 +105,15 @@ application that still leaves `torch.nn.LayerNorm` rebound raises. No Halo spec 
 One fused head serves the roster. Every family declaring a fused loss installs the same forward
 (`halo/model_loading/liger/cross_entropy.py`), which applies the head transform the family's `HeadTransformSpec`
 declares ([Adding a Model](../models/adding-a-model.md#declare-the-head-transform)): a logit scale (Cohere's
-`logit_scale`) folds onto the hidden states. It refuses the shapes it cannot reproduce: a softcap or a vocabulary
-cut, an `lm_head` bias, and `output_router_logits` on a family whose head adds the router aux loss *after* the
-projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`).
-A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
-a log-softmax over them runs in the dtype it does unfused.
+`logit_scale`) folds onto the hidden states. A softcap and a vocabulary cut ride Liger's loss: the cap runs in
+its cross-entropy kernel in fp32 over the kept rows of the projection, as a head that casts its logits to fp32 before
+capping them does (Inkling 2, declared with `fp32_logits`). It refuses the shapes it cannot reproduce: a softcap on a
+head that caps its logits in the projection's own dtype (the kernel would round every saturated logit differently), a
+cut past the head's rows, an `lm_head` bias, and `output_router_logits` on a family whose head adds the router aux
+loss *after* the projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare
+`router_aux_loss_in_head`). A head that casts its logits to fp32 (Nemotron-H and Inkling 2, declared `fp32_logits`) keeps the cast on
+a forward with no labels, for Inkling 2 before its own cap, so a log-softmax over them runs in the dtype it does
+unfused.
 
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
 `bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only
@@ -122,7 +126,9 @@ A checkpoint whose `model_type` is a multimodal wrapper loads as its `*ForCondit
 forward runs `lm_head` and the loss. The wrappers are `gemma4`, `lfm2_vl`, `cohere2_vision`, `mistral3` (every
 Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through `text_config.model_type` patches the text tower's
 `*ForCausalLM`, which that model never instantiates. `nemotron_h_omni` does instantiate it, but calls it with no labels
-and scores the loss itself, so the fused path never runs there either.
+and scores the loss itself, so the fused path never runs there either. Inkling 2 (`inkling2`, `inkling2_loop`) is the
+one wrapper listed under its own `model_type`: both releases load as the composite, whose forward runs the same head as
+the text-only class, so its spec declares both classes and the fused loss patches the composite itself.
 
 A fused loss there would report as applied while the logits plane materializes anyway, and trade away the
 CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
@@ -277,6 +283,11 @@ heads × seq ≥ 131072` and `head_dim ≥ 128`, and under `CUTE_DSL_ENABLE_TVM_
 rotates a stale buffer from the second launch of a shape at the latest, backward included.
 `tests/gpu/kernels/test_liger_rope_repeated_calls.py` checks the bound rotary over repeated calls at Qwen3-8B's
 4096-token shape, against a control that runs the CuTe DSL kernel directly.
+
+A `@triton.jit` function reads only globals annotated `tl.constexpr`; one that reads any other module global
+passes under Triton's interpreter on CPU and fails to compile on the GPU, so the CPU suite cannot stand in for
+a GPU warm-up of a new kernel (the fused loss here writes none: its cap runs in Liger's own kernel through
+`final_logit_softcapping`).
 
 Upstream Liger's multimodal fused forwards import per-family output classes that transformers folds into its generic
 outputs, and read `rope_deltas` off the model output, where transformers keeps it on the model.
