@@ -326,7 +326,8 @@ def _block_residual_dquery_partial_kernel(
     slot_offs = tl.arange(0, BLOCK_SLOTS)
     query = tl.program_id(0)
     tile = tl.program_id(1)
-    chunk = tl.program_id(2)
+    # int64, as the forward and block backward index: ``positions * blocks * hidden`` passes int32 at long packed rows.
+    chunk = tl.program_id(2).to(tl.int64)
     cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
     col_in = cols < hidden
     slots = blocks + 1
