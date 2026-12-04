@@ -1,0 +1,198 @@
+"""Fused E4M3 casts for the FP8 decoder linears: one read of a BF16 tensor writes the operands a GEMM needs, the
+dequantization scale of the call and the abs-max the next call's delayed scale divides by.
+
+The fused launch reads the source once and writes 4 to 6 bytes an element, where the eager chain of a kernel a stage
+moves about 21 through FP32 temporaries; a card older than SM90 and the CPU take that eager equivalent.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from halo.kernels.lowp.quantization import E4M3_MAX
+
+FP8_DTYPE = torch.float8_e4m3fn
+# One program per 64 x 128 block: 16 KB of BF16 in, 8 KB an orientation out, the block the S4 sweep on one H200 found
+# fastest at every Qwen3-4B shape it timed.
+BLOCK_ROWS = 64
+BLOCK_COLS = 128
+# Elements per program of the abs-max pass.
+AMAX_CHUNK = 8192
+# The compute capability whose MMA these casts feed.
+MIN_CAPABILITY = 9
+_TINY = torch.finfo(torch.float32).tiny
+# Smallest abs-max a cast carries forward: the largest magnitude that still scales to 448 without overflowing the
+# reciprocal, so an all-zero tensor leaves a floor a later one can divide by instead of an infinity.
+AMAX_FLOOR = E4M3_MAX * _TINY
+# The kernel's view of E4M3's largest magnitude: a @triton.jit body reads no plain module global, only a constexpr.
+_E4M3 = tl.constexpr(E4M3_MAX)
+
+
+@triton.jit
+def _amax_kernel(x_ptr, amax_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs, mask=offs < n, other=0.0).to(tl.float32)
+    tl.atomic_max(amax_ptr, tl.max(tl.abs(x), axis=0))
+
+
+@triton.jit
+def _cast_kernel(
+    x_ptr,
+    row_ptr,
+    tr_ptr,
+    amax_in_ptr,
+    amax_out_ptr,
+    deq_ptr,
+    used_amax_ptr,
+    rows,
+    cols,
+    TRACK: tl.constexpr,
+    WRITE_ROW: tl.constexpr,
+    WRITE_T: tl.constexpr,
+    SAVE_AMAX: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    amax = tl.maximum(tl.load(amax_in_ptr), 1e-30)
+    first = (pid_r == 0) & (pid_c == 0)
+    if WRITE_ROW:
+        tl.store(deq_ptr, amax / _E4M3, mask=first)
+    if SAVE_AMAX:
+        tl.store(used_amax_ptr, amax, mask=first)
+    offs_r = pid_r.to(tl.int64) * BR + tl.arange(0, BR)
+    offs_c = pid_c.to(tl.int64) * BC + tl.arange(0, BC)
+    mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
+    x = tl.load(x_ptr + offs_r[:, None] * cols + offs_c[None, :], mask=mask, other=0.0).to(tl.float32)
+    if TRACK:
+        # The next call's delayed scale, so this launch is the only one the tensor costs
+        tl.atomic_max(amax_out_ptr, tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 448.0 * 1.1754944e-38))
+    y = tl.minimum(tl.maximum(x * (_E4M3 / amax), -_E4M3), _E4M3).to(tl.float8e4nv)
+    if WRITE_ROW:
+        tl.store(row_ptr + offs_r[:, None] * cols + offs_c[None, :], y, mask=mask)
+    if WRITE_T:
+        tl.store(tr_ptr + offs_c[None, :] * rows + offs_r[:, None], y, mask=mask)
+
+
+def fused_casts(x: torch.Tensor) -> bool:
+    """Whether ``x`` takes the fused Triton casts: a contiguous 2D BF16 tensor on an SM90 or newer device."""
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.is_contiguous()
+        and torch.cuda.get_device_capability(x.device)[0] >= MIN_CAPABILITY
+    )
+
+
+def scalar(value: float, like: torch.Tensor) -> torch.Tensor:
+    """A 0-dim FP32 tensor on ``like``'s device, the shape every scale here and ``torch._scaled_mm`` take."""
+    return torch.tensor(value, dtype=torch.float32, device=like.device)
+
+
+def _eager_cast(x: torch.Tensor, deq: torch.Tensor) -> torch.Tensor:
+    """One tensor's E4M3 arithmetic without the fusion: ``x / deq`` clamped to the E4M3 range."""
+    return (x.float() / deq).clamp_(-E4M3_MAX, E4M3_MAX).to(FP8_DTYPE)
+
+
+def _eager_pair(x: torch.Tensor, deq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The fused casts' arithmetic without the fusion, in both orientations."""
+    quantized = _eager_cast(x, deq)
+    return quantized, quantized.t().contiguous()
+
+
+def abs_max(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Write the largest magnitude of ``x`` into 0-dim FP32 ``out``, in one launch on a fused device."""
+    out.zero_()
+    if not fused_casts(x):
+        return out.copy_(x.abs().amax().float())
+    _amax_kernel[(triton.cdiv(x.numel(), AMAX_CHUNK),)](x, out, x.numel(), BLOCK=AMAX_CHUNK, num_warps=8)
+    return out
+
+
+def _fused_cast(
+    x: torch.Tensor,
+    amax: torch.Tensor,
+    *,
+    row: torch.Tensor | None = None,
+    transposed: torch.Tensor | None = None,
+    deq: torch.Tensor | None = None,
+    carried: torch.Tensor | None = None,
+    used_amax: torch.Tensor | None = None,
+) -> None:
+    """One launch over ``x``, writing only the operands and the scalars the caller passes.
+
+    A pointer the caller leaves out is a destination the launch does not write, so a cast that needs one orientation
+    allocates one FP8 tensor and not both. ``carried`` takes the abs-max this call measures, ``used_amax`` the abs-max
+    it divides by, which is what lets a backward replay the forward's exact quantization.
+    """
+    rows, cols = x.shape
+    _cast_kernel[(triton.cdiv(rows, BLOCK_ROWS), triton.cdiv(cols, BLOCK_COLS))](
+        x,
+        row if row is not None else x,
+        transposed if transposed is not None else x,
+        amax,
+        carried if carried is not None else amax,
+        deq if deq is not None else amax,
+        used_amax if used_amax is not None else amax,
+        rows,
+        cols,
+        TRACK=carried is not None,
+        WRITE_ROW=row is not None,
+        WRITE_T=transposed is not None,
+        SAVE_AMAX=used_amax is not None,
+        BR=BLOCK_ROWS,
+        BC=BLOCK_COLS,
+        num_warps=8,
+    )
+
+
+def cast(
+    x: torch.Tensor,
+    amax: torch.Tensor,
+    *,
+    carried: torch.Tensor | None = None,
+    extended: bool = True,
+    used_amax: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Cast ``x`` to E4M3 by ``amax`` and return ``(row major, transposed, dequantization scale)``.
+
+    ``amax`` is the abs-max to normalize by, the previous call's with a delayed scale or a fresh :func:`abs_max`. When
+    ``carried``, a 0-dim tensor distinct from ``amax``, the cast also tracks this call's abs-max there for the next one,
+    in the same launch; without it the caller already knows the scale. ``extended`` false skips the transposed copy.
+    ``used_amax``, when given, is written the abs-max this call divides by, so :func:`cast_transposed` can replay the
+    same quantization later without the caller keeping the FP8 tensor.
+    """
+    if not fused_casts(x):
+        deq = (amax.float() / E4M3_MAX).clamp_min(_TINY)
+        if used_amax is not None:
+            used_amax.copy_(amax)
+        if carried is not None:
+            abs_max(x, carried).clamp_min_(AMAX_FLOOR)
+        row_major, transposed = _eager_pair(x, deq)
+        return row_major, (transposed if extended else None), deq
+
+    rows, cols = x.shape
+    quantized = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
+    transposed = torch.empty((cols, rows), dtype=FP8_DTYPE, device=x.device) if extended else None
+    deq = torch.empty((), dtype=torch.float32, device=x.device)
+    _fused_cast(x, amax, row=quantized, transposed=transposed, deq=deq, carried=carried, used_amax=used_amax)
+    return quantized, transposed, deq
+
+
+def cast_transposed(x: torch.Tensor, amax: torch.Tensor) -> torch.Tensor:
+    """Cast ``x`` to E4M3 by ``amax`` and return only the transposed copy.
+
+    This is the second read of a tensor whose row major copy the forward already wrote and dropped: the backward passes
+    the abs-max the forward used, so the operands the GEMMs see do not depend on which of them the step kept.
+    """
+    if not fused_casts(x):
+        deq = (amax.float() / E4M3_MAX).clamp_min(_TINY)
+        return _eager_pair(x, deq)[1]
+    rows, cols = x.shape
+    transposed = torch.empty((cols, rows), dtype=FP8_DTYPE, device=x.device)
+    _fused_cast(x, amax, transposed=transposed)
+    return transposed

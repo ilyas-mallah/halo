@@ -1,0 +1,268 @@
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from halo.kernels.lowp import fp8_linear
+
+
+def _state(x):
+    return fp8_linear.FP8State(activation=fp8_linear._DelayedScale.like(x), gradient=fp8_linear._DelayedScale.like(x))
+
+
+def _scaled_mm(a, b, scale_a, scale_b, *, out_dtype, use_fast_accum):
+    """What ``torch._scaled_mm`` accepts: a row major first operand and a column major second one, nothing else.
+
+    cuBLASLt refuses any other pair with "Only multiplication of row-major and column-major matrices is supported",
+    so the second operand is checked for the transposed view's strides and not for contiguity.
+    """
+    assert a.dtype == b.dtype == torch.float8_e4m3fn
+    assert a.is_contiguous(), f"the first operand must be row major, got strides {a.stride()}"
+    assert b.stride() == (1, b.shape[0]), f"the second operand must be column major, got strides {b.stride()}"
+    assert scale_a.ndim == 0 and scale_b.ndim == 0
+    assert out_dtype == torch.bfloat16 and use_fast_accum
+    _scaled_mm.calls.append((a.shape[0], b.shape[1], a.shape[1]))
+    return ((a.float() * scale_a) @ (b.float() * scale_b)).to(out_dtype)
+
+
+def test_the_three_gemms_take_the_operand_orientations_the_sweep_timed(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(7)
+    x = torch.randn(2, 32, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(2, 32, 48, generator=rng, dtype=torch.bfloat16)
+    state = _state(x.reshape(-1, 64))
+    y = fp8_linear._FP8LinearFunction.apply(x, w, state, True)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    assert _scaled_mm.calls == [(64, 48, 64), (64, 64, 48), (48, 64, 64)]
+    ref = F.linear(x, w)
+    ref_dx, ref_dw = torch.autograd.grad(ref, (x, w), g)
+    for actual, expected in zip((y, dx, dw), (ref, ref_dx, ref_dw), strict=True):
+        assert actual.dtype == expected.dtype == torch.bfloat16
+        error = (actual.float() - expected.float()).norm() / expected.float().norm()
+        assert error < 0.1
+
+
+def test_backward_in_bf16_leaves_the_gradients_exact(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(11)
+    x = torch.randn(64, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(64, 48, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
+    assert len(_scaled_mm.calls) == 1
+    torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+    torch.testing.assert_close(dw, ref_dw, rtol=0, atol=0)
+
+
+def test_the_activation_scale_is_the_abs_max_of_the_previous_call(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    scales = []
+    real = fp8_linear._scaled
+
+    def record(a, b, scale_a, scale_b):
+        scales.append(float(scale_a))
+        return real(a, b, scale_a, scale_b)
+
+    monkeypatch.setattr(fp8_linear, "_scaled", record)
+    w = torch.full((32, 32), 0.5, dtype=torch.bfloat16)
+    state = _state(torch.zeros(32, 32, dtype=torch.bfloat16))
+    first = torch.full((32, 32), 2.0, dtype=torch.bfloat16)
+    second = torch.full((32, 32), 4.0, dtype=torch.bfloat16)
+    fp8_linear._FP8LinearFunction.apply(first, w, state, False)
+    fp8_linear._FP8LinearFunction.apply(second, w, state, False)
+    torch.testing.assert_close(torch.tensor(scales[0]), torch.tensor(2.0 / 448))
+    torch.testing.assert_close(torch.tensor(scales[1]), torch.tensor(2.0 / 448))
+    torch.testing.assert_close(state.activation.amax, torch.tensor(4.0))
+
+
+def test_a_weight_is_quantized_by_its_own_abs_max_every_call(monkeypatch):
+    """No weight cache: the step holds nothing, so the weight casts at its own current amax each call and the backward
+    replays the transpose at the amax the forward snapshot."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    amaxes = []
+    real = fp8_linear.cast
+
+    def counting(x, amax, **kwargs):
+        amaxes.append((x is w, float(amax)))
+        return real(x, amax, **kwargs)
+
+    monkeypatch.setattr(fp8_linear, "cast", counting)
+    w = torch.randn(32, 32, dtype=torch.bfloat16)
+    state = _state(torch.zeros(32, 32, dtype=torch.bfloat16))
+    x = torch.randn(32, 32, dtype=torch.bfloat16)
+    for _ in range(2):
+        fp8_linear._FP8LinearFunction.apply(x, w, state, False)
+    weight_casts = [amax for is_weight, amax in amaxes if is_weight]
+    assert len(weight_casts) == 2
+    torch.testing.assert_close(torch.tensor(weight_casts), torch.full((2,), float(w.abs().amax())))
+    torch.testing.assert_close(state.activation.amax, torch.tensor(float(x.abs().amax())))
+
+
+def test_the_backward_replays_the_forward_scales_without_saving_fp8_operands(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    replayed = []
+    real = fp8_linear.cast_transposed
+
+    def record(x, amax):
+        replayed.append((x.shape, float(amax)))
+        return real(x, amax)
+
+    monkeypatch.setattr(fp8_linear, "cast_transposed", record)
+    rng = torch.Generator().manual_seed(19)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True)
+    torch.autograd.grad(y, (x, w), g)
+    # The weight's transpose for the dgrad, then the input's for the wgrad, each at the forward's own amax.
+    assert [shape for shape, _ in replayed] == [(48, 32), (16, 32)]
+    torch.testing.assert_close(torch.tensor(replayed[0][1]), w.abs().amax().float())
+    torch.testing.assert_close(torch.tensor(replayed[1][1]), x.abs().amax().float())
+
+
+def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
+    def rejected(*args, **kwargs):
+        raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
+
+    monkeypatch.setattr(torch, "_scaled_mm", rejected)
+    rng = torch.Generator().manual_seed(3)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
+    torch.testing.assert_close(y, F.linear(x, w), rtol=0, atol=0)
+    torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+    torch.testing.assert_close(dw, ref_dw, rtol=0, atol=0)
+
+
+def test_a_real_fault_propagates(monkeypatch):
+    def fault(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(torch, "_scaled_mm", fault)
+    x = torch.ones(16, 32, dtype=torch.bfloat16)
+    w = torch.ones(48, 32, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
+
+
+@pytest.mark.parametrize(
+    ("rows", "contraction", "cols", "expected"),
+    [
+        # The sweep's verdict: the wide projections win from 4096 tokens up, the 1024 column kv pair never does, and the
+        # 1024 token block the sweep timed at 1.02x is inside the margin.
+        (4096, 2560, 9728, True),
+        (16384, 9728, 2560, True),
+        (8192, 4096, 2560, True),
+        (1024, 4096, 2560, False),
+        (4096, 2560, 1024, False),
+        (4096, 1024, 2560, False),
+        (512, 2560, 9728, False),
+    ],
+)
+def test_the_shape_gate_is_the_sweep_verdict_in_cost_form(monkeypatch, rows, contraction, cols, expected):
+    monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
+    x = torch.empty(1, dtype=torch.bfloat16)
+    assert fp8_linear.eligible(rows, contraction, cols, x) is expected
+
+
+def test_the_gate_prices_the_casts_it_charges_a_step():
+    """What the gate weighs: the GEMM at a measured rate, the cast traffic a step of this shape moves, and the
+    launches. The gate is deliberately stricter than the sweep at the smallest batches."""
+    wins = [r for r in (1024, 2048, 4096, 8192, 16384, 32768) if fp8_linear._cost_wins(r, 2560, 9728, True)]
+    assert wins[0] == 2048
+    assert fp8_linear._cost_wins(32768, 2560, 9728, True)
+    # A step of three GEMMs amortizes its casts over three times the FLOPs, so a backward shape crosses earlier than
+    # the same shape's forward alone: the 2560 x 4096 pair needs 4096 tokens for a forward and 2048 with the backward.
+    assert not fp8_linear._cost_wins(2048, 2560, 4096, False)
+    assert fp8_linear._cost_wins(4096, 2560, 4096, False)
+    assert fp8_linear._cost_wins(2048, 2560, 4096, True)
+
+
+def test_a_device_without_the_scaled_matmul_is_declined():
+    x = torch.ones(4096, 2560, dtype=torch.bfloat16)
+    assert not fp8_linear.eligible(4096, 2560, 9728, x)
+
+
+def test_cpu_forward_preserves_parameter_and_uses_bf16():
+    linear = nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+    weight = linear.weight
+    x = torch.ones(4096, 32, dtype=torch.bfloat16)
+    expected = linear(x)
+    fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
+    assert dict(linear.named_parameters()) == {"weight": weight}
+    assert linear.weight is weight
+    assert "_fp8_state" not in linear.__dict__
+    torch.testing.assert_close(linear(x), expected, rtol=0, atol=0)
+
+
+def test_the_backward_scratch_is_the_gradient_pair_plus_one_operand_cast(monkeypatch):
+    """What a backward holds, at the point the two casts overlap: never both GEMMs' operands at once."""
+    rows, contraction, cols = 64, 32, 48
+    gradient, inputs, weights = rows * cols, rows * contraction, contraction * cols
+    both = fp8_linear._backward_bytes(rows, contraction, cols, dgrad=True, wgrad=True, copy_grad=False)
+    dgrad = fp8_linear._backward_bytes(rows, contraction, cols, dgrad=True, wgrad=False, copy_grad=False)
+    wgrad = fp8_linear._backward_bytes(rows, contraction, cols, dgrad=False, wgrad=True, copy_grad=False)
+    # The dgrad is cast first and dropped before the wgrad's operand is written, so the wgrad's scratch is the high mark.
+    assert both == max(dgrad + gradient, wgrad + 2 * inputs) == wgrad + 2 * inputs
+    assert both < dgrad + wgrad
+    assert wgrad == gradient + inputs + 2 * weights
+    # A gradient autograd could not hand over contiguous costs its own copy first.
+    copied = fp8_linear._backward_bytes(rows, contraction, cols, dgrad=True, wgrad=True, copy_grad=True)
+    assert copied == 2 * gradient + both
+
+
+def test_the_workspace_guard_counts_free_and_reusable_bytes(monkeypatch):
+    x = torch.empty(1, dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 140 * 2**30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 400)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 100)
+    assert fp8_linear._workspace_fits(x, 1300) is True
+    assert fp8_linear._workspace_fits(x, 1301) is False
+
+
+def test_the_forward_scratch_is_the_two_operand_casts_and_the_output():
+    rows, contraction, cols = 64, 32, 48
+    assert (
+        fp8_linear._forward_bytes(rows, contraction, cols) == rows * contraction + contraction * cols + 2 * rows * cols
+    )
+
+
+def test_a_gradient_autograd_hands_over_strided_is_made_contiguous_before_its_cast(monkeypatch):
+    """The one buffer the backward holds across both GEMMs, priced by ``copy_grad``, is the stand in gradient's copy."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    cast_inputs = []
+    real = fp8_linear._DelayedScale.cast
+
+    def record(self, x, **kwargs):
+        cast_inputs.append(x.is_contiguous())
+        return real(self, x, **kwargs)
+
+    monkeypatch.setattr(fp8_linear._DelayedScale, "cast", record)
+    rng = torch.Generator().manual_seed(29)
+    x = torch.randn(8, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(48, 8, generator=rng, dtype=torch.bfloat16).t()
+    assert not g.is_contiguous()
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    assert cast_inputs[-1] is True
+    ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
+    for actual, expected in ((dx, ref_dx), (dw, ref_dw)):
+        error = (actual.float() - expected.float()).norm() / expected.float().norm()
+        assert error < 0.1
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
