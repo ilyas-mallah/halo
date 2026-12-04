@@ -33,6 +33,8 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 # Past the tiny config's 16-token window and relative extent.
 LENGTH = 48
+UPSTREAM_SHORT_CONVOLUTION = inkling2_modeling.Inkling2ShortConvolution.forward
+UPSTREAM_DYNAMIC_CONVOLUTION = inkling2_modeling.Inkling2DynamicShortConvolution.forward
 DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
 
@@ -273,12 +275,23 @@ def test_packed_gradients_are_the_documents_alone_on_eager(family):
 
 
 @pytest.mark.parametrize("attn_implementation", ["eager", INKLING2_RELATIVE_FLEX])
-def test_a_batch_whose_rows_restart_is_refused(attn_implementation):
-    """The kernel isolates each row's documents, the short convolutions those of one ``[1, N]`` row only."""
+@pytest.mark.parametrize("shared_positions", [False, True])
+def test_a_batch_with_packed_rows_uses_upstream_convolutions(attn_implementation, shared_positions):
     model = _model()
     input_ids = _ids(model, 2, sum(DOCUMENTS))
-    with kernel_on_cpu(), pytest.raises(ValueError, match=r"position_ids of shape \(2, 64\) restart inside a row"):
-        _logits(model, attn_implementation, input_ids, position_ids=_packed_positions().expand(2, -1).contiguous())
+    position_ids = _packed_positions()
+    if not shared_positions:
+        position_ids = torch.cat((position_ids, _packed_positions(tuple(reversed(DOCUMENTS)))))
+    with kernel_on_cpu():
+        with (
+            mock.patch.object(inkling2_modeling.Inkling2ShortConvolution, "forward", UPSTREAM_SHORT_CONVOLUTION),
+            mock.patch.object(
+                inkling2_modeling.Inkling2DynamicShortConvolution, "forward", UPSTREAM_DYNAMIC_CONVOLUTION
+            ),
+        ):
+            expected = _logits(model, attn_implementation, input_ids, position_ids=position_ids)
+        actual = _logits(model, attn_implementation, input_ids, position_ids=position_ids)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_a_batch_with_one_document_per_row_runs_with_per_row_positions():

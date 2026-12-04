@@ -39,7 +39,6 @@ from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 # ``Inkling2TopKRouter``'s renormalization floor.
@@ -50,10 +49,8 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
+# Cache taps that cross document starts on the forward's position IDs, keyed by kernel size.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
-_RESTARTS_ATTR = "_inkling2_restarts"
 
 
 def _rms_norm_forward(upstream):
@@ -263,32 +260,11 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
     return cache[kernel_size]
 
 
-def _has_restart(position_ids: torch.Tensor) -> bool:
-    restarts = getattr(position_ids, _RESTARTS_ATTR, None)
-    if restarts is None:
-        restarts = positions_restart(position_ids)
-        setattr(position_ids, _RESTARTS_ATTR, restarts)
-    return restarts
-
-
 def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
     positions = getattr(convolution, "document_positions", None)
-    if positions is None or positions.dim() != 2:
+    if hidden_states.shape[0] != 1 or positions is None or positions.dim() != 2 or positions.shape[0] != 1:
         return ()
-    if positions.shape[0] != 1:
-        if _has_restart(positions):
-            raise ValueError(
-                f"position_ids of shape {tuple(positions.shape)} restart inside a row: the short convolutions stop "
-                "their taps at document starts on one [1, N] row only; packed documents run as one [1, N] row."
-            )
-        return ()
-    taps = crossing_taps(positions, convolution.conv_kernel_size)
-    if taps and hidden_states.shape[0] != 1:
-        raise ValueError(
-            f"A batch of {hidden_states.shape[0]} rows shares one position_ids row that restarts; packed documents "
-            "run as one [1, N] row."
-        )
-    return taps
+    return crossing_taps(positions, convolution.conv_kernel_size)
 
 
 def _short_convolution_forward(upstream):
