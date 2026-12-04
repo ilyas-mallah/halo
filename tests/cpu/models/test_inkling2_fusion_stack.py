@@ -1,11 +1,14 @@
 """One Inkling 2 training step reaches the family kernels and Liger's fused loss in the loader's patch order."""
 
+import importlib
+
 import pytest
 import torch
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.dispatch import apply_liger_kernel
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -50,6 +53,12 @@ def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, 
     tiny_family = TINY_MOE_FAMILIES[tiny]
     overrides = {"n_layers_per_attn_res_block": 2}
     config = tiny_family_model(tiny_family, overrides=overrides).config
+    spec = next(spec for spec in LIGER_FAMILY_SPECS if config.model_type in spec.model_types)
+    assert spec.modeling_module is not None
+    module = importlib.import_module(spec.modeling_module)
+    for name in spec.causal_lm:
+        cls = getattr(module, name)
+        monkeypatch.setattr(cls, "forward", cls.forward)
     applied = apply_liger_kernel(config)
     assert applied["rms_norm"] and applied["fused_linear_cross_entropy"]
     model = tiny_family_model(tiny_family, overrides=overrides)
