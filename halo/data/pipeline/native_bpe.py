@@ -23,6 +23,7 @@ from halo.data.pipeline.compiled_library import build_library, load_library, rep
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
 from halo.data.pipeline.native_bpe_json import configure_reader, read_spec
 from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, load_tables, read_tables, save_tables, saved_tables
+from halo.data.pipeline.native_pack import build_native_pack_library
 from halo.env import env_str
 
 logger = logging.getLogger(__name__)
@@ -382,7 +383,7 @@ if __name__ == "__main__":  # the prebuild before a run: python -m halo.data.pip
     if not Path(env_str("HALO_SCRATCH", "")).is_absolute():
         sys.exit("prebuild: export HALO_SCRATCH as an absolute path, or each launch builds again")
     library = build_native_bpe_library()
-    stock = library is None  # exit 1 when the library or a named tokenizer would run stock
+    stock = library is None or build_native_pack_library() is None  # exit 1 when a library or tokenizer runs stock
     for repo, _, revision in (name.partition("@") for name in sys.argv[1:] if library):
         tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision or None)
         stock |= build_native_bpe(tokenizer.backend_tokenizer, str(library)) is None
