@@ -4,8 +4,9 @@ from torch import nn
 from transformers import MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from halo.configs.sft import SFTScriptArguments
-from halo.kernels.lowp.fp8_linear import FP8Linear
-from halo.model_loading.fp8_decoder import install_fp8_linears
+from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear
+from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
 
 
 @pytest.mark.parametrize(
@@ -41,6 +42,15 @@ def test_another_dense_decoder_converts_by_its_projection_classes():
     assert type(model.model.layers[1].self_attn.q_proj) is nn.Linear
 
 
+def test_boundary_blocks_follow_the_projection_group():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    assert install_fp8_linears(model, "mlp", fp8_backward=True, include_boundary_blocks=True) == 9
+    for layer in model.model.layers:
+        assert type(layer.mlp.down_proj) is FP8Linear
+        assert type(layer.self_attn.q_proj) is nn.Linear
+
+
 def test_a_decoder_without_the_projection_names_says_which_is_missing():
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)
@@ -53,6 +63,47 @@ def test_a_decoder_without_the_projection_names_says_which_is_missing():
 
 def test_sft_fp8_selects_compatible_decoders_by_default():
     assert SFTScriptArguments.__dataclass_fields__["sft_fp8_linears"].default == "auto"
+
+
+def test_kv_can_be_selected_without_the_other_projections():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    assert install_fp8_linears(model, "off", fp8_backward=True, include_kv=True) == 2
+    attention = model.model.layers[1].self_attn
+    assert type(attention.k_proj) is FP8Linear and attention.k_proj.use_kv_cost
+    assert type(attention.v_proj) is FP8Linear and attention.v_proj.use_kv_cost
+    assert type(attention.q_proj) is nn.Linear
+
+
+@pytest.mark.parametrize(("weight_grad_only", "expected_type"), [(False, FP8Linear), (True, FP8WeightGradLinear)])
+def test_tied_head_remains_one_parameter_and_runs_on_the_model_loss_path(weight_grad_only, expected_type):
+    config = Qwen3Config(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128, tie_word_embeddings=True
+    )
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    parameter = model.lm_head.weight
+    tokens = torch.arange(16).reshape(1, -1)
+    reference = model(tokens, labels=tokens).loss
+    params = dict(model.named_parameters())
+    install_fp8_tied_head(model, fp8_backward=True, weight_grad_only=weight_grad_only)
+    assert type(model.lm_head) is expected_type
+    assert model.model.embed_tokens.weight is model.lm_head.weight is parameter
+    assert all(value is params[name] for name, value in model.named_parameters())
+    loss = model(tokens, labels=tokens).loss
+    torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+    loss.backward()
+    assert model.model.embed_tokens.weight.grad is parameter.grad
+    assert torch.count_nonzero(parameter.grad)
+
+
+def test_tied_head_refuses_a_loss_that_bypasses_the_output_module():
+    config = Qwen3Config(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128, tie_word_embeddings=True
+    )
+    setattr(config, LIGER_APPLIED_CONFIG_ATTR, {"fused_linear_cross_entropy": True})
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    with pytest.raises(ValueError, match="fused_linear_cross_entropy"):
+        install_fp8_tied_head(model, fp8_backward=True)
 
 
 if __name__ == "__main__":

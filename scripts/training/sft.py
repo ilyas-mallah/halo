@@ -63,8 +63,11 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.kernels.gemm_plans import apply_workspace_env
+from halo.kernels.lowp.fp8_gemm_plans import install_fp8_gemm_plans
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
-from halo.model_loading.fp8_decoder import install_fp8_linears
+from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
+from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -297,6 +300,10 @@ def main():
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
+    # torch caches the cuBLASLt workspace at its first GEMM, so a tuned table's workspace has to be in place now.
+    planned_bytes = apply_workspace_env()
+    if planned_bytes:
+        logger.info("GEMM plans: cuBLASLt workspace %d bytes, as the shipped table was tuned.", planned_bytes)
 
     reject_unsupported_sft_data_options(sft_config, dist_args)
     token_run = args.token_sources is not None
@@ -370,10 +377,17 @@ def main():
     )
     parallelism_config = context.parallelism_config
     fp8_group = args.sft_fp8_linears
-    if fp8_group != "off":
+    fp8_kv = args.sft_fp8_kv
+    fp8_head = args.sft_fp8_tied_head
+    if fp8_group != "off" or fp8_kv or fp8_head != "off":
         auto_fp8 = fp8_group == "auto"
+        # Automatic selection is the run saying "use FP8 where this run can": it declines to BF16 where an explicit
+        # request would be an error.
+        asked = not auto_fp8 or fp8_kv or fp8_head != "off"
         if fp8_group not in ("auto", "attention", "mlp", "all") or args.sft_fp8_backward not in ("bf16", "fp8"):
             raise ValueError(f"Unknown SFT FP8 group or backward precision: {fp8_group!r}, {args.sft_fp8_backward!r}.")
+        if fp8_head not in ("off", "all", "wgrad"):
+            raise ValueError(f"Unknown SFT FP8 tied head mode: {fp8_head!r}.")
         capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
         full_bf16 = (
             parallelism_config.world_size == 1
@@ -384,15 +398,18 @@ def main():
             and resolve_quantization_config(model_config, sft_config) is None
         )
         if not full_bf16:
-            if not auto_fp8:
+            if asked:
                 raise ValueError("SFT FP8 linears require a single GPU and a full BF16 model.")
             fp8_group = "off"
+            fp8_kv = False
+            fp8_head = "off"
         elif not capability or capability[0] != 9:
-            if not auto_fp8:
-                logger.warning(
-                    "SFT FP8 linears need one Hopper GPU and this run has %s. Training in BF16.", capability
-                )
+            # A card without the SM90 scaled matmul declines to BF16 rather than failing the run: the projections'
+            # own gate declines on the same capability, so a config written for a Hopper GPU still trains here.
+            logger.warning("SFT FP8 linears need one Hopper GPU and this run has %s. Training in BF16.", capability)
             fp8_group = "off"
+            fp8_kv = False
+            fp8_head = "off"
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.
         args.tree_full_attention = resolve_tree_full_form(checkpoint_config, planned_attn, args.tree_full_attention)
@@ -463,10 +480,28 @@ def main():
         mtp_head=args.mtp_head_request,
     )
     model = policy.model
-    if fp8_group != "off":
-        converted = install_fp8_linears(model, fp8_group, fp8_backward=args.sft_fp8_backward == "fp8")
+    if fp8_group != "off" or fp8_kv:
+        converted = install_fp8_linears(
+            model,
+            fp8_group,
+            fp8_backward=args.sft_fp8_backward == "fp8",
+            retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
+            include_boundary_blocks=args.sft_fp8_boundary_blocks,
+            include_kv=fp8_kv,
+            share_activation_cast=args.sft_fp8_share_activation_cast,
+        )
         if converted:
             logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
+    if fp8_head != "off":
+        install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8", weight_grad_only=fp8_head == "wgrad")
+        logger.info("Using FP8 for the tied output head in %s mode.", fp8_head)
+    if fp8_group != "off" or fp8_kv or fp8_head != "off":
+        install_fp8_gemm_plans()
+    # The table names Qwen3-4B's decoder shapes, so another family asks for nothing and loads as it did.
+    if getattr(model.config, "model_type", None) == "qwen3":
+        planned = install_qwen3_gemm_plans(model)
+        if planned:
+            logger.info("Routing %d Qwen3 decoder projections through the shipped GEMM plan table.", planned)
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)

@@ -25,17 +25,18 @@ def _scaled_mm(a, b, scale_a, scale_b, *, out_dtype, use_fast_accum):
     return ((a.float() * scale_a) @ (b.float() * scale_b)).to(out_dtype)
 
 
-def test_the_three_gemms_take_the_operand_orientations_the_sweep_timed(monkeypatch):
+@pytest.mark.parametrize(("contraction", "cols"), [(64, 48), (2560, 1024), (32, 151936)])
+def test_the_three_gemms_take_the_operand_orientations_the_sweep_timed(monkeypatch, contraction, cols):
     monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
     _scaled_mm.calls = []
     rng = torch.Generator().manual_seed(7)
-    x = torch.randn(2, 32, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn(48, 64, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    g = torch.randn(2, 32, 48, generator=rng, dtype=torch.bfloat16)
-    state = _state(x.reshape(-1, 64))
+    x = torch.randn(2, 32, contraction, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(cols, contraction, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(2, 32, cols, generator=rng, dtype=torch.bfloat16)
+    state = _state(x.reshape(-1, contraction))
     y = fp8_linear._FP8LinearFunction.apply(x, w, state, True)
     dx, dw = torch.autograd.grad(y, (x, w), g)
-    assert _scaled_mm.calls == [(64, 48, 64), (64, 64, 48), (48, 64, 64)]
+    assert _scaled_mm.calls == [(64, cols, contraction), (64, contraction, cols), (cols, contraction, 64)]
     ref = F.linear(x, w)
     ref_dx, ref_dw = torch.autograd.grad(ref, (x, w), g)
     for actual, expected in zip((y, dx, dw), (ref, ref_dx, ref_dw), strict=True):
@@ -144,6 +145,91 @@ def test_the_backward_replays_the_forward_scales_without_saving_fp8_operands(mon
     torch.testing.assert_close(torch.tensor(replayed[1][1]), x.abs().amax().float())
 
 
+def test_retaining_the_weight_transpose_matches_recasting(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(23)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
+    recast = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False)
+    expected = torch.autograd.grad(recast, (x, w), g)
+    real = fp8_linear.cast_transposed
+
+    def record(operand, amax):
+        assert operand.shape == x.shape
+        return real(operand, amax)
+
+    monkeypatch.setattr(fp8_linear, "cast_transposed", record)
+    retained = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, True)
+    torch.testing.assert_close(retained, recast, rtol=0, atol=0)
+    for actual, reference in zip(torch.autograd.grad(retained, (x, w), g), expected, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    assert fp8_linear._forward_bytes(16, 32, 48, retain_weight_transpose=True) == (
+        fp8_linear._forward_bytes(16, 32, 48) + w.numel()
+    )
+
+
+def test_sibling_projections_share_cast_and_match_independent_delayed_scales(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(29)
+    owner = nn.Module()
+    shared = fp8_linear.SharedActivationCast(owner)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16)
+    weights = [torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True) for _ in range(2)]
+    independent = [_state(x) for _ in weights]
+    grouped = [_state(x) for _ in weights]
+    for state in grouped:
+        state.shared_activation = shared
+    owner.forward = lambda value: tuple(
+        fp8_linear._FP8LinearFunction.apply(value, w, state, True) for w, state in zip(weights, grouped, strict=True)
+    )
+    for factor in (4, 1, 2):
+        value = (x * factor).requires_grad_()
+        expected = tuple(
+            fp8_linear._FP8LinearFunction.apply(value, w, state, True)
+            for w, state in zip(weights, independent, strict=True)
+        )
+        with monkeypatch.context() as context:
+            calls = []
+            real = fp8_linear._DelayedScale.cast
+
+            def count(self, *args, **kwargs):
+                calls.append(self)
+                return real(self, *args, **kwargs)
+
+            context.setattr(fp8_linear._DelayedScale, "cast", count)
+            actual = owner(value)
+        assert len(calls) == 1
+        assert shared.source is None and shared.result is None
+        for result, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        reference_grads = torch.autograd.grad(sum(y.float().sum() for y in expected), (value, *weights))
+        results = torch.autograd.grad(sum(y.float().sum() for y in actual), (value, *weights))
+        for result, reference in zip(results, reference_grads, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+def test_weight_gradient_mode_preserves_logits_and_input_gradient(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(31)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(151936, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 151936, generator=rng, dtype=torch.bfloat16)
+    expected = F.linear(x, w)
+    expected_x, expected_w = torch.autograd.grad(expected, (x, w), g)
+    actual = fp8_linear._FP8WeightGradFunction.apply(x, w)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert _scaled_mm.calls == []
+    actual_x, actual_w = torch.autograd.grad(actual, (x, w), g)
+    assert _scaled_mm.calls == [(151936, 32, 16)]
+    torch.testing.assert_close(actual_x, expected_x, rtol=0, atol=0)
+    error = (actual_w.float() - expected_w.float()).norm() / expected_w.float().norm()
+    assert error < 0.1
+
+
 def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
     def rejected(*args, **kwargs):
         raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
@@ -221,6 +307,12 @@ def test_a_replayed_run_prices_a_cast_as_kernels_and_not_as_launches(monkeypatch
     finally:
         fp8_linear.set_launch_free(False)
     assert not fp8_linear.launch_free() and not fp8_linear.eligible(1024, 2560, 9728, x)
+
+
+def test_narrow_projection_cost_uses_the_measured_kv_rate():
+    assert not fp8_linear._cost_wins(4096, 2560, 1024, True, use_kv_cost=True)
+    assert fp8_linear._cost_wins(16384, 2560, 1024, True, use_kv_cost=True)
+    assert not fp8_linear._cost_wins(16384, 2560, 1024, True)
 
 
 def test_a_device_without_the_scaled_matmul_is_declined():

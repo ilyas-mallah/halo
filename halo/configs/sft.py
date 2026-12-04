@@ -336,6 +336,30 @@ class SFTScriptArguments(
         metadata={"help": "Backward GEMM precision for projections selected by sft_fp8_linears."},
     )
 
+    sft_fp8_retain_weight_transpose: bool = field(
+        default=False,
+        metadata={"help": "Keep one FP8 weight layout per selected projection for backward to avoid recasting it."},
+    )
+
+    sft_fp8_boundary_blocks: bool = field(
+        default=False,
+        metadata={"help": "Include the first and last decoder blocks in the selected FP8 projection groups."},
+    )
+
+    sft_fp8_kv: bool = field(
+        default=False,
+        metadata={"help": "Use the measured narrow projection cost model for K and V in the selected decoder blocks."},
+    )
+    sft_fp8_tied_head: Literal["off", "all", "wgrad"] = field(
+        default="off",
+        metadata={"help": "FP8 on the tied output head, either all selected GEMMs or just the weight gradient."},
+    )
+
+    sft_fp8_share_activation_cast: bool = field(
+        default=False,
+        metadata={"help": "Share the FP8 input cast between sibling Qwen3 projections that read the same activation."},
+    )
+
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
     generate_eval_examples: bool = field(default=False, metadata={"help": "Generate text examples during evaluation."})
     train_on_last_assistant_only: bool = field(
