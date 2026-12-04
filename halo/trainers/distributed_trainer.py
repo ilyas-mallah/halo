@@ -59,6 +59,7 @@ from halo.runtime.ranks import (
     get_global_rank,
     is_global_main_process,
 )
+from halo.runtime.startup_phases import mark_startup_phase
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
 from halo.trainers.construction.ctor_slots import get_ctor_model_and_config
 from halo.trainers.construction.optimizer_selection import build_optimizer, resolve_bf16_optimizer
@@ -628,6 +629,7 @@ class DistributedTrainerMixin(
             # The schedule drives forward and backward, so the inherited step must not also run them.
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
+            mark_startup_phase("step-1")
             return loss
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
@@ -646,6 +648,8 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+            # Once per phase inside, so this logs the first step's rung and nothing after it.
+            mark_startup_phase("step-1")
         return loss
 
     def _warn_once_on_thin_memory_margin(self):
@@ -689,6 +693,7 @@ class DistributedTrainerMixin(
                     optim_name(self.args.optim), self.parallelism_config, getattr(self.model, "config", None)
                 )
                 super().create_optimizer()
+            mark_startup_phase("optimizer")
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()

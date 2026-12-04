@@ -88,6 +88,7 @@ from halo.models.attention.tree import (
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.runtime.startup_phases import mark_startup_phase
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -302,6 +303,8 @@ def _prepare_vlm_data(
 
 
 def main():
+    # The ladder's first rung: everything the module scope imported is what a launch pays before its own work starts.
+    mark_startup_phase("imports")
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
@@ -436,6 +439,7 @@ def main():
         (ds, is_preprocessed), dataset_presharded = load_script_datasets(
             args, parallelism_config, loader=load_datasets_auto, conversation_field=args.conversation_field
         )
+    mark_startup_phase("dataset")
     if is_preprocessed:
         # Both splits are used as baked, so eval_packing has nothing to decide.
         reject_non_default_args("Halo SFT on a pre-processed dataset", sft_config, "eval_packing")
@@ -483,6 +487,7 @@ def main():
         init_from_scratch=dist_args.init_from_scratch,
         mtp_head=args.mtp_head_request,
     )
+    mark_startup_phase("weights")
     model = policy.model
     if fp8_group != "off" or fp8_kv:
         converted = install_fp8_linears(
