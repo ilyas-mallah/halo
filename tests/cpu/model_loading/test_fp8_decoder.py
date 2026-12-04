@@ -1,11 +1,11 @@
 import pytest
 import torch
 from torch import nn
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers import MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from halo.configs.sft import SFTScriptArguments
 from halo.kernels.lowp.fp8_linear import FP8Linear
-from halo.model_loading.fp8_decoder import install_qwen3_fp8_linears
+from halo.model_loading.fp8_decoder import install_fp8_linears
 
 
 @pytest.mark.parametrize(
@@ -15,7 +15,7 @@ def test_fp8_decoder_only_converts_requested_middle_block_projections(group, att
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=4, vocab_size=128)
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)
     params = dict(model.named_parameters())
-    count = install_qwen3_fp8_linears(model, group, fp8_backward=True)
+    count = install_fp8_linears(model, group, fp8_backward=True)
 
     assert count == 2 * (4 * attention + 3 * mlp)
     assert type(model.lm_head) is nn.Linear
@@ -28,6 +28,24 @@ def test_fp8_decoder_only_converts_requested_middle_block_projections(group, att
             assert type(getattr(layer.mlp, name)) is (FP8Linear if mlp and index in (1, 2) else nn.Linear)
     assert set(dict(model.named_parameters())) == set(params)
     assert all(value is params[name] and value.dtype == torch.bfloat16 for name, value in model.named_parameters())
+
+
+def test_another_dense_decoder_converts_by_its_projection_classes():
+    """The family is decided by the block's classes, not by its config's model_type: any dense decoder converts."""
+    config = MistralConfig(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = MistralForCausalLM(config).to(torch.bfloat16)
+    assert config.model_type != "qwen3"
+    assert install_fp8_linears(model, "mlp", fp8_backward=False) == 3
+    assert type(model.model.layers[1].mlp.gate_proj) is FP8Linear
+    assert type(model.model.layers[1].self_attn.q_proj) is nn.Linear
+
+
+def test_a_decoder_without_the_projection_names_says_which_is_missing():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    model.model.layers[1].mlp.down_proj = nn.Linear(64, 32, bias=True, dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="mlp.down_proj"):
+        install_fp8_linears(model, "mlp", fp8_backward=False)
 
 
 def test_sft_fp8_is_disabled_by_default():
