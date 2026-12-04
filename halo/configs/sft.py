@@ -3,7 +3,7 @@ training and datatrove token sources."""
 
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, ClassVar, get_args
+from typing import Any, ClassVar, Literal, get_args
 
 from halo.config_validation import (
     ValidatedConfig,
@@ -326,6 +326,15 @@ class SFTScriptArguments(
     CommonScriptArguments,
 ):
     PROJECT_NAME: ClassVar[str] = "sft-tuning"
+
+    sft_fp8_linears: Literal["off", "attention", "mlp", "all"] = field(
+        default="off",
+        metadata={"help": "Use native FP8 for selected Qwen3 decoder projections on one Hopper GPU."},
+    )
+    sft_fp8_backward: Literal["fp8", "bf16"] = field(
+        default="fp8",
+        metadata={"help": "Backward GEMM precision for projections selected by sft_fp8_linears."},
+    )
 
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
     generate_eval_examples: bool = field(default=False, metadata={"help": "Generate text examples during evaluation."})
