@@ -190,14 +190,37 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/20261204-070836-ab-b300/result.json"]       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. That entry commit is the head this branch submits: every code file here is the measured entry's, and the commits above it only fill in this manifest and add the run's result.json, so the step the judges rerun is the step that run measured. Its own record still carries kit_modified true, because the checkout it ran from held a different kit from the commit it measured, while this tree hashes all 74 kit entries as db5cca3f2 does, 72 files identical and 2 absent from both, so a rerun of this branch reads kit_modified false. The section 3 block is reconstructed from that run's judged point and notes, not text the tool printed."  # free form: anything else the judges should know
+notes: >-     # free form: anything else the judges should know
+  The section 3 block is the paired run 20261204-070836-ab-b300: entry commit
+  d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6
+  AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch, reconstructed from
+  that run's judged point and notes rather than text the tool printed.
+  The head this branch submits is not that entry commit. Above it sit seven commits, each with its own CPU tests:
+  fused fp32 AdamW on CUDA, in two commits that run the fp32 master step through torch's fused implementation and pin
+  its rounding, and five startup cuts that prepare the offline GRPO chat render and the tokenized splits once and read
+  them back, drop the eval split and the generation pass a run without an evaluation never fires, fold the generation
+  prompt into that one render pass, set HALO_DATASET_NUM_PROC=8 on the run command, and import the generation callback
+  where it is built instead of at module scope. None of them touches the hashed kit, so this tree hashes all 74 kit
+  entries as db5cca3f2 does, 72 files identical and 2 absent from both, and a rerun of this branch reads kit_modified
+  false where the entry run's own record still says true.
+  Section 3 still reports the entry commit's pair because this head has not been measured. The planned re-measure
+  runs the base and this head in one job at 6144x8, three interleaved repeats a side with one discarded warm-up a
+  side, and its numbers replace the section 3 block before the cutoff, notes included. That run is also where the
+  end to end before and after comes from: today the entry pair's launch to the end of step 1 is 162.7/162.4 s, and
+  its whole launch is 652.6/254.6 s with load, tokenization and the dataset build inside the first of those and not
+  recorded apart. The CPU import trim measured here takes process startup from 8.97 s and 6823 modules to 6.19 s and
+  6579 modules, and the other four cuts have no GPU seconds recorded yet.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
   under context parallelism, pipeline parallelism or an RDMA path. The eight dense forwards it replaces are why the
-  win is large at this batch layout and small when a batch holds few rows. Some of what the run recorded is a range
-  across repeats rather than a median, and load, tokenization and the dataset build sit inside the time to the first
-  step, both as conditions says.
+  win is large at this batch layout and small when a batch holds few rows. The section 3 numbers are the entry
+  commit's, not this head's: they hold for the packed forward, the fused optimizer step has CPU parity evidence only,
+  and four of the five startup cuts have no GPU seconds recorded, so the head's own gain is unmeasured until the
+  re-measure. The prepared copies key on the dataset and the tokenizer, so a changed dataset or another tokenizer
+  maps again instead of reusing them, and a launch that asks for generated eval examples without an evaluation
+  prepares none. Some of what the run recorded is a range across repeats rather than a median, and load, tokenization
+  and the dataset build sit inside the time to the first step, both as conditions says.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
