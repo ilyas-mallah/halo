@@ -14,6 +14,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.multimodal_head import ENTROPY_SUM_ATTR
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -90,6 +91,10 @@ def _record_loss_metrics(
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+        # A fused head builds no logits plane, so its online reduction carries the same moment over the capped rows.
+        entropy_sum = getattr(outputs, ENTROPY_SUM_ATTR, None)
+        if entropy_sum is not None:
+            metrics.fraction("entropy", entropy_sum, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")

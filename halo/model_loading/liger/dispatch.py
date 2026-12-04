@@ -16,6 +16,7 @@ from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.multimodal_head import LIGER_WRAPPER_HEAD_ATTR, wrapper_head_route
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -269,12 +270,23 @@ def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user
     return bool(_layered_liger_config(resolved_type, user_overrides)["fused_linear_cross_entropy"])
 
 
+def _carried_wrapper_head(model_type: str | None, fallback_type: str | None, user_overrides: dict) -> str | None:
+    """The wrapper model_type whose own head will take a fused loss this run requested, else ``None``. Only a wrapper
+    resolved through its text tower has a head the tower's patch never reaches, and only a family declaring a
+    :class:`WrapperHeadRoute` has a forward the toolkit can install on the built instance."""
+    if wrapper_head_route(model_type) is None or not user_overrides.get("fused_linear_cross_entropy"):
+        return None
+    resolved_type, _ = _resolve_applier(model_type, fallback_type)
+    return model_type if resolved_type is not None and resolved_type != model_type else None
+
+
 def _build_liger_config(
     apply_fn: Callable,
     model_type: str,
     user_overrides: dict,
     requested_kernels: frozenset[str],
     wrapper_head: bool,
+    wrapper_type: str | None = None,
 ) -> dict:
     """The flags ``apply_fn`` is called with: defaults under the user's overrides, no fused loss under a wrapper's own
     head, CE yielding to a requested FLCE, the applier's default-off flags kept off, unaccepted keys dropped."""
@@ -285,7 +297,17 @@ def _build_liger_config(
 
     flce_requested = bool(user_overrides.get("fused_linear_cross_entropy"))
     if wrapper_head and "fused_linear_cross_entropy" in valid_params:
-        if flce_requested and is_global_main_process():
+        # A wrapper's own head is not the class this applier patches, so no patch here may claim the fused loss. A
+        # family that declares a route takes the request to a loss-only forward installed on the built instance; the
+        # tower keeps the scoped CE until that lands, and CE serves every forward the fused head leaves stock.
+        carried = flce_requested and wrapper_head_route(wrapper_type) is not None
+        if carried and is_global_main_process():
+            logger.info(
+                f"Liger fused_linear_cross_entropy requested for model_type={model_type} will score {wrapper_type}'s "
+                f"own head: the loss-only forward is installed on the built wrapper after the load, over its "
+                f"verified head transform."
+            )
+        if flce_requested and not carried and is_global_main_process():
             logger.warning(
                 f"Liger fused_linear_cross_entropy requested for model_type={model_type}, but the "
                 f"checkpoint loads as its multimodal wrapper, whose own head runs: the fused loss patches "
@@ -293,8 +315,9 @@ def _build_liger_config(
             )
         config["fused_linear_cross_entropy"] = False
         flce_requested = False
-        # A family's FLCE default gave up CE for a head this model never runs, and CE does reach the wrapper's.
-        config["cross_entropy"] = user_overrides.get("cross_entropy", True)
+        if not carried:
+            # A family's FLCE default gave up CE for a head this model never runs, and CE does reach the wrapper's.
+            config["cross_entropy"] = user_overrides.get("cross_entropy", True)
 
     # CE and FLCE are mutually exclusive (FLCE fuses the lm_head projection into the loss) and every
     # applier asserts on the pair. Only CE is a toolkit default, so the default yields to explicit FLCE.
@@ -343,6 +366,7 @@ def _run_resolved_applier(
     resolved_type, apply_fn = _resolve_applier(model_type, fallback_model_type)
     # Resolved through a multimodal wrapper's text tower: the fused loss patches the tower's `*ForCausalLM`, which that
     # model never instantiates, so it would report as applied while the logits plane materializes.
+    wrapper_type = model_type
     wrapper_head = apply_fn is not None and resolved_type != model_type
     if wrapper_head:
         suffix = " (toolkit applier)" if resolved_type in _TOOLKIT_LIGER_APPLIERS else ""
@@ -369,7 +393,9 @@ def _run_resolved_applier(
             )
         return None
 
-    filtered_config = _build_liger_config(apply_fn, model_type, user_overrides, requested_kernels, wrapper_head)
+    filtered_config = _build_liger_config(
+        apply_fn, model_type, user_overrides, requested_kernels, wrapper_head, wrapper_type
+    )
     upstream = model_type not in _TOOLKIT_LIGER_APPLIERS
 
     # Called before the model exists, an upstream applier swaps LayerNorm by rebinding `torch.nn.LayerNorm` (its
@@ -453,6 +479,12 @@ def apply_liger_kernel(
     # The raw dict: the fold writes `swiglu: False` under EP, a toolkit decision that must not read as a user request.
     requested = frozenset(key for key, value in (liger_kernel_config or {}).items() if value)
     _warn_remote_only_spec_on_native_config(model_type, fallback_type, model_config)
+    # Stamped before the build, so the loader knows to install the fused head on the wrapper it is about to build.
+    set_config_field_run_scoped(
+        model_config,
+        LIGER_WRAPPER_HEAD_ATTR,
+        _carried_wrapper_head(model_type, fallback_type, user_overrides),
+    )
     applied_config = _run_resolved_applier(model_type, user_overrides, fallback_type, requested)
     set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, applied_config)
     return applied_config

@@ -16,7 +16,8 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.model_loading.dtype import configure_float32_matmul_precision
-from halo.model_loading.liger.dispatch import apply_liger_kernel
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR, apply_liger_kernel
+from halo.model_loading.liger.multimodal_head import install_wrapper_head_loss
 from halo.model_loading.model_preparation import (
     apply_family_patches,
     apply_run_model_policies,
@@ -55,7 +56,7 @@ from halo.models.attention.selection import (
     select_supported_attn_implementation,
     supports_fa4_backward,
 )
-from halo.models.introspection.config_access import apply_config_overrides, text_config
+from halo.models.introspection.config_access import apply_config_overrides, set_config_field_run_scoped, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
 from halo.runtime.ranks import get_local_rank, is_global_main_process
@@ -398,8 +399,9 @@ def load_distributed_model(
         trust_remote_code=trust_remote_code,
     )
 
+    applied_liger_config = None
     if use_liger_kernel:
-        apply_liger_kernel(
+        applied_liger_config = apply_liger_kernel(
             _built_model_config(model_config, model_class),
             liger_kernel_config=liger_kernel_config,
             needs_ep_layers=parallelism_config.needs_ep_layers,
@@ -431,6 +433,25 @@ def load_distributed_model(
         wraps_experts=wraps_experts,
         model_kwargs=model_kwargs,
     )
+    # The fused head a wrapper's own loss runs, installed on the instance the build returned; nothing to install
+    # unless this run carried the request past the tower's patch, and nothing to install under model parallelism.
+    installed_fused_head = install_wrapper_head_loss(
+        model,
+        applied_liger_config,
+        sharded_axes=tuple(
+            axis
+            for axis, size in (
+                ("tp", parallelism_config.tp_size),
+                ("pp", parallelism_config.pp_size),
+                ("cp", parallelism_config.cp_size),
+            )
+            if size > 1
+        ),
+    )
+    if installed_fused_head:
+        # The build carries its own copy of the config, so the fusion the install just reported is recorded on the
+        # one the trainer reads: TRL reconciles its own flag from it, and off there it would project the head itself.
+        set_config_field_run_scoped(model.config, LIGER_APPLIED_CONFIG_ATTR, applied_liger_config)
     if mtp_head is not None:
         # Before the run policies and the kernel warm-up, which walk the modules it adds.
         attach_mtp_head(
