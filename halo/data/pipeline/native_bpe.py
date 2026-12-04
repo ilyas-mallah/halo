@@ -83,7 +83,7 @@ class NativeBpe:
                             texts[i] = None
                         array = pa.array(texts, pa.string())
             except (pa.ArrowException, UnicodeError, TypeError):
-                array = None
+                return _stock("a batch Arrow cannot hold as one string array encodes the stock way")
             if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
                 return _stock("a batch Arrow cannot hold as one string array encodes the stock way")
             validity, offsets, data = array.buffers()
