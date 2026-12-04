@@ -227,14 +227,16 @@ def test_holding_and_declining_a_step_compute_the_same_numbers(monkeypatch):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_the_estimate_prices_the_held_copies_a_step_would_add(monkeypatch):
-    """Two FP8 copies of every eligible weight plus one byte an element of each eligible activation."""
+def test_the_estimate_prices_the_held_weight_copies_and_no_activation(monkeypatch):
+    """Two FP8 copies of every eligible weight, and the same whatever the micro batch: the transposed activation copy is
+    cast in backward rather than held, so no activation enters the estimate."""
     monkeypatch.setattr(fp8_linear, "_CONVERTED", weakref.WeakSet())
     wide = nn.Linear(2048, 4096, bias=False, dtype=torch.bfloat16)
     narrow = nn.Linear(2048, 1024, bias=False, dtype=torch.bfloat16)
     for linear in (wide, narrow):
         fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
-    assert fp8_linear._step_estimate(8) == 2 * 2048 * 4096 + 8 * 2048
+    assert fp8_linear._step_estimate(8) == 2 * 2048 * 4096
+    assert fp8_linear._step_estimate(65536) == 2 * 2048 * 4096
 
 
 def test_the_budget_is_free_bytes_over_the_estimate_growth_and_headroom(monkeypatch):

@@ -80,16 +80,20 @@ _CONVERTED: weakref.WeakSet = weakref.WeakSet()
 
 
 def _step_estimate(tokens: int) -> int:
-    """The bytes a step holds in FP8 objects if it holds them: two FP8 copies of every eligible weight, and the
-    transposed copy of each eligible activation, which is one byte an element of the input."""
-    weights = activations = 0
+    """The bytes a step holds in FP8 objects if it holds them: two FP8 copies of every eligible weight.
+
+    The transposed copy of an activation is not in the estimate because holding it is not worth its memory: it is one
+    byte an element of every projection's input, 10 of the 16 GiB the A/B at 4096x4 added at 16384 tokens a micro batch,
+    and re-casting it in backward from the BF16 input autograd already keeps costs a fused cast of a few milliseconds.
+    """
+    del tokens
+    weights = 0
     for linear in list(_CONVERTED):
         cols, contraction = linear.weight.shape[0], linear.weight.shape[1]
         if min(contraction, cols) < MIN_FEATURES:
             continue
         weights += 2 * cols * contraction
-        activations += tokens * contraction
-    return weights + activations
+    return weights
 
 
 def _holds(tokens: int) -> bool:
@@ -222,9 +226,9 @@ class _FP8LinearFunction(torch.autograd.Function):
         ctx.fp8 = True
         hold = state.holds(weight, flat.shape[0])
         w8, w8t, sw = _weight_operands(state, weight, hold)
-        # A step that does not hold its objects casts the transposed activation copy again in backward from the BF16 input
-        # autograd already keeps, instead of holding one byte an element of every projection's input for the step.
-        x8, x8t, sx = state.activation.cast(flat, extended=fp8_backward and hold)
+        # The transposed activation copy is cast again in backward from the BF16 input autograd already keeps, instead of
+        # held for the step: one byte an element of every projection's input is the largest thing a holding step owns.
+        x8, _x8t, sx = state.activation.cast(flat, extended=False)
         try:
             out = _scaled(x8, w8.t(), sx, sw)
         except RuntimeError as error:
@@ -242,7 +246,6 @@ class _FP8LinearFunction(torch.autograd.Function):
         del x8, w8
         # The BF16 input, which is the tensor the BF16 path saves too, plus the two FP8 operands a dgrad and a wgrad need.
         ctx.save_for_backward(x, weight, w8t, sx, sw)
-        ctx.x8t = x8t
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
@@ -257,11 +260,9 @@ class _FP8LinearFunction(torch.autograd.Function):
         grad = grad.reshape(-1, weight.shape[0])
         if not ctx.fp8_backward:
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
-        x8t = ctx.x8t
-        if x8t is None:
-            # The step did not hold the transposed copy: cast it again at the scale the forward cast used, which is the
-            # same arithmetic on the same input the forward saw.
-            _, x8t, _ = cast(flat, sx * E4M3_MAX, extended=True)
+        # Cast the transposed copy the wgrad needs at the scale the forward cast used: the same arithmetic on the same
+        # input the forward saw, so the step's operands do not depend on whether it held anything.
+        _, x8t, _ = cast(flat, sx * E4M3_MAX, extended=True)
         g8, g8t, sg = ctx.state.gradient.cast(grad, extended=True)
         try:
             # g @ W takes W column major, which is the transposed copy's own transpose; the same for x in g.T @ x.
