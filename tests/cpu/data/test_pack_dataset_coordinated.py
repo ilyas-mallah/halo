@@ -16,6 +16,7 @@ from trl.data_utils import pack_dataset
 
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
+from halo.data.pipeline.native_pack import LIBRARY_ENV
 from halo.data.preprocessed.metadata import _PackingStrategy
 
 # Not a multiple of the 1000-row batch, so any contiguous worker split lands inside a batch.
@@ -82,6 +83,13 @@ def test_toolkit_stamp_wins_over_cache_files() -> None:
         assert rank_stable_dataset_id(rank_writer) == "cache-deadbeefcafebabe.arrow", (
             "stamp value is the cache_file_name itself"
         )
+
+
+@pytest.fixture(autouse=True)
+def pool_pack(monkeypatch) -> None:
+    """The pool pack and its cache files, which a bake in one process replaces by the compiled packer
+    (``test_native_pack.py``)."""
+    monkeypatch.setenv(LIBRARY_ENV, "0")
 
 
 @pytest.fixture
