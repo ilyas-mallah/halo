@@ -4,7 +4,7 @@ from torch import nn
 from transformers import MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from halo.configs.sft import SFTScriptArguments
-from halo.kernels.lowp.fp8_linear import FP8Linear
+from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear
 from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
 from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
 
@@ -68,7 +68,8 @@ def test_kv_can_be_selected_without_the_other_projections():
     assert type(attention.q_proj) is nn.Linear
 
 
-def test_tied_head_remains_one_parameter_and_runs_on_the_model_loss_path():
+@pytest.mark.parametrize(("weight_grad_only", "expected_type"), [(False, FP8Linear), (True, FP8WeightGradLinear)])
+def test_tied_head_remains_one_parameter_and_runs_on_the_model_loss_path(weight_grad_only, expected_type):
     config = Qwen3Config(
         hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128, tie_word_embeddings=True
     )
@@ -77,8 +78,8 @@ def test_tied_head_remains_one_parameter_and_runs_on_the_model_loss_path():
     tokens = torch.arange(16).reshape(1, -1)
     reference = model(tokens, labels=tokens).loss
     params = dict(model.named_parameters())
-    install_fp8_tied_head(model, fp8_backward=True)
-    assert type(model.lm_head) is FP8Linear
+    install_fp8_tied_head(model, fp8_backward=True, weight_grad_only=weight_grad_only)
+    assert type(model.lm_head) is expected_type
     assert model.model.embed_tokens.weight is model.lm_head.weight is parameter
     assert all(value is params[name] for name, value in model.named_parameters())
     loss = model(tokens, labels=tokens).loss

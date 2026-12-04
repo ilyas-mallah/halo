@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import torch.nn as nn
 from transformers import PreTrainedModel
 
-from halo.kernels.lowp.fp8_linear import FP8Linear, SharedActivationCast
+from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear, SharedActivationCast
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS
 from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.models.introspection.module_tree import decoder_layers
@@ -56,18 +56,21 @@ def install_fp8_linears(
     shared: dict[nn.Linear, SharedActivationCast] = {}
     projections: dict[nn.Linear, bool] = {}
     for layer in selected:
-        if group in ("attention", "all"):
-            attention = tuple(name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS)
-            projections.update(dict.fromkeys(_projections(layer.self_attn, attention, "self_attn"), False))
-        if include_kv:
-            projections.update(dict.fromkeys(_projections(layer.self_attn, KV_PROJECTIONS, "self_attn"), True))
+        attention = mlp = None
+        if group in ("attention", "all") or include_kv:
+            attention = layer.get_submodule("self_attn")
+            if group in ("attention", "all"):
+                names = tuple(name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS)
+                projections.update(dict.fromkeys(_projections(attention, names, "self_attn"), False))
+            if include_kv:
+                projections.update(dict.fromkeys(_projections(attention, KV_PROJECTIONS, "self_attn"), True))
         if group in ("mlp", "all"):
-            projections.update(dict.fromkeys(_projections(layer.mlp, MLP_PROJECTIONS, "mlp"), False))
+            mlp = layer.get_submodule("mlp")
+            projections.update(dict.fromkeys(_projections(mlp, MLP_PROJECTIONS, "mlp"), False))
         if share_activation_cast:
-            for owner, names in (
-                (layer.self_attn, ("q_proj", "k_proj", "v_proj")),
-                (layer.mlp, ("gate_proj", "up_proj")),
-            ):
+            for owner, names in ((attention, ("q_proj", "k_proj", "v_proj")), (mlp, ("gate_proj", "up_proj"))):
+                if owner is None:
+                    continue
                 siblings = [linear for name in names if (linear := getattr(owner, name, None)) in projections]
                 if len(siblings) > 1:
                     shared.update(dict.fromkeys(siblings, SharedActivationCast(owner)))
@@ -82,7 +85,7 @@ def install_fp8_linears(
     return len(projections)
 
 
-def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool) -> None:
+def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool, weight_grad_only: bool = False) -> None:
     """Retype the output module and keep its weight shared with the input embedding."""
     if fused_loss_applied(model.config):
         raise ValueError("SFT FP8 on the tied head requires fused_linear_cross_entropy to be off.")
@@ -90,4 +93,5 @@ def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool) -> None
     embedding = model.get_input_embeddings()
     if not isinstance(head, nn.Linear) or embedding is None or head.weight is not getattr(embedding, "weight", None):
         raise TypeError("SFT FP8 on the tied head requires a linear sharing the input embedding weight.")
-    FP8Linear.convert_(head, fp8_backward=fp8_backward)
+    linear_type = FP8WeightGradLinear if weight_grad_only else FP8Linear
+    linear_type.convert_(head, fp8_backward=fp8_backward)

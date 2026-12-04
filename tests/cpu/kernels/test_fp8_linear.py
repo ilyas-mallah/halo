@@ -211,6 +211,25 @@ def test_sibling_projections_share_cast_and_match_independent_delayed_scales(mon
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
+def test_weight_gradient_mode_preserves_logits_and_input_gradient(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(31)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(151936, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 151936, generator=rng, dtype=torch.bfloat16)
+    expected = F.linear(x, w)
+    expected_x, expected_w = torch.autograd.grad(expected, (x, w), g)
+    actual = fp8_linear._FP8WeightGradFunction.apply(x, w)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert _scaled_mm.calls == []
+    actual_x, actual_w = torch.autograd.grad(actual, (x, w), g)
+    assert _scaled_mm.calls == [(151936, 32, 16)]
+    torch.testing.assert_close(actual_x, expected_x, rtol=0, atol=0)
+    error = (actual_w.float() - expected_w.float()).norm() / expected_w.float().norm()
+    assert error < 0.1
+
+
 def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
     def rejected(*args, **kwargs):
         raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")

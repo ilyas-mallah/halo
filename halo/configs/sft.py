@@ -350,9 +350,9 @@ class SFTScriptArguments(
         default=False,
         metadata={"help": "Use the measured narrow projection cost model for K and V in the selected decoder blocks."},
     )
-    sft_fp8_tied_head: Literal["off", "all"] = field(
+    sft_fp8_tied_head: Literal["off", "all", "wgrad"] = field(
         default="off",
-        metadata={"help": "Use native FP8 on the tied output head. Requires the loss to call the output module."},
+        metadata={"help": "FP8 on the tied output head, either all selected GEMMs or just the weight gradient."},
     )
 
     sft_fp8_share_activation_cast: bool = field(

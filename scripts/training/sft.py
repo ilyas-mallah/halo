@@ -375,7 +375,7 @@ def main():
     if fp8_group != "off" or fp8_kv or fp8_head != "off":
         if fp8_group not in ("off", "attention", "mlp", "all") or args.sft_fp8_backward not in ("bf16", "fp8"):
             raise ValueError(f"Unknown SFT FP8 group or backward precision: {fp8_group!r}, {args.sft_fp8_backward!r}.")
-        if fp8_head not in ("off", "all"):
+        if fp8_head not in ("off", "all", "wgrad"):
             raise ValueError(f"Unknown SFT FP8 tied head mode: {fp8_head!r}.")
         if (
             parallelism_config.world_size != 1
@@ -476,8 +476,8 @@ def main():
         )
         logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
     if fp8_head != "off":
-        install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8")
-        logger.info("Using FP8 for the tied output head with %s backward.", args.sft_fp8_backward)
+        install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8", weight_grad_only=fp8_head == "wgrad")
+        logger.info("Using FP8 for the tied output head in %s mode.", fp8_head)
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
