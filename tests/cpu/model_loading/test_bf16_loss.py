@@ -10,8 +10,10 @@ from transformers.loss import loss_utils
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
+from halo.model_loading.liger import cross_entropy as cross_entropy_module
 from halo.model_loading.liger.cross_entropy import (
     bf16_for_causal_lm_loss,
+    declare_folded_bf16_loss_unit_upstream_scale,
     patch_loss_utils_bf16_loss,
     unpatch_loss_utils_bf16_loss,
 )
@@ -194,6 +196,17 @@ def test_the_gradient_never_lands_on_the_logits_the_metrics_read():
     assert torch.equal(logits.grad[0, 1], torch.zeros(3, dtype=logits.dtype))
 
 
+def test_the_unit_scale_declaration_is_settled_and_cleared_with_the_patch():
+    """The declaration is state on the install, so it has to move with it: set by a trainer that proved its step, and
+    cleared by the unpatch, so a later install starts from the safe default that applies the scalar."""
+    patch_loss_utils_bf16_loss()
+    assert not cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
+    declare_folded_bf16_loss_unit_upstream_scale()
+    assert cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
+    unpatch_loss_utils_bf16_loss()
+    assert not cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
+
+
 def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, processes):
     patch_loss_utils_bf16_loss()
     trainer = cast(
@@ -221,10 +234,14 @@ def test_a_construction_that_never_ran_the_base_init_keeps_the_stock_loss():
 
 
 def test_the_folded_loss_stands_down_for_a_step_that_rescales_the_loss():
-    # The SFT row: normalized by num_items_in_batch, one process per batch.
+    # The SFT row: normalized by num_items_in_batch, one process per batch. The step's scaling is the identity, so
+    # the trainer declares it and the fold stores its plane instead of multiplying it.
     assert _settle(None, True, True, 1)
-    # HF divides a loss it did not normalize itself by the accumulation steps.
+    assert cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
+    # HF divides a loss it did not normalize itself by the accumulation steps, and a step that stands down clears the
+    # declaration with the install.
     assert not _settle(False, True, True, 1)
+    assert not cross_entropy_module._UPSTREAM_SCALE_IS_UNIT
     assert not _settle(None, False, True, 1)
     # Tokens averaged across processes multiply the loss by the processes sharing a batch.
     assert not _settle(None, True, True, 2)

@@ -115,8 +115,10 @@ class _FoldedCrossEntropy(torch.autograd.Function):
     """The summed cross-entropy of ``[rows, vocab]`` logits against one target per row, its gradient scaled by the
     batch's own scale and rounded once.
 
-    The batch's scale is written in the forward pass, so the backward returns the plane it wrote: the fold the caller
-    asked for is already in it.
+    The batch's scale is written in the forward pass, so the backward has only the caller's own scalar left to apply.
+    It applies it, which costs one pass over the plane, unless the caller declared ``unit_upstream_scale`` because it
+    proved the step hands this op exactly ``1.0``; the SFT trainer is such a caller and proves it in
+    :meth:`halo.trainers.sft.DistributedSFTTrainer._settle_folded_bf16_loss`.
 
     ``keep_logits`` gives the gradient its own plane. Without it the gradient is written over the logits, which is
     right only when nothing else reads them afterwards: a metric that reads ``outputs.logits``, as the SFT trainer's
@@ -131,6 +133,7 @@ class _FoldedCrossEntropy(torch.autograd.Function):
         scale: torch.Tensor,
         normalizer: torch.Tensor,
         keep_logits: bool = True,
+        unit_upstream_scale: bool = False,
     ) -> torch.Tensor:
         rows, vocab = logits.shape
         loss_1d = torch.zeros(rows, dtype=torch.float32, device=logits.device)
@@ -156,6 +159,7 @@ class _FoldedCrossEntropy(torch.autograd.Function):
             # Saved after the kernel wrote it, detached, as the fork's source does: the plane holds the gradient now,
             # so the backward returns it instead of reading anything.
             ctx.save_for_backward(traces.detach())
+        ctx.unit_upstream_scale = unit_upstream_scale
         return loss_1d.sum() / normalizer
 
     @staticmethod
@@ -167,7 +171,10 @@ class _FoldedCrossEntropy(torch.autograd.Function):
                 f"so its backward takes one scalar from above; got a {tuple(grad_output.shape)} gradient. "
                 "Score a loss that carries a per-row weight through liger_cross_entropy instead."
             )
-        return traces, None, None, None, None
+        # The caller's scalar: applied, unless the caller proved the step hands this op 1.0, where the multiply would
+        # be a pass over the whole plane for nothing.
+        applied = traces if ctx.unit_upstream_scale else traces * grad_output
+        return applied, None, None, None, None, None
 
 
 def _check(logits: torch.Tensor, targets: torch.Tensor, num_items_in_batch) -> None:
@@ -197,6 +204,7 @@ def bf16_cross_entropy_sum(
     num_items_in_batch: torch.Tensor,
     *,
     keep_logits: bool = True,
+    unit_upstream_scale: bool = False,
 ) -> torch.Tensor:
     """The fp32 ``sum(-log p(target)) / num_items_in_batch`` over ``[rows, vocab]`` logits whose ignored rows
     (``LABEL_IGNORE_INDEX``) contribute nothing, and, when ``logits`` requires grad, the gradient of that quotient
@@ -209,6 +217,9 @@ def bf16_cross_entropy_sum(
     ``keep_logits`` decides which plane holds the gradient. ``True`` (the default) allocates one and leaves the logits
     alone, for a step that reads them after the loss, as the SFT trainer's metrics do. ``False`` writes over the
     logits, which is only right when nothing reads them afterwards, and saves a plane of ``rows * vocab`` elements.
+
+    ``unit_upstream_scale`` promises that the caller above this op hands it exactly ``1.0``, so the backward stores
+    the plane as is instead of multiplying it, which is one pass over ``rows * vocab`` elements.
 
     Bit-identical to ``liger_cross_entropy`` over the fp32 upcast of the same logits, its sum divided by the same
     count, its fp32 gradient multiplied by that quotient's gradient and then cast to bf16: same values, same
@@ -224,4 +235,4 @@ def bf16_cross_entropy_sum(
         # No row to score: the sum is zero and the empty plane's gradient is empty. Base's cross-entropy on an empty
         # target tensor gives the same, and the graph still carries the quotient.
         return logits.sum() * scale
-    return _FoldedCrossEntropy.apply(logits, targets, scale, normalizer, keep_logits)
+    return _FoldedCrossEntropy.apply(logits, targets, scale, normalizer, keep_logits, unit_upstream_scale)

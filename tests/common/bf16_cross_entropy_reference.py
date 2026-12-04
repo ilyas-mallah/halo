@@ -10,8 +10,9 @@ the two arms of one kernel:
    for bit on the per-row losses and, value for value, on the gradient, with the planes' dtypes the only difference.
 2. Folding the scale into the store is the caller's ``element_mul`` and downcast: the folded arm's plane is the
    unfolded arm's plane multiplied by the same fp32 scalar, bit for bit.
-3. The plane the gradient lands in is the caller's to choose: ``keep_logits`` takes a second plane so the logits stay
-   the values the head wrote, and ``False`` reuses the logits' plot for a step that reads nothing else afterwards.
+3. The plane the gradient lands in, and the scalar the caller above applies, are both the caller's to choose:
+   ``keep_logits`` takes a second plane so the logits stay the values the head wrote, and the caller's scalar is
+   applied unless the caller declared it proved the scalar is ``1.0``.
 
 An independent check rides along: the per-row loss and the gradient against Liger's own plain cross-entropy arithmetic,
 ``logsumexp - x_y`` per row and ``(softmax - onehot) / num_items``, evaluated in float64 so the comparison is against
@@ -173,13 +174,32 @@ def interpreted_findings() -> list[str]:
     _mismatches("reused plane", reused_logits.detach(), fork_gradient, findings)
     _mismatches("reused gradient", reused_gradient, fork_gradient, findings)
 
-    # 5. Ignored rows contribute nothing, in the loss and in the gradient.
+    # 5. The caller's scalar, applied by default: twice the loss, exactly twice the plane, since a bf16 double is an
+    # exponent step.
+    plain_logits = logits.clone().requires_grad_(True)
+    plain_loss = bf16_cross_entropy_sum(plain_logits, targets, count)
+    (plain_gradient,) = torch.autograd.grad(plain_loss, plain_logits)
+    doubled_logits = logits.clone().requires_grad_(True)
+    doubled_loss = bf16_cross_entropy_sum(doubled_logits, targets, count) * 2
+    (doubled_gradient,) = torch.autograd.grad(doubled_loss, doubled_logits)
+    _mismatches("doubled loss", doubled_loss.detach(), plain_loss.detach() * 2, findings)
+    _mismatches("doubled gradient", doubled_gradient, plain_gradient * 2, findings)
+
+    # 6. And skipped only where the caller declared it proved the scalar is 1.0, which is the whole of the opt-in: the
+    # plane is then the unscaled one even when the caller above multiplies. A caller that says so on a step it did not
+    # prove gets this wrong gradient, which is why the default applies the scalar.
+    declared_logits = logits.clone().requires_grad_(True)
+    declared_loss = bf16_cross_entropy_sum(declared_logits, targets, count, unit_upstream_scale=True) * 2
+    (declared_gradient,) = torch.autograd.grad(declared_loss, declared_logits)
+    _mismatches("declared gradient", declared_gradient, plain_gradient, findings)
+
+    # 7. Ignored rows contribute nothing, in the loss and in the gradient.
     if not bool((base_loss_1d[ignored] == 0).all()):
         findings.append("ignored rows carry a loss")
     if not bool((fork_gradient[ignored] == 0).all()):
         findings.append("ignored rows carry a gradient")
 
-    # 6. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
+    # 8. The values themselves, against Liger's plain cross-entropy: the per-row loss and the gradient its fp32
     # configuration computes from the upcast. Evaluated in float64, so the bound is the exact value rather than another
     # fp32 route. Both this kernel and torch's own fp32 cross-entropy land under one fp32 ulp of it, and the stored
     # plane is the truncation of a value under a quarter of an ulp away, which is the bf16 the head hands back.
@@ -195,7 +215,7 @@ def interpreted_findings() -> list[str]:
     if worst > GRADIENT_ULPS:
         findings.append(f"stored gradient: {worst:.2f} fp32 ulps from the truncation of the exact value")
 
-    # 7. No host read on the step: neither pass may drain the device.
+    # 9. No host read on the step: neither pass may drain the device.
     def _no_host_read(*_args, **_kwargs):
         raise AssertionError("the loss read a device value on the host")
 

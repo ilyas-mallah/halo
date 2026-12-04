@@ -38,10 +38,30 @@ def test_the_fork_names_the_liger_release_it_was_read_from():
 def test_a_per_row_gradient_is_refused_rather_than_folded():
     """The plane holds one scalar's worth of scale, so a per-row upstream weight cannot land in it."""
     plane = torch.zeros(2, 4)
-    ctx = SimpleNamespace(saved_tensors=(plane,))
-    assert _FoldedCrossEntropy.backward(ctx, torch.ones(())) == (plane, None, None, None, None)
+    ctx = SimpleNamespace(saved_tensors=(plane,), unit_upstream_scale=True)
+    assert _FoldedCrossEntropy.backward(ctx, torch.ones(())) == (plane, None, None, None, None, None)
     with pytest.raises(RuntimeError, match="one scalar from above"):
         _FoldedCrossEntropy.backward(ctx, torch.ones(2))
+
+
+def test_the_callers_scalar_is_applied_unless_the_caller_declared_it_unit():
+    """The scalar HF hands down is applied by default, and only a caller that proved it is ``1.0`` skips the pass over
+    the plane. Same saved plane, two ctx states, so the difference is the declaration and nothing else."""
+    plane = torch.full((2, 4), 3.0)
+    applied = _FoldedCrossEntropy.backward(
+        SimpleNamespace(saved_tensors=(plane,), unit_upstream_scale=False), torch.tensor(2.5)
+    )
+    assert torch.equal(applied[0], plane * 2.5)
+    skipped = _FoldedCrossEntropy.backward(
+        SimpleNamespace(saved_tensors=(plane,), unit_upstream_scale=True), torch.tensor(1.0)
+    )
+    # The declaration is not the skip: on a unit scalar the applied plane is the same values, bit for bit, so a caller
+    # that declares it wrongly gets the gradient its false promise describes rather than a slightly different one.
+    assert skipped[0] is plane
+    applied_unit = _FoldedCrossEntropy.backward(
+        SimpleNamespace(saved_tensors=(plane,), unit_upstream_scale=False), torch.tensor(1.0)
+    )
+    assert torch.equal(applied_unit[0], skipped[0])
 
 
 if __name__ == "__main__":

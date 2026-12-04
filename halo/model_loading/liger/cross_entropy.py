@@ -97,6 +97,29 @@ def patch_loss_utils_cross_entropy() -> None:
 
 _STOCK_FOR_CAUSAL_LM_LOSS = loss_utils.ForCausalLMLoss
 
+# Whether the caller above the folded bf16 loss proved it hands the op exactly ``1.0``. False until a trainer that
+# checked its own step says so (:func:`declare_folded_bf16_loss_unit_upstream_scale`), so a step whose scaling is
+# unknown still gets its scalar applied.
+_UPSTREAM_SCALE_IS_UNIT = False
+
+
+def declare_folded_bf16_loss_unit_upstream_scale() -> None:
+    """Tell the folded bf16 loss that the step above it hands it exactly ``1.0``, so its backward stores the plane it
+    wrote instead of multiplying it by the caller's scalar.
+
+    The SFT trainer calls this once it has proved its step's scaling (``_settle_folded_bf16_loss``), and
+    :func:`unpatch_loss_utils_bf16_loss` takes it back. The declaration is process-wide, as the patch is: one trainer
+    whose step is proved holds for the process.
+    """
+    global _UPSTREAM_SCALE_IS_UNIT
+    _UPSTREAM_SCALE_IS_UNIT = True
+
+
+def _reset_folded_bf16_loss_declarations() -> None:
+    global _UPSTREAM_SCALE_IS_UNIT
+    _UPSTREAM_SCALE_IS_UNIT = False
+
+
 # Every mapping entry the stock causal-LM loss serves, so the replacement covers a family declared as
 # ``ForConditionalGeneration`` as well as one declared as ``ForCausalLM``.
 _CAUSAL_LM_LOSS_KEYS = tuple(key for key, loss in loss_utils.LOSS_MAPPING.items() if loss is _STOCK_FOR_CAUSAL_LM_LOSS)
@@ -143,6 +166,7 @@ def bf16_for_causal_lm_loss(
             targets,
             num_items_in_batch,
             keep_logits=True,
+            unit_upstream_scale=_UPSTREAM_SCALE_IS_UNIT,
         )
     return _STOCK_FOR_CAUSAL_LM_LOSS(
         logits=logits,
@@ -168,9 +192,11 @@ def patch_loss_utils_bf16_loss() -> None:
 
 def unpatch_loss_utils_bf16_loss() -> None:
     """Restore the stock causal-LM loss, for a run whose backward would scale the loss after the head's: the folded
-    gradient carries the batch's own scale, so a second one would have nowhere to land."""
+    gradient carries the batch's own scale, so a second one would have nowhere to land. Clears the unit-scale
+    declaration too, so a later install starts from the safe default."""
     for key in _CAUSAL_LM_LOSS_KEYS:
         loss_utils.LOSS_MAPPING[key] = _STOCK_FOR_CAUSAL_LM_LOSS
+    _reset_folded_bf16_loss_declarations()
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
