@@ -106,6 +106,15 @@ def _settle(loss_is_scaled_for_ga, model_accepts_loss_kwargs, average_tokens, pr
     )
 
 
+def test_a_construction_that_never_ran_the_base_init_keeps_the_stock_loss():
+    # The SFT trainer's own tests build it around a stubbed base init, so neither flag is set: an unknown scaling
+    # keeps the stock plane, and settling must not raise on the missing attributes.
+    patch_loss_utils_bf16_loss()
+    trainer = cast("DistributedSFTTrainer", SimpleNamespace())
+    DistributedSFTTrainer._settle_folded_bf16_loss(trainer)
+    assert loss_utils.LOSS_MAPPING["ForCausalLM"] is not bf16_for_causal_lm_loss
+
+
 def test_the_folded_loss_stands_down_for_a_step_that_rescales_the_loss():
     # The SFT row: normalized by num_items_in_batch, one process per batch.
     assert _settle(None, True, True, 1)
