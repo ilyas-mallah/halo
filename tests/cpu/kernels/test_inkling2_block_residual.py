@@ -35,6 +35,7 @@ _POINTERS = {
     "grad_ptr": "*fp32",
     "dscores_ptr": "*fp32",
     "dquery_ptr": "*fp32",
+    "partials_ptr": "*fp32",
 }
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 
@@ -58,6 +59,19 @@ def test_the_gradients_match_the_eager_chain(positions, blocks, hidden, num_quer
 def test_the_query_gradient_keeps_small_contributions_when_large_terms_cancel():
     probe = _PROBE.format(check="query_accumulation_findings", marker=_MARKER, args="")
     assert probe_findings(probe, _MARKER) == []
+
+
+def test_the_query_gradient_holds_the_fp32_bound_over_a_whole_sequence():
+    probe = _PROBE.format(check="query_summation_findings", marker=_MARKER, args="")
+    assert probe_findings(probe, _MARKER) == []
+
+
+def test_the_query_gradient_spreads_positions_over_programs():
+    """One program per chunk of positions: at the shape the H200 probe timed, the whole launch grew with the sequence."""
+    positions = 4096
+    grid = block_residual._query_grid(positions, 128, 1)
+    assert grid[0] * grid[1] * grid[2] >= 128, grid
+    assert grid[2] * block_residual._QUERY_CHUNK >= positions
 
 
 def test_the_comparison_catches_a_backward_that_drops_the_mean_shift():
@@ -95,9 +109,18 @@ def test_the_kernels_compile_for_every_target(target):
         (block_residual._block_residual_fwd_kernel, shared, ("scale", "eps")),
         (block_residual._block_residual_bwd_kernel, shared, ("scale", "eps")),
         (
-            block_residual._block_residual_dquery_kernel,
-            {"BLOCK_HIDDEN": block_hidden, "BLOCK_SLOTS": block_residual._MAX_SLOTS},
+            block_residual._block_residual_dquery_partial_kernel,
+            {
+                "BLOCK_HIDDEN": block_hidden,
+                "BLOCK_SLOTS": block_residual._MAX_SLOTS,
+                "QUERY_CHUNK": block_residual._QUERY_CHUNK,
+            },
             ("scale",),
+        ),
+        (
+            block_residual._block_residual_dquery_reduce_kernel,
+            {"BLOCK_HIDDEN": block_hidden, "BLOCK_CHUNKS": block_residual._QUERY_REDUCE_BLOCK},
+            (),
         ),
     )
     for kernel, constexprs, floats in kernels:

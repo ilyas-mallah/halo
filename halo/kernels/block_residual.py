@@ -1,6 +1,7 @@
 """Fused block attention residual for Inkling 2's ``Inkling2BlockAttentionResidual``: the eager cat, fp32 cast,
 unweighted norm, block matmuls and block softmax as one Triton kernel pair per position, with an analytic backward
-that returns the block, partial and query gradients. Shape and device gates live on
+that returns the block, partial and query gradients. The query gradient sums each chunk of positions in one launch and
+the chunks' partials in a second, so no program walks the sequence. Shape and device gates live on
 ``supports_fused_block_attention_residual``; the eager chain stays the fallback."""
 
 from __future__ import annotations
@@ -24,9 +25,25 @@ _MAX_BLOCK = 128
 # The unweighted norm's epsilon, as ``Inkling2UnweightedRMSNorm`` ships it.
 _NORM_EPS = 1e-6
 
+# The positions one program reduces in the query gradient's first stage: short enough that a launch fills the
+# multiprocessors with independent programs instead of one program walking the sequence.
+_QUERY_CHUNK = 16
+# The chunk-partials one program reduces in the second stage's tile.
+_QUERY_REDUCE_BLOCK = 32
+
 
 def _block(hidden: int) -> int:
     return min(_MAX_BLOCK, cast(int, triton.next_power_of_2(hidden)))
+
+
+def _query_grid(positions: int, hidden: int, num_queries: int) -> tuple[int, int, int]:
+    """The query gradient's first-stage launch: one program per query, feature tile and chunk of positions, so the
+    contributed positions spread over the multiprocessors instead of one program serializing them."""
+    return (
+        num_queries,
+        cast(int, triton.cdiv(hidden, _block(hidden))),
+        cast(int, triton.cdiv(positions, _QUERY_CHUNK)),
+    )
 
 
 def _shape_message(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> str | None:
@@ -291,12 +308,12 @@ def _block_residual_bwd_kernel(
 
 
 @triton.jit
-def _block_residual_dquery_kernel(
+def _block_residual_dquery_partial_kernel(
     blocks_ptr,
     partial_ptr,
     rstd_ptr,
     dscores_ptr,
-    dquery_ptr,
+    partials_ptr,
     positions,
     hidden,
     blocks,
@@ -304,19 +321,23 @@ def _block_residual_dquery_kernel(
     scale,
     BLOCK_HIDDEN: tl.constexpr,
     BLOCK_SLOTS: tl.constexpr,
+    QUERY_CHUNK: tl.constexpr,
 ):
     slot_offs = tl.arange(0, BLOCK_SLOTS)
-    q = tl.program_id(0)
+    query = tl.program_id(0)
     tile = tl.program_id(1)
+    chunk = tl.program_id(2)
     cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
     col_in = cols < hidden
     slots = blocks + 1
+    block_mask = slot_offs < blocks
+    first = chunk * QUERY_CHUNK
+    last = tl.minimum(first + QUERY_CHUNK, positions)
     acc = tl.zeros((BLOCK_HIDDEN,), dtype=tl.float32)
     correction = tl.zeros((BLOCK_HIDDEN,), dtype=tl.float32)
-    for p in range(0, positions):
+    for p in range(first, last):
         rstd = tl.load(rstd_ptr + p * slots + slot_offs, mask=slot_offs < slots, other=0.0)
         pbase = p * blocks
-        block_mask = slot_offs < blocks
         x_blocks = tl.load(
             blocks_ptr + (pbase + slot_offs[:, None]) * hidden + cols[None, :],
             mask=block_mask[:, None] & col_in[None, :],
@@ -325,17 +346,45 @@ def _block_residual_dquery_kernel(
         partial = tl.load(partial_ptr + p * hidden + cols, mask=col_in, other=0.0).to(tl.float32)
         x = tl.where(slot_offs[:, None] == blocks, partial[None, :], x_blocks)
         dscores = tl.load(
-            dscores_ptr + p * slots * num_queries + slot_offs * num_queries + q,
+            dscores_ptr + (p * slots + slot_offs) * num_queries + query,
             mask=slot_offs < slots,
             other=0.0,
         )
-        # Compensate for rounding over long sequences.
+        # Compensate for rounding over the chunk's positions.
         contribution = tl.sum((x * rstd[:, None]) * dscores[:, None], axis=0) - correction
         updated = acc + contribution
         correction = (updated - acc) - contribution
         acc = updated
     acc = acc * scale
-    tl.store(dquery_ptr + q * hidden + cols, acc, mask=col_in)
+    tl.store(partials_ptr + (chunk * num_queries + query) * hidden + cols, acc, mask=col_in)
+
+
+@triton.jit
+def _block_residual_dquery_reduce_kernel(
+    partials_ptr,
+    dquery_ptr,
+    chunks,
+    hidden,
+    num_queries,
+    BLOCK_HIDDEN: tl.constexpr,
+    BLOCK_CHUNKS: tl.constexpr,
+):
+    query = tl.program_id(0)
+    tile = tl.program_id(1)
+    cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
+    col_in = cols < hidden
+    chunk_offs = tl.arange(0, BLOCK_CHUNKS)
+    total = tl.zeros((BLOCK_HIDDEN,), dtype=tl.float32)
+    for start in range(0, chunks, BLOCK_CHUNKS):
+        rows = start + chunk_offs
+        partials = tl.load(
+            partials_ptr + (rows[:, None] * num_queries + query) * hidden + cols[None, :],
+            mask=(rows < chunks)[:, None] & col_in[None, :],
+            other=0.0,
+        )
+        # A tree over the chunk partials, so the order the first stage split on does not accumulate rounding.
+        total += tl.sum(partials, axis=0)
+    tl.store(dquery_ptr + query * hidden + cols, total, mask=col_in)
 
 
 class _FusedBlockAttentionResidual(torch.autograd.Function):
@@ -413,13 +462,14 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
         dquery = None
         if ctx.needs_input_grad[2]:
             dquery = torch.empty_like(query)
-            grid = (num_queries, triton.cdiv(hidden, _block(hidden)))
-            cast(JITFunction, _block_residual_dquery_kernel)[grid](
+            grid = _query_grid(positions, hidden, num_queries)
+            partials = torch.empty((grid[2], num_queries, hidden), device=block_states.device, dtype=torch.float32)
+            cast(JITFunction, _block_residual_dquery_partial_kernel)[grid](
                 block_states,
                 partial,
                 rstd,
                 dscores,
-                dquery,
+                partials,
                 positions,
                 hidden,
                 blocks,
@@ -427,6 +477,16 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
                 float(hidden**-0.5),
                 BLOCK_HIDDEN=_block(hidden),
                 BLOCK_SLOTS=_MAX_SLOTS,
+                QUERY_CHUNK=_QUERY_CHUNK,
+            )
+            cast(JITFunction, _block_residual_dquery_reduce_kernel)[grid[:2]](
+                partials,
+                dquery,
+                grid[2],
+                hidden,
+                num_queries,
+                BLOCK_HIDDEN=_block(hidden),
+                BLOCK_CHUNKS=_QUERY_REDUCE_BLOCK,
             )
         return dblocks, dpartial, dquery
 
@@ -459,7 +519,8 @@ def fused_block_attention_residual(
 def warm_fused_block_attention_residual_kernels(
     device: torch.device, x_dtype: torch.dtype, hidden: int, blocks: int, num_queries: int
 ) -> None:
-    """Compile the forward, both backward kernels and the query reduction at one width, block count and query count."""
+    """Compile the forward, both backward kernels and both query-gradient stages at one width, block count and query
+    count."""
     options = {"device": device, "requires_grad": True}
     block_states = torch.zeros(2, blocks, hidden, dtype=x_dtype, **options)
     partial = torch.zeros(2, hidden, dtype=x_dtype, **options)

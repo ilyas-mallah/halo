@@ -17,7 +17,8 @@ from halo.kernels.block_residual import fused_block_attention_residual
 # The GPU test's fp32 bound: the only difference is the reduction order over the features and the positions.
 _FP32 = 1e-6
 # (positions, blocks, hidden, num_queries). The zero-block case runs the partial-only softmax; 129, 130 and 256 span the
-# masking and the two BLOCK_HIDDEN tiles of 128; 33 and 129 are odd widths; 2 and 4 queries are unseen query counts.
+# masking and the two BLOCK_HIDDEN tiles of 128; 33 and 129 are odd widths; 2 and 4 queries are unseen query counts; 20
+# positions split the query gradient's reduction over more than one chunk.
 SHAPES = (
     (2, 3, 64, 3),
     (1, 0, 64, 1),
@@ -27,6 +28,7 @@ SHAPES = (
     (1, 1, 32, 1),
     (2, 3, 129, 4),
     (2, 2, 33, 2),
+    (20, 3, 64, 2),
 )
 
 
@@ -117,6 +119,38 @@ def gradient_findings(positions: int, blocks: int, hidden: int, num_queries: int
     )
 
 
+def _query_gradient(blocks, partial, rstd, dscores, positions, hidden, num_queries, scale=1.0) -> torch.Tensor:
+    """The query gradient as the backward forms it: one launch over chunks of positions, one over their partials."""
+    grid = block_residual._query_grid(positions, hidden, num_queries)
+    partials = torch.empty((grid[2], num_queries, hidden))
+    gradient = torch.empty(num_queries, hidden)
+    cast(JITFunction, block_residual._block_residual_dquery_partial_kernel)[grid](
+        blocks,
+        partial,
+        rstd,
+        dscores,
+        partials,
+        positions,
+        hidden,
+        1,
+        num_queries,
+        scale,
+        BLOCK_HIDDEN=block_residual._block(hidden),
+        BLOCK_SLOTS=16,
+        QUERY_CHUNK=block_residual._QUERY_CHUNK,
+    )
+    cast(JITFunction, block_residual._block_residual_dquery_reduce_kernel)[grid[:2]](
+        partials,
+        gradient,
+        grid[2],
+        hidden,
+        num_queries,
+        BLOCK_HIDDEN=block_residual._block(hidden),
+        BLOCK_CHUNKS=block_residual._QUERY_REDUCE_BLOCK,
+    )
+    return gradient
+
+
 def query_accumulation_findings() -> list[str]:
     """Keep contributions below one ULP of the running sum when the large terms cancel."""
     tiny = 2.0**-26
@@ -127,12 +161,24 @@ def query_accumulation_findings() -> list[str]:
     partial = torch.ones(positions, hidden)
     rstd = torch.ones(positions, 2)
     dscores = torch.stack((torch.zeros_like(terms), terms), dim=-1).unsqueeze(-1)
-    gradient = torch.empty(1, hidden)
-    cast(JITFunction, block_residual._block_residual_dquery_kernel)[(1, 1)](
-        blocks, partial, rstd, dscores, gradient, positions, hidden, 1, 1, 1.0, BLOCK_HIDDEN=hidden, BLOCK_SLOTS=16
-    )
+    gradient = _query_gradient(blocks, partial, rstd, dscores, positions, hidden, 1)
     expected = torch.full_like(gradient, terms.double().sum().item())
     return _differences("long query sum", (("query gradient", gradient, expected),))
+
+
+def query_summation_findings(positions: int = 4096) -> list[str]:
+    """The staged sum against fp64 truth over a whole sequence: the fp32 bound the GPU test holds the gradient to."""
+    hidden = 128
+    num_queries = 3
+    generator = torch.Generator().manual_seed(7)
+    states = torch.randn(positions, 1, hidden, generator=generator)
+    partial = torch.randn(positions, hidden, generator=generator)
+    rstd = torch.rand(positions, 2, generator=generator) + 0.5
+    dscores = torch.randn(positions, 2, num_queries, generator=generator)
+    gradient = _query_gradient(states, partial, rstd, dscores, positions, hidden, num_queries)
+    stacked = torch.cat([states, partial.unsqueeze(-2)], dim=1)
+    expected = torch.einsum("psh,ps,psq->qh", stacked.double(), rstd.double(), dscores.double())
+    return _differences("long sequence", (("query gradient", gradient, expected),))
 
 
 def control_findings() -> list[str]:
