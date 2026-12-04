@@ -22,7 +22,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
-from halo.data.pipeline.native_bpe import build_native_bpe
+from halo.data.pipeline.native_bpe import NativeBpe, build_native_bpe
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -204,6 +204,32 @@ def _token_columns(lengths: np.ndarray, ids: np.ndarray, usable: list[bool], wit
     return pa.table(columns)
 
 
+def _native_text_encoder(
+    tokenizer: PreTrainedTokenizer, max_length: int, append_eos: bool, serialized: str | None
+) -> tuple[NativeBpe | None, int, int | None]:
+    eos = tokenizer.eos_token_id if append_eos and isinstance(tokenizer.eos_token_id, int) else None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - (eos is not None)
+    backend = _default_backend(tokenizer)
+    native = build_native_bpe(backend, text=serialized) if backend is not None and cap >= 0 else None
+    return native, cap, eos
+
+
+def tokenize_text_arrow(
+    column: pa.ChunkedArray,
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    append_eos: bool,
+    pack_sequences: bool,
+    serialized: str | None,
+    workers: int,
+) -> pa.Table | None:
+    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized)
+    if native is None:
+        return None
+    return native.encode_arrow(column, None if pack_sequences else cap, eos, workers, with_mask=not pack_sequences)
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -222,15 +248,10 @@ def build_text_batch_processor(
     anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
     tokenizer found nothing in, and every other row of a usable document holds at least its EOS. ``serialized``
     is the backend's ``to_str()`` when the caller has it already."""
-    eos_id = tokenizer.eos_token_id if isinstance(tokenizer.eos_token_id, int) else None
+    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized)
     encode = build_text_encoder(tokenizer)
-    add_eos = append_eos and eos_id is not None
-    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-    cap = max_length - 1 if add_eos else max_length
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
-    backend = _default_backend(tokenizer)
-    native = build_native_bpe(backend, text=serialized) if backend is not None and cap >= 0 else None
-    limits = cap if truncate else None, eos_id if add_eos else None, rejection_ids[0] if rejection_ids else None
+    limits = cap if truncate else None, eos, rejection_ids[0] if rejection_ids else None
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
@@ -248,7 +269,7 @@ def build_text_batch_processor(
             ids = next(encoded)
             if truncate and len(ids) > cap:
                 ids = ids[:cap]
-            rows.append([*ids, eos_id] if add_eos else ids)
+            rows.append([*ids, eos] if eos is not None else ids)
         return _build_token_columns(rows, usable, with_mask=with_mask)
 
     return process_batch
