@@ -1,18 +1,8 @@
-"""Fused E4M3 casts for the FP8 decoder linears: one read of a BF16 tensor writes the row major operand, the
-transposed copy a later backward needs, the dequantization scale of this call and the abs-max the next call's delayed
-scale divides by.
+"""Fused E4M3 casts for the FP8 decoder linears: one read of a BF16 tensor writes the operands a GEMM needs, the
+dequantization scale of the call and the abs-max the next call's delayed scale divides by.
 
-The eager chain this replaces runs one kernel a stage (``aminmax``, ``abs``, ``maximum``, the divide, the clamp, ``to``
-and ``contiguous``), 79 aten ops against four for BF16 in the same forward, and it moves about 21 bytes an element
-through FP32 temporaries for a 2 byte result. One launch here reads the BF16 source once and writes both FP8 copies,
-4 to 6 bytes an element, which the S4 shape sweep on one H200 timed at 20x the eager chain at every Qwen3-4B shape and
-at 0.42 ms against 8.47 ms of eager casts a step at 4096 tokens.
-
-The scale of a call is the abs-max of the tensor's previous call, the delayed scaling this row's sweep measured, so an
-activation casts in one launch and carries the abs-max it measures here into the next one. A weight is quantized by its
-own abs-max, which :func:`cast` can snapshot in ``used_amax`` so a backward replays the identical quantization in
-:func:`cast_transposed` without keeping a second FP8 copy of the tensor for the step. A non-SM90 device and the CPU the
-tests run on take the eager equivalent, :func:`_eager_pair`, the same arithmetic without the fusion.
+The fused launch reads the source once and writes 4 to 6 bytes an element, where the eager chain of a kernel a stage
+moves about 21 through FP32 temporaries; a card older than SM90 and the CPU take that eager equivalent.
 """
 
 from __future__ import annotations

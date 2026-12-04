@@ -1,23 +1,8 @@
-"""Tensor scaled E4M3FN GEMMs for bias free BF16 decoder projections.
+"""Tensor scaled E4M3FN GEMMs for the bias free BF16 decoder projections of one step, ``x @ W.T``, ``g @ W`` and
+``g.T @ x``, each operand cast by a fused Triton kernel, and nothing FP8 held across the backward.
 
-One learning step of a projection is three GEMMs, ``x @ W.T``, ``g @ W`` and ``g.T @ x``, and each one's operands are
-cast by a fused Triton kernel that reads a BF16 tensor once per FP8 operand it needs
-(:mod:`halo.kernels.lowp.fp8_cast`). An activation's scale is the abs-max of its previous call, the delayed scaling the
-S4 sweep on one H200 timed at 1.79x BF16 on these shapes. A weight is quantized by its own abs-max every call: the
-gradient accumulation this row runs is one micro batch an optimizer step, so a cache across micro batches has nothing to
-amortize and would hold 3.03 GiB an orientation for the whole step.
-
-Nothing FP8 outlives the GEMM that reads it. The forward keeps the BF16 input and weight autograd already had, the
-abs-max each cast divided by, and the two dequantization scales; the backward replays the transposed copy each GEMM
-needs with :func:`halo.kernels.lowp.fp8_cast.cast_transposed` at the amax the forward used, so the operands are the ones
-a step that kept its FP8 copies would have. The most a backward holds at once is the gradient pair and one operand cast,
-which :func:`_backward_bytes` prices against free device memory before the first cast.
-
-The shape gate is the sweep's verdict in cost form: the BF16 rate it measured against the FP8 one, plus the cast traffic
-and launches a step of this shape costs. It declines the narrow kv pair, which the sweep timed at 0.85x to 1.13x, and
-every micro batch whose saving the casts eat, so a point that does not win keeps BF16. A device older than SM90, an
-unaligned shape, a workspace that does not fit, or a cuBLAS that rejects the scaled matmul falls back to BF16 for the
-whole projection and logs it, so one config reruns on a B200 by declining.
+An activation scales by its previous call's abs-max, a weight by its own. The gate is a cost model over the sweep's
+measured rates, and the workspace guards price a projection's scratch against free memory before it is allocated.
 """
 
 from __future__ import annotations
@@ -92,6 +77,10 @@ def _workspace_fits(like: torch.Tensor, needed: int) -> bool:
     return needed <= free + cached
 
 
+# What a step holds is one projection's own cast scratch and nothing across the backward: 0.53 GiB at 16384 tokens a
+# micro batch and 1.98 GiB at 65536, against 4.48 GiB measured added at 4096x4 while the weight cache was held, and 17.22
+# at the start. Nothing here grows with the number of micro batches, so no point of the sweep prices higher than another
+# except through its own batch.
 def _backward_bytes(rows: int, contraction: int, cols: int, *, dgrad: bool, wgrad: bool, copy_grad: bool) -> int:
     """The most a backward holds at once, in bytes: the gradient pair and one GEMM's operand casts.
 
