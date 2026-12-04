@@ -4,6 +4,7 @@ while the host keeps the eager step's bookkeeping. A trainer declares it (``SUPP
 not capturable it runs eager, and the main process logs why."""
 
 import logging
+import os
 import types
 from typing import ClassVar
 
@@ -23,6 +24,14 @@ EAGER_STEPS = 2
 # The capture empties the allocator's cache first, so the graph's pool holds what the eager step held; the share keeps
 # a margin for the segments the cache cannot release.
 PEAK_SHARE = 0.75
+
+
+def _new_graph() -> torch.cuda.CUDAGraph:
+    """A fresh graph, built the way the step path always builds it. The diagnostic switch ``HALO_GRAPH_KEEP`` keeps the
+    raw nodes instead, which is what lets the driver API count them; nothing in the step path reads them."""
+    if os.environ.get("HALO_GRAPH_KEEP") == "1":
+        return torch.cuda.CUDAGraph(keep_graph=True)
+    return torch.cuda.CUDAGraph()
 
 
 def _captures_step_graph(optimizer) -> bool:
@@ -229,7 +238,7 @@ class StepGraphMixin:
         # The backward then allocates every gradient from the graph's pool, at the addresses each replay writes.
         optimizer.zero_grad(set_to_none=True)
         max_norm = self.args.max_grad_norm if self.args.max_grad_norm > 0 else float("inf")
-        graph = torch.cuda.CUDAGraph()
+        graph = _new_graph()
         try:
             # Thread-local: the loader's pinning thread allocates host memory while the main thread captures.
             with torch.cuda.graph(graph, capture_error_mode="thread_local"):
