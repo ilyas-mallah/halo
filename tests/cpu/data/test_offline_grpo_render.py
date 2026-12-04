@@ -116,7 +116,8 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
 
 
 def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, tmp_path):
-    """``main()``'s eval-generation map is the one path from the template columns to the generation prompts."""
+    """``main()``'s prepared render is the one path from the template columns to the generation prompts, and it carries
+    them in the same pass: one publish holds the rendered splits and the generation split."""
     tokenizer = load_cached_tokenizer(GPT_OSS_20B)
     tools = [
         {
@@ -132,15 +133,13 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
     args = OfflineGRPOScriptArguments(
         dataset="org/offline", reasoning_effort_field="effort", tools_field="tools", generate_eval_examples=True
     )
-    config = OfflineGRPOConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none")
+    config = OfflineGRPOConfig(
+        output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none", eval_strategy="steps", eval_steps=1
+    )
     splits = DatasetDict(train=Dataset.from_list([row]), test=Dataset.from_list([row]))
-    maps = []
 
-    def reach_the_generation_map(dataset, function, **_kwargs):
-        maps.append(function)
-        if len(maps) == 2:
-            raise _RenderMapReached(function)
-        return dataset
+    def reach_the_prepared_pass(_dataset, transform, *_args, **_kwargs):
+        raise _RenderMapReached(transform)
 
     stubs = {
         "parse_script_args": lambda *_: (args, config, ModelArguments(model_name_or_path="local"), SimpleNamespace()),
@@ -152,17 +151,21 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
         "configure_adapter_training": lambda *a, **k: None,
         "_load_kl_reference": lambda *a, **k: None,
         "log_model_info": lambda *a, **k: None,
-        "coordinated_map": reach_the_generation_map,
+        "coordinated_dataset_transform": reach_the_prepared_pass,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(offline_script, name, stub)
     with pytest.raises(_RenderMapReached) as reached:
         offline_script.main()
 
-    prompt = tokenizer.decode(reached.value.args[0](row)["input_ids"])
+    prepared = reached.value.args[0]()
+    generation = prepared["generation"]
+    prompt = tokenizer.decode(generation[0]["input_ids"])
     assert "Reasoning: high" in prompt and "lookup_weather" in prompt
-    default = tokenizer.decode(reached.value.args[0](ROW)["input_ids"])
-    assert "Reasoning: high" not in default and "lookup_weather" not in default
+    assert generation.column_names == ["input_ids", "attention_mask"], generation.column_names
+    # The rendered splits keep the row's own render, and the generation columns stay out of them.
+    assert "What is 2+2?" in prepared["train"][0]["prompt"]
+    assert "generation_input_ids" not in prepared["test"].column_names
 
 
 def test_offline_grpo_rendered_supplied_references_are_refused_by_the_trainer():
