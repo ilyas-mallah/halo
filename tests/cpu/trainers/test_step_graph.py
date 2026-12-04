@@ -416,3 +416,7 @@ def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkey
     assert trainer._step_graph is None and trainer._step_graph_inputs == {}
     (_, rows) = trainer.sink.take_records()["accuracy"]
     assert len(rows) == 2 and rows[0] == (1.0, 1), "the earlier record kept, the eager step's added"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

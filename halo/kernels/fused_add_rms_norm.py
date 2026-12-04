@@ -1,14 +1,10 @@
-"""Fused residual add + RMSNorm for the qwen3 decoder layer's post-attention pair: one kernel forward and one
-backward replace the eager add, the separate norm kernel and the s-node backward grad sum. The arithmetic is
-Liger's ``rms_norm`` llama casting bit for bit (fp32 row moments over the bf16-upcast row, the normalized value
-rounded to the input dtype before the weight multiply, fp32 per-program weight-grad accumulators). The backward
-runs the norm backward on the norm path's gradient alone and folds the residual branch's gradient into the store,
-reproducing the base's separate s-node add kernel bit for bit. A reference path (the same algebra in torch ops)
-serves CPU parity tests and any shape or dtype the kernel does not take."""
+"""Fused residual add and RMSNorm for the Qwen3 post-attention pair.
+
+The fused path follows Liger's normalization precision and folds the residual gradient into the backward store.
+Torch operations cover inputs outside the fused kernel's supported layouts and dtypes.
+"""
 
 from __future__ import annotations
-
-import math
 
 import torch
 import triton
@@ -16,6 +12,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import rsqrt
 
 from halo.env import env_flag
+from halo.kernels.rms_norm_backward import resolve_row_schedule
 
 # ``HALO_FUSED_ADD_NORM=0`` runs the pair eagerly on CUDA too, for a GPU where this kernel fails to build.
 _FUSED_ADD_NORM_ENABLED = env_flag("HALO_FUSED_ADD_NORM", True)
@@ -77,7 +74,7 @@ def _add_rms_norm_forward_kernel(
     tl.store(Y_ptr + row * row_stride + col_offsets, Y_row, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "rows_per_program"])
 def _add_rms_norm_backward_kernel(
     DS_ptr,
     DY_ptr,
@@ -93,6 +90,7 @@ def _add_rms_norm_backward_kernel(
     rows_per_program,
     BLOCK_SIZE: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
+    STAGES: tl.constexpr,
 ):
     row_block_id = tl.program_id(0).to(tl.int64)
     row_start = row_block_id * rows_per_program
@@ -108,7 +106,7 @@ def _add_rms_norm_backward_kernel(
     # Liger promotes the weight to fp32 through the zero offset before the gradient multiply.
     W_row = W_row + offset.to(tl.float32)
 
-    for row_idx in range(row_start, row_end):
+    for row_idx in tl.range(row_start, row_end, num_stages=STAGES):
         DS_row = tl.load(DS_ptr + row_idx * row_stride + col_offsets, mask=mask, other=0.0)
         DY_row = tl.load(DY_ptr + row_idx * row_stride + col_offsets, mask=mask, other=0.0)
         S_row = tl.load(S_ptr + row_idx * row_stride + col_offsets, mask=mask, other=0.0)
@@ -160,10 +158,10 @@ def _kernel_backward(
     rows, n_cols = s.view(-1, s.shape[-1]).shape
     dx = torch.empty_like(s)
     sm_count = torch.cuda.get_device_properties(s.device).multi_processor_count
-    rows_per_program = math.ceil(rows / sm_count)
-    dw = torch.empty((sm_count, n_cols), dtype=torch.float32, device=s.device) if needs_dw else None
+    programs, rows_per_program, stages = resolve_row_schedule(rows, sm_count)
+    dw = torch.empty((programs, n_cols), dtype=torch.float32, device=s.device) if needs_dw else None
     block_size, num_warps = _launch_settings(n_cols)
-    _add_rms_norm_backward_kernel[(sm_count,)](
+    _add_rms_norm_backward_kernel[(programs,)](
         grad_s,
         grad_y,
         dx,
@@ -178,6 +176,7 @@ def _kernel_backward(
         rows_per_program,
         BLOCK_SIZE=block_size,
         COMPUTE_DW=needs_dw,
+        STAGES=stages,
         num_warps=num_warps,
     )
     if needs_dw and dw is not None:
