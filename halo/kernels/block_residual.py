@@ -244,8 +244,8 @@ def _block_residual_bwd_kernel(
             mask=query_in[:, None] & col_in[None, :],
             other=0.0,
         ).to(tl.float32)
-        from_scores = tl.sum((dscores * scale)[:, :, None] * q_tile[None, :, :], axis=1)
-        from_output = tl.sum(weights[:, :, None] * grad[None, :, :], axis=1)
+        from_scores = tl.sum((dscores * scale)[:, None, :] * tl.trans(q_tile)[None, :, :], axis=2)
+        from_output = tl.sum(weights[:, None, :] * tl.trans(grad)[None, :, :], axis=2)
         ds = from_scores + from_output
         norm_dot += tl.sum(ds * x, axis=1)
 
@@ -272,8 +272,8 @@ def _block_residual_bwd_kernel(
             mask=query_in[:, None] & col_in[None, :],
             other=0.0,
         ).to(tl.float32)
-        from_scores = tl.sum((dscores * scale)[:, :, None] * q_tile[None, :, :], axis=1)
-        from_output = tl.sum(weights[:, :, None] * grad[None, :, :], axis=1)
+        from_scores = tl.sum((dscores * scale)[:, None, :] * tl.trans(q_tile)[None, :, :], axis=2)
+        from_output = tl.sum(weights[:, None, :] * tl.trans(grad)[None, :, :], axis=2)
         ds = from_scores + from_output
         dx = rstd[:, None] * ds - x * coefficient[:, None]
         tl.store(
