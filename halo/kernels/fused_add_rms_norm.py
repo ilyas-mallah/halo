@@ -14,9 +14,17 @@ import triton.language as tl
 from triton.language.extra.libdevice import rsqrt
 
 from halo.env import env_flag
+from halo.kernels.lowp.fp8_cast import cast
+from halo.kernels.lowp.fp8_linear import FP8Operand
+from halo.kernels.lowp.quantization import E4M3_MAX
 
 # ``HALO_FUSED_ADD_NORM=0`` runs the pair eagerly on CUDA too, for a GPU where this kernel fails to build.
 _FUSED_ADD_NORM_ENABLED = env_flag("HALO_FUSED_ADD_NORM", True)
+
+# ``@triton.jit`` bodies read no plain module global, only a constexpr: the same two constants
+# ``fp8_cast._cast_kernel`` quantizes with, restated here so the epilogue's arithmetic is the cast's.
+_E4M3 = tl.constexpr(E4M3_MAX)
+_AMAX_FLOOR = tl.constexpr(448.0 * 1.1754944e-38)
 
 # Liger's ``calculate_settings`` launch table (``liger_kernel/ops/utils.py``), replicated so the block size and
 # the warp count match the kernel this one replaces: the ``tl.sum`` reduction tree, and with it the bits of the
@@ -46,9 +54,16 @@ def _add_rms_norm_forward_kernel(
     R_ptr,
     W_ptr,
     RSTD_ptr,
+    ROW8_ptr,
+    TR8_ptr,
+    AMAX_IN_ptr,
+    AMAX_OUT_ptr,
+    DEQ_ptr,
     row_stride,
+    rows,
     n_cols,
     eps,
+    EMIT8: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -72,7 +87,72 @@ def _add_rms_norm_forward_kernel(
     Y_row = normed * W_row.to(tl.float32)
 
     tl.store(S_ptr + row * row_stride + col_offsets, S_row, mask=mask)
-    tl.store(Y_ptr + row * row_stride + col_offsets, Y_row, mask=mask)
+    if EMIT8:
+        # The producer epilogue: the E4M3 operands the consuming projections would cast the stored bf16 into,
+        # from the registers that already hold the value. The bf16 rounding first, so the operand is the one
+        # the eager and fused casts of the stored tensor produce; the delayed abs-max lands in the same launch.
+        y_bf16 = Y_row.to(S_row.dtype)
+        y_f32 = y_bf16.to(tl.float32)
+        amax = tl.maximum(tl.load(AMAX_IN_ptr), 1e-30)
+        y8 = tl.minimum(tl.maximum(y_f32 * (_E4M3 / amax), -_E4M3), _E4M3).to(tl.float8e4nv)
+        tl.store(ROW8_ptr + row * n_cols + col_offsets, y8, mask=mask)
+        tl.store(TR8_ptr + col_offsets.to(tl.int64) * rows + row, y8, mask=mask)
+        tl.atomic_max(AMAX_OUT_ptr, tl.maximum(tl.max(tl.abs(y_f32), axis=0), _AMAX_FLOOR))
+        if row == 0:
+            tl.store(DEQ_ptr, amax / _E4M3)
+    else:
+        tl.store(Y_ptr + row * row_stride + col_offsets, Y_row, mask=mask)
+
+
+@triton.jit
+def _rms_norm_forward_kernel(
+    Y_ptr,
+    X_ptr,
+    W_ptr,
+    RSTD_ptr,
+    ROW8_ptr,
+    TR8_ptr,
+    AMAX_IN_ptr,
+    AMAX_OUT_ptr,
+    DEQ_ptr,
+    row_stride,
+    rows,
+    n_cols,
+    eps,
+    EMIT8: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """The hidden RMSNorm alone (the input layernorm, no residual add), in Liger's llama casting, with the same
+    E4M3 epilogue: the normed value rounds to the input dtype before the weight multiply, and the E4M3 operand is
+    the one the cast of that rounded value produces."""
+    row = tl.program_id(0).to(tl.int64)
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = col_offsets < n_cols
+
+    X_row = tl.load(X_ptr + row * row_stride + col_offsets, mask=mask, other=0)
+    X_row_f32 = X_row.to(tl.float32)
+
+    eps = eps.to(tl.float32)
+    mean_square = tl.sum(X_row_f32 * X_row_f32, axis=0) / n_cols
+    rstd = rsqrt(mean_square + eps)
+    tl.store(RSTD_ptr + row, rstd)
+
+    normed = (X_row_f32 * rstd).to(X_row.dtype)
+    W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0)
+    Y_row = normed * W_row.to(tl.float32)
+
+    if EMIT8:
+        y_bf16 = Y_row.to(X_row.dtype)
+        y_f32 = y_bf16.to(tl.float32)
+        amax = tl.maximum(tl.load(AMAX_IN_ptr), 1e-30)
+        y8 = tl.minimum(tl.maximum(y_f32 * (_E4M3 / amax), -_E4M3), _E4M3).to(tl.float8e4nv)
+        tl.store(ROW8_ptr + row * n_cols + col_offsets, y8, mask=mask)
+        tl.store(TR8_ptr + col_offsets.to(tl.int64) * rows + row, y8, mask=mask)
+        tl.atomic_max(AMAX_OUT_ptr, tl.maximum(tl.max(tl.abs(y_f32), axis=0), _AMAX_FLOOR))
+        if row == 0:
+            tl.store(DEQ_ptr, amax / _E4M3)
+    else:
+        tl.store(Y_ptr + row * row_stride + col_offsets, Y_row, mask=mask)
 
 
 @triton.jit
@@ -143,13 +223,83 @@ def _kernel_forward(x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: floa
         r,
         w,
         rstd,
+        s,  # the emit pointers are dead under EMIT8=False; any buffer of the right device stands in
+        s,
+        s,
+        s,
+        s,
         x.stride(-2) if x.dim() > 1 else 1,
+        rows,
         n_cols,
         eps,
+        False,
         BLOCK_SIZE=block_size,
         num_warps=num_warps,
     )
     return s, y, rstd
+
+
+def _kernel_takes_emit8(x: torch.Tensor, r: torch.Tensor | None, w: torch.Tensor) -> bool:
+    """The emit8 kernel's own gate: the fused pair's gate, with the residual standing in for itself when the
+    caller has none (the input layernorm), so the same layout and dtype rules decide both."""
+    return _kernel_takes(x, x if r is None else r, w)
+
+
+def _kernel_add_norm_emit8(x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: float, scale, row8, tr8, deq):
+    """The fused pair whose norm output is quantized in flight: ``s`` and ``rstd`` land as usual, the bf16 ``y`` is
+    never written, and the FP8 operands plus the delayed abs-max are the launch's own stores."""
+    rows, n_cols = x.view(-1, x.shape[-1]).shape
+    s = torch.empty_like(x)
+    rstd = torch.empty(rows, dtype=torch.float32, device=x.device)
+    scale.next_amax.zero_()
+    block_size, num_warps = _launch_settings(n_cols)
+    _add_rms_norm_forward_kernel[(rows,)](
+        s,
+        s,  # dead under EMIT8
+        x,
+        r,
+        w,
+        rstd,
+        row8,
+        tr8,
+        scale.amax,
+        scale.next_amax,
+        deq,
+        x.stride(-2) if x.dim() > 1 else 1,
+        rows,
+        n_cols,
+        eps,
+        True,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return s, rstd
+
+
+def _kernel_rms_norm_emit8(x: torch.Tensor, w: torch.Tensor, eps: float, scale, row8, tr8, deq):
+    rows, n_cols = x.view(-1, x.shape[-1]).shape
+    rstd = torch.empty(rows, dtype=torch.float32, device=x.device)
+    scale.next_amax.zero_()
+    block_size, num_warps = _launch_settings(n_cols)
+    _rms_norm_forward_kernel[(rows,)](
+        x,  # the bf16 output is dead under EMIT8; any buffer of the right device stands in
+        x,
+        w,
+        rstd,
+        row8,
+        tr8,
+        scale.amax,
+        scale.next_amax,
+        deq,
+        x.stride(-2) if x.dim() > 1 else 1,
+        rows,
+        n_cols,
+        eps,
+        True,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return rstd
 
 
 def _kernel_backward(
@@ -282,3 +432,160 @@ class FusedAddRMSNorm(torch.autograd.Function):
 def fused_add_rms_norm(x: torch.Tensor, r: torch.Tensor, norm: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     """``(x + r, rmsnorm(x + r) * weight)`` as one kernel pair on CUDA, from ``norm``'s weight and eps."""
     return FusedAddRMSNorm.apply(x, r, norm.weight, norm.variance_epsilon)
+
+
+def _emit_reference_cast(y: torch.Tensor, scale, row8: torch.Tensor, tr8: torch.Tensor, deq: torch.Tensor) -> None:
+    """The eager cast of the bf16 ``y`` the kernel would have stored, unpacked into the producer's buffers. This is
+    :func:`halo.kernels.lowp.fp8_cast.cast`'s own eager branch, so the operands, the dequantization scale and the
+    carried abs-max are the stock path's by construction."""
+    rows, n_cols = y.view(-1, y.shape[-1]).shape
+    row_ref, tr_ref, deq_ref = cast(y.view(rows, n_cols), scale.amax, carried=scale.next_amax, extended=True)
+    assert tr_ref is not None
+    row8.copy_(row_ref.view(row8.shape))
+    tr8.copy_(tr_ref.view(tr8.shape))
+    deq.copy_(deq_ref)
+
+
+class _Emit8NormFunction(torch.autograd.Function):
+    """Shared backward of the two emit8 norms. The operand consumers' summed bf16 gradient is the norm path's
+    ``grad_y``; the buffers and the scale take no gradient of their own."""
+
+    @staticmethod
+    def _backward(ctx, grad_s: torch.Tensor | None, grad_y: torch.Tensor | None):
+        s, w, rstd = ctx.saved_tensors
+        rstd = rstd.reshape(-1, 1)
+        needs_x = ctx.needs_input_grad[0]
+        needs_r = ctx.needs_input_grad[1]
+        needs_w = ctx.needs_input_grad[2]
+        if grad_y is None:
+            if grad_s is None:
+                return (None, None, torch.zeros_like(w) if needs_w else None)
+            return (grad_s if needs_x else None, grad_s if needs_r else None, torch.zeros_like(w) if needs_w else None)
+        if grad_s is None:
+            grad_s = torch.zeros_like(s)
+        if _backward_kernel_takes(s, grad_s, grad_y):
+            dx, dw = _kernel_backward(grad_s, grad_y, s, w, rstd, needs_w)
+        else:
+            dx, dw = _reference_backward(grad_s, grad_y, s, w, rstd, needs_w)
+        return dx if needs_x else None, dx if needs_r else None, dw if needs_w else None
+
+
+class FusedAddRMSNormEmit8(torch.autograd.Function):
+    """The fused residual add and RMSNorm whose norm output is emitted as E4M3 operands in flight: the bf16 the
+    projections would read and cast never lands in memory, and the delayed abs-max is the same launch's
+    ``atomic_max``. The operand buffers arrive pre-allocated from the producer's stable cache; the second output is
+    the producer's unwritten bf16 gradient edge, which the consuming projections' backward return their input
+    gradient through, because an E4M3 graph output would have the engine quantize that gradient."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: float, scale, row8, tr8, deq, proxy):
+        needs_any = ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]
+        if _kernel_takes_emit8(x, r, w):
+            s, rstd = _kernel_add_norm_emit8(x, r, w, eps, scale, row8, tr8, deq)
+        else:
+            s = x + r
+            rstd = torch.empty((s.view(-1, s.shape[-1]).shape[0], 1), dtype=torch.float32, device=s.device)
+            _reference_forward_into(s, eps, rstd)
+            _emit_reference_cast(w * (s.float() * rstd).to(s.dtype), scale, row8, tr8, deq)
+        scale.advance_after_emit()
+        if needs_any:
+            ctx.save_for_backward(s, w, rstd)
+        # A detached alias of the cached buffer: a distinct output object so autograd attaches this Function's
+        # node to the edge, over storage that stays at the cache's fixed address for the capture's replays.
+        return s, proxy.detach()
+
+    @staticmethod
+    def backward(ctx, grad_s: torch.Tensor | None, grad_proxy: torch.Tensor | None):
+        grad_y = grad_proxy.reshape(ctx.saved_tensors[0].shape) if grad_proxy is not None else None
+        dx, dx_r, dw = _Emit8NormFunction._backward(ctx, grad_s, grad_y)
+        return (
+            dx,
+            dx_r,
+            dw,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class RMSNormEmit8(torch.autograd.Function):
+    """The input layernorm's forward emitting its output as E4M3 operands in flight. The backward reuses the fused
+    add and norm backward with a zero residual gradient, which is bit exact: the store adds a bf16 zero. The output
+    is the producer's unwritten bf16 gradient edge, which the consuming projections' backward return their input
+    gradient through, because an E4M3 graph output would have the engine quantize that gradient."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor, eps: float, scale, row8, tr8, deq, proxy):
+        if _kernel_takes_emit8(x, None, w):
+            rstd = _kernel_rms_norm_emit8(x, w, eps, scale, row8, tr8, deq)
+        else:
+            rstd = torch.empty((x.view(-1, x.shape[-1]).shape[0], 1), dtype=torch.float32, device=x.device)
+            _reference_forward_into(x, eps, rstd)
+            _emit_reference_cast(w * (x.float() * rstd).to(x.dtype), scale, row8, tr8, deq)
+        scale.advance_after_emit()
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(x, w, rstd)
+        return proxy.detach()
+
+    @staticmethod
+    def backward(ctx, grad_proxy: torch.Tensor | None):
+        x, w, rstd = ctx.saved_tensors
+        rstd = rstd.reshape(-1, 1)
+        if grad_proxy is None:
+            needs_w = ctx.needs_input_grad[1]
+            return None, torch.zeros_like(w) if needs_w else None
+        grad_y = grad_proxy.reshape(x.shape)
+        grad_s = torch.zeros_like(x)
+        if _backward_kernel_takes(x, grad_s, grad_y):
+            dx, dw = _kernel_backward(grad_s, grad_y, x, w, rstd, ctx.needs_input_grad[1])
+        else:
+            dx, dw = _reference_backward(grad_s, grad_y, x, w, rstd, ctx.needs_input_grad[1])
+        return (
+            dx if ctx.needs_input_grad[0] else None,
+            dw if ctx.needs_input_grad[1] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _reference_forward_into(s: torch.Tensor, eps: float, rstd: torch.Tensor) -> None:
+    """The norm moment of :func:`_reference_forward` over an already-added ``s``, writing ``rstd`` ([rows, 1]) in
+    place. No bf16 ``y`` is materialized: the emit reference quantizes the values the kernel rounds."""
+    s_f32 = s.float()
+    variance = s_f32.pow(2).mean(-1, keepdim=True)
+    rstd.copy_(torch.rsqrt(variance + eps))
+
+
+def add_rms_norm_emit8(x: torch.Tensor, r: torch.Tensor, norm: torch.nn.Module, scale):
+    """The fused pair emitting the norm output's E4M3 operand through the projections' shared delayed ``scale``.
+
+    Returns ``(s, operand)`` with ``s`` the next residual and ``operand`` the FP8Operand the consuming projections
+    take in place of the bf16, or ``None`` when ``scale`` cannot emit this call (unprimed, no buffers, or inside a
+    capture that has none): the caller runs the stock pair and the projections cast the bf16.
+    """
+    rows, n_cols = x.view(-1, x.shape[-1]).shape
+    buffers = scale.begin_emit(rows, n_cols, x)
+    if buffers is None:
+        return None
+    row8, tr8, deq, proxy = buffers
+    s, edge = FusedAddRMSNormEmit8.apply(x, r, norm.weight, norm.variance_epsilon, scale, row8, tr8, deq, proxy)
+    return s, FP8Operand(row8, tr8, deq, edge)
+
+
+def rms_norm_emit8(x: torch.Tensor, norm: torch.nn.Module, scale):
+    """The input layernorm emitting its output's E4M3 operand through ``scale``: the operand as the single graph
+    output, or ``None`` on the same conditions :func:`add_rms_norm_emit8` declines."""
+    rows, n_cols = x.view(-1, x.shape[-1]).shape
+    buffers = scale.begin_emit(rows, n_cols, x)
+    if buffers is None:
+        return None
+    row8, tr8, deq, proxy = buffers
+    edge = RMSNormEmit8.apply(x, norm.weight, norm.variance_epsilon, scale, row8, tr8, deq, proxy)
+    return FP8Operand(row8, tr8, deq, edge)
