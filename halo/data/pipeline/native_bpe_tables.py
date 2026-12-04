@@ -5,8 +5,8 @@ import contextlib
 import hashlib
 import json
 import operator
-import os
 import sys
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -145,7 +145,7 @@ def _tables(spec: dict) -> dict | None:
 # The tables native_bpe_open reads, in its order, then its counts.
 TABLES = "byte_ids merges words word_offsets word_ids added_text added_offsets added_ids buckets single".split()  # noqa: SIM905
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths, then the split settings
-_TABLES_FORMAT = "native_bpe tables 5\n"  # names the layout below in the saved file's hash
+_TABLES_FORMAT = "native_bpe tables 6\n"  # names the layout below in the saved file's hash
 
 
 def _checked(tables: dict) -> dict:
@@ -168,12 +168,22 @@ def read_tables(text: str | bytes, read: Callable[[str | bytes], dict | None] | 
     return _tables((read and read(text)) or json.loads(text))
 
 
+def _table_digest(name: str, tables: dict) -> bytes:
+    digest = hashlib.sha256(name.encode())
+    for key, array in sorted(tables.items()):
+        digest.update(repr((key, array.dtype.str, array.shape)).encode())
+        digest.update(memoryview(array.reshape(-1)).cast("B"))
+    return digest.digest()
+
+
 def load_tables(saved: Path) -> dict | None:
     """Tables :func:`save_tables` wrote, {} for a configuration it saved as skipped, None when the file is missing
     or damaged."""
     try:
         with np.load(saved) as stored:
-            tables = {name: stored[name] for name in stored.files}
+            tables = {name: stored[name] for name in stored.files if name != "digest"}
+            if stored["digest"].tobytes() != _table_digest(saved.name, tables):
+                raise ValueError("the table data does not match its saved digest")
         return _checked(tables) if tables else {}
     except FileNotFoundError:
         return None
@@ -184,10 +194,15 @@ def load_tables(saved: Path) -> dict | None:
 
 def save_tables(tables: dict | None, saved: Path) -> None:
     """Writes ``tables`` (None: a skipped configuration) whole or not at all; a read only scratch writes nothing."""
-    with contextlib.suppress(OSError):
-        partial = saved.with_suffix(f".{os.getpid()}.npz")
-        np.savez(partial, **(_checked(tables) if tables else {}))
+    partial = saved.with_suffix(f".{uuid.uuid4().hex}.npz")
+    arrays = _checked(tables) if tables else {}
+    digest = np.frombuffer(_table_digest(saved.name, arrays), dtype=np.uint8)
+    try:
+        np.savez(partial, digest=digest, **arrays)
         partial.replace(saved)
+    except OSError:
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
 
 
 def saved_tables(
