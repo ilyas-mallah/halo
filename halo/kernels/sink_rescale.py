@@ -158,3 +158,11 @@ def fused_sink_rescale(share: torch.Tensor, rows: tuple[torch.Tensor, ...]) -> t
     """``(cat(rows)[:, :, :length].float() * share.unsqueeze(-1)).to(rows[0].dtype).transpose(1, 2).contiguous()`` as
     one launch per row and head tile, writing the token-major layout directly."""
     return _FusedSinkRescale.apply(share, *rows)
+
+
+def warm_fused_sink_rescale_kernels(device: torch.device, dtype: torch.dtype, head_dim: int) -> None:
+    """Compile the forward and backward kernels for one output dtype and head width; lengths and head counts are
+    unspecialized runtime arguments, so these binaries serve every call."""
+    share = torch.zeros(1, 1, 2, device=device, requires_grad=True)
+    row = torch.zeros(1, 1, 2, head_dim, dtype=dtype, device=device, requires_grad=True)
+    torch.autograd.grad(fused_sink_rescale(share, (row,)).sum(), (share, row))

@@ -6,6 +6,7 @@ import pytest
 import torch
 from transformers.loss.loss_utils import ForCausalLMLoss
 
+from halo.kernels.block_residual import _shape_supported
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -21,7 +22,20 @@ _SUPPORTS = (
     "supports_fused_gated_output",
     "supports_fused_residual_add",
 )
-_COMMON_KERNELS = {"rms", "l2", "scaled_l2", "swiglu", "gated_output", "residual", "downcast", "flce"}
+# A block residual read by query count: one for a sublayer's input, three for a full layer's q/k/v, four for a message.
+_COMMON_KERNELS = {
+    "rms",
+    "l2",
+    "scaled_l2",
+    "swiglu",
+    "gated_output",
+    "residual",
+    "downcast",
+    "flce",
+    "read_1",
+    "read_3",
+}
+_LOOP_KERNELS = _COMMON_KERNELS | {"gate", "read_4"}
 
 
 def _eager_swiglu(gate, up, gate_softcap, up_softcap):
@@ -37,6 +51,13 @@ def _eager_gate_lerp(forget, gain, hidden, message):
     return (1.0 - forget) * hidden + gain * message
 
 
+def _eager_block_residual(block_states, partial, query):
+    stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).float()
+    stacked = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + 1e-6)
+    weights = (stacked @ query.float().T * stacked.shape[-1] ** -0.5).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ stacked
+
+
 def _eager_head_loss(hidden_states, lm_head_weight, labels, final_logit_softcapping, **kwargs):
     logits = (hidden_states @ lm_head_weight.T).float()
     cap = final_logit_softcapping
@@ -44,11 +65,7 @@ def _eager_head_loss(hidden_states, lm_head_weight, labels, final_logit_softcapp
     return ForCausalLMLoss(logits, labels, logits.shape[-1], shift_labels=kwargs["shift_labels"])
 
 
-@pytest.mark.parametrize(
-    ("tiny", "expected"),
-    [("inkling2_text", _COMMON_KERNELS), ("inkling2_loop_text", _COMMON_KERNELS | {"gate"})],
-)
-def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, monkeypatch):
+def _reached_kernels(tiny, monkeypatch) -> set[str]:
     apply_inkling2_patches()
     tiny_family = TINY_MOE_FAMILIES[tiny]
     overrides = {"n_layers_per_attn_res_block": 2}
@@ -65,7 +82,7 @@ def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, 
     assert applied["rms_norm"] and applied["fused_linear_cross_entropy"]
     model = tiny_family_model(tiny_family, overrides=overrides)
 
-    reached = set()
+    reached: set[str] = set()
 
     def recorder(key, eager):
         def run(*args, **kwargs):
@@ -86,6 +103,13 @@ def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, 
         family, "fused_gated_output", recorder("gated_output", lambda x, gate: x * torch.sigmoid(gate))
     )
     monkeypatch.setattr(family, "fused_residual_add", recorder("residual", lambda a, b: a.float() + b.float()))
+    monkeypatch.setattr(family, "supports_fused_block_attention_residual", _shape_supported)
+
+    def block_residual(block_states, partial, query):
+        reached.add(f"read_{query.shape[0]}")
+        return _eager_block_residual(block_states, partial, query)
+
+    monkeypatch.setattr(family, "fused_block_attention_residual", block_residual)
     monkeypatch.setattr(family, "fused_residual_downcast", recorder("downcast", lambda a, b, dtype: (a + b).to(dtype)))
     monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", recorder("flce", _eager_head_loss))
 
@@ -93,7 +117,14 @@ def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, 
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     ids = torch.randint(3, 500, (1, 40))
     model(input_ids=ids, labels=ids).loss.backward()
-    assert reached == expected
+    return reached
+
+
+@pytest.mark.parametrize(
+    ("tiny", "expected"), [("inkling2_text", _COMMON_KERNELS), ("inkling2_loop_text", _LOOP_KERNELS)]
+)
+def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, monkeypatch):
+    assert _reached_kernels(tiny, monkeypatch) == expected
 
 
 @pytest.mark.parametrize("tiny", ("inkling2_text", "inkling2_loop_text"))
@@ -112,7 +143,8 @@ def test_warmup_routes_only_cuda_layouts(monkeypatch):
         ("gate_lerp", (torch.float32, 32)),
         ("gated_output", (torch.bfloat16, 64)),
         ("residual_add", (torch.bfloat16, 32)),
-        ("block_attention_residual", (torch.bfloat16, 16, 1, 3)),
+        ("block_attention_residual", (torch.bfloat16, torch.float32, torch.bfloat16, 16)),
+        ("sink_rescale", (torch.bfloat16, 128)),
     )
     reached = []
     for name, args in warmups:
