@@ -127,10 +127,35 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def supervised_rows(
+    hidden_states: torch.Tensor, labels: torch.Tensor, shift_labels: torch.Tensor | None, ignore_index: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows of ``hidden_states`` ``[B, S, H]` whose next-token target is trained, and those targets: position
+    ``t`` of a row scores label ``t + 1`` of the same row, so the last position of each row has none. Each position
+    of every batch beyond the first keeps its own row's label, which the flattened shifted label vector of
+    ``LigerForCausalLMLoss`` does not give. ``shift_labels``, where the caller supplies it, is taken per row as
+    given. The hidden gradient of a dropped row is zero, since the gather has no edge to it."""
+    if shift_labels is None:
+        row_targets = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].reshape(-1)
+    else:
+        row_targets = F.pad(shift_labels, (0, 1), value=ignore_index).reshape(-1)
+    rows = hidden_states.reshape(-1, hidden_states.shape[-1])
+    keep = row_targets != ignore_index
+    return rows[keep], row_targets[keep]
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    supervised_head: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them.
+    ``supervised_head`` hands the kernel only the rows with a trained target, as ``shift_labels``; the loss is the
+    same sum over the same positions, and an empty selection keeps every row, as the kernel chunks by row count."""
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -144,6 +169,13 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    if supervised_head:
+        rows, targets = supervised_rows(fused_hidden_states, labels, shift_labels, LABEL_IGNORE_INDEX)
+        if (
+            targets.numel()
+            and targets.numel() < fused_hidden_states.reshape(-1, fused_hidden_states.shape[-1]).shape[0]
+        ):
+            fused_hidden_states, labels, shift_labels = rows, None, targets
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -176,6 +208,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         skip_logits: bool | None = None,
+        supervised_head: bool = False,
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
@@ -205,7 +238,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, supervised_head
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

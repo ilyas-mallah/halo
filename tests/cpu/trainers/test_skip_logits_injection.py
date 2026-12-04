@@ -116,5 +116,45 @@ def test_toolkit_lce_forward_skip_logits_requires_labels():
     raise AssertionError("skip_logits=True without labels must raise ValueError")
 
 
+class SupervisedHeadModel(FlcePatchedModel):
+    def forward(self, input_ids=None, labels=None, skip_logits=None, supervised_head=False, **kwargs):
+        return None
+
+
+def add_forward_inputs(model, inputs, loss_type="nll", prediction_loss_only=None):
+    trainer = make_trainer(model)
+    trainer.aux_loss_enabled = False
+    trainer.args.prediction_loss_only = None
+    trainer.compute_metrics = None
+    trainer.preprocess_logits_for_metrics = None
+    trainer.args.loss_type = loss_type
+    trainer._add_trl_forward_inputs(inputs, prediction_loss_only)
+    return inputs
+
+
+def test_supervised_head_added_for_a_forward_that_takes_it():
+    inputs = add_forward_inputs(SupervisedHeadModel(), {"input_ids": LABELS, "labels": LABELS})
+    assert inputs["supervised_head"] is True
+
+
+def test_supervised_head_left_out_where_it_cannot_apply():
+    plain = add_forward_inputs(FlcePatchedModel(), {"input_ids": LABELS, "labels": LABELS})
+    shifted = add_forward_inputs(
+        SupervisedHeadModel(), {"input_ids": LABELS, "labels": LABELS, "shift_labels": LABELS}
+    )
+    scaled = add_forward_inputs(SupervisedHeadModel(), {"input_ids": LABELS, "labels": LABELS}, loss_type="dft")
+    unfused = add_forward_inputs(
+        SupervisedHeadModel().eval(), {"input_ids": LABELS, "labels": LABELS}, prediction_loss_only=False
+    )
+    assert "supervised_head" not in plain
+    assert "supervised_head" not in shifted
+    assert "supervised_head" not in scaled
+    assert "supervised_head" not in unfused
+
+
+def test_toolkit_lce_forward_takes_supervised_head():
+    assert "supervised_head" in inspect.signature(build_lce_forward()).parameters
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

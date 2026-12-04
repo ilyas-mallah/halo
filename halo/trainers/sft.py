@@ -180,7 +180,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
-        Liger, the skip-logits verdict, token accuracy and DFT's token scaling."""
+        Liger, the skip-logits verdict, token accuracy, DFT's token scaling and the supervised-only head."""
         if self.aux_loss_enabled:
             inputs["output_router_logits"] = True
         if self.args.use_liger_kernel:
@@ -195,6 +195,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             )
             inputs["return_token_accuracy"] = True
             inputs["use_token_scaling"] = self.args.loss_type == "dft"
+            # The fused loss projects the head on supervised positions alone; a collator's own ``shift_labels`` and
+            # DFT's token scaling keep every row, as does a forward without the parameter.
+            if (
+                inputs["skip_logits"]
+                and "labels" in inputs
+                and "shift_labels" not in inputs
+                and not inputs["use_token_scaling"]
+                and self._forward_accepts_supervised_head
+            ):
+                inputs["supervised_head"] = True
 
     def _pad_to_cp_multiple(self, inputs) -> None:
         """Pad sequence columns in place to a multiple of ``cp_size``, with the tokenizer's pad id (never vocabulary
@@ -264,6 +274,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         model = self._top_level_model()
         try:
             return "skip_logits" in inspect.signature(model.forward).parameters
+        except (TypeError, ValueError):
+            return False
+
+    @cached_property
+    def _forward_accepts_supervised_head(self) -> bool:
+        """Whether forward is Halo's ``lce_forward`` that gathers supervised rows on request; read at the first
+        forward that asks, so both the class-level patch and TRL's instance-level re-application are visible."""
+        model = self._top_level_model()
+        try:
+            return "supervised_head" in inspect.signature(model.forward).parameters
         except (TypeError, ValueError):
             return False
 
