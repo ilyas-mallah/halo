@@ -175,3 +175,7 @@ def test_a_group_stages_one_pair_whatever_its_tensor_count(group_size):
     assert refilled[0] is index and refilled[1] is hparams
     fresh = _launch_tables([param.update(f"layer.{i}.weight", 2) for i, param in enumerate(params)])[0]
     assert torch.equal(refilled[0], fresh)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

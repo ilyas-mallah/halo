@@ -240,3 +240,7 @@ def test_each_deferred_scale_lands_in_one_fixed_buffer(graph):
         optimizer.defer_grad_scale(scale)
         assert optimizer._grad_scale is optimizer._grad_scale_buffer is not scale
         assert torch.equal(optimizer._grad_scale, scale)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

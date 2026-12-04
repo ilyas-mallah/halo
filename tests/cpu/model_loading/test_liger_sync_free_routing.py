@@ -73,3 +73,7 @@ def test_without_a_step_graph_every_sum_keeps_liger(routes):
     configure_sync_free_cross_entropy(False)
     _call(reduction="sum")
     assert taken == ["liger"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
