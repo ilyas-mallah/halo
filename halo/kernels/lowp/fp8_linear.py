@@ -1,70 +1,54 @@
 """Tensor scaled E4M3FN GEMMs for bias free BF16 decoder projections.
 
 One learning step of a projection is three GEMMs, ``x @ W.T``, ``g @ W`` and ``g.T @ x``, and each one's operands are
-cast once by a fused Triton kernel that writes the row major and the transposed FP8 copy in a single read
+cast by a fused Triton kernel that reads a BF16 tensor once per FP8 operand it needs
 (:mod:`halo.kernels.lowp.fp8_cast`). An activation's scale is the abs-max of its previous call, the delayed scaling the
-S4 sweep on one H200 timed at 1.79x BF16 on these shapes; a weight's is its own, measured once per optimizer step and
-cached for every micro batch of that step.
+S4 sweep on one H200 timed at 1.79x BF16 on these shapes. A weight is quantized by its own abs-max every call: the
+gradient accumulation this row runs is one micro batch an optimizer step, so a cache across micro batches has nothing to
+amortize and would hold 3.03 GiB an orientation for the whole step.
 
-The shape gate is the sweep's verdict, not a guess: FP8 beat BF16 on every Qwen3-4B projection that is wide in both
-orientations, the 1024 column kv pair is where it did not, and the micro batch the sweep's own measured pipeline
-speedups cross one by :data:`COST_MARGIN` is :data:`MIN_TOKENS`, a log linear fit through the three batches it timed. A
-device older than SM90, an unaligned shape, or a cuBLAS that rejects the scaled matmul falls back to BF16 for the whole
-projection and logs it, so one config reruns on a B200 by declining.
+Nothing FP8 outlives the GEMM that reads it. The forward keeps the BF16 input and weight autograd already had, the
+abs-max each cast divided by, and the two dequantization scales; the backward replays the transposed copy each GEMM
+needs with :func:`halo.kernels.lowp.fp8_cast.cast_transposed` at the amax the forward used, so the operands are the ones
+a step that kept its FP8 copies would have. The most a backward holds at once is the gradient pair and one operand cast,
+which :func:`_backward_bytes` prices against free device memory before the first cast.
 
-What a step holds is a memory budget, decided once an optimizer step against the card's free bytes: the two FP8 copies of
-every eligible weight and the transposed copy of every eligible activation autograd keeps. A step whose estimate, plus
-the growth the previous step showed above what is allocated now, plus the 8 GiB the kit's batch probe leaves free for the
-base's own peak, does not fit, keeps the same FP8 arithmetic and casts its operands again instead of holding them: the
-quantization of a tensor is the same either way, so the loss does not move and only the speed and the peak do.
+The shape gate is the sweep's verdict in cost form: the BF16 rate it measured against the FP8 one, plus the cast traffic
+and launches a step of this shape costs. It declines the narrow kv pair, which the sweep timed at 0.85x to 1.13x, and
+every micro batch whose saving the casts eat, so a point that does not win keeps BF16. A device older than SM90, an
+unaligned shape, a workspace that does not fit, or a cuBLAS that rejects the scaled matmul falls back to BF16 for the
+whole projection and logs it, so one config reruns on a B200 by declining.
 """
 
 from __future__ import annotations
 
 import logging
-import math
-import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.kernels.lowp.fp8_cast import abs_max, cast, fused_casts, scalar
-from halo.kernels.lowp.quantization import E4M3_MAX, WeightVersionCache
+from halo.kernels.lowp.fp8_cast import abs_max, cast, cast_transposed, fused_casts, scalar
 
 logger = logging.getLogger(__name__)
 
-# What the S4 shape sweep on one H200 measured, job : the pipeline speedup over BF16 of one
-# projection's three GEMMs, with one weight cast charged a step, at the three micro batches it timed. Below the smallest
-# of them the sweep has no measurement, so the fit says where the cast chain has eaten the GEMM's saving.
-MEASURED_PIPELINE = ((1024, 1.15), (4096, 1.40), (16384, 1.58))
+# The dense rates the S4 shape sweep on one H200 measured, job . BF16 ran 0.68 to 1.19 PFLOP/s
+# over the timed shapes and the gate takes the low end, so it declines a shape the sweep accepted rather than the other
+# way round. FP8 fast accumulated measured 1.6x to 1.9x the BF16 time of the same operand; 1.15 PFLOP/s is 1.65x of the
+# BF16 figure. The fused cast moved 6.5 GB of weight operands in 2.2 ms, 3 TB/s, and 4.5 TB/s is its H200 peak. A launch
+# is 2 us of the time a step pays for the kernels around it.
+_BF16_FLOPS = 0.70e15
+_FP8_FLOPS = 1.15e15
+_CAST_BANDWIDTH = 4.5e12
+_LAUNCH_SECONDS = 2e-6
+# The sweep's narrow projections underfill the FP8 tiles relative to its wide ones: every shape below 2048 columns lost
+# more of its FP8 advantage than its GEMM size predicts, and above it the loss is flat.
+_FULL_RATE_WIDTH = 16 * 128
 # The saving a call has to clear by, above the sweep's 3 percent run to run spread.
-COST_MARGIN = 0.10
-# The narrowest projection that wins: the kv pair is 1024 wide, where the sweep measured 0.85x at 1024 tokens and 1.11x
-# at 4096 with the gradient cast left out of its pipeline, and the cast charged puts both inside the cost of converting.
-MIN_FEATURES = 2048
+_COST_MARGIN = 0.10
 # torch._scaled_mm's operand alignment.
-ALIGNMENT = 16
-
-
-def _crossover() -> float:
-    """The micro batch at which the sweep's measured pipeline speedups cross ``1 + COST_MARGIN``.
-
-    A log linear fit through :data:`MEASURED_PIPELINE`'s points, extrapolated below the smallest batch the sweep timed,
-    which is where a cast chain proportional to the tokens stops paying for a GEMM's saving. The rule this replaces was a
-    4096 token floor with no derivation behind it."""
-    (first_m, first_ratio), (second_m, second_ratio) = MEASURED_PIPELINE[0], MEASURED_PIPELINE[1]
-    slope = (second_ratio - first_ratio) / (math.log(second_m) - math.log(first_m))
-    return math.exp(math.log(first_m) - ((first_ratio - 1 - COST_MARGIN) / slope))
-
-
-# The smallest micro batch FP8 is measured to win above the margin at, in tokens: 776 from the fit, rounded up.
-MIN_TOKENS = math.ceil(_crossover())
-# The free bytes a step leaves for the base's own peak. The kit's batch probe sizes a `batch: max` point on the base and
-# the head then runs that batch, and it leaves 7 to 8.5 GiB free there, so a head that takes more than that turns a point
-# the base fits into one it does not, which the row verdict counts against the head.
-HEADROOM_BYTES = 8 * 2**30
+_ALIGNMENT = 16
 # What a cuBLAS refusal of a scaled matmul says, against a real fault that must propagate.
 _UNSUPPORTED_MARKERS = ("CUBLAS_STATUS_NOT_SUPPORTED", "not supported")
 
@@ -75,51 +59,81 @@ def _unsupported(error: RuntimeError) -> bool:
     return isinstance(error, NotImplementedError) or any(marker in text for marker in _UNSUPPORTED_MARKERS)
 
 
-# Every retyped projection, so a step can price what holding its FP8 objects would cost without walking the model.
-_CONVERTED: weakref.WeakSet = weakref.WeakSet()
+def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool) -> bool:
+    """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
-
-def _step_estimate(tokens: int) -> int:
-    """The bytes a step holds in FP8 objects if it holds them: two FP8 copies of every eligible weight.
-
-    The transposed copy of an activation is not in the estimate because holding it is not worth its memory: it is one
-    byte an element of every projection's input, 10 of the 16 GiB the A/B at 4096x4 added at 16384 tokens a micro batch,
-    and re-casting it in backward from the BF16 input autograd already keeps costs a fused cast of a few milliseconds.
+    The GEMM's own time is the operand count over a measured rate, FP8 discounted by how narrow the projection is. The
+    cast traffic is what a step of this shape reads and writes: the weight once with its amax, the input once, and with
+    a backward the gradient pair plus the transposed weight and input the two backward GEMMs need.
     """
-    del tokens
-    weights = 0
-    for linear in list(_CONVERTED):
-        cols, contraction = linear.weight.shape[0], linear.weight.shape[1]
-        if min(contraction, cols) < MIN_FEATURES:
-            continue
-        weights += 2 * cols * contraction
-    return weights
+    weights = contraction * cols
+    inputs = rows * contraction
+    gradients = rows * cols
+    flops = (6 if fp8_backward else 2) * rows * weights
+    bf16_time = flops / _BF16_FLOPS
+    width_efficiency = min(contraction, cols, _FULL_RATE_WIDTH) / _FULL_RATE_WIDTH
+    fp8_time = flops / (_FP8_FLOPS * width_efficiency)
+    # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
+    if fp8_backward:
+        cast_bytes = 8 * weights + 6 * inputs + 4 * gradients
+        launches = 7
+    else:
+        cast_bytes = 5 * weights + 3 * inputs
+        launches = 4
+    fp8_time += cast_bytes / _CAST_BANDWIDTH + launches * _LAUNCH_SECONDS
+    return fp8_time <= bf16_time * (1 - _COST_MARGIN)
 
 
-def _holds(tokens: int) -> bool:
-    """Whether a step may hold its FP8 objects.
+def _workspace_fits(like: torch.Tensor, needed: int) -> bool:
+    """Whether ``needed`` bytes of scratch fit free device memory plus what the allocator already holds and can reuse."""
+    device = like.device
+    free, _total = torch.cuda.mem_get_info(device)
+    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return needed <= free + cached
 
-    The free bytes have to cover the estimate, the growth the last step showed (its high water mark over what is
-    allocated now, which for a step whose peak lands at the end is that step's own growth) and :data:`HEADROOM_BYTES`.
-    A step that declines is not a slower path through different arithmetic: every cast of a tensor is a pure function of
-    that tensor and its scale, so the operands, the GEMMs and the loss are the ones the holding step would have."""
-    if not torch.cuda.is_available():
-        return False
-    free, _total = torch.cuda.mem_get_info()
-    growth = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
-    if growth <= 0:
-        # The first step of a run: nothing has peaked above what is allocated now, so the growth this step will ask for is
-        # unknown and the budget has nothing to hold the estimate against. Decline it and let the second step decide on a
-        # real measurement, which costs one step of a hundred at worst.
-        return False
-    return _step_estimate(tokens) + growth + HEADROOM_BYTES <= free
+
+def _backward_bytes(rows: int, contraction: int, cols: int, *, dgrad: bool, wgrad: bool, copy_grad: bool) -> int:
+    """The most a backward holds at once, in bytes: the gradient pair and one GEMM's operand casts.
+
+    The dgrad cast is dropped before the wgrad cast is made, and the BF16 input and weight are the forward's own. A
+    gradient that is not contiguous is copied first, which is the only buffer that lives across both casts.
+    """
+    gradient = rows * cols
+    inputs = rows * contraction
+    weights = contraction * cols
+    dgrad_bytes = gradient + weights + 2 * inputs if dgrad else 0
+    wgrad_bytes = gradient + inputs + 2 * weights if wgrad else 0
+    return (2 * gradient if copy_grad else 0) + max(
+        2 * gradient if wgrad else gradient,
+        dgrad_bytes + (gradient if wgrad else 0),
+        wgrad_bytes + (2 * inputs if dgrad else 0),
+    )
+
+
+def _forward_bytes(rows: int, contraction: int, cols: int) -> int:
+    """What a forward holds at once, in bytes: the input's cast, the weight's, and the BF16 output the GEMM writes."""
+    return rows * contraction + contraction * cols + 2 * rows * cols
+
+
+def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor, *, fp8_backward: bool = True) -> bool:
+    """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
+    own requirements, and the cost model's verdict."""
+    return (
+        rows > 0
+        and min(contraction, cols) > 0
+        and contraction % _ALIGNMENT == 0
+        and cols % _ALIGNMENT == 0
+        and (not fp8_backward or rows % _ALIGNMENT == 0)
+        and fused_casts(like)
+        and _cost_wins(rows, contraction, cols, fp8_backward)
+    )
 
 
 def _scaled(a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor) -> torch.Tensor:
     """``a @ b`` in FP8 with tensor scales, fast accumulated.
 
     cuBLASLt takes only a row major first operand and a column major second one, so ``a`` is the contiguous FP8 tensor
-    and ``b`` is a transposed view of one, which is why each cast writes its tensor in both orientations.
+    and ``b`` is a transposed view of one, which is why a cast can write either orientation alone.
     """
     return torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
         a, b, scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=True
@@ -139,71 +153,27 @@ class _DelayedScale:
     def like(cls, tensor: torch.Tensor) -> _DelayedScale:
         return cls(amax=scalar(0.0, tensor), next_amax=scalar(0.0, tensor))
 
-    def cast(self, x: torch.Tensor, *, extended: bool) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        """Cast ``x`` at this tensor's delayed scale, carrying the abs-max it measures into the next call."""
+    def cast(
+        self, x: torch.Tensor, *, extended: bool, used_amax: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Cast ``x`` at this tensor's delayed scale, carrying the abs-max it measures into the next call.
+
+        ``used_amax`` takes the abs-max this call divided by, which a backward needs to replay the same operand.
+        """
         if not self.primed:
             abs_max(x, self.amax)
             self.primed = True
-        quantized, transposed, deq = cast(x, self.amax, carried=self.next_amax, extended=extended)
+        row, transposed, deq = cast(x, self.amax, carried=self.next_amax, extended=extended, used_amax=used_amax)
         self.amax, self.next_amax = self.next_amax, self.amax
-        return quantized, transposed, deq
-
-
-def _weight_operands(
-    state: FP8State, weight: torch.Tensor, hold: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The weight in both FP8 orientations and its scale, quantized once per optimizer step when the step holds them.
-
-    Keyed on ``_version``, as :func:`halo.kernels.lowp.quantization.cached_fake_quant` keys an expert's: the fused AdamW
-    this row runs updates a parameter in place, which bumps it. A non-leaf weight, a master copy's cast, is quantized
-    every call because its ``id`` churns at a constant version. A step that does not hold its objects casts the weight
-    again, and the caller drops the row major copy as soon as the fprop GEMM has taken it."""
-    fingerprint = (weight._version, weight.device, weight.dtype, weight.shape)
-    if weight.is_leaf:
-        cached = state.weight_cache.get(weight, fingerprint)
-        if cached is not None:
-            row, transposed, deq = cached
-            return row, transposed, deq
-    amax = scalar(0.0, weight)
-    abs_max(weight, amax)
-    row, transposed, deq = cast(weight, amax, extended=True)
-    if not isinstance(transposed, torch.Tensor):
-        raise TypeError("A weight cast always writes the transposed operand the dgrad GEMM needs.")
-    if weight.is_leaf and hold:
-        state.weight_cache.put(weight, fingerprint, (row, transposed, deq))
-    return row, transposed, deq
-
-
-def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor) -> bool:
-    """Whether a GEMM of this shape wins in FP8 on this device: the sweep's crossover micro batch, its narrowest winning
-    projection, and the operand alignment."""
-    return (
-        fused_casts(like)
-        and rows >= MIN_TOKENS
-        and min(contraction, cols) >= MIN_FEATURES
-        and contraction % ALIGNMENT == 0
-        and cols % ALIGNMENT == 0
-    )
+        return row, transposed, deq
 
 
 @dataclass
 class FP8State:
-    """A projection's scaling state: one delayed scale for its activations, one for its gradients, its weight cache for
-    the step, and whether this step holds the objects at all."""
+    """A projection's scaling state: one delayed scale for its activations and one for its gradients."""
 
     activation: _DelayedScale
     gradient: _DelayedScale
-    weight_cache: WeightVersionCache = field(default_factory=WeightVersionCache)
-    hold: bool = False
-    hold_version: int = -1
-
-    def holds(self, weight: torch.Tensor, tokens: int) -> bool:
-        """Whether this step holds its FP8 objects, asked once an optimizer step: the weight's ``_version`` bumps when
-        the fused AdamW updates it, and every projection of a step sees the same answer."""
-        if self.hold_version != weight._version:
-            self.hold = _holds(tokens)
-            self.hold_version = weight._version
-        return self.hold
 
 
 def _bf16_grads(
@@ -215,59 +185,72 @@ def _bf16_grads(
 
 
 class _FP8LinearFunction(torch.autograd.Function):
-    """One projection's forward and backward on FP8 operands, with BF16 for a GEMM the device declines."""
+    """One projection's forward and backward on FP8 operands, keeping the BF16 operands and the scales only."""
 
     @staticmethod
     def forward(ctx, x, weight, state, fp8_backward):
         flat = x.reshape(-1, weight.shape[1])
         ctx.input_shape = x.shape
-        ctx.fp8_backward = fp8_backward
         ctx.state = state
-        ctx.fp8 = True
-        hold = state.holds(weight, flat.shape[0])
-        w8, w8t, sw = _weight_operands(state, weight, hold)
-        # The transposed activation copy is cast again in backward from the BF16 input autograd already keeps, instead of
-        # held for the step: one byte an element of every projection's input is the largest thing a holding step owns.
-        x8, _x8t, sx = state.activation.cast(flat, extended=False)
+        ctx.fp8_backward = False
+        weight_amax = scalar(0.0, weight)
+        abs_max(weight, weight_amax)
+        w8, _w8t, sw = cast(weight, weight_amax, extended=False)
+        input_amax = torch.empty_like(weight_amax) if fp8_backward else None
+        x8, _x8t, sx = state.activation.cast(flat, extended=False, used_amax=input_amax)
         try:
             out = _scaled(x8, w8.t(), sx, sw)
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
-            ctx.fp8 = False
             logger.warning(
                 "FP8 scaled matmul rejected for (%d, %d, %d). Using BF16 for this projection.",
                 flat.shape[0],
                 weight.shape[0],
                 weight.shape[1],
             )
-            ctx.save_for_backward(flat, weight)
-            return (flat @ weight.t()).reshape(*x.shape[:-1], weight.shape[0])
-        del x8, w8
-        # The BF16 input, which is the tensor the BF16 path saves too, plus the two FP8 operands a dgrad and a wgrad need.
-        ctx.save_for_backward(x, weight, w8t, sx, sw)
+            del x8, w8
+            out = flat @ weight.t()
+        else:
+            ctx.fp8_backward = fp8_backward
+        if ctx.fp8_backward:
+            # The BF16 operands autograd already keeps, the abs-max each forward cast used, and the two scales: the
+            # transposed operands the backward GEMMs need are cast again from the first two.
+            ctx.save_for_backward(x, weight, input_amax, weight_amax, sx, sw)
+        else:
+            ctx.save_for_backward(x, weight)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad):
         needs = [ctx.needs_input_grad[0], ctx.needs_input_grad[1]]
-        if not ctx.fp8:
-            # The forward GEMM itself was declined, so the BF16 operands are what it saved.
-            flat, weight = ctx.saved_tensors
-            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad.reshape(-1, weight.shape[0]))
-        x, weight, w8t, sx, sw = ctx.saved_tensors
+        x, weight, *scales = ctx.saved_tensors
         flat = x.reshape(-1, weight.shape[1])
         grad = grad.reshape(-1, weight.shape[0])
         if not ctx.fp8_backward:
+            # The forward GEMM itself was declined, so the BF16 operands are what it saved.
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
-        # Cast the transposed copy the wgrad needs at the scale the forward cast used: the same arithmetic on the same
-        # input the forward saw, so the step's operands do not depend on whether it held anything.
-        _, x8t, _ = cast(flat, sx * E4M3_MAX, extended=True)
-        g8, g8t, sg = ctx.state.gradient.cast(grad, extended=True)
+        if grad.is_cuda and not _workspace_fits(
+            grad,
+            _backward_bytes(
+                grad.shape[0],
+                weight.shape[1],
+                weight.shape[0],
+                dgrad=needs[0],
+                wgrad=needs[1],
+                copy_grad=not grad.is_contiguous(),
+            ),
+        ):
+            logger.debug("FP8 backward workspace exceeds available memory. Using BF16 for this projection.")
+            return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)
+
+        input_amax, weight_amax, sx, sw = scales
         try:
-            # g @ W takes W column major, which is the transposed copy's own transpose; the same for x in g.T @ x.
-            grad_x = _scaled(g8, w8t.t(), sg, sw) if needs[0] else None
-            grad_weight = _scaled(g8t, x8t.t(), sg, sx) if needs[1] else None
+            g8, g8t, sg = ctx.state.gradient.cast(grad.contiguous(), extended=needs[1])
+            # The transposes are the ones the forward's casts would have written, replayed at the amax they used.
+            grad_x = _scaled(g8, cast_transposed(weight, weight_amax).t(), sg, sw) if needs[0] else None
+            del g8
+            grad_weight = _scaled(g8t, cast_transposed(flat, input_amax).t(), sg, sx) if needs[1] else None
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
@@ -286,7 +269,12 @@ class FP8Linear(nn.Linear):
         if self.bias is not None or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
             return F.linear(x, weight, self.bias)
         flat = x.reshape(-1, weight.shape[1])
-        if not eligible(flat.shape[0], flat.shape[1], weight.shape[0], flat):
+        rows, contraction = flat.shape
+        cols = weight.shape[0]
+        if not weight.is_contiguous() or not eligible(rows, contraction, cols, flat, fp8_backward=self.fp8_backward):
+            return F.linear(x, weight, self.bias)
+        if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols)):
+            logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
             return F.linear(x, weight, self.bias)
         state = self.__dict__.get("_fp8_state")
         if state is None:
@@ -300,4 +288,3 @@ class FP8Linear(nn.Linear):
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
         linear.__class__ = cls
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
-        _CONVERTED.add(linear)
