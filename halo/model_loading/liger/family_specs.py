@@ -247,13 +247,15 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head, but applies the
     # llama-cast `LigerRMSNorm` to a norm multiplying its weight in fp32 before the cast back, Gemma's mode, so the
     # norm is taken over on torch's fused kernel. Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU
-    # through its own fused kernel.
+    # through its own fused kernel. The head is fused by default: the `[B*S, 201088]` logits plane is 6.1 GiB in bf16
+    # at 16,384 tokens a rank, the largest transient of the row's step, and the fused head builds one chunk of it.
     LigerFamilySpec(
         model_types=("gpt_oss",),
         modeling_module="transformers.models.gpt_oss.modeling_gpt_oss",
         rms_norm=("GptOssRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        flce_default=True,
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),

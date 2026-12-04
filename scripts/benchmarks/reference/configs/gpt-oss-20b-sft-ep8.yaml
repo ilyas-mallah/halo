@@ -9,9 +9,6 @@ model_init_kwargs:
   router_aux_loss_coef: 0.001
 reset_sinks: true
 use_liger_kernel: true
-liger_kernel_config:
-  cross_entropy: false
-  fused_linear_cross_entropy: true
 chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
 force_chat_template: true
 assistant_message_template: <|start|>assistant<|channel|>final<|message|>
