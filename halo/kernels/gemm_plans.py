@@ -191,11 +191,12 @@ def operand_leading_dimensions(op_a: Op, op_b: Op, m: int, n: int, k: int) -> tu
     return (k if op_a == "N" else m, n if op_b == "N" else k, n)
 
 
-def plans_enabled(environ: Mapping[str, str] | None = None, switch: str = ENABLE_ENV) -> bool:
-    """The kill switch, default on: an absent or blank value keeps the table."""
+def plans_enabled(environ: Mapping[str, str] | None = None, switch: str = ENABLE_ENV, default: bool = True) -> bool:
+    """Whether the switch lets a table in: ``default`` when it is absent or blank, else off for ``0``, ``false``, ``no``
+    and ``off`` and on for anything else."""
     raw = (os.environ if environ is None else environ).get(switch)
     if raw is None or not raw.strip():
-        return True
+        return default
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
@@ -299,13 +300,14 @@ def load_plan_table(
     tolerance: float = NUMERIC_TOLERANCE,
     switch: str = ENABLE_ENV,
     bound_to_env: bool = True,
+    default_on: bool = True,
 ) -> PlanTable:
     """Read a table and decide whether this process may run from it. Never raises: every refusal is a reason on an
     unusable table, which the run path treats as the stock cuBLAS heuristic. ``calls`` is the model's call count per
     shape in one step, the bf16 inventory unless the table is another one's. ``bound_to_env`` refuses a table whose
     workspace is not the one ``CUBLASLT_WORKSPACE_SIZE`` asks for, which a router that hands its plans a workspace of its
-    own does not need."""
-    if not plans_enabled(environ, switch):
+    own does not need. ``default_on`` is what an unset ``switch`` means."""
+    if not plans_enabled(environ, switch, default_on):
         return PlanTable(reason=f"{switch} is off")
     raw = read_table_file(path)
     if not raw:

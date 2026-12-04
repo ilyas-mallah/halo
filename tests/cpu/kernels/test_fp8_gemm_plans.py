@@ -101,6 +101,7 @@ def _load(path, **kwargs) -> gemm_plans.PlanTable:
         calls=gemm_plans.fp8_inventory(),
         tolerance=gemm_plans.FP8_NUMERIC_TOLERANCE,
         switch=gemm_plans.FP8_ENABLE_ENV,
+        default_on=True,
         **kwargs,
     )
 
@@ -662,6 +663,34 @@ def test_every_shipped_fp8_plan_saves_more_than_it_costs_the_host():
         saving = body["stock_us"] - body["us"]
         assert saving >= probe.CONFIRM_MIN_SAVING_US, f"{key} saves {saving:.1f} us a call"
         assert body["max_rel_err"] == 0.0, f"{key} differs from torch's own result"
+
+
+def test_the_fp8_table_is_off_until_the_switch_is_set(tmp_path, monkeypatch):
+    """The table measured no gain in a chain of FP8 blocks and a loss where the host bounds the step, so an unset switch
+    leaves ``torch._scaled_mm`` in charge and ``1`` opts in."""
+    path = _write_table(tmp_path, {_KEY: _entry()})
+
+    def load(environ):
+        return gemm_plans.load_plan_table(
+            path,
+            observed=_fingerprint(),
+            environ=environ,
+            calls=gemm_plans.fp8_inventory(),
+            tolerance=gemm_plans.FP8_NUMERIC_TOLERANCE,
+            switch=gemm_plans.FP8_ENABLE_ENV,
+            bound_to_env=False,
+            default_on=False,
+        )
+
+    assert not load({}).usable and gemm_plans.FP8_ENABLE_ENV in load({}).reason
+    assert load({gemm_plans.FP8_ENABLE_ENV: "1"}).usable
+    assert not load({gemm_plans.FP8_ENABLE_ENV: "0"}).usable
+
+
+def test_the_installer_leaves_torch_in_charge_when_the_switch_is_unset(monkeypatch):
+    monkeypatch.delenv(gemm_plans.FP8_ENABLE_ENV, raising=False)
+    table = fp8_gemm_plans.install_fp8_gemm_plans()
+    assert not table.usable and fp8_gemm_plans._table is None
 
 
 if __name__ == "__main__":

@@ -231,6 +231,7 @@ def run_host(args: argparse.Namespace) -> int:
         calls=gemm_plans.fp8_inventory(),
         tolerance=gemm_plans.FP8_NUMERIC_TOLERANCE,
         switch=gemm_plans.FP8_ENABLE_ENV,
+        default_on=True,
         bound_to_env=False,
     )
     report_line("S6_HOST_TABLE ", {"summary": table.summary(), "usable": table.usable})
@@ -364,6 +365,7 @@ def run_layers(args: argparse.Namespace) -> int:
         calls=gemm_plans.fp8_inventory(),
         tolerance=gemm_plans.FP8_NUMERIC_TOLERANCE,
         switch=gemm_plans.FP8_ENABLE_ENV,
+        default_on=True,
         bound_to_env=False,
     )
     report_line("S6_LAYERS_TABLE ", {"summary": table.summary(), "usable": table.usable, "gpu": gpu_identity()})

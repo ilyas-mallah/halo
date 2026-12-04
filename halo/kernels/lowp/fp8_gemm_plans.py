@@ -48,6 +48,7 @@ def install_fp8_gemm_plans(table: PlanTable | None = None) -> PlanTable:
             tolerance=FP8_NUMERIC_TOLERANCE,
             switch=FP8_ENABLE_ENV,
             bound_to_env=False,
+            default_on=False,
         )
         if table is None
         else table
