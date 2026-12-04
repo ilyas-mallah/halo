@@ -33,6 +33,7 @@ _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line p
 # The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-pthread", "-Wl,-z,defs")
+_ARROW_WINDOW_IDS = 1 << 28
 _ahead: list = []  # the build this process started ahead of its loads
 _read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and where it leaves the tables
 
@@ -205,31 +206,60 @@ class NativeBpe:
     ) -> pa.Table | None:
         if column.type != pa.string() or column.nbytes >= 1 << 30:
             return _stock("direct Arrow text encoding requires a string column below 1 GiB")
-        inputs: list[pa.Array] = []
-        buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        ranges: list[_ArrowRange] = []
+        arrays: list[pa.ListArray] = []
+        window: list[tuple[pa.Array, int]] = []
+        scheduled = 0
         # A fixed row grain gives workers more ranges than threads, so the tail can consume uneven documents.
         for chunk in column.chunks:
-            validity, offsets, data = chunk.buffers()
-            bounds = np.frombuffer(offsets, dtype=np.int32)
+            chunk.validate(full=True)
+            bounds = np.frombuffer(chunk.buffers()[1], dtype=np.int32)
             for base in range(0, len(chunk), 256):
                 start, count = chunk.offset + base, min(len(chunk) - base, 256)
                 capacity = int(bounds[start + count]) - int(bounds[start]) + count
-                ids = np.empty(capacity, dtype=np.int32)
-                ends = np.empty(count + 1, dtype=np.int32)
-                refused = np.empty((count, 2), dtype=np.int32)
-                inputs.append(chunk.slice(base, count))
-                buffers.append((ids, ends, refused))
-                ranges.append(
-                    _ArrowRange(
-                        *_addresses(offsets, data, validity),
-                        start,
-                        count,
-                        ids.ctypes.data,
-                        ends.ctypes.data,
-                        refused.ctypes.data,
-                    )
+                if capacity > _ARROW_WINDOW_IDS:
+                    return _stock("an Arrow range exceeds the native encoder's output workspace")
+                if scheduled + capacity > _ARROW_WINDOW_IDS:
+                    result = self._encode_arrow_window(window, cap, eos, workers)
+                    if result is None:
+                        return None
+                    arrays.extend(result)
+                    window, scheduled = [], 0
+                window.append((chunk.slice(base, count), capacity))
+                scheduled += capacity
+        if window:
+            result = self._encode_arrow_window(window, cap, eos, workers)
+            if result is None:
+                return None
+            arrays.extend(result)
+        columns = {"input_ids": pa.chunked_array(arrays, type=pa.list_(pa.int32()))}
+        if with_mask:
+            ones = pa.array(np.ones(max((len(array.values) for array in arrays), default=0), dtype=np.int8))
+            masks = [pa.ListArray.from_arrays(array.offsets, ones.slice(0, len(array.values))) for array in arrays]
+            columns["attention_mask"] = pa.chunked_array(masks, type=pa.list_(pa.int8()))
+        return pa.table(columns)
+
+    def _encode_arrow_window(
+        self, window: list[tuple[pa.Array, int]], cap: int, eos: int | None, workers: int
+    ) -> list[pa.ListArray] | None:
+        buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        ranges: list[_ArrowRange] = []
+        for chunk, capacity in window:
+            validity, offsets, data = chunk.buffers()
+            count = len(chunk)
+            ids = np.empty(capacity, dtype=np.int32)
+            ends = np.empty(count + 1, dtype=np.int32)
+            refused = np.empty((count, 2), dtype=np.int32)
+            buffers.append((ids, ends, refused))
+            ranges.append(
+                _ArrowRange(
+                    *_addresses(offsets, data, validity),
+                    chunk.offset,
+                    count,
+                    ids.ctypes.data,
+                    ends.ctypes.data,
+                    refused.ctypes.data,
                 )
+            )
         jobs = (_ArrowRange * len(ranges))(*ranges)
         # Tables read ahead are checked against the backend's own while the workers encode, before any id is used.
         own: list = []
@@ -254,22 +284,24 @@ class NativeBpe:
             if not self._adopt(*own):
                 return _stock("the encoder does not cover this tokenizer configuration")
             if self.tables is not tables:
-                return self._encode_arrow(column, cap, eos, workers, with_mask)
+                return self._encode_arrow_window(window, cap, eos, workers)
         if failed:
             return _stock("the encoder could not allocate its workers' scratch")
 
         texts = [
             chunk[int(row)].as_py()
-            for chunk, job, (_, _, refused) in zip(inputs, jobs, buffers, strict=True)
+            for (chunk, _), job, (_, _, refused) in zip(window, jobs, buffers, strict=True)
             for row, _ in refused[: job.n_refused]
         ]
         if texts:
-            _stock("individual Arrow rows with NFC candidates or overlong pieces use stock encoding")
+            logger.info("The stock tokenizer encodes %d individual Arrow rows", len(texts))
         replacements = iter(self.backend.encode_batch_fast(texts, add_special_tokens=False) if texts else ())
         arrays = []
         for job, (ids, ends, refused) in zip(jobs, buffers, strict=True):
             offsets = ends[: job.kept + 1]
-            array = pa.ListArray.from_arrays(pa.array(offsets), pa.array(ids[: offsets[-1]]))
+            # The native workers have joined and Arrow does not hold a view of these ids yet.
+            ids.resize(int(offsets[-1]), refcheck=False)
+            array = pa.ListArray.from_arrays(pa.array(offsets), pa.array(ids))
             if job.n_refused:
                 pieces = []
                 first = 0
@@ -290,12 +322,7 @@ class NativeBpe:
             if len(array):
                 arrays.append(array)
 
-        columns = {"input_ids": pa.chunked_array(arrays, type=pa.list_(pa.int32()))}
-        if with_mask:
-            ones = pa.array(np.ones(max((len(array.values) for array in arrays), default=0), dtype=np.int8))
-            masks = [pa.ListArray.from_arrays(array.offsets, ones.slice(0, len(array.values))) for array in arrays]
-            columns["attention_mask"] = pa.chunked_array(masks, type=pa.list_(pa.int8()))
-        return pa.table(columns)
+        return arrays
 
     def _nfc_candidates(self, array: pa.Array) -> list[int]:
         """The rows holding a code point NFC may change; every other row is NFC already."""
