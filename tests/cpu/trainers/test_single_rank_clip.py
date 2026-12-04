@@ -71,7 +71,8 @@ def test_the_coefficient_goes_to_an_optimizer_stepping_exactly_the_clipped_param
 
 
 def test_the_coefficient_is_deferred_through_accelerates_optimizer_wrapper():
-    """``accelerate`` holds the optimizer in an ``AcceleratedOptimizer``, whose ``param_groups`` are the wrapped ones."""
+    """``accelerate`` holds the optimizer in an ``AcceleratedOptimizer``, whose ``param_groups`` are the wrapped
+    ones."""
     params = _params()
     optimizer = AdamWBF16(_named(params), lr=1e-2)
     trainer = _SingleRankTrainer(SimpleNamespace(optimizer=optimizer, param_groups=optimizer.param_groups))

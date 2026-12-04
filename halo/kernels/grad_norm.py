@@ -84,7 +84,9 @@ def _launch_chunks(shards: list[Tensor]) -> list[list[Tensor]]:
 
 def _launch_plan(chunk: list[Tensor]) -> _LaunchPlan:
     """``chunk``'s int64 index table, each shard addressed by byte offset from the launch's first, as the fused AdamW
-    step's table addresses its tensors: a shard can sit before that base, which is a negative offset."""
+    step's table addresses its tensors: a shard can sit before that base, which is a negative offset. The rows are not
+    that table's because a clip chunk is one dtype against one base, and its alignment claim is about these relative
+    offsets rather than the absolute pointers a step's four role tensors give."""
     base = chunk[0]
     itemsize = base.element_size()
     rows: list[list[int]] = [[] for _ in range(_INDEX_ROWS)]

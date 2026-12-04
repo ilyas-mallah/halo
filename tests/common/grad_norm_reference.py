@@ -33,7 +33,8 @@ _TOLERANCE = 1e-5
 def _packed(counts, dtype, aligned: bool, device: str) -> list[torch.Tensor]:
     """``counts`` as views of one buffer, placed back to front so every shard but the one the launch is based on sits
     before that base (a negative offset), on the 16-byte boundary or with the base one element past it, which is what
-    ``aligned`` decides: the hint is about the offsets against the base, so skewing them all together would not tell."""
+    ``aligned`` decides: the hint is about the offsets against the base, so skewing them all together would not
+    tell."""
     element_size = torch.empty((), dtype=dtype).element_size()
     boundary = 16 // element_size
     buffer = torch.randn(sum(counts) + boundary * (len(counts) + 1))

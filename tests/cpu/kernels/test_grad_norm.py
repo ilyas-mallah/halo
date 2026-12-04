@@ -159,7 +159,7 @@ def _shard_loads(ptx: str) -> collections.Counter:
 
 
 def _widest_load(loads: collections.Counter) -> int:
-    """The widest shard read a program compiles to, in bytes: ``ld.global.v8.b16`` is 16, a bare ``ld.global.b16`` 2."""
+    """The widest shard read a program compiles to, in bytes: ``ld.global.v8.b16`` is 16, ``ld.global.b16`` 2."""
     widths = []
     for op in loads:
         match = re.fullmatch(r"ld\.global(?:\.v(\d+))?\.([biuf])(\d+)", op)
