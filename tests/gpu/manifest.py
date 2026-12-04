@@ -598,6 +598,10 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_flex_masked_layers.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "gemma4"), timeout=900
     ),
+    # 1200s: a per-document fp64 reference over 3,296 tokens, and two 2-layer runs, one of them warming both kernels.
+    "kernels/test_ffpa_global_attention.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=1200
+    ),
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
