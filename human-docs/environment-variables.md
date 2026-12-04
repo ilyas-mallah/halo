@@ -84,7 +84,8 @@ the default.
 - **Compiled raw text map:** the byte level BPE encoder builds with the system C compiler
   into `HALO_SCRATCH` (an absolute path, else the temp dir), or run the stock way with one `WARNING` line.
   `python -m halo.data.pipeline.native_bpe REPO@REVISION` builds it ahead of a run;
-  `HALO_NATIVE_BPE_LIBRARY=0` turns it off.
+  `HALO_NATIVE_BPE_LIBRARY=0` turns it off. A bake in one process also packs its rows with a small compiled
+  packer built the same way; `HALO_NATIVE_PACK_LIBRARY=0` turns that off.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
