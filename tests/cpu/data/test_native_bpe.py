@@ -98,7 +98,7 @@ def library(tmp_path_factory):
 @pytest.mark.parametrize("ignore_merges", [True, False])
 @pytest.mark.parametrize("normalizer", [None, _NFC], ids=["raw", "nfc"])
 def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, normalizer):
-    """Under NFC the rows the normalizer changes (decomposed accents) take the stock call, the rest the scanner."""
+    """The native path keeps stock ids for raw and NFC tokenizers."""
     backend = _tokenizer(pattern, ignore_merges, normalizer)
     native = native_bpe.build_native_bpe(backend, str(library))
     assert native is not None
@@ -789,6 +789,25 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     assert table["input_ids"].to_pylist() == expected
     assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
     assert "stock fallback" not in caplog.text
+
+
+
+def test_nfc_normalizes_rows_without_changing_literal_added_tokens(library, monkeypatch):
+    backend = _tokenizer(_QWEN, True, _NFC)
+    backend.add_special_tokens(["<e", "é>"])
+    native = native_bpe.build_native_bpe(backend, str(library))
+    stock_rows = native._stock_rows
+
+    def check_stock_rows(lengths, ids, texts, rows, cap, eos):
+        assert rows == [1, 2]
+        return stock_rows(lengths, ids, texts, rows, cap, eos)
+
+    monkeypatch.setattr(native, "_stock_rows", check_stock_rows)
+    texts = ["café", "<é", "é>"]
+    lengths, ids = native.encode(texts, None, None, None)
+    expected = [encoded.ids for encoded in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    assert lengths.tolist() == list(map(len, expected))
+    assert ids.tolist() == sum(expected, [])
 
 
 if __name__ == "__main__":

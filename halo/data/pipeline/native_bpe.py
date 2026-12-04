@@ -114,6 +114,7 @@ class NativeBpe:
         backend = self.backend
         *settings, nfc = (int(v) for v in tables["settings"])
         self.normalize = backend.normalizer.normalize_str if nfc else None
+        self.nfc_literals = tuple(token.content for token in backend.get_added_tokens_decoder().values()) if nfc else ()
         self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
         counts = np.array([*(len(tables[name]) for name in COUNTS), *settings], dtype=np.int64)
@@ -153,15 +154,26 @@ class NativeBpe:
         if self.serialized is None and not self._adopt(*self._own_tables()):
             return _stock("the encoder does not cover this tokenizer configuration")
         try:
-            texts, changed = texts_in, []
+            texts, stock = texts_in, []
             try:
                 array = pa.array(texts, pa.string())
                 if self.normalize is not None and isinstance(array, pa.StringArray):
-                    changed = [i for i in self._nfc_candidates(array) if self.normalize(texts[i]) != texts[i]]
-                    if changed:
+                    edits = {}
+                    for i in self._nfc_candidates(array):
+                        original = texts[i]
+                        normalized = self.normalize(original)
+                        if original == normalized:
+                            continue
+                        # The stock tokenizer extracts literal added tokens before NFC.
+                        if any(token in original or token in normalized for token in self.nfc_literals):
+                            stock.append(i)
+                            edits[i] = None
+                        else:
+                            edits[i] = normalized
+                    if edits:
                         texts = list(texts)
-                        for i in changed:
-                            texts[i] = None
+                        for i, text in edits.items():
+                            texts[i] = text
                         array = pa.array(texts, pa.string())
             except (pa.ArrowException, UnicodeError, TypeError):
                 return _stock("a batch Arrow cannot hold as one string array encodes the stock way")
@@ -181,7 +193,7 @@ class NativeBpe:
             long = np.flatnonzero(lengths < 0).tolist()  # lengths -1: the row holds a piece over MAX_PIECE bytes
             lengths[lengths < 0] = 0
             ids = ids[:total]
-            rows = changed + long
+            rows = stock + long
             if rows:
                 lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in rows], rows, cap, eos)
             return lengths, ids
