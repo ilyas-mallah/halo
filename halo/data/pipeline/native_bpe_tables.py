@@ -7,10 +7,13 @@ import json
 import operator
 import os
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 from tokenizers import Tokenizer
+
+from halo.data.pipeline.native_bpe_json import ParsedMerges, ParsedVocab
 
 # The split grammars the scanner implements, keyed by the exact pattern: (style, contractions, longest digit run).
 CASED_WORDS, LETTER_RUNS = 0, 1  # the styles of native_bpe.c
@@ -68,8 +71,10 @@ def _byte_alphabet() -> list[str]:
     return [chr(b if b in printable else next(shifted)) for b in range(256)]
 
 
-def _merge_table(vocab: dict, merges: list) -> np.ndarray:
+def _merge_table(vocab: Mapping, merges: Sequence) -> np.ndarray:
     """Rank ordered (left, right, joined) ids, looked up in bulk."""
+    if isinstance(merges, ParsedMerges):
+        return merges.vocab.triples.copy()
     if not merges:
         return np.zeros((0, 3), dtype=np.int32)
     pairs = [m.split(" ", 1) for m in merges] if isinstance(merges[0], str) else merges
@@ -79,20 +84,27 @@ def _merge_table(vocab: dict, merges: list) -> np.ndarray:
     return np.array(ids, dtype=np.int32).reshape(3, -1).T.copy()
 
 
-def _word_table(vocab: dict, alphabet: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _word_table(vocab: Mapping, alphabet: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The byte spelling of every vocabulary entry spelled only in the ByteLevel alphabet, converted in one pass."""
-    tokens = [token for token in vocab if token]
-    points = np.frombuffer("".join(tokens).encode("utf-32-le"), dtype=np.uint32)
+    if isinstance(vocab, ParsedVocab):  # the same arrays from the flat UTF-8 spellings, in the same order
+        points = np.frombuffer(vocab.spellings.tobytes().decode().encode("utf-32-le"), dtype=np.uint32)
+        leads = np.concatenate(([0], np.cumsum((vocab.spellings & 0xC0) != 0x80)))
+        lengths = leads[vocab.offsets[1:]] - leads[vocab.offsets[:-1]]
+        ids = vocab.ids[lengths > 0]
+        lengths = lengths[lengths > 0]
+    else:
+        tokens = [token for token in vocab if token]
+        points = np.frombuffer("".join(tokens).encode("utf-32-le"), dtype=np.uint32)
+        lengths = np.fromiter(map(len, tokens), dtype=np.int64, count=len(tokens))
+        ids = np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1)
     to_byte = np.full(512, -1, dtype=np.int32)
     to_byte[[ord(ch) for ch in alphabet]] = np.arange(256)
     values = np.where(points < 512, to_byte[np.minimum(points, 511)], -1)
-    lengths = np.fromiter(map(len, tokens), dtype=np.int64, count=len(tokens))
     starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
     keep = np.add.reduceat(values < 0, starts) == 0
     spelled = values[np.repeat(keep, lengths)].astype(np.uint8)
     offsets = np.concatenate(([0], np.cumsum(lengths[keep]))).astype(np.uint32)
-    ids = np.array(operator.itemgetter(*tokens)(vocab), dtype=np.int32).reshape(-1)[keep]
-    return spelled, offsets, ids
+    return spelled, offsets, ids[keep]
 
 
 def _added_tables(tokens) -> tuple:
@@ -116,7 +128,8 @@ def _tables(spec: dict) -> dict | None:
         return None
     (style, contractions, digits), nfc = settings
     model, added, vocab = spec["model"], spec.get("added_tokens", ()), spec["model"]["vocab"]
-    if max([*vocab.values(), *(t["id"] for t in added)], default=0) > np.iinfo(np.int32).max:
+    ids = vocab.ids.tolist() if isinstance(vocab, ParsedVocab) else vocab.values()
+    if max([*ids, *(t["id"] for t in added)], default=0) > np.iinfo(np.int32).max:
         return None
     alphabet, no_words = _byte_alphabet(), (np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32))
     arrays = (
@@ -149,20 +162,45 @@ def _checked(tables: dict) -> dict:
     return tables
 
 
-def saved_tables(backend: Tokenizer, library: Path, serialized: str | None = None) -> dict | None:
-    """Caches tables and unsupported configurations by layout and serialized tokenizer."""
-    text = backend.to_str() if serialized is None else serialized
-    saved = library.with_name(f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz")
-    if saved.exists():
-        try:
-            with np.load(saved) as stored:
-                tables = {name: stored[name] for name in stored.files}
-            return _checked(tables) if tables else None
-        except Exception as error:  # a damaged file costs one build, never the run
-            sys.stderr.write(f"WARNING native_bpe rebuilds the damaged table {saved.name}: {error!r}\n")
-    tables = _tables(json.loads(text))
-    with contextlib.suppress(OSError):  # a read only scratch only costs the next launch this build
+def read_tables(text: str | bytes, read: Callable[[str | bytes], dict | None] | None = None) -> dict | None:
+    """The tables of a tokenizer.json text, None for a configuration the encoder skips. ``read`` parses the text
+    faster than json.loads when it can, and returns None when it cannot."""
+    return _tables((read and read(text)) or json.loads(text))
+
+
+def load_tables(saved: Path) -> dict | None:
+    """Tables :func:`save_tables` wrote, {} for a configuration it saved as skipped, None when the file is missing
+    or damaged."""
+    try:
+        with np.load(saved) as stored:
+            tables = {name: stored[name] for name in stored.files}
+        return _checked(tables) if tables else {}
+    except FileNotFoundError:
+        return None
+    except Exception as error:  # a damaged file costs one build, never the run
+        sys.stderr.write(f"WARNING native_bpe rebuilds the damaged table {saved.name}: {error!r}\n")
+        return None
+
+
+def save_tables(tables: dict | None, saved: Path) -> None:
+    """Writes ``tables`` (None: a skipped configuration) whole or not at all; a read only scratch writes nothing."""
+    with contextlib.suppress(OSError):
         partial = saved.with_suffix(f".{os.getpid()}.npz")
         np.savez(partial, **(_checked(tables) if tables else {}))
         partial.replace(saved)
+
+
+def saved_tables(
+    backend: Tokenizer,
+    library: Path,
+    serialized: str | None = None,
+    read: Callable[[str | bytes], dict | None] | None = None,
+) -> dict | None:
+    """Caches tables and unsupported configurations by layout and serialized tokenizer (:func:`read_tables`)."""
+    text = backend.to_str() if serialized is None else serialized
+    saved = library.with_name(f"tables-{hashlib.sha256((_TABLES_FORMAT + text).encode()).hexdigest()[:16]}.npz")
+    if (tables := load_tables(saved)) is not None:
+        return tables or None
+    tables = read_tables(text, read)
+    save_tables(tables, saved)
     return tables
