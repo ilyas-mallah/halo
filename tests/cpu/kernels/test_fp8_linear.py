@@ -137,12 +137,28 @@ def test_a_real_fault_propagates(monkeypatch):
 
 @pytest.mark.parametrize(
     ("rows", "contraction", "cols", "expected"),
-    [(4096, 2560, 9728, True), (4096, 2560, 1024, False), (1024, 4096, 2560, False), (4096, 1024, 2560, False)],
+    [
+        (4096, 2560, 9728, True),
+        (16384, 9728, 2560, True),
+        (1024, 4096, 2560, True),
+        (4096, 2560, 1024, False),
+        (4096, 1024, 2560, False),
+        (512, 2560, 9728, False),
+    ],
 )
 def test_the_shape_gate_is_the_sweep_verdict(monkeypatch, rows, contraction, cols, expected):
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
     x = torch.empty(1, dtype=torch.bfloat16)
     assert fp8_linear.eligible(rows, contraction, cols, x) is expected
+
+
+def test_the_token_floor_is_a_fit_through_the_measured_pipeline_speedups():
+    """Not a bare 4096: the three batches the sweep timed, 1.15x at 1024, 1.40x at 4096 and 1.58x at 16384, cross one by
+    the margin at 776 tokens, which is where a cast chain proportional to the tokens stops paying for the GEMM's saving."""
+    assert 700 < fp8_linear._crossover() < 800
+    assert fp8_linear.MIN_TOKENS == 777
+    assert all(rows >= fp8_linear.MIN_TOKENS for rows, _ in fp8_linear.MEASURED_PIPELINE)
+    assert fp8_linear.MEASURED_PIPELINE[0][1] > 1 + fp8_linear.COST_MARGIN
 
 
 def test_a_device_without_the_scaled_matmul_is_declined():

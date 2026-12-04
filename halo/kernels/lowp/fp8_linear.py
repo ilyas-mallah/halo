@@ -6,10 +6,11 @@ cast once by a fused Triton kernel that writes the row major and the transposed 
 S4 sweep on one H200 timed at 1.79x BF16 on these shapes; a weight's is its own, measured once per optimizer step and
 cached for every micro batch of that step.
 
-The shape gate is the sweep's verdict, not a guess: from 4096 tokens and 2048 features in both orientations FP8 beat
-BF16 on every Qwen3-4B projection, and the shapes that lost, the 1024 column kv pair at every M and everything under
-4096 tokens, stay BF16. A device older than SM90, an unaligned shape, or a cuBLAS that rejects the scaled matmul falls
-back to BF16 for the whole projection and logs it, so one config reruns on a B200 by declining.
+The shape gate is the sweep's verdict, not a guess: FP8 beat BF16 on every Qwen3-4B projection that is wide in both
+orientations, the 1024 column kv pair is where it did not, and the micro batch the sweep's own measured pipeline
+speedups cross one by :data:`COST_MARGIN` is :data:`MIN_TOKENS`, a log linear fit through the three batches it timed. A
+device older than SM90, an unaligned shape, or a cuBLAS that rejects the scaled matmul falls back to BF16 for the whole
+projection and logs it, so one config reruns on a B200 by declining.
 
 What a step holds is a memory budget, decided once an optimizer step against the card's free bytes: the two FP8 copies of
 every eligible weight and the transposed copy of every eligible activation autograd keeps. A step whose estimate, plus
@@ -21,6 +22,7 @@ quantization of a tensor is the same either way, so the loss does not move and o
 from __future__ import annotations
 
 import logging
+import math
 import weakref
 from dataclasses import dataclass, field
 
@@ -33,12 +35,32 @@ from halo.kernels.lowp.quantization import E4M3_MAX, WeightVersionCache
 
 logger = logging.getLogger(__name__)
 
-# The smallest GEMM the S4 shape sweep on one H200 won at, in both orientations: the 1024 column kv projections lose at
-# every M, and every shape loses under 4096 tokens per step.
-MIN_TOKENS = 4096
+# What the S4 shape sweep on one H200 measured, job : the pipeline speedup over BF16 of one
+# projection's three GEMMs, with one weight cast charged a step, at the three micro batches it timed. Below the smallest
+# of them the sweep has no measurement, so the fit says where the cast chain has eaten the GEMM's saving.
+MEASURED_PIPELINE = ((1024, 1.15), (4096, 1.40), (16384, 1.58))
+# The saving a call has to clear by, above the sweep's 3 percent run to run spread.
+COST_MARGIN = 0.10
+# The narrowest projection that wins: the kv pair is 1024 wide, where the sweep measured 0.85x at 1024 tokens and 1.11x
+# at 4096 with the gradient cast left out of its pipeline, and the cast charged puts both inside the cost of converting.
 MIN_FEATURES = 2048
 # torch._scaled_mm's operand alignment.
 ALIGNMENT = 16
+
+
+def _crossover() -> float:
+    """The micro batch at which the sweep's measured pipeline speedups cross ``1 + COST_MARGIN``.
+
+    A log linear fit through :data:`MEASURED_PIPELINE`'s points, extrapolated below the smallest batch the sweep timed,
+    which is where a cast chain proportional to the tokens stops paying for a GEMM's saving. The rule this replaces was a
+    4096 token floor with no derivation behind it."""
+    (first_m, first_ratio), (second_m, second_ratio) = MEASURED_PIPELINE[0], MEASURED_PIPELINE[1]
+    slope = (second_ratio - first_ratio) / (math.log(second_m) - math.log(first_m))
+    return math.exp(math.log(first_m) - ((first_ratio - 1 - COST_MARGIN) / slope))
+
+
+# The smallest micro batch FP8 is measured to win above the margin at, in tokens: 776 from the fit, rounded up.
+MIN_TOKENS = math.ceil(_crossover())
 # The free bytes a step leaves for the base's own peak. The kit's batch probe sizes a `batch: max` point on the base and
 # the head then runs that batch, and it leaves 7 to 8.5 GiB free there, so a head that takes more than that turns a point
 # the base fits into one it does not, which the row verdict counts against the head.
@@ -144,7 +166,8 @@ def _weight_operands(
 
 
 def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor) -> bool:
-    """Whether a GEMM of this shape wins in FP8 on this device, by the S4 sweep and the operand alignment."""
+    """Whether a GEMM of this shape wins in FP8 on this device: the sweep's crossover micro batch, its narrowest winning
+    projection, and the operand alignment."""
     return (
         fused_casts(like)
         and rows >= MIN_TOKENS
