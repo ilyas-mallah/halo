@@ -86,6 +86,7 @@ the default.
   - `HALO_FUSED_GLU=0`: the GLU kernels.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
+  - `HALO_RMS_NORM_BACKWARD=0`: the RMSNorm backward of every Liger RMSNorm, which goes back to Liger's own.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
     to tiled SDPA.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.

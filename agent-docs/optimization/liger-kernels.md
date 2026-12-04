@@ -284,6 +284,20 @@ outputs, and read `rope_deltas` off the model output, where transformers keeps i
 binds each missing name to Liger's generic output with a `rope_deltas` field, and gives the generic model outputs a
 `None` one.
 
+### RMSNorm backward schedule
+
+Liger's RMSNorm backward starts one program per SM, so each program keeps one row of loads in flight and the kernel
+reaches 0.9 to 1.5 TB/s at Qwen3-4B's 2560-wide hidden rows and 128-wide head rows at 16,384 tokens on an H200, against
+3.3 to 4.1 TB/s for a copy of the same bytes. `halo/kernels/rms_norm_backward.py` runs Liger's two kernels' arithmetic,
+line for line, on more programs (two an SM) and with `tl.range(num_stages=4)`, which Triton lowers to `cp.async`
+prefetch of later rows. `dx` was bit equal to Liger's on an H200 (Triton 3.6): the per-row reduction layout is unchanged. `dw` sums more fp32
+partials in another order and rounds once to the weight dtype, so it can differ by one rounding step in a few
+elements, and replays itself. `patch_liger_rms_norm_backward` binds it to `liger_kernel.ops.rms_norm` at both Liger
+application sites, so every llama-casting Liger RMSNorm reaches it. A call it does not reproduce (another casting mode,
+no weight, a dtype other than bf16, fp16 or fp32, CPU) runs Liger's own function. `HALO_RMS_NORM_BACKWARD=0` leaves
+Liger's bound.
+`tests/gpu/kernels/test_rms_norm_backward.py` compares it with Liger on the card at the model's and at odd shapes.
+
 ## CrossEntropy vs FusedLinearCrossEntropy
 
 **CrossEntropy** (default) replaces only the loss function; the model still materializes the

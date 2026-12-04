@@ -13,6 +13,7 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
+from halo.kernels.rms_norm_backward import patch_liger_rms_norm_backward
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -209,11 +210,12 @@ def sanitize_liger_config(
 ) -> dict:
     """``user_config`` with every kernel the safety rules force off turned off; both Liger applications call this, as a
     rule at one site is undone by the other. Parallelism rules yield to an explicit ``swiglu``/``geglu``, which they
-    make inert. It also pins the Liger implementations and supplies the output classes upstream's fused forwards
-    import, as a model passed to the trainer reaches only the second site, where HF Trainer calls upstream's applier
-    itself."""
+    make inert. It also pins the Liger implementations, supplies the output classes upstream's fused forwards import
+    and binds the RMSNorm backward, as a model passed to the trainer reaches only the second site, where HF Trainer
+    calls upstream's applier itself."""
     pin_liger_impls()
     ensure_folded_output_classes()
+    patch_liger_rms_norm_backward()
     forced_off = liger_parallelism_overrides(
         has_ep_wrapped_experts=liger_ep_disables_fused_glu(needs_ep_layers, model_config),
         tp_size=tp_size,
