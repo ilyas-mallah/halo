@@ -7,15 +7,12 @@ import gc
 import json
 import os
 import sys
-import weakref
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
 from datasets import Dataset, DatasetDict
-from torch.utils._python_dispatch import TorchDispatchMode
-from torch.utils._pytree import tree_map
 from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from transformers.modeling_layers import GradientCheckpointingLayer
 from trl import SFTConfig
@@ -23,7 +20,6 @@ from trl import SFTConfig
 from halo.callbacks import gradient_checkpointing_plan as plan_callback
 from halo.callbacks.gradient_checkpointing_plan import (
     GradientCheckpointingPlanCallback,
-    MemoryReader,
     StepMemoryProbe,
     agree_plan,
     build_gradient_checkpointing_plan_callback,
@@ -57,6 +53,7 @@ from halo.models.gradient_checkpointing_plan import (
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
 from tests.common.gloo import run_gloo_ranks
+from tests.common.live_bytes import LiveBytes, memory_reader
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
     TINY_BAILING_LING3_MLA_FAMILY,
@@ -91,40 +88,6 @@ ROSTER = {
     "vlm/qwen3_vl": TINY_QWEN3_VL_FAMILY,
 }
 MODEL_LEVEL_CHECKPOINTING = {"moe/bailing_moe", "moe/bailing_ring", "moe/bailing_ling3_mla"}
-
-
-class _LiveBytes(TorchDispatchMode):
-    """Exact live bytes of every op output (released by storage weakref)."""
-
-    def __init__(self):
-        super().__init__()
-        self.live, self.cur, self.peak = {}, 0, 0
-
-    def _add(self, t):
-        if isinstance(t, torch.Tensor):
-            storage = t.untyped_storage()
-            key = storage.data_ptr()
-            if key not in self.live and storage.nbytes():
-                self.live[key] = storage.nbytes()
-                self.cur += storage.nbytes()
-                self.peak = max(self.peak, self.cur)
-                weakref.finalize(storage, self._free, key)
-
-    def _free(self, key):
-        self.cur -= self.live.pop(key, 0)
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        out = func(*args, **(kwargs or {}))
-        tree_map(self._add, out)
-        return out
-
-    def reset_peak(self):
-        self.peak = self.cur
-
-
-def _reader(tracker: _LiveBytes) -> MemoryReader:
-    # The ledger has no caching allocator, so reserved equals allocated.
-    return MemoryReader(lambda: tracker.cur, lambda: tracker.peak, lambda: tracker.peak, tracker.reset_peak, lambda: 0)
 
 
 def _tiny(kind: str, layers: int = LAYERS):
@@ -177,7 +140,7 @@ def _optimizer(model):
 def _train_step(
     model,
     optimizer,
-    tracker: _LiveBytes,
+    tracker: LiveBytes,
     before_optimizer=None,
     *,
     seed: int = 1,
@@ -201,7 +164,7 @@ def _train_step(
     return tracker.peak
 
 
-def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, accumulation: int = 1):
+def _measured(kind: str, tracker: LiveBytes, batch: int = 1, seq: int = SEQ, accumulation: int = 1):
     """Reads the second step, since the first allocates the optimizer's moments. A transient allocation before the
     probe sets the ledger's peak above the step's, and the measured step leaves it to the probe, as production does."""
     model = _enabled(kind)
@@ -209,7 +172,7 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
     _train_step(model, optimizer, tracker, batch=batch, seq=seq, accumulation=accumulation)
     with tracker:
         torch.empty(SPIKE_BYTES, dtype=torch.uint8).fill_(0)
-    probe = StepMemoryProbe(model, _reader(tracker))
+    probe = StepMemoryProbe(model, memory_reader(tracker))
     peak = _train_step(
         model,
         optimizer,
@@ -227,7 +190,7 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
 
 @pytest.mark.parametrize("kind", ["dense", "moe", "moe_aux"])
 def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not_move(kind):
-    tracker = _LiveBytes()
+    tracker = LiveBytes()
     model, optimizer, reading = _measured(kind, tracker)
     # The measuring step's early-stop-off recompute moves no peak.
     assert _train_step(model, optimizer, tracker) == reading.peak
@@ -253,7 +216,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
 def test_the_prediction_holds_under_gradient_accumulation(kind):
     """Each micro-step's backward starts on the gradients it accumulated, so the head phase is read at every
     micro-step's first recompute."""
-    tracker = _LiveBytes()
+    tracker = LiveBytes()
     model, optimizer, reading = _measured(kind, tracker, accumulation=2)
     for k in (CHECKPOINTING_OFF, 4, 2):
         apply_checkpointing_policy(model, k)
@@ -265,7 +228,7 @@ def test_the_prediction_holds_under_gradient_accumulation(kind):
 def test_the_backward_peak_keeps_the_optimizer_phase_out_of_the_relaxed_prediction():
     """Priced from the whole step's peak, the backward phase over-reads a relaxed policy once the optimizer phase is
     the fully checkpointed step's peak (short rows, few activations)."""
-    tracker = _LiveBytes()
+    tracker = LiveBytes()
     model, optimizer, reading = _measured("dense", tracker, seq=SEQ // 4)
     assert reading.peak > reading.backward_peak
     unsplit = dataclasses.replace(reading, backward_peak=reading.peak)
@@ -383,7 +346,6 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
-    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -401,7 +363,8 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
-        {"looped_layers": True},
+        {"num_calls": 4},
+        {"num_calls": 4, "max_step_tokens": 8, "world_size": 2},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -529,7 +492,7 @@ def _launch(tracker, output_dir: str, *, finish: bool, total_device_bytes: int =
         _CLEAN,
         total_device_bytes=total_device_bytes,
         floor_index=restore_recompute_floor(output_dir, FINGERPRINT, LAYERS),
-        reader=_reader(tracker),
+        reader=memory_reader(tracker),
     )
     _, flags = _drive(callback, "dense", tracker, output_dir, steps, finish=finish)
     every_n = callback.plan.every_n_layers
@@ -539,7 +502,7 @@ def _launch(tracker, output_dir: str, *, finish: bool, total_device_bytes: int =
 
 def test_restarts_after_unfinished_runs_tighten_to_full_and_a_finished_run_lifts_the_floor(tmp_path):
     """The OOM-loop guard: each launch after an unfinished plan checkpoints at least one step more, down to full."""
-    tracker, out = _LiveBytes(), str(tmp_path)
+    tracker, out = LiveBytes(), str(tmp_path)
     plans = [_launch(tracker, out, finish=False) for _ in range(7)]  # roomy: each measures off, then it crashes
     assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1, 1]
     assert _launch(tracker, out, finish=True) == 1
@@ -556,11 +519,11 @@ def test_restarts_after_unfinished_runs_tighten_to_full_and_a_finished_run_lifts
 def test_a_floor_never_relaxes_the_plan_the_launch_measures(tmp_path):
     """A relaunch whose own step needs more recompute than the floor gets what its budget needs, and the floor still
     rises one step over a tighter unfinished plan. The fingerprint does not hold the optimizer, adapters or kernels."""
-    reading = _measured("dense", _LiveBytes())[2]
+    reading = _measured("dense", LiveBytes())[2]
     # Between the every-4 and every-8 predictions, so every 4 is what this launch's step fits.
     target = (predict_peak(reading, LAYERS, 4) + predict_peak(reading, LAYERS, 8)) // 2
     tight = int(target / DENSE_BUDGET_FRACTION)
-    tracker, out = _LiveBytes(), str(tmp_path)
+    tracker, out = LiveBytes(), str(tmp_path)
     save_gradient_checkpointing_plan(
         out, GradientCheckpointingPlan(every_n_layers=CHECKPOINTING_OFF, fingerprint=FINGERPRINT)
     )
@@ -678,18 +641,23 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    # A looped decoder plans its layer calls, over rows the collator does not pack, bounded by max_length.
+    looped = build(
+        sft(packing=False), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]), packed_rows=False
+    )
+    assert refusal_reasons(looped) == [] and looped.num_calls == 16
+    assert looped.max_step_tokens == sft(packing=False).per_device_train_batch_size * SEQ
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
     torch.set_num_threads(2)
     batch = 1 + rank  # rank 1 runs twice the rows, the hot rank of a skewed EP group
     # The world reading the callback's own second step takes: the same model, rows and seeds.
-    world = step_memory_across_ranks(_measured("moe", _LiveBytes(), batch=batch)[2])
+    world = step_memory_across_ranks(_measured("moe", LiveBytes(), batch=batch)[2])
     if budget_case == "roomy":
         total_device_bytes = 2**40
     else:
@@ -697,11 +665,11 @@ def _callback_worker(rank: int, out_dir: str, budget_case: str):
         target = (predict_peak(world, LAYERS, 4) + predict_peak(world, LAYERS, 8)) // 2
         total_device_bytes = int(target / 0.75)
     context = dataclasses.replace(_CLEAN, ep_group_size=8)
-    tracker = _LiveBytes()
+    tracker = LiveBytes()
 
     def callback(floor_index=0):
         return GradientCheckpointingPlanCallback(
-            context, total_device_bytes=total_device_bytes, floor_index=floor_index, reader=_reader(tracker)
+            context, total_device_bytes=total_device_bytes, floor_index=floor_index, reader=memory_reader(tracker)
         )
 
     measured = callback()
@@ -753,13 +721,13 @@ def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tm
     """On short rows the optimizer phase is the fully checkpointed step's peak, so a budget between the two off
     predictions relaxes to off only when ``on_pre_optimizer_step`` marks the backward end."""
     seq = SEQ // 4
-    reading = _measured("dense", _LiveBytes(), seq=seq)[2]
+    reading = _measured("dense", LiveBytes(), seq=seq)[2]
     marked = predict_peak(reading, LAYERS, CHECKPOINTING_OFF)
     unmarked = predict_peak(dataclasses.replace(reading, backward_peak=reading.peak), LAYERS, CHECKPOINTING_OFF)
     assert unmarked > 1.02 * marked
-    tracker = _LiveBytes()
+    tracker = LiveBytes()
     callback = GradientCheckpointingPlanCallback(
-        _CLEAN, total_device_bytes=int((marked + unmarked) / 2 / DENSE_BUDGET_FRACTION), reader=_reader(tracker)
+        _CLEAN, total_device_bytes=int((marked + unmarked) / 2 / DENSE_BUDGET_FRACTION), reader=memory_reader(tracker)
     )
     _drive(callback, "dense", tracker, str(tmp_path), 3, seq=seq)
     assert callback.plan.every_n_layers == CHECKPOINTING_OFF
@@ -867,13 +835,42 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "strict": True}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "strict": True}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
         assert build.call_count == 2
+
+
+def test_the_default_plan_reaches_only_a_looped_decoder_and_soft_refuses_what_it_cannot_take():
+    context = ScriptContext(
+        parallelism_config=ParallelismConfig(),
+        local_rank=0,
+        resume_checkpoint=None,
+        model_source="model",
+        trainer_cls=_PlainTrainer,
+    )
+    looped = SimpleNamespace(
+        config=SimpleNamespace(
+            num_hidden_layers=4, loop_layer_index_start=1, loop_layer_index_end=3, loop_num_passes=3
+        )
+    )
+    plain = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=4))
+    args = SimpleNamespace(gradient_checkpointing_plan="loops")
+    with (
+        mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
+        mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
+        mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value=None) as build,
+    ):
+        assert configure_balancing_and_build_callbacks(args, "config", plain, context) == []
+        assert build.call_count == 0
+        # A run the plan cannot take returns no callback, and the run goes on fully checkpointed.
+        assert configure_balancing_and_build_callbacks(args, "config", looped, context) == []
+        assert build.call_args.kwargs["strict"] is False
+        build.return_value = "plan"
+        assert configure_balancing_and_build_callbacks(args, "config", looped, context) == ["plan"]
 
 
 class _Stop(Exception):

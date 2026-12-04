@@ -276,15 +276,17 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "Freeze the parameters whose full names match these fnmatch patterns, applied after unfreezing."
         },
     )
-    gradient_checkpointing_plan: Literal["off", "auto"] = field(
-        default="off",
+    gradient_checkpointing_plan: Literal["off", "auto", "loops"] = field(
+        default="loops",
         metadata={
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
             "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. Packed "
             "SFT rows only; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
             "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
-            "off. "
+            "off. A looped decoder (Inkling-2-Mini) plans its layer calls instead, one device, rows bounded by "
+            "max_length. loops (the default): off for every model but a looped decoder, which takes that call "
+            "plan where the run qualifies and stays fully checkpointed where it does not; off: never. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )
