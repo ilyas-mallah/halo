@@ -3,7 +3,8 @@
 
 ``dx`` equals Liger's bit for bit at Qwen3-4B's widths, at odd row counts (one past 2**31 elements) and in three
 dtypes; ``dw`` agrees within one rounding step and replays itself; a call the kernels do not take returns Liger's own
-result; the bound ``LigerRMSNormFunction`` runs the kernels and matches the unbound one through autograd.
+result; the bound ``LigerRMSNormFunction`` runs the kernels and matches the unbound one through autograd; and both
+gradients are no further from an fp64 RMSNorm than Liger's are.
 """
 
 import torch
@@ -35,6 +36,13 @@ SHAPES = [
     (40000, 96),
     (9, 4096),
 ]
+# Row counts and widths of the fp64 comparison: a single row, a partial tile, several programs, the 16,384 tokens of a
+# step; the widths are the hidden sizes in play and the 128-wide head rows.
+FP64_ROWS = (1, 3, 100, 3000, 5000, 16384)
+FP64_WIDTHS = (128, 2560, 3072, 4096, 5120)
+# The fp64 gap of ours may exceed Liger's by this factor, plus an fp32 floor, relative to the reference's largest element.
+FP64_SLACK = 1.1
+FP64_FLOOR = 1e-6
 # 840000 x 2560 is 2.15e9 elements, past int32 indexing.
 LARGE_SHAPE = (840000, 2560)
 DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -79,6 +87,38 @@ def _check_shapes(device) -> None:
     assert torch.equal(_backward(ours.rms_norm_backward, dY, X, W, RSTD)[0], want_dx), "int32-overflow shape differs"
 
 
+def _fp64_gradients(dY, X, W):
+    """RMSNorm ``w * x * rsqrt(mean(x**2) + eps)`` in fp64, differentiated by autograd."""
+    x, w = X.double().requires_grad_(True), W.double().requires_grad_(True)
+    y = w * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS)
+    return torch.autograd.grad(y, (x, w), dY.double())
+
+
+def _relative_gap(value, reference) -> float:
+    return ((value.double() - reference).abs().max() / reference.abs().max()).item()
+
+
+def _check_against_fp64(device) -> None:
+    liger = ours._liger_backward
+    for dtype in (torch.bfloat16, torch.float32):
+        for cols in FP64_WIDTHS:
+            for rows in FP64_ROWS:
+                tag = f"{rows}x{cols} {dtype}"
+                dY, X, W, RSTD = _case(rows, cols, dtype, device)
+                want_dx, want_dw = _fp64_gradients(dY, X, W)
+                ours_dx, ours_dw = _backward(ours.rms_norm_backward, dY, X, W, RSTD)
+                liger_dx, liger_dw = _backward(liger, dY, X, W, RSTD)
+                for what, got, theirs, want in (
+                    ("dx", ours_dx, liger_dx, want_dx),
+                    ("dw", ours_dw, liger_dw, want_dw),
+                ):
+                    ours_gap, liger_gap = _relative_gap(got, want), _relative_gap(theirs, want)
+                    assert ours_gap <= FP64_SLACK * liger_gap + FP64_FLOOR, (
+                        f"{tag}: {what} is {ours_gap:.3e} from fp64, Liger's is {liger_gap:.3e}"
+                    )
+        log(f"  {dtype}: {len(FP64_WIDTHS) * len(FP64_ROWS)} shapes within Liger's fp64 gap")
+
+
 def _check_declined_call_is_ligers(device) -> None:
     dY, X, W, RSTD = _case(4096, 2560, torch.bfloat16, device)
     gemma = liger_rms_norm._str_to_casting_mode["gemma"]
@@ -117,6 +157,8 @@ def run(ctx) -> dict:
     torch.manual_seed(SEED)
     log("\n--- dx and dw against Liger, three dtypes ---")
     record_check(checks, "matches_liger_on_every_shape", lambda: _check_shapes(ctx.device))
+    log("\n--- against fp64 ---")
+    record_check(checks, "no_further_from_fp64_than_liger", lambda: _check_against_fp64(ctx.device))
     log("\n--- a call the kernels do not take ---")
     record_check(checks, "declined_call_is_ligers", lambda: _check_declined_call_is_ligers(ctx.device))
     log("\n--- the bound autograd function ---")
