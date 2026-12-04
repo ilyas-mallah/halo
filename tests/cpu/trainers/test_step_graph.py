@@ -28,6 +28,8 @@ class _Graph:
 class _Optimizer:
     """AdamWBF16's graph surface, recording what the trainer asks of it."""
 
+    CAPTURES_STEP_GRAPH = True
+
     def __init__(self, calls):
         self.calls = calls
         self.param_groups = [{"params": []}]
@@ -96,7 +98,6 @@ class _Trainer(StepGraphMixin, _Eager):
 def cuda(monkeypatch):
     """A device of 8 GiB whose eager step peaked at 1 GiB, a capture that records, and the optimizer's own type."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(step_graph, "AdamWBF16", _Optimizer)
     peak = {"bytes": 2**30}
     monkeypatch.setattr(step_graph.torch.cuda, "max_memory_allocated", lambda: peak["bytes"])
     monkeypatch.setattr(step_graph.torch.cuda, "current_device", lambda: 0)
@@ -149,13 +150,12 @@ def test_a_capturable_step_has_no_reason(cuda):
 @pytest.mark.parametrize(
     ("override", "reason_part"),
     [
-        ({"optimizer": types.SimpleNamespace()}, "not AdamWBF16"),
         ({"args": types.SimpleNamespace(gradient_accumulation_steps=4)}, "4 micro-batches"),
         ({"_pp_runner": object()}, "pipeline or expert-parallel"),
         ({"_fsdp_wrapped": True}, "sharded or context-parallel"),
         ({"parallelism_config": ParallelismConfig(cp_size=2, gpus_per_node=8, world_size=8)}, "sharded"),
     ],
-    ids=["optimizer", "accumulation", "pipeline", "sharded", "context_parallel"],
+    ids=["accumulation", "pipeline", "sharded", "context_parallel"],
 )
 def test_each_uncapturable_step_names_its_reason(cuda, override, reason_part):
     trainer, _ = cuda
@@ -163,6 +163,25 @@ def test_each_uncapturable_step_names_its_reason(cuda, override, reason_part):
         setattr(trainer, key, value)
     reason = unreplayable_reason(trainer)
     assert reason is not None and reason_part in reason, reason
+
+
+def test_an_optimizer_that_steps_on_the_host_replays_the_model_alone(cuda):
+    """AdamWBF16's fused launch reads a wild address inside a replay, so it steps on the host and the graph holds the
+    forward, backward and clip: the trainer replays, and the optimizer is never asked for a captured step."""
+    trainer, calls = cuda
+    trainer.optimizer.CAPTURES_STEP_GRAPH = False
+    assert unreplayable_reason(trainer) is None
+    trainer._install_step_graph()
+    trainer.state.global_step = EAGER_STEPS
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert ("capture", "thread_local") in calls and trainer._step_graph is not None
+    assert "capture_step" not in [call[0] if isinstance(call, tuple) else call for call in calls]
+    calls.clear()
+    trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert calls == ["settle"] and trainer._step_graph.replays == 2
+    reason = trainer._turn_step_graph_off("done") or trainer._step_graph_off
+    assert reason == "done"
+    assert ("release", "zero_grad") not in calls and ("zero_grad", True) in calls
 
 
 def test_only_a_class_declaring_the_graph_itself_replays(cuda):

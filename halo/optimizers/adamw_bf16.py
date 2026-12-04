@@ -483,6 +483,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
     sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
+    # The step graph leaves these launches on the host: at 4B scale a captured fused launch reads a misaligned wild
+    # address on its first replay (job 6b12cce5 names the second moment's load inside CUDAGraph::replay, and
+    # 6b12ce9a keeps it with no divisibility hint, no register cap and no launch over 50M elements). The tables below
+    # still record a step, for the device whose replay holds one.
+    CAPTURES_STEP_GRAPH = False
+
     def __init__(
         self,
         params,

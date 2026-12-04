@@ -1,6 +1,7 @@
-"""A CUDA graph over one optimizer step, replayed at a fixed batch layout: the forward, backward, clip and optimizer
-launches run with no launch gap between them, while the host keeps the eager step's bookkeeping. A trainer declares it
-(``SUPPORTS_STEP_GRAPH``); where the step is not capturable it runs eager, and the main process logs why."""
+"""A CUDA graph over one optimizer step, replayed at a fixed batch layout: the forward, backward and clip run with no
+launch gap between them, and an optimizer that declares ``CAPTURES_STEP_GRAPH`` brings its own launches in too,
+while the host keeps the eager step's bookkeeping. A trainer declares it (``SUPPORTS_STEP_GRAPH``); where the step is
+not capturable it runs eager, and the main process logs why."""
 
 import logging
 import types
@@ -11,7 +12,6 @@ from torch import nn
 
 from halo.model_loading.liger.sync_free_cross_entropy import configure_sync_free_cross_entropy
 from halo.models.segment_markers import is_single_row_varlen_batch
-from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -24,6 +24,13 @@ EAGER_STEPS = 2
 PEAK_SHARE = 0.75
 
 
+def _captures_step_graph(optimizer) -> bool:
+    """Whether the optimizer's own launches join the graph. AdamWBF16 keeps its fused launch on the host: a captured
+    one reads a wild address on its first replay at 4B scale, so the graph holds the model's work and the step runs
+    between two replays, as a trainer whose optimizer brings no table capture does."""
+    return bool(getattr(optimizer, "CAPTURES_STEP_GRAPH", False))
+
+
 def unreplayable_reason(trainer) -> str | None:
     """Why this trainer's step cannot run as a replayed CUDA graph; None where it can."""
     if not vars(type(trainer)).get("SUPPORTS_STEP_GRAPH", False):
@@ -31,8 +38,6 @@ def unreplayable_reason(trainer) -> str | None:
     if not torch.cuda.is_available():
         return "no CUDA device"
     optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
-    if not isinstance(optimizer, AdamWBF16):
-        return f"the optimizer is {type(optimizer).__name__}, not AdamWBF16"
     if trainer.args.gradient_accumulation_steps != 1:
         return (
             f"one optimizer step spans {trainer.args.gradient_accumulation_steps} micro-batches, so the step "
@@ -42,6 +47,8 @@ def unreplayable_reason(trainer) -> str | None:
         return "a pipeline or expert-parallel step runs over stages and buffers a graph cannot hold"
     if trainer._device_mesh is not None or trainer._fsdp_wrapped or trainer.parallelism_config.cp_size > 1:
         return "a sharded or context-parallel step reduces across ranks inside its backward"
+    if not _captures_step_graph(optimizer):
+        return None
     mixed = [p.dtype for group in optimizer.param_groups for p in group["params"] if p.dtype != torch.bfloat16]
     if mixed or not optimizer._use_triton:
         return "only a step whose every parameter takes the fused bf16 launch reads its scalars from tables"
@@ -147,16 +154,18 @@ class StepGraphMixin:
         return self._replay_step_graph(inputs, num_items_in_batch)
 
     def _replay_step_graph(self, inputs, num_items_in_batch) -> torch.Tensor:
-        """Stage this batch and this step's optimizer tables, replay, and record the step's metrics. The previous
-        step's verdict settles first, so a skipped step's counts are back before its successor's tables are built."""
+        """Stage this batch and, where the optimizer joins the graph, this step's optimizer tables, then replay and
+        record the step's metrics. The previous step's verdict settles first, so a skipped step's counts are back
+        before its successor's tables are built."""
         self._settle_device_verdict()
         for key, static in self._step_graph_inputs.items():
             static.copy_(inputs[key], non_blocking=True)
         if self._step_graph_num_items is not None:
             self._step_graph_num_items.copy_(num_items_in_batch, non_blocking=True)
         optimizer = self._step_graph_optimizer()
-        optimizer.stage_graph_step()
-        optimizer.replay_graph_steps()
+        if _captures_step_graph(optimizer):
+            optimizer.stage_graph_step()
+            optimizer.replay_graph_steps()
         self._step_graph_replayed = True
         self._step_graph.replay()
         for sink, records in self._step_graph_records:
@@ -164,7 +173,8 @@ class StepGraphMixin:
         return self._step_graph_loss
 
     def _capture_step_graph(self, model, inputs, num_items_in_batch) -> None:
-        """Capture forward, backward, clip and the optimizer's launches over this batch's layout, executing nothing:
+        """Capture forward, backward, clip and, where the optimizer joins the graph, its launches over this batch's
+        layout, executing nothing:
         the replay that follows runs the step. Turns the graph off where the eager peak leaves no room for its pool, the
         batch is not capturable, or the capture fails."""
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
@@ -203,7 +213,8 @@ class StepGraphMixin:
             with torch.cuda.graph(graph, capture_error_mode="thread_local"):
                 loss = super().training_step(model, forward_inputs, num_items).detach()
                 norm = self._step_graph_clip(model.parameters(), max_norm)
-                optimizer.capture_graph_step(torch.isfinite(norm).logical_not_())
+                if _captures_step_graph(optimizer):
+                    optimizer.capture_graph_step(torch.isfinite(norm).logical_not_())
         except (RuntimeError, torch.AcceleratorError) as error:
             for sink, records in zip(sinks, held, strict=True):
                 sink.take_records()
@@ -227,7 +238,8 @@ class StepGraphMixin:
         self._step_graph_off = reason
         optimizer = self._step_graph_optimizer()
         optimizer.zero_grad(set_to_none=True)
-        optimizer.release_graph_step()
+        if _captures_step_graph(optimizer):
+            optimizer.release_graph_step()
         self._step_graph = self._step_graph_loss = self._step_graph_norm = self._step_graph_num_items = None
         self._step_graph_inputs, self._step_graph_records = {}, []
         self._step_graph_replayed = False
@@ -239,7 +251,7 @@ class StepGraphMixin:
         if is_global_main_process():
             logger.warning(f"Step graph off: {reason}")
 
-    def _step_graph_optimizer(self) -> AdamWBF16:
+    def _step_graph_optimizer(self) -> torch.optim.Optimizer:
         """The optimizer that steps, inside accelerate's wrapper."""
         return getattr(self.optimizer, "optimizer", self.optimizer)
 
