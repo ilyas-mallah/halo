@@ -14,6 +14,12 @@ The pipeline loads the input from S3, the HuggingFace Hub or a local path and to
 processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
 to S3, the Hub or a local path.
 
+A local `.parquet` input is decoded by a forked child that `load_tokenizer` starts after the library build's fork,
+beside the tokenizer's parse (`tokenizers` holds the GIL for the whole parse, so a thread would wait for it). The child
+leaves the input's Arrow stream cache written, `load_input_dataset` joins it and maps the pieces, and a child that
+fails or cannot start leaves the load, and its error, to that call. A tokenizer load that fails joins the child. Any
+other input loads after the tokenizer (`halo/data/preprocessed/input_overlap.py`).
+
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
 >
