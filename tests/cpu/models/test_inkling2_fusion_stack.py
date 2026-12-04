@@ -56,6 +56,8 @@ def test_a_training_step_reaches_every_fused_kernel_under_liger(tiny, expected, 
     spec = next(spec for spec in LIGER_FAMILY_SPECS if config.model_type in spec.model_types)
     assert spec.modeling_module is not None
     module = importlib.import_module(spec.modeling_module)
+    for name in spec.rms_norm:
+        monkeypatch.setattr(module, name, getattr(module, name))
     for name in spec.causal_lm:
         cls = getattr(module, name)
         monkeypatch.setattr(cls, "forward", cls.forward)

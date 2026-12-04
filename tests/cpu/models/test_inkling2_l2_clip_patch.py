@@ -92,7 +92,8 @@ def test_a_training_step_dispatches_every_clip_to_the_fused_kernel(modeling, pre
     apply_inkling2_patches()
     config = tiny_family_model(TINY_MOE_FAMILIES[tiny]).config
     if liger:
-        assert apply_liger_kernel(config)["rms_norm"] is True
+        applied = apply_liger_kernel(config, {"fused_linear_cross_entropy": False})
+        assert applied["rms_norm"] is True
     model = tiny_family_model(TINY_MOE_FAMILIES[tiny])
 
     clips = {
