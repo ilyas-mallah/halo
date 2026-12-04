@@ -211,7 +211,8 @@ def _native_text_encoder(
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - (eos is not None)
     backend = _default_backend(tokenizer)
-    native = build_native_bpe(backend, text=serialized) if backend is not None and cap >= 0 else None
+    source = getattr(tokenizer, "name_or_path", None)  # tables a build ahead read from its file, checked on use
+    native = build_native_bpe(backend, text=serialized, source=source) if backend is not None and cap >= 0 else None
     return native, cap, eos
 
 
@@ -221,13 +222,15 @@ def tokenize_text_arrow(
     max_length: int,
     append_eos: bool,
     pack_sequences: bool,
-    serialized: str | None,
     workers: int,
-) -> pa.Table | None:
-    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized)
+) -> tuple[pa.Table, str] | None:
+    """The token columns of ``column`` and the backend serialization the encoder's tables were checked against, or
+    None, announced, for the stock path."""
+    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, None)
     if native is None:
         return None
-    return native.encode_arrow(column, None if pack_sequences else cap, eos, workers, with_mask=not pack_sequences)
+    table = native.encode_arrow(column, None if pack_sequences else cap, eos, workers, with_mask=not pack_sequences)
+    return None if table is None or native.serialized is None else (table, native.serialized)
 
 
 def build_text_batch_processor(

@@ -84,12 +84,10 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    if config.mode == "text":  # overlap the library build with loading the tokenizer
-        build_ahead()
+    if config.mode == "text":  # overlap the library build and the encoder tables with loading the tokenizer
+        build_ahead(config.model_name_or_path)
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
-    if config.mode == "text" and tokenizer.is_fast:  # overlap table construction with dataset loading
-        build_ahead(tokenizer.backend_tokenizer)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")

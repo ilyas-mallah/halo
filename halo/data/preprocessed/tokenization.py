@@ -243,11 +243,7 @@ def _bake_labels(
 
 
 def _tokenize_arrow_dataset(
-    dataset: Dataset,
-    tokenizer: PreTrainedTokenizer,
-    config: PreprocessingConfig,
-    serialized: str | None,
-    workers: int,
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, workers: int
 ) -> Dataset | None:
     # Indexed or formatted rows and distributed cache transport go through the coordinated map.
     if (
@@ -260,17 +256,17 @@ def _tokenize_arrow_dataset(
         or not len(dataset)
     ):
         return None
-    table = tokenize_text_arrow(
+    encoded = tokenize_text_arrow(
         dataset.data.column(config.text_field),
         tokenizer,
         config.max_length,
         config.append_eos,
         config.pack_sequences,
-        serialized,
         workers,
     )
-    if table is None:
+    if encoded is None:
         return None
+    table, serialized = encoded
     fingerprint = Hasher.hash(
         (
             dataset._fingerprint,
@@ -303,15 +299,15 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    serialized = serialized_text(tokenizer) if config.mode == "text" else None
     workers = resolve_map_num_proc(config.num_proc)
-    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, serialized, workers)
+    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, workers)
     cause = (
         "a wrong field name (check conversation_field / text_field) or an "
         "assistant_message_template that does not match the rendered assistant turn"
     )
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     if tokenized is None:
+        serialized = serialized_text(tokenizer) if config.mode == "text" else None
         process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
         # The encoder closure hides the tokenizer and encoder, so key the map from the serialization and sources.
         key = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer, "encoder": SEMANTICS}
