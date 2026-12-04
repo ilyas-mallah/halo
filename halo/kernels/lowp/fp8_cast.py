@@ -34,6 +34,8 @@ _TINY = torch.finfo(torch.float32).tiny
 # Smallest abs-max a cast carries forward: the largest magnitude that still scales to 448 without overflowing the
 # reciprocal, so an all-zero tensor leaves a floor a later one can divide by instead of an infinity.
 AMAX_FLOOR = E4M3_MAX * _TINY
+# The kernel's view of E4M3's largest magnitude: a @triton.jit body reads no plain module global, only a constexpr.
+_E4M3 = tl.constexpr(E4M3_MAX)
 
 
 @triton.jit
@@ -61,7 +63,7 @@ def _cast_kernel(
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
     amax = tl.maximum(tl.load(amax_in_ptr), 1e-30)
-    tl.store(deq_ptr, amax / E4M3_MAX, mask=(pid_r == 0) & (pid_c == 0))
+    tl.store(deq_ptr, amax / _E4M3, mask=(pid_r == 0) & (pid_c == 0))
     offs_r = pid_r.to(tl.int64) * BR + tl.arange(0, BR)
     offs_c = pid_c.to(tl.int64) * BC + tl.arange(0, BC)
     mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
@@ -69,7 +71,7 @@ def _cast_kernel(
     if TRACK:
         # The next call's delayed scale, so this launch is the only one the tensor costs
         tl.atomic_max(amax_out_ptr, tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 448.0 * 1.1754944e-38))
-    y = tl.minimum(tl.maximum(x * (E4M3_MAX / amax), -E4M3_MAX), E4M3_MAX).to(tl.float8e4nv)
+    y = tl.minimum(tl.maximum(x * (_E4M3 / amax), -_E4M3), _E4M3).to(tl.float8e4nv)
     tl.store(row_ptr + offs_r[:, None] * cols + offs_c[None, :], y, mask=mask)
     if WRITE_T:
         tl.store(tr_ptr + offs_c[None, :] * rows + offs_r[:, None], y, mask=mask)

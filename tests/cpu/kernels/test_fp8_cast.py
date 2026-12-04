@@ -1,11 +1,51 @@
 import pytest
 import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.kernels.lowp import fp8_cast
+
+# The capability the casts feed: a kernel body Triton cannot compile must fail here, not on a paid launch.
+_TARGET = GPUTarget("cuda", 90, 32)
+_CAST_SIGNATURE = {
+    "x_ptr": "*bf16",
+    "row_ptr": "*fp8e4nv",
+    "tr_ptr": "*fp8e4nv",
+    "amax_in_ptr": "*fp32",
+    "amax_out_ptr": "*fp32",
+    "deq_ptr": "*fp32",
+    "rows": "i32",
+    "cols": "i32",
+    "TRACK": "constexpr",
+    "WRITE_T": "constexpr",
+    "BR": "constexpr",
+    "BC": "constexpr",
+}
 
 
 def _state(tensor):
     return fp8_cast.scalar(0.0, tensor)
+
+
+@pytest.mark.parametrize(("track", "write_t"), [(True, True), (True, False), (False, True)])
+def test_the_cast_kernel_compiles_without_a_gpu(track, write_t):
+    source = ASTSource(
+        fp8_cast._cast_kernel,
+        _CAST_SIGNATURE,
+        {"TRACK": track, "WRITE_T": write_t, "BR": fp8_cast.BLOCK_ROWS, "BC": fp8_cast.BLOCK_COLS},
+    )
+    compiled = triton.compile(source, target=_TARGET)
+    assert compiled.asm["ptx"].count(".visible .entry") == 1
+
+
+def test_the_abs_max_kernel_compiles_without_a_gpu():
+    source = ASTSource(
+        fp8_cast._amax_kernel,
+        {"x_ptr": "*bf16", "amax_ptr": "*fp32", "n": "i64", "BLOCK": "constexpr"},
+        {"BLOCK": fp8_cast.AMAX_CHUNK},
+    )
+    assert triton.compile(source, target=_TARGET).asm["ptx"]
 
 
 def test_cast_divides_by_the_amax_it_is_given():
