@@ -110,6 +110,8 @@ class NativeBpe:
                     2**31 - 1 if cap is None else cap, -1 if eos is None else eos,
                     -1 if rejection is None else rejection, lengths.ctypes.data, ids.ctypes.data,
                 )  # fmt: skip
+            if total < 0:
+                return _stock("the encoder could not allocate its scratch")
             long = np.flatnonzero(lengths < 0).tolist()  # lengths -1: the row holds a piece over MAX_PIECE bytes
             lengths[lengths < 0] = 0
             ids = ids[:total]
@@ -164,9 +166,11 @@ class NativeBpe:
                     )
                 )
         jobs = (_ArrowRange * len(ranges))(*ranges)
-        self.lib.native_bpe_encode_arrow(
+        failed = self.lib.native_bpe_encode_arrow(
             self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos, self.normalize is not None
         )
+        if failed:
+            return _stock("the encoder could not allocate its workers' scratch")
 
         texts = [
             chunk[int(row)].as_py()
@@ -234,7 +238,7 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_open.restype, lib.native_bpe_open.argtypes = p, [p, p, p]
     lib.native_bpe_free.restype, lib.native_bpe_free.argtypes = None, [p]
     lib.native_bpe_encode.restype, lib.native_bpe_encode.argtypes = i64, [p, p, p, p, n, i64, i32, i32, p, p]
-    lib.native_bpe_encode_arrow.restype = None
+    lib.native_bpe_encode_arrow.restype = ctypes.c_int
     lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32, ctypes.c_int]
     lib.native_bpe_nfc_rows.restype, lib.native_bpe_nfc_rows.argtypes = None, [p, p, p, p, i64, p]
     return lib

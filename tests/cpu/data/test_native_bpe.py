@@ -612,5 +612,19 @@ def test_threaded_arrow_tokenization_matches_stock(library, monkeypatch, tmp_pat
     assert direct[:] == stock[:]
 
 
+def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
+    """Distinct short pieces past the cache's capacity evict each other, and pieces past its byte limit skip it."""
+    backend = _tokenizer(_O200K, False)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    rng = np.random.default_rng(0)
+    letters = np.array(list("abcdefghijklmnopqrstuvwxyz"))
+    words = ["".join(rng.choice(letters, size=n)) for n in rng.integers(2, 20, size=200_000)]
+    rows = [" ".join(words[i : i + 1000]) for i in range(0, len(words), 1000)] * 2
+    stock = sum((e.ids for e in backend.encode_batch_fast(rows, add_special_tokens=False)), [])
+    assert native.encode(rows, None, None, None)[1].tolist() == stock
+    table = native.encode_arrow(pa.chunked_array([pa.array(rows)]), None, None, 4, with_mask=False)
+    assert table["input_ids"].combine_chunks().values.to_numpy().tolist() == stock
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
