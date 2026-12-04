@@ -97,9 +97,10 @@ result:
     judged: seq 6k, batch 8 2.4490 (no range recorded)/2.8622. The update record, printed and not judged: the fewest
     parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat matched the
     first base repeat: seq 6k, batch 8 543/543, the match across repeats not recorded. Whole launch seconds, base/head:
-    652.6/254.6, the median launch to the end of step 1 added to the measured window, which the result records as a
-    range across repeats, so model load, process startup, steps 2 to 5 and teardown are 162.7/162.4 s of those
-    seconds. Load, tokenization and the dataset build are inside those 162.7/162.4 s and are not recorded separately,
+    652.6/254.6, the median launch to the end of step 1 added to the measured window, and that window is 489.9/92.2 s
+    of 95 measured steps, which the result records as a range across repeats, so model load, process startup, steps 2
+    to 5 and teardown are 162.7/162.4 s of those seconds. Load, tokenization and the dataset build are inside those
+    162.7/162.4 s and are not recorded separately,
     and the weight download and the one time bf16 conversion sit outside the command clock.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
@@ -186,14 +187,14 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. The commits this branch adds above the measured entry change the head's operand dtype log, the fp32 master weight optimizer step and the checkpoint plan pricing; their evidence is CPU parity, the offline PTX check and the plan suite, not a GPU launch."  # free form: anything else the judges should know
+notes: "The section 3 block is the paired run 20261204-070836-ab-b300: entry commit d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch. That entry commit is the head this branch submits: every code file here is the measured entry's, and the commits above it only fill in this manifest and add the run's result.json, so the step the judges rerun is the step that run measured."  # free form: anything else the judges should know
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
   under context parallelism, pipeline parallelism or an RDMA path. The eight dense forwards it replaces are why the
-  win is large at this batch layout and small when a batch holds few rows. No GPU launch exists for the optimizer
-  step or the checkpoint plan pricing that this branch adds above the measured entry, and the head dtype log costs a
-  line per process.
+  win is large at this batch layout and small when a batch holds few rows. Some of what the run recorded is a range
+  across repeats rather than a median, and load, tokenization and the dataset build sit inside the time to the first
+  step, both as conditions says.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
