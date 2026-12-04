@@ -180,16 +180,20 @@ agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-     # free form: anything else the judges should know
   Section 3 is the kit report of HF job , folder gr1-glimmer-kit-20261203-204330, printed
   by competition/relaxed_repeats.py (upstream 2e91de0e, 2 repeats a side for this row) run from this branch against
-  its base, which that job exported at db5cca3f2f529557a50dc9c76d116469dfbbdb32: base_commit names that commit
-  because it is the one the pair's base side ran. The branch sits on the later tip
-  f08583f65e4bb927f0f3d61d6d16daaa01ef7824, and none of the 56 organizer commits between the two touches a file this
-  row reads: no kit file (the kit's 74 files hash the same in both trees), no rows.yaml, no row config, no
-  halo/trainers/grpo, no scripts/training/grpo/offline.py. One of them adds competition/relaxed_repeats.py, which
-  this entry ran a fetched copy of at sha256 a45613ac and the branch now carries.
-  End to end, launch seconds base then head: 635.5 and 376.5, a whole launch 1.688x faster; launch to the end of
-  step 1 103.5 and 104.7 s; launch to the start of the measured window 125.2 and 116.0 s. Data preparation and the
-  model load are inside those launch seconds and are not timed apart on this row. Two launches a side at those
-  medians total 2024 s, 224 s over the 1800 s rerun clock, which is the risk this row carries.
+  its base, which that job exported at db5cca3f2f529557a50dc9c76d116469dfbbdb32. base_commit stays db5cca3f2, the
+  commit the pair's base side ran: the branch sits on the later tip f08583f65e4bb927f0f3d61d6d16daaa01ef7824, none
+  of the 56 organizer commits between the two touches a file this row reads (no kit file, and the kit's 74 files hash
+  the same in both trees; no rows.yaml, no row config, no halo/trainers/grpo, no scripts/training/grpo/offline.py), so
+  the declared base stays the measured one and the entry is not measured again. One of those commits adds
+  competition/relaxed_repeats.py, which this entry ran a fetched copy of at sha256 a45613ac and the branch carries.
+  End to end, launch seconds base then head, from that job and folder: 635.5 and 376.5, a whole launch 1.688x faster;
+  launch to the end of step 1 103.5 and 104.7 s; launch to the start of the measured window 125.2 and 116.0 s. A
+  launch second is the whole launch, with data preparation and the model load inside it, which the kit does not time
+  apart on this row, so the test only time per repeat is not measured and the launch is its upper bound. The 30
+  minute limit is per repeat and counts the test only: one repeat, one launch a side, is 1,012 s at those medians, 16
+  minutes 52 seconds, which fits 1800 s. Two launches a side, the count this row was measured at, total 2,024 s, 33
+  minutes 44 seconds, which is 224 s over 1800 s if the whole rerun were counted as one clock. That reading is the
+  question still open with the organizers, and this entry does not shorten the command for it.
   The second row this branch carries is qwen3-4b-offline-grpo-1gpu on Qwen/Qwen3-4B-Instruct-2507, 1x H200, HF job
   , folder qwen-three-repeat-20261204-141331, its command the same measure call with
   `--point 6144x1` or `--point 6144x8`. Three interleaved repeats a side after one discarded warm-up, the row's own
