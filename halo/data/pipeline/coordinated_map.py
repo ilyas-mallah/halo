@@ -152,7 +152,7 @@ def _fetch_inherited_callable(cache_key: str) -> Callable:
 def _pool_children_forked() -> bool | None:
     """Whether the pool's live children were forked from this process: a child's class is its start method. ``None``
     while no child is up, which leaves the start method's own answer standing."""
-    classes = {type(child) for child in multiprocess.active_children()}
+    classes = {type(child) for child in multiprocess.active_children()}  # type: ignore[attr-defined]
     if not classes:
         return None
     return all(issubclass(kind, multiprocess.context.ForkProcess) for kind in classes)
@@ -173,7 +173,7 @@ class _WorkerCallable:
         self._cache_key = cache_key
         self._payload: bytes | None = None
         try:
-            self._inherited = os.name == "posix" and multiprocess.get_start_method() == "fork"
+            self._inherited = os.name == "posix" and multiprocess.get_start_method() == "fork"  # type: ignore[attr-defined]
         except (RuntimeError, ValueError):  # a context that names no start method yet
             self._inherited = False
         self._children_forked: bool | None = None
