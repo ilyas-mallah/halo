@@ -68,6 +68,7 @@ from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
+    packs_mistral_fa4_rows,
     reject_encoder_decoder,
     reject_offline_cp_options,
     reject_offline_pp_options,
@@ -94,6 +95,7 @@ class OfflineGRPOTrainer(
     adapters disabled; native expert LoRA uses an explicit frozen base model."""
 
     _tag_names = ["trl", "offline-grpo"]
+    _pack_mistral_rows = False
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
     # is scored by the shared reference sweep before training.
@@ -182,6 +184,9 @@ class OfflineGRPOTrainer(
             model=model,
         )
         model = dist_kwargs.pop("model")
+        self._pack_mistral_rows = self._use_chunked_grpo_logprobs and packs_mistral_fa4_rows(
+            args, self.parallelism_config, model.config
+        )
         data_collator = (
             OfflineGRPOCPDataCollatorWithPadding(pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size)
             if parallelism_config.is_cp_mode
@@ -350,7 +355,12 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        if self._pack_mistral_rows and self.model.training:
+            logps, _ = self._chunked_completion_logps(
+                model, input_ids, attention_mask, logits_to_keep, pack_fa4_rows=True
+            )
+        else:
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
         ref_logps = None
         if self.beta != 0.0:
