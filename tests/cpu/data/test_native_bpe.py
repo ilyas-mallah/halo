@@ -422,8 +422,7 @@ def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(library, capsys):
-    compiled_library.report_unavailable.cache_clear()
+def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(library, monkeypatch):
     backend = _tokenizer(_O200K, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     at_cap = "a" * 384
@@ -433,13 +432,17 @@ def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(librar
     lengths, ids = native.encode([over], None, None, None)
     assert ids.tolist() == backend.encode(over, add_special_tokens=False).ids
     assert lengths.tolist() == [len(ids)]
-    # A batch holding one long row: only that row takes the stock way, the neighbours stay in the C encoder, and
-    # every id is stock's. No STOCK line about the long piece is the point of the fix, so it is pinned too.
     batch = ["a short row", over, "another short row"]
+    stock_rows = native._stock_rows
+
+    def check_stock_rows(lengths, ids, texts, rows, cap, eos):
+        assert texts == [over] and rows == [1]
+        return stock_rows(lengths, ids, texts, rows, cap, eos)
+
+    monkeypatch.setattr(native, "_stock_rows", check_stock_rows)
     lengths, ids = native.encode(batch, None, None, None)
     for text, row in zip(batch, np.split(ids, np.cumsum(lengths)[:-1]), strict=True):
         assert row.tolist() == backend.encode(text, add_special_tokens=False).ids
-    assert "the native encoder refused this batch" not in capsys.readouterr().err
 
 
 def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
@@ -465,7 +468,7 @@ def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
         assert 0 < total == lengths[0] <= len(raw)
 
 
-def test_a_failed_scratch_allocation_encodes_the_batch_the_stock_way(library, monkeypatch):
+def test_a_native_encode_error_encodes_the_batch_the_stock_way(library, monkeypatch):
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
     batch = {"text": list(_TEXTS[1:])}
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
@@ -478,7 +481,7 @@ def test_a_failed_scratch_allocation_encodes_the_batch_the_stock_way(library, mo
             return getattr(real, name)
 
         def native_bpe_encode(self, *args):
-            return -1
+            raise MemoryError
 
     monkeypatch.setattr(native_bpe, "_load", lambda path: NoMemory())
     assert (
