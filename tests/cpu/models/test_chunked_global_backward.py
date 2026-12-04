@@ -6,15 +6,15 @@ import torch
 
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.sdpa_flex_sliding import (
-    _ChunkedGlobalAttention,
     _chunked_global_serves,
+    _ChunkedGlobalAttention,
 )
 from tests.common.attention_stubs import causal_attention
 from tests.common.fake_cuda import CudaLike
 from tests.common.numerics import fro_rel_err
 
 HEAD_DIM = 512
-# (heads, kv_heads, seq) shapes at the row's width; the last two cross a 128-row chunk boundary, not multiples of it.
+# (heads, kv_heads, seq) shapes at the row's width; including a sequence that crosses the default chunk boundary.
 SHAPES = (
     (16, 2, 128),
     (16, 2, 200),
