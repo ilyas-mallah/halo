@@ -156,7 +156,7 @@ def test_scores_use_causal_key_prefixes(monkeypatch, override, prefixes):
     assert score_shapes == expected * 2
 
 
-def test_default_off_without_module_causal_attribute(monkeypatch):
+def test_default_dispatch_without_module_causal_attribute(monkeypatch):
     monkeypatch.delenv("HALO_CHUNKED_GLOBAL_BWD", raising=False)
     module = torch.nn.Module()
     q, k, v = inputs(1, 2, 2, 9, torch.bfloat16)

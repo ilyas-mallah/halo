@@ -369,7 +369,7 @@ class _ChunkedGlobalAttention(torch.autograd.Function):
 
 
 def chunked_global_backward_enabled() -> bool:
-    return env_flag("HALO_CHUNKED_GLOBAL_BWD", False)
+    return env_flag("HALO_CHUNKED_GLOBAL_BWD", True)
 
 
 def _chunked_global_serves(

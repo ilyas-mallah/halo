@@ -60,17 +60,18 @@ def test_forward_and_backward_match_the_math_reference():
                 assert fro_rel_err(got, want) < TOLERANCE, f"{label}: {name} gradient differs from math attention"
 
 
-def test_the_shape_gate_accepts_only_the_gemma_global_shape(monkeypatch):
-    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "1")
+@pytest.mark.parametrize("seq", [2048, 8192])
+def test_the_shape_gate_accepts_the_gemma_global_shape(monkeypatch, seq):
+    monkeypatch.delenv("HALO_CHUNKED_GLOBAL_BWD", raising=False)
     module = causal_attention(16, 2, HEAD_DIM)
-    query = torch.randn(1, 16, 2048, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
-    key = torch.randn(1, 2, 2048, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
-    value = torch.randn(1, 2, 2048, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
+    query = torch.empty(1, 16, seq, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
+    key = torch.empty(1, 2, seq, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
+    value = torch.empty(1, 2, seq, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
     assert _chunked_global_serves(query, key, value, None, None, None, module)
 
 
-def test_the_shape_gate_refuses_every_unproven_shape(monkeypatch):
-    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "1")
+def test_the_shape_gate_refuses_unsupported_shapes_by_default(monkeypatch):
+    monkeypatch.delenv("HALO_CHUNKED_GLOBAL_BWD", raising=False)
 
     def serves(query, key, value, attention_mask=None, is_causal=None, sliding_window=None):
         return _chunked_global_serves(
@@ -96,29 +97,26 @@ def test_the_shape_gate_refuses_every_unproven_shape(monkeypatch):
     assert not serves(odd, key, value), "query heads must split evenly into KV groups"
 
 
-def test_the_dispatcher_takes_the_chunked_path_only_when_enabled(monkeypatch):
+@pytest.mark.parametrize("flag, enabled", [(None, True), ("0", False), ("false", False), ("misspelling", True)])
+def test_the_dispatcher_defaults_to_chunked_backward(monkeypatch, flag, enabled):
+    if flag is None:
+        monkeypatch.delenv("HALO_CHUNKED_GLOBAL_BWD", raising=False)
+    else:
+        monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", flag)
     module = causal_attention(16, 2, HEAD_DIM)
-    query = torch.randn(1, 16, 384, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
-    key = torch.randn(1, 2, 384, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
-    value = torch.randn(1, 2, 384, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
+    query = torch.empty(1, 16, 384, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
+    key = torch.empty(1, 2, 384, HEAD_DIM, dtype=torch.bfloat16).as_subclass(CudaLike)
+    chunked = torch.empty(1, 384, 16, HEAD_DIM)
+    stock = torch.empty_like(chunked)
+    monkeypatch.setattr(_ChunkedGlobalAttention, "apply", staticmethod(lambda *args: chunked))
+    monkeypatch.setattr(sdpa_flex_sliding, "_matmul_global_attention", lambda *args: stock)
 
-    monkeypatch.delenv("HALO_CHUNKED_GLOBAL_BWD", raising=False)
-    assert not _chunked_global_serves(query, key, value, None, None, None, module), (
-        "disabled by default, the gate must refuse"
-    )
+    out, _ = sdpa_flex_sliding.flex_sliding_attention(module, query, key, key, None, scaling=1.0)
 
-    calls = []
-    monkeypatch.setattr(
-        _ChunkedGlobalAttention,
-        "apply",
-        staticmethod(lambda *args: calls.append(1) or torch.zeros(1, 384, 16, HEAD_DIM)),
-    )
-    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "1")
-    sdpa_flex_sliding.flex_sliding_attention(module, query, key, value, None, scaling=1.0)
-    assert calls == [1], "enabled, the proven global shape must take the chunked path"
+    assert out is (chunked if enabled else stock)
 
 
-def test_the_stock_path_is_unchanged_when_the_gate_is_off():
+def test_the_stock_path_is_unchanged_for_non_cuda_rows():
     module = causal_attention(16, 2, HEAD_DIM)
     query = torch.randn(1, 16, 64, HEAD_DIM, dtype=torch.bfloat16)
     key = torch.randn(1, 2, 64, HEAD_DIM, dtype=torch.bfloat16)
