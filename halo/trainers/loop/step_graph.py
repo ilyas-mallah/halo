@@ -10,6 +10,7 @@ from typing import ClassVar
 import torch
 from torch import nn
 
+from halo.kernels.lowp.fp8_linear import set_launch_free
 from halo.model_loading.liger.sync_free_cross_entropy import configure_sync_free_cross_entropy
 from halo.models.segment_markers import is_single_row_varlen_batch
 from halo.runtime.ranks import is_global_main_process
@@ -115,6 +116,9 @@ class StepGraphMixin:
                 logger.info(f"Step graph off: {self._step_graph_off}")
             return
         configure_sync_free_cross_entropy(True)
+        # The FP8 cost gate stops charging a cast's CPU launches: the graph dispatches them once, at capture, and every
+        # following step replays them. Declared here, before the first step, so no shape changes when the capture lands.
+        set_launch_free(True)
         self._step_graph_clip = self.accelerator.clip_grad_norm_
         self.accelerator.clip_grad_norm_ = self._clip_or_replayed_norm
         for model in {id(self.model): self.model, id(self.model_wrapped): self.model_wrapped}.values():
@@ -260,6 +264,8 @@ class StepGraphMixin:
         self._step_graph_inputs, self._step_graph_records = {}, []
         self._step_graph_replayed = False
         configure_sync_free_cross_entropy(False)
+        # Every following step is eager again, so a cast's launches are that step's cost once more.
+        set_launch_free(False)
         self.accelerator.clip_grad_norm_ = self._step_graph_clip
         for model in (self.model, self.model_wrapped):
             if model is not None and "zero_grad" in vars(model):

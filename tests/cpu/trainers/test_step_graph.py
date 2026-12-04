@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.lowp import fp8_linear
 from halo.model_loading.liger import sync_free_cross_entropy
 from halo.trainers.loop import step_graph
 from halo.trainers.loop.step_graph import EAGER_STEPS, StepGraphMixin, unreplayable_reason
@@ -192,6 +193,26 @@ def test_only_a_class_declaring_the_graph_itself_replays(cuda):
         pass
 
     assert "does not declare SUPPORTS_STEP_GRAPH" in unreplayable_reason(_Subclass(calls))
+
+
+def test_a_replayed_run_tells_the_fp8_gate_its_casts_are_not_launches(cuda):
+    """The FP8 cost gate charges a cast's CPU launches for a step the host runs; a run whose steps replay does not pay
+    them, and a run whose capture never installs keeps paying them."""
+    trainer, _ = cuda
+    try:
+        trainer._install_step_graph()
+        assert trainer._step_graph_off is None and fp8_linear.launch_free()
+        trainer._turn_step_graph_off("done")
+        assert trainer._step_graph_off == "done" and not fp8_linear.launch_free()
+    finally:
+        fp8_linear.set_launch_free(False)
+
+
+def test_a_trainer_that_never_captures_keeps_the_launch_charge(cuda):
+    trainer, _ = cuda
+    trainer.args.gradient_accumulation_steps = 2
+    trainer._install_step_graph()
+    assert "micro-batches" in trainer._step_graph_off and not fp8_linear.launch_free()
 
 
 def test_without_cuda_nothing_replays(cuda, monkeypatch):

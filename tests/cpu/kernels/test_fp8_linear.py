@@ -189,6 +189,24 @@ def test_the_gate_prices_the_casts_it_charges_a_step():
     assert fp8_linear._cost_wins(2048, 2560, 4096, True)
 
 
+def test_a_replayed_run_prices_a_cast_as_kernels_and_not_as_launches(monkeypatch):
+    """A step a CUDA graph replays pays no CPU launch for its casts, so the shapes it qualifies are the ones it
+    replays: every covered projection qualifies at 1024 tokens, and the narrow kv pair still does not."""
+    monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
+    x = torch.empty(1, dtype=torch.bfloat16)
+    assert not fp8_linear.eligible(1024, 2560, 9728, x), "an eager step of 1024 tokens pays the launches"
+    fp8_linear.set_launch_free(True)
+    try:
+        assert fp8_linear.launch_free()
+        assert fp8_linear.eligible(1024, 2560, 9728, x)
+        assert fp8_linear.eligible(1024, 2560, 4096, x)
+        assert fp8_linear.eligible(1024, 9728, 2560, x)
+        assert not fp8_linear.eligible(1024, 2560, 1024, x), "the 1024 column kv pair misses on its GEMM rate"
+    finally:
+        fp8_linear.set_launch_free(False)
+    assert not fp8_linear.launch_free() and not fp8_linear.eligible(1024, 2560, 9728, x)
+
+
 def test_a_device_without_the_scaled_matmul_is_declined():
     x = torch.ones(4096, 2560, dtype=torch.bfloat16)
     assert not fp8_linear.eligible(4096, 2560, 9728, x)

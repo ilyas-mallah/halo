@@ -36,6 +36,9 @@ _COST_MARGIN = 0.10
 _ALIGNMENT = 16
 # What a cuBLAS refusal of a scaled matmul says, against a real fault that must propagate.
 _UNSUPPORTED_MARKERS = ("CUBLAS_STATUS_NOT_SUPPORTED", "not supported")
+# Whether this run's steps replay a CUDA graph, so the cost gate does not charge a cast's CPU launches: see
+# ``set_launch_free``. Off until a trainer that installs a step graph says otherwise.
+_LAUNCH_FREE = False
 
 
 def _unsupported(error: RuntimeError) -> bool:
@@ -44,12 +47,14 @@ def _unsupported(error: RuntimeError) -> bool:
     return isinstance(error, NotImplementedError) or any(marker in text for marker in _UNSUPPORTED_MARKERS)
 
 
-def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool) -> bool:
+def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool, *, launches_paid: bool = True) -> bool:
     """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
     The GEMM's own time is the operand count over a measured rate, FP8 discounted by how narrow the projection is. The
     cast traffic is what a step of this shape reads and writes: the weight once with its amax, the input once, and with
-    a backward the gradient pair plus the transposed weight and input the two backward GEMMs need.
+    a backward the gradient pair plus the transposed weight and input the two backward GEMMs need. ``launches_paid`` is
+    false for a step a CUDA graph replays, where the cast kernels are dispatched once at capture and no CPU launch of
+    them is part of the step's cost: the same shapes then qualify at a smaller batch.
     """
     weights = contraction * cols
     inputs = rows * contraction
@@ -65,8 +70,24 @@ def _cost_wins(rows: int, contraction: int, cols: int, fp8_backward: bool) -> bo
     else:
         cast_bytes = 5 * weights + 3 * inputs
         launches = 4
-    fp8_time += cast_bytes / _CAST_BANDWIDTH + launches * _LAUNCH_SECONDS
+    fp8_time += cast_bytes / _CAST_BANDWIDTH + (launches * _LAUNCH_SECONDS if launches_paid else 0.0)
     return fp8_time <= bf16_time * (1 - _COST_MARGIN)
+
+
+def set_launch_free(launch_free: bool) -> None:
+    """Declare whether this run's steps replay a CUDA graph, so the cost gate prices a cast's launches or not.
+
+    A run-level switch and not a per-call query: the shapes a step takes must not change between the eager steps that
+    warm the capture and the steps the graph replays, and the trainer that installs a step graph is the only thing that
+    knows the answer. Off by default, which is the gate the S4 head was measured with.
+    """
+    global _LAUNCH_FREE
+    _LAUNCH_FREE = launch_free
+
+
+def launch_free() -> bool:
+    """Whether the cost gate is pricing a replayed step, as ``set_launch_free`` last declared."""
+    return _LAUNCH_FREE
 
 
 def _capturing() -> bool:
@@ -129,7 +150,7 @@ def eligible(rows: int, contraction: int, cols: int, like: torch.Tensor, *, fp8_
         and cols % _ALIGNMENT == 0
         and (not fp8_backward or rows % _ALIGNMENT == 0)
         and fused_casts(like)
-        and _cost_wins(rows, contraction, cols, fp8_backward)
+        and _cost_wins(rows, contraction, cols, fp8_backward, launches_paid=not _LAUNCH_FREE)
     )
 
 
