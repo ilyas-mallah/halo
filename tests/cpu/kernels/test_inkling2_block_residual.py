@@ -62,6 +62,11 @@ def test_the_query_gradient_keeps_small_contributions_when_large_terms_cancel():
     assert probe_findings(probe, _MARKER) == []
 
 
+def test_the_query_gradient_stays_inside_its_buffers_at_a_partial_last_chunk():
+    probe = _PROBE.format(check="query_bounds_findings", marker=_MARKER, args="")
+    assert probe_findings(probe, _MARKER) == []
+
+
 def test_the_query_gradient_holds_the_fp32_bound_over_a_whole_sequence():
     probe = _PROBE.format(check="query_summation_findings", marker=_MARKER, args="")
     assert probe_findings(probe, _MARKER) == []

@@ -18,7 +18,8 @@ from halo.kernels.block_residual import fused_block_attention_residual
 _FP32 = 1e-6
 # (positions, blocks, hidden, num_queries). The zero-block case runs the partial-only softmax; 129, 130 and 256 span the
 # masking and the two BLOCK_HIDDEN tiles of 128; 33 and 129 are odd widths; 2 and 4 queries are unseen query counts; 20
-# positions split the query gradient's reduction over more than one chunk.
+# positions split the query gradient's reduction over more than one chunk, and 40 positions at 130 wide take three chunks
+# over two feature tiles.
 SHAPES = (
     (2, 3, 64, 3),
     (1, 0, 64, 1),
@@ -29,6 +30,7 @@ SHAPES = (
     (2, 3, 129, 4),
     (2, 2, 33, 2),
     (20, 3, 64, 2),
+    (40, 3, 130, 2),
 )
 
 
@@ -44,7 +46,10 @@ def _eager(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tenso
 
 def _rel_err(actual: torch.Tensor, reference: torch.Tensor) -> float:
     """Relative Frobenius error, but a zero-norm reference (an empty or all-zero gradient) reads as zero error when the
-    actual is zero too, so the zero-block case's empty block gradient does not raise."""
+    actual is zero too, so the zero-block case's empty block gradient does not raise. A non-finite actual is an infinite
+    error, so a NaN read past a buffer's end fails the bound."""
+    if not torch.isfinite(actual).all():
+        return math.inf
     numberator = (actual.double() - reference.double()).norm().item()
     denominator = reference.double().norm().item()
     return numberator / denominator if denominator > 0 else (0.0 if numberator == 0 else math.inf)
@@ -120,9 +125,11 @@ def gradient_findings(positions: int, blocks: int, hidden: int, num_queries: int
 
 
 def _query_gradient(blocks, partial, rstd, dscores, positions, hidden, num_queries, scale=1.0) -> torch.Tensor:
-    """The query gradient as the backward forms it: one launch over chunks of positions, one over their partials."""
+    """The query gradient as the backward forms it: one launch over chunks of positions, one over their partials. The
+    partials buffer is a view of a NaN-filled one a reduce tile longer, so a reduce that reads past the chunks shows."""
     grid = block_residual._query_grid(positions, hidden, num_queries)
-    partials = torch.empty((grid[2], num_queries, hidden))
+    padded = torch.full((grid[2] + block_residual._QUERY_REDUCE_BLOCK, num_queries, hidden), math.nan)
+    partials = padded[: grid[2]]
     gradient = torch.empty(num_queries, hidden)
     cast(JITFunction, block_residual._block_residual_dquery_partial_kernel)[grid](
         blocks,
@@ -132,11 +139,11 @@ def _query_gradient(blocks, partial, rstd, dscores, positions, hidden, num_queri
         partials,
         positions,
         hidden,
-        1,
+        blocks.shape[1],
         num_queries,
         scale,
         BLOCK_HIDDEN=block_residual._block(hidden),
-        BLOCK_SLOTS=16,
+        BLOCK_SLOTS=block_residual._MAX_SLOTS,
         QUERY_CHUNK=block_residual._QUERY_CHUNK,
     )
     cast(JITFunction, block_residual._block_residual_dquery_reduce_kernel)[grid[:2]](
@@ -164,6 +171,36 @@ def query_accumulation_findings() -> list[str]:
     gradient = _query_gradient(blocks, partial, rstd, dscores, positions, hidden, 1)
     expected = torch.full_like(gradient, terms.double().sum().item())
     return _differences("long query sum", (("query gradient", gradient, expected),))
+
+
+def _nan_tailed(tensor: torch.Tensor, extra: int) -> torch.Tensor:
+    """``tensor`` as the head of a buffer ``extra`` rows longer whose tail is NaN."""
+    padded = torch.full((tensor.shape[0] + extra, *tensor.shape[1:]), math.nan, dtype=tensor.dtype)
+    padded[: tensor.shape[0]] = tensor
+    return padded[: tensor.shape[0]]
+
+
+def query_bounds_findings(positions: int = 20) -> list[str]:
+    """At a length that is no multiple of the chunk, every input row past ``positions`` is NaN: the last chunk's clamp
+    and the reduce's mask must keep both stages inside their buffers for the gradient to stay finite and exact."""
+    hidden, num_queries, chunk = 64, 2, block_residual._QUERY_CHUNK
+    generator = torch.Generator().manual_seed(5)
+    states = torch.randn(positions, 1, hidden, generator=generator)
+    partial = torch.randn(positions, hidden, generator=generator)
+    rstd = torch.rand(positions, 2, generator=generator) + 0.5
+    dscores = torch.randn(positions, 2, num_queries, generator=generator)
+    gradient = _query_gradient(
+        _nan_tailed(states, chunk),
+        _nan_tailed(partial, chunk),
+        _nan_tailed(rstd, chunk),
+        _nan_tailed(dscores, chunk),
+        positions,
+        hidden,
+        num_queries,
+    )
+    stacked = torch.cat([states, partial.unsqueeze(-2)], dim=1)
+    expected = torch.einsum("psh,ps,psq->qh", stacked.double(), rstd.double(), dscores.double())
+    return _differences("buffer bounds", (("query gradient", gradient, expected),))
 
 
 def query_summation_findings(positions: int = 4096) -> list[str]:
