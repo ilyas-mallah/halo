@@ -63,8 +63,10 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.kernels.gemm_plans import apply_workspace_env
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.fp8_decoder import install_fp8_linears, install_fp8_tied_head
+from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -297,6 +299,10 @@ def main():
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
+    # torch caches the cuBLASLt workspace at its first GEMM, so a tuned table's workspace has to be in place now.
+    planned_bytes = apply_workspace_env()
+    if planned_bytes:
+        logger.info("GEMM plans: cuBLASLt workspace %d bytes, as the shipped table was tuned.", planned_bytes)
 
     reject_unsupported_sft_data_options(sft_config, dist_args)
     token_run = args.token_sources is not None
@@ -478,6 +484,11 @@ def main():
     if fp8_head != "off":
         install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8", weight_grad_only=fp8_head == "wgrad")
         logger.info("Using FP8 for the tied output head in %s mode.", fp8_head)
+    # The table names Qwen3-4B's decoder shapes, so another family asks for nothing and loads as it did.
+    if getattr(model.config, "model_type", None) == "qwen3":
+        planned = install_qwen3_gemm_plans(model)
+        if planned:
+            logger.info("Routing %d Qwen3 decoder projections through the shipped GEMM plan table.", planned)
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
