@@ -3,6 +3,8 @@ stock split runs on."""
 
 import functools
 import hashlib
+import multiprocessing
+import os
 import unicodedata
 from pathlib import Path
 
@@ -18,6 +20,8 @@ CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
 # Every code point of CLASSES is in this union: \p{L} covers \p{Lu}, \p{Lt}, \p{Lm} and \p{Lo}, and the marks come with
 # UPPERS and LOWERS. Scanning the union once leaves six scans over a seventh of the code points instead of six over all.
 UNION = r"[\p{L}\p{N}\p{M}\s]+"
+_BLOCK = 1 << 14  # code points a shard builds at a time
+_MAX_SHARDS = 4
 _SCAN_CHARS = 1 << 13  # the splitter costs more than it gains per char on a longer text
 _SOURCE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]  # a generator edit builds a new table
 
@@ -42,13 +46,67 @@ def unicode_classes(library: Path | None) -> np.ndarray:
     return build_classes()
 
 
-def build_classes() -> np.ndarray:
-    """The table from the regex engine and unicodedata, about half a CPU second in one process."""
+def build_classes(shards: int | None = None) -> np.ndarray:
+    """The table from the regex engine and unicodedata. Blocks of code points are independent (a class holds or not
+    of one code point alone), so ``shards`` forked processes take every n-th block, and the build waits for the slowest
+    instead of the sum: the default is the CPUs this process may use, at most four."""
+    shards = max(1, min(_MAX_SHARDS, len(os.sched_getaffinity(0)))) if shards is None else shards
+    blocks = list(range(0, 0x110000, _BLOCK))
     classes = np.zeros(0x110000, dtype=np.uint8)
-    points, text = _union()
-    for bit, pattern in enumerate(CLASSES):
-        for begin, end in _spans(pattern + "+", text):
-            classes[points[begin:end]] |= 1 << bit
+    for found in _run_shards([blocks[k::shards] for k in range(shards)]):
+        for lo, block in found.items():
+            classes[lo : lo + len(block)] = block
+    return classes
+
+
+def _run_shards(shards: list[list[int]]) -> list[dict[int, np.ndarray]]:
+    """Every shard's blocks, the others in forked processes and the first here; all here when none can start."""
+    context, started = multiprocessing.get_context("fork"), []
+    try:
+        for blocks in shards[1:]:
+            receive, send = context.Pipe(duplex=False)
+            process = context.Process(target=_send_shard, args=(send, blocks), daemon=True)
+            process.start()
+            send.close()
+            started.append((process, receive, blocks))
+    except Exception:  # a process that may start no other one
+        for process, _, _ in started:
+            process.terminate()
+        return [_shard(blocks) for blocks in shards]
+    results = [_shard(shards[0])]
+    for process, receive, blocks in started:
+        try:
+            results.append(receive.recv())
+        except EOFError:  # a shard that died is made here
+            results.append(_shard(blocks))
+        process.join()
+    return results
+
+
+def _send_shard(send, blocks: list[int]) -> None:
+    try:
+        send.send(_shard(blocks))
+    finally:
+        send.close()
+
+
+def _shard(blocks: list[int]) -> dict[int, np.ndarray]:
+    return {lo: _block(lo, min(lo + _BLOCK, 0x110000)) for lo in blocks}
+
+
+def _block(lo: int, hi: int) -> np.ndarray:
+    """The class bits of the code points ``lo`` to ``hi``."""
+    classes = np.zeros(hi - lo, dtype=np.uint8)
+    points = np.arange(lo, hi, dtype=np.uint32)
+    points = points[(points < 0xD800) | (points >= 0xE000)]  # no lone surrogate is text
+    text = _text(points)
+    spans = _spans(UNION, text)
+    if spans:
+        union = np.concatenate([points[begin:end] for begin, end in spans])
+        spelled = "".join(text[begin:end] for begin, end in spans)
+        for bit, pattern in enumerate(CLASSES):
+            for begin, end in _spans(pattern + "+", spelled):
+                classes[union[begin:end] - lo] |= 1 << bit
     return classes
 
 
@@ -65,18 +123,6 @@ def _spans(pattern: str, text: str) -> list[tuple[int, int]]:
         for _, (begin, end) in split(chunk):
             found.append((left + begin, left + end))
     return found
-
-
-@functools.lru_cache(maxsize=1)
-def _union() -> tuple[np.ndarray, str]:
-    """The code points of every class together, in order, and their text."""
-    points = np.arange(0x110000, dtype=np.uint32)
-    points = points[(points < 0xD800) | (points >= 0xE000)]  # no lone surrogate is text
-    text = _text(points)
-    spans = _spans(UNION, text)
-    return np.concatenate([points[begin:end] for begin, end in spans]), "".join(
-        text[begin:end] for begin, end in spans
-    )
 
 
 def _class_points(bit: int) -> np.ndarray:
