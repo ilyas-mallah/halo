@@ -221,7 +221,8 @@ class NativeBpe:
             rows = stock + long
             if rows:
                 logger.info("The stock tokenizer encodes %d of this batch's rows", len(rows))
-                originals = [texts_in[i].as_py() if isinstance(texts_in, pa.StringArray) else texts_in[i] for i in rows]
+                originals = [texts_in[i] for i in rows]
+                originals = [t.as_py() if isinstance(t, pa.Scalar) else t for t in originals]
                 lengths, ids = self._stock_rows(lengths, ids, originals, rows, cap, eos)
             return lengths, ids
         except Exception as error:
@@ -453,7 +454,7 @@ def saved_encoder(source: Path, overrides: tuple = (None, None, None, False)) ->
         tables = load_tables(library.with_name(facts["tables"]))
         if not tables:
             return None
-        # No backend stands behind it, so the tables file name takes the place of the serialization the first encode checks.
+        # No backend stands behind it, so the tables file name stands for the serialization the first encode checks.
         return NativeBpe(library, None, tables, facts["tables"]), facts
     except Exception:  # no saved facts, or anything else: the tokenizer loads first
         return None
