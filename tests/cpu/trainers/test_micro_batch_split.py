@@ -364,7 +364,7 @@ def test_a_step_without_a_token_count_splits_under_the_mean_the_model_takes(tmp_
     split = _trainer(tmp_path / "split")
     inner_calls.clear()
     split_loss, split_grads = _step(split, batch, counted=False)
-    assert len(inner_calls) == 3
+    assert len(inner_calls) == 2  # the all padding row's slice does not run
     assert split_loss == pytest.approx(loss, rel=1e-5) and _worst_relative_gap(split_grads, grads) < GRAD_TOLERANCE
 
 
