@@ -123,9 +123,7 @@ def _bound(dtype: torch.dtype) -> float:
     return _FP32 if dtype == torch.float32 else _BF16
 
 
-def _differences(
-    label: str, pairs: tuple[tuple[str, torch.Tensor, torch.Tensor], ...], bound: float
-) -> list[str]:
+def _differences(label: str, pairs: tuple[tuple[str, torch.Tensor, torch.Tensor], ...], bound: float) -> list[str]:
     return [
         f"{label}: {name} differs from the eager chain by {error:.2e} (bound {bound:.0e})"
         for name, actual, reference in pairs
@@ -209,9 +207,7 @@ def dynamic_findings(
     )
 
 
-def packed_findings(
-    documents: tuple[int, ...] = (3, 7, 1, 9), device: torch.device | str = "cpu"
-) -> list[str]:
+def packed_findings(documents: tuple[int, ...] = (3, 7, 1, 9), device: torch.device | str = "cpu") -> list[str]:
     """Empty when a packed fp64 row equals its documents read alone, in the forward and in the input and weight
     gradients. Reading the documents alone needs no window rule at all, so this holds the removal to an independent
     statement of it. The row is fp64 so the documents-alone chain carries no rounding of its own, which leaves the

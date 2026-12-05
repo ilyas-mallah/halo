@@ -311,9 +311,7 @@ class _FusedShortConvolution(torch.autograd.Function):
         width, kernel_size = weight.shape
         grad_out = grad_out.contiguous()
         grad_states = torch.empty_like(states)
-        _short_convolution_input_grad_kernel[
-            (triton.cdiv(states.shape[1], _BLOCK_T), triton.cdiv(width, _BLOCK_H))
-        ](
+        _short_convolution_input_grad_kernel[(triton.cdiv(states.shape[1], _BLOCK_T), triton.cdiv(width, _BLOCK_H))](
             grad_out,
             weight,
             states,
@@ -487,9 +485,7 @@ def fused_short_convolution(
     return _FusedShortConvolution.apply(states, weight, positions, padding, scale)
 
 
-def supports_fused_dynamic_short_convolution(
-    states: torch.Tensor, weight: torch.Tensor, plane: torch.Tensor
-) -> bool:
+def supports_fused_dynamic_short_convolution(states: torch.Tensor, weight: torch.Tensor, plane: torch.Tensor) -> bool:
     """Whether one call of the dynamic convolution runs on the fused kernel: CUDA, one 16-bit row, a static plane of
     this row's width and a per-token plane ``[length, heads, K]`` whose head width divides it, built in fp32."""
     heads = plane.shape[1] if plane.dim() == 3 else 0

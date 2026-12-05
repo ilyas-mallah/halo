@@ -158,14 +158,14 @@ def test_a_one_query_residual_keeps_the_eager_chain_and_three_queries_fuse(monke
 
     def _fused(states, partial_states, query):
         taken.append(query.shape[0])
-        return tuple(
-            states.new_zeros(*states.shape[:-2], query.shape[0], _HIDDEN, dtype=torch.float32).unbind(-2)
-        )
+        return tuple(states.new_zeros(*states.shape[:-2], query.shape[0], _HIDDEN, dtype=torch.float32).unbind(-2))
 
     monkeypatch.setattr(family, "supports_fused_block_attention_residual", _shape_supported)
     monkeypatch.setattr(family, "fused_block_attention_residual", _fused)
 
-    one_query = getattr(modeling, prefix + "BlockAttentionResidual")(Inkling2TextConfig(hidden_size=_HIDDEN), num_queries=1)
+    one_query = getattr(modeling, prefix + "BlockAttentionResidual")(
+        Inkling2TextConfig(hidden_size=_HIDDEN), num_queries=1
+    )
     family._block_attention_residual_forward(one_query, block_states, partial)
     assert taken == []
 
