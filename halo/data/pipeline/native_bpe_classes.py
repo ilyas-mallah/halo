@@ -3,6 +3,8 @@ stock split runs on, and the NFC stop bit."""
 
 import functools
 import hashlib
+import multiprocessing
+import os
 import unicodedata
 from pathlib import Path
 
@@ -19,6 +21,9 @@ CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
 # UPPERS and LOWERS. Scanning the union once leaves six scans over a seventh of the code points instead of six over all.
 UNION = r"[\p{L}\p{N}\p{M}\s]+"
 NFC_STOP_BIT = 1 << len(CLASSES)  # a code point after which NFC may differ from its input
+_BLOCK = 1 << 14  # code points a shard builds at a time
+_MAX_SHARDS = 4
+_HANGUL_STOPS = (*range(0x1161, 0x1176), *range(0x11A8, 0x11C3))  # stops the per code point scan does not name
 _SCAN_CHARS = 1 << 13  # the splitter costs more than it gains per char on a longer text
 _SOURCE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]  # a generator edit builds a new table
 
@@ -43,15 +48,76 @@ def unicode_classes(library: Path | None) -> np.ndarray:
     return build_classes()
 
 
-def build_classes() -> np.ndarray:
-    """The table from the regex engine and unicodedata, about half a CPU second in one process."""
-    classes = np.zeros(0x110000, dtype=np.uint8)
-    points, text = _union()
-    for bit, pattern in enumerate(CLASSES):
-        for begin, end in _spans(pattern + "+", text):
-            classes[points[begin:end]] |= 1 << bit
-    classes[_nfc_stop_points()] |= NFC_STOP_BIT
+def build_classes(shards: int | None = None) -> np.ndarray:
+    """The table from the regex engine and unicodedata. Blocks of code points are independent (a class holds or not
+    of one code point alone), so ``shards`` forked processes take every n-th block, and the build waits for the slowest
+    instead of the sum: the default is the CPUs this process may use, at most four."""
+    shards = max(1, min(_MAX_SHARDS, len(os.sched_getaffinity(0)))) if shards is None else shards
+    blocks = list(range(0, 0x110000, _BLOCK))
+    classes, stops = np.zeros(0x110000, dtype=np.uint8), [np.fromiter(_HANGUL_STOPS, dtype=np.int64)]
+    results = _run_shards([blocks[k::shards] for k in range(shards)])
+    for found, stop in results:
+        for lo, block in found.items():
+            classes[lo : lo + len(block)] = block
+        stops.append(stop)
+    classes[np.unique(np.concatenate(stops))] |= NFC_STOP_BIT
     return classes
+
+
+def _run_shards(shards: list[list[int]]) -> list[tuple[dict[int, np.ndarray], np.ndarray]]:
+    """Every shard's blocks, the others in forked processes and the first here; all here when none can start."""
+    context, started = multiprocessing.get_context("fork"), []
+    try:
+        for blocks in shards[1:]:
+            receive, send = context.Pipe(duplex=False)
+            process = context.Process(target=_send_shard, args=(send, blocks), daemon=True)
+            process.start()
+            send.close()
+            started.append((process, receive, blocks))
+    except Exception:  # a process that may start no other one
+        for process, _, _ in started:
+            process.terminate()
+        return [_shard(blocks) for blocks in shards]
+    results = [_shard(shards[0])]
+    for process, receive, blocks in started:
+        try:
+            results.append(receive.recv())
+        except EOFError:  # a shard that died is made here
+            results.append(_shard(blocks))
+        process.join()
+    return results
+
+
+def _send_shard(send, blocks: list[int]) -> None:
+    try:
+        send.send(_shard(blocks))
+    finally:
+        send.close()
+
+
+def _shard(blocks: list[int]) -> tuple[dict[int, np.ndarray], np.ndarray]:
+    found, stops = {}, []
+    for lo in blocks:
+        found[lo], stop = _block(lo, min(lo + _BLOCK, 0x110000))
+        stops.append(stop)
+    return found, np.concatenate(stops) if stops else np.zeros(0, np.int64)
+
+
+def _block(lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+    """The class bits of the code points ``lo`` to ``hi``, and the NFC stop points their scan finds (a stop point may
+    lie in another block)."""
+    classes = np.zeros(hi - lo, dtype=np.uint8)
+    points = np.arange(lo, hi, dtype=np.uint32)
+    points = points[(points < 0xD800) | (points >= 0xE000)]  # no lone surrogate is text
+    text = _text(points)
+    spans = _spans(UNION, text)
+    if spans:
+        union = np.concatenate([points[begin:end] for begin, end in spans])
+        spelled = "".join(text[begin:end] for begin, end in spans)
+        for bit, pattern in enumerate(CLASSES):
+            for begin, end in _spans(pattern + "+", spelled):
+                classes[union[begin:end] - lo] |= 1 << bit
+    return classes, _nfc_stop_points(max(lo, 0x80), hi)
 
 
 def _text(points: np.ndarray) -> str:
@@ -69,18 +135,6 @@ def _spans(pattern: str, text: str) -> list[tuple[int, int]]:
     return found
 
 
-@functools.lru_cache(maxsize=1)
-def _union() -> tuple[np.ndarray, str]:
-    """The code points of every class together, in order, and their text."""
-    points = np.arange(0x110000, dtype=np.uint32)
-    points = points[(points < 0xD800) | (points >= 0xE000)]  # no lone surrogate is text
-    text = _text(points)
-    spans = _spans(UNION, text)
-    return np.concatenate([points[begin:end] for begin, end in spans]), "".join(
-        text[begin:end] for begin, end in spans
-    )
-
-
 def _class_points(bit: int) -> np.ndarray:
     """The code points of one class bit, scanned over the whole range."""
     points = np.arange(0x110000, dtype=np.uint32)
@@ -89,10 +143,11 @@ def _class_points(bit: int) -> np.ndarray:
     return np.concatenate(found) if found else np.zeros(0, np.uint32)
 
 
-def _nfc_stop_points() -> np.ndarray:
-    """The code points after which NFC can differ: composition tails, unknown ones, and inputs NFC changes."""
-    stop = {*range(0x1161, 0x1176), *range(0x11A8, 0x11C3)}
-    for cp, c in enumerate(map(chr, range(0x80, 0x110000)), 0x80):
+def _nfc_stop_points(lo: int, hi: int) -> np.ndarray:
+    """The code points after which NFC can differ, found from the code points ``lo`` to ``hi``: composition tails,
+    unknown ones, and inputs NFC changes."""
+    stop = set()
+    for cp, c in enumerate(map(chr, range(lo, hi)), lo):
         if unicodedata.category(c) in ("Cn", "Cs") or unicodedata.combining(c) or unicodedata.normalize("NFC", c) != c:
             stop.add(cp)
         parts = unicodedata.decomposition(c).split()

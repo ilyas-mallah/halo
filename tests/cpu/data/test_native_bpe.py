@@ -202,6 +202,15 @@ def test_every_second_character_of_a_canonical_pair_stops():
             assert stop[int(parts[1], 16)], hex(cp)
 
 
+def test_a_process_that_may_start_none_builds_the_class_table_itself(monkeypatch):
+    def refused(self, *args, **kwargs):
+        raise AssertionError("daemonic processes are not allowed to have children")
+
+    monkeypatch.setattr(multiprocessing.context.ForkProcess, "start", refused)
+    classes = native_bpe_classes.build_classes(2)
+    assert classes.tobytes() == native_bpe_classes.build_classes(1).tobytes()
+
+
 def test_the_nfc_scan_marks_rows_with_a_stop_code_point(library):
     native = native_bpe.build_native_bpe(_tokenizer(_QWEN, True, _NFC), str(library))
     texts = [*_TEXTS, None, "cafe\u0301", "caf\u00e9", "\uac00\u11a8", "\uac00", "\U00011935\U00011930"]
@@ -917,14 +926,17 @@ def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
     assert table["input_ids"].combine_chunks().values.to_numpy().tolist() == stock
 
 
-def test_the_class_table_is_the_one_a_whole_range_scan_gives():
-    """The union scan covers every class, so its table is the table six scans of the whole range give."""
-    union = native_bpe_classes.build_classes()
+@pytest.mark.parametrize("shards", [1, 3, 4])
+def test_the_class_table_is_the_one_a_whole_range_scan_gives(shards):
+    """The union scan covers every class and blocks of code points are independent, so a sharded table is the one six
+    scans of the whole range give."""
+    built = native_bpe_classes.build_classes(shards)
     direct = np.zeros(0x110000, dtype=np.uint8)
     for bit in range(len(native_bpe_classes.CLASSES)):
         direct[native_bpe_classes._class_points(bit)] |= 1 << bit
-    direct[native_bpe_classes._nfc_stop_points()] |= native_bpe_classes.NFC_STOP_BIT
-    assert np.array_equal(union, direct)
+    direct[native_bpe_classes._nfc_stop_points(0x80, 0x110000)] |= native_bpe_classes.NFC_STOP_BIT
+    direct[np.fromiter(native_bpe_classes._HANGUL_STOPS, dtype=np.int64)] |= native_bpe_classes.NFC_STOP_BIT
+    assert np.array_equal(built, direct)
 
 
 def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, caplog):

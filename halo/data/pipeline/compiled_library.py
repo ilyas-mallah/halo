@@ -89,7 +89,7 @@ def build_library(
             try:
                 receive, send = (context := get_context("fork")).Pipe(duplex=False)
                 arguments = (send, extras, work / library.name)
-                helper = context.Process(target=_run_extras, args=arguments, daemon=True)
+                helper = context.Process(target=_run_extras, args=arguments)  # not a daemon: it forks shards
                 helper.start()
                 send.close()
             except Exception:  # a process that may start no other makes them itself, while the compilers run
