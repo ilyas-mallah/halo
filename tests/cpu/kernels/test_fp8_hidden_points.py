@@ -31,12 +31,12 @@ def card(monkeypatch):
     monkeypatch.setattr(fp8_cast, "fused_casts", lambda x: False)
     real = fp8_linear.take_outliers
     monkeypatch.setattr(fp8_linear, "take_outliers", lambda columns, count, *, fused: real(columns, count, fused=False))
-    fp8_linear._LOGGED_DECLINES.clear()
-    fp8_linear._DECLINED_SHAPES.clear()
+    fp8_linear._logged_declines.clear()
+    fp8_linear._declined_shapes.clear()
     _scaled_mm.calls = []
     yield _scaled_mm.calls
-    fp8_linear._LOGGED_DECLINES.clear()
-    fp8_linear._DECLINED_SHAPES.clear()
+    fp8_linear._logged_declines.clear()
+    fp8_linear._declined_shapes.clear()
 
 
 def _projection(contraction, cols, *, fp8_backward=True, share=0.0, delayed=False):

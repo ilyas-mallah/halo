@@ -20,7 +20,8 @@ class _ReachedTheForward(Exception):
 
 def _host(*, training, liger, loss_type, aux_loss, compute_metrics):
     trainer = object.__new__(DistributedSFTTrainer)
-    trainer.model = types.SimpleNamespace(training=training)
+    # A module, as the trainer's own unwrapping of the model requires.
+    trainer.model = torch.nn.Module().train(training)
     trainer.args = types.SimpleNamespace(use_liger_kernel=liger, prediction_loss_only=False, loss_type=loss_type)
     trainer.aux_loss_enabled = aux_loss
     trainer.compute_metrics = compute_metrics

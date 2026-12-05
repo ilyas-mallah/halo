@@ -78,16 +78,16 @@ def _unsupported(error: RuntimeError) -> bool:
 
 # The causes a decline has been logged for, and the shapes whose cause was already worked out, so a run logs each cause once
 # and a declined shape costs one set lookup per call after its first.
-_LOGGED_DECLINES: set[str] = set()
-_DECLINED_SHAPES: set[tuple] = set()
+_logged_declines: set[str] = set()
+_declined_shapes: set[tuple] = set()
 
 
 def _log_decline(cause: str, shape: tuple, *, loud: bool = True) -> None:
     """Say once per cause that a projection runs BF16 instead of FP8: a warning for a shape or layout the scaled matmul
     cannot take or a cuBLAS refusal, an info line for the cost model's verdict."""
-    if cause in _LOGGED_DECLINES:
+    if cause in _logged_declines:
         return
-    _LOGGED_DECLINES.add(cause)
+    _logged_declines.add(cause)
     (logger.warning if loud else logger.info)(
         "FP8 declined for (rows, contraction, cols) %s: %s. Using BF16 for these projections; logged once per cause.",
         shape,
@@ -133,9 +133,9 @@ def _declined(
 ) -> None:
     """Log a declined call's cause once per cause, and its shape's verdict once per shape."""
     shape = (where, rows, contraction, cols, fp8_backward)
-    if shape in _DECLINED_SHAPES:
+    if shape in _declined_shapes:
         return
-    _DECLINED_SHAPES.add(shape)
+    _declined_shapes.add(shape)
     cause, loud = _decline_cause(rows, contraction, cols, like, weight, fp8_backward, pad_rows=pad_rows)
     _log_decline(f"{where}{cause}", (rows, contraction, cols), loud=loud)
 

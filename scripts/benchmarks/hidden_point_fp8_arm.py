@@ -3,7 +3,8 @@ the grouped AdamW on one H200 at token counts a hidden point may take (1, 3, 17,
 in plain BF16.
 
 Actions: ``run`` (the arm itself, CUDA), ``selftest`` (the same code on a tiny random Qwen3 on CPU, where the FP8
-calls fall back to BF16, for the pod side check that the arm's lines parse). Every result line is ``HIDDEN_POINT_ARM ``
+calls fall back to BF16, for the pod side check that the arm's lines parse; the CPU has no Triton driver, so the
+command sets ``TRITON_INTERPRET=1`` for the loss fork's kernel and no optimizer steps). Every result line is ``HIDDEN_POINT_ARM ``
 then a word then a JSON object, so a driver step's ``expect_line`` finds ``HIDDEN_POINT_ARM RESULT `` and reads one.
 """
 
@@ -13,7 +14,6 @@ import argparse
 import json
 import logging
 import math
-import os
 import sys
 import time
 
@@ -31,7 +31,7 @@ ARMS = ("shipped", "forced")
 # The first step's loss may differ from BF16's by this share: random weights give a flat distribution, so the real
 # gap is far smaller, and the kit's own step 1 band is 1 percent.
 STEP1_LOSS_SHARE = 0.05
-LOGGER = "halo.kernels.lowp.fp8_linear"
+PROJECTION_LOG = "halo.kernels.lowp.fp8_linear"
 
 
 def emit(word: str, payload: dict) -> None:
@@ -163,14 +163,14 @@ def main_run(tiny: bool) -> dict:
     references = {rows: run_arm(reference, rows, head=False, vocab=cfg.vocab_size, optimizer=None) for rows in ROWS}
     del reference
     handler = _Lines()
-    logging.getLogger(LOGGER).addHandler(handler)
-    logging.getLogger(LOGGER).setLevel(logging.INFO)
+    logging.getLogger(PROJECTION_LOG).addHandler(handler)
+    logging.getLogger(PROJECTION_LOG).setLevel(logging.INFO)
     real_scaled, real_cost = fp8_linear._scaled, fp8_linear._cost_wins
     for arm in ARMS:
         for rows in ROWS:
             model = build(cfg, device, head=True)
             names = [name for name, _ in model.named_parameters()]
-            optimizer = AdamWBF16([{"params": list(model.parameters()), "param_names": names}], lr=1e-4)
+            optimizer = None if tiny else AdamWBF16([{"params": list(model.parameters()), "param_names": names}], lr=1e-4)
             calls = {"scaled": 0}
 
             def counted(*args, _real=real_scaled, **kwargs):
@@ -179,8 +179,8 @@ def main_run(tiny: bool) -> dict:
 
             fp8_linear._scaled = counted
             fp8_linear._cost_wins = (lambda *a, **k: True) if arm == "forced" else real_cost
-            fp8_linear._LOGGED_DECLINES.clear()
-            fp8_linear._DECLINED_SHAPES.clear()
+            fp8_linear._logged_declines.clear()
+            fp8_linear._declined_shapes.clear()
             handler.messages.clear()
             began, error = time.time(), None
             try:
@@ -236,9 +236,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "selftest"))
     action = parser.parse_args(argv).action
-    if action == "selftest":
-        # The CPU has no Triton driver: the loss fork's kernel runs in the interpreter, set before any kernel is defined.
-        os.environ["TRITON_INTERPRET"] = "1"
     summary = main_run(tiny=action == "selftest")
     if action == "selftest":
         emit("SELFTEST", {"ok": summary["ok"], "cases": summary["cases"]})

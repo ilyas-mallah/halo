@@ -2,6 +2,7 @@
 on ``HIDDEN_POINT_ARM SELFTEST `` and one JSON object, after one ``CASE`` line of the same shape per arm and row count."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -14,7 +15,7 @@ from tests.common.repo import REPO_ROOT
 def test_the_selftest_prints_one_case_per_arm_and_row_and_a_json_selftest_line():
     proc = subprocess.run(
         [sys.executable, "-m", "scripts.benchmarks.hidden_point_fp8_arm", "selftest"],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=False,
+        capture_output=True, text=True, cwd=REPO_ROOT, check=False, env={**os.environ, "TRITON_INTERPRET": "1"},
     )  # fmt: skip
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     lines = [line for line in proc.stdout.splitlines() if line.startswith(MARK)]

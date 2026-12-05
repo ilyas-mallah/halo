@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM, Trainer
 from transformers.loss import loss_utils
+from triton.runtime import driver
 
 from halo.data.collators.supervised_capacity import (
     SUPERVISED_POSITIONS_KEY,
@@ -37,6 +38,21 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.world_metrics import fake_world
 
 IGNORE = LABEL_IGNORE_INDEX
+
+
+def _triton_driver_is_active() -> bool:
+    """Whether a Triton kernel can launch here: a card, or a CPU driver. The lane of ``remote-test`` has neither."""
+    try:
+        return driver.active is not None
+    except RuntimeError:
+        return False
+
+
+# The folded loss is a Triton kernel. Where nothing can launch it, its cases run in the interpreter
+# (``test_hidden_point_kernels.py``) and on the card (the hidden point arm), and these skip with that reason on the report.
+needs_triton_driver = pytest.mark.skipif(
+    not _triton_driver_is_active(), reason="no active Triton driver: the interpreter and card cases cover the kernel"
+)
 VOCAB = 64
 BATCHES = (1, 3)
 LENGTHS = (1, 3, 100, 3000, 5000)
@@ -263,6 +279,7 @@ KERNEL_SHAPES = [
 ]
 
 
+@needs_triton_driver
 @pytest.mark.parametrize("rows,vocab", KERNEL_SHAPES)
 @pytest.mark.parametrize("pattern", ["all", "none", "mixed"])
 def test_the_folded_loss_holds_every_row_count_and_vocabulary(rows, vocab, pattern):
@@ -303,6 +320,7 @@ def test_the_folded_loss_holds_every_row_count_and_vocabulary(rows, vocab, patte
         assert float(zero) == pytest.approx(float(reference_loss), rel=1e-2)
 
 
+@needs_triton_driver
 @pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("length", LENGTHS)
 @pytest.mark.parametrize("pattern", PATTERNS)
