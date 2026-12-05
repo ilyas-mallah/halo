@@ -215,7 +215,7 @@ notes: >-     # free form: anything else the judges should know
   fused AdamW. The seven switches are the code defaults of this branch (each set to 0 restores the stock path), and so
   is the native RMSNorm (HALO_MISTRAL_NATIVE_RMSNORM) since run 20261205-135656-mistral-b300-job2-b300 measured it at
   1.166x, with =0 as its off switch, so the run command above reaches them with no variable, and the base, which reads
-  none of them, runs the same command unchanged. Kept off by default: HALO_BF16_MOMENTS and HALO_FUSED_CLIP_NORM.
+  none of them, runs the same command unchanged. Kept off by default: HALO_FUSED_CLIP_NORM.
   None of the commits touches the hashed kit, so this tree hashes all 74 kit
   entries as 12fac07e1 does and a rerun of this branch reads kit_modified false where the entry run's own record still
   says true. The base_commit is the competition commit 12fac07e1; its 74 commits over db5cca3f2 change no kit file, so

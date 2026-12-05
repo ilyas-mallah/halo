@@ -40,8 +40,6 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# The dtype ``HALO_BF16_MOMENTS`` stores both moments of an fp32 shard in.
-BF16_MOMENT_DTYPE = torch.bfloat16
 # Key of this optimizer's rounding noise; Muon keys its own, so the two never share a stream.
 _SR_KEY = 0xB165EED
 # The gradient dtypes the fused remainder step reads: the kernel widens each to fp32 as it loads it.
@@ -380,89 +378,6 @@ def _adam_fp32_remainder_kernel(
         tl.store(rem_base + rem_off + offsets, tl.minimum(bits - rounded, 32767).to(tl.int16), mask=mask)
 
 
-@triton.jit(do_not_specialize=["num_tensors"])
-def _adam_fp32_bf16_moments_kernel(
-    p_base,
-    grad_base,
-    ea_base,
-    easq_base,
-    index_table,
-    hparam_table,
-    num_tensors,
-    grad_scale_ptr,
-    skip_ptr,
-    HAS_GRAD_SCALE: tl.constexpr,
-    HAS_SKIP: tl.constexpr,
-    NUMEL_DIVISIBLE: tl.constexpr,
-    P_ALIGNED: tl.constexpr,
-    GRAD_ALIGNED: tl.constexpr,
-    EA_ALIGNED: tl.constexpr,
-    EASQ_ALIGNED: tl.constexpr,
-    TABLE_SIZE: tl.constexpr,
-    BLOCKS_PER_PROGRAM: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Fused AdamW for contiguous fp32 shards whose two moments are stored in bf16. The update is the fp32 kernel's,
-    read from the moments widened to fp32 and written to the weight as fp32. Both moment stores round stochastically,
-    one Philox call per four elements giving each element 16 bits for ``exp_avg`` and 16, disjoint, for
-    ``exp_avg_sq``: rounded to nearest, an increment of ``(1 - beta2) * (g^2 - v)`` below half a bf16 step of ``v``
-    (0.2 to 0.4 percent of it) is lost on every step, so ``v`` would freeze where it first settled."""
-    QUARTER: tl.constexpr = BLOCK_SIZE // 4
-    tensor, n_elements, first_block, end_block = _program_blocks(
-        index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
-    )
-    if HAS_SKIP:
-        end_block = tl.where(tl.load(skip_ptr), first_block, end_block)
-    seed = tl.load(index_table + _ROW_SEED * num_tensors + tensor)
-    p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
-    grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
-    ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
-    easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
-    beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
-    beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
-    step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
-    inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
-    eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
-    wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
-    if P_ALIGNED:
-        p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
-    if GRAD_ALIGNED:
-        grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
-    if EA_ALIGNED:
-        ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
-    if EASQ_ALIGNED:
-        easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
-
-    one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
-    one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
-
-    for block in range(first_block, end_block):
-        lane = tl.arange(0, QUARTER)
-        offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
-        mask = offsets < n_elements
-        p = tl.load(p_base + p_off + offsets, mask=mask)
-        grad = tl.load(grad_base + grad_off + offsets, mask=mask).to(tl.float32)
-        if HAS_GRAD_SCALE:
-            grad = grad * tl.load(grad_scale_ptr)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
-
-        ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
-        if one_minus_beta2 == 1.0:
-            easq = tl.fma(grad, grad, beta2 * easq)
-        else:
-            easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
-        denom = tl.math.sqrt_rn(easq) * inv_bc2_sqrt + eps
-        p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p * wd_factor)
-
-        r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
-        bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
-        # The weight update above read the un-rounded moments, as the bf16 parameter kernel's does.
-        tl.store(ea_base + ea_off + offsets, sr_round_to_bf16(ea, (bits >> 16).to(tl.int32)), mask=mask)
-        tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, (bits & 0xFFFF).to(tl.int32)), mask=mask)
-        tl.store(p_base + p_off + offsets, p, mask=mask)
-
-
 class _FusedUpdate(NamedTuple):
     param: Tensor
     tensors: tuple[Tensor, ...]  # local p, grad, exp_avg, exp_avg_sq, and a remainder master's int16 remainder
@@ -528,22 +443,17 @@ def _remainder_shards(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, T
 
 def _fp32_shards_steppable(p: Tensor, tensors: tuple[Tensor, ...], compact: bool = False) -> bool:
     """Whether the fused fp32 launch takes these shards: one shape, one device, contiguous local storage, an fp32
-    weight and gradient (a compact expert gradient is bf16), and both moments fp32 or both bf16."""
+    weight and gradient (a compact expert gradient is bf16), and both moments fp32."""
     local_shape = tensors[0].shape
     if not all(
         tensor.device == p.device and tensor.shape == local_shape and tensor.is_contiguous() for tensor in tensors
     ):
         return False
-    moments = (tensors[2].dtype, tensors[3].dtype)
     grad_dtype = torch.bfloat16 if compact else p.dtype
     return (
         tensors[0].dtype == p.dtype
         and tensors[1].dtype == grad_dtype
-        and moments
-        in (
-            (p.dtype, p.dtype),
-            (BF16_MOMENT_DTYPE, BF16_MOMENT_DTYPE),
-        )
+        and tensors[2].dtype == tensors[3].dtype == p.dtype
     )
 
 
@@ -616,8 +526,6 @@ def _launch_fused(
         kernel = _adam_fp32_remainder_kernel
     else:
         kernel = _adam_fp32_kernel if p.dtype == torch.float32 else _adam_bf16_sr_kernel
-        if kernel is _adam_fp32_kernel and tensors[2].dtype == BF16_MOMENT_DTYPE:
-            kernel = _adam_fp32_bf16_moments_kernel
     options = {"enable_fp_fusion": False} if kernel is not _adam_bf16_sr_kernel else {}
     kernel[(num_programs,)](
         *tensors,
@@ -751,12 +659,6 @@ def _verify_fused_fp32(
     smallest = min(updates, key=lambda update: update.tensors[0].numel())
     fused = tuple(tensor.detach().clone() for tensor in smallest.tensors)
     eager = tuple(tensor.detach().clone() for tensor in smallest.tensors)
-    narrow = fused[2].dtype == BF16_MOMENT_DTYPE
-    if narrow:
-        # HALO_BF16_MOMENTS: the reference holds the moments in fp32, as the kernel widens them; the kernel's stored
-        # moments are stochastically rounded, so they are compared to within one bf16 step, the weight step exactly.
-        eager = (*eager[:2], eager[2].float(), eager[3].float())
-    moment_rtol = 2.0**-6 if narrow else 1e-4
     weight_before = fused[0].clone()
     _fused_adam_bf16_step([smallest._replace(tensors=fused, divisible=_divisibility(fused))], grad_scale, skip)
     # A bf16 gradient (a compact expert gradient) is widened before the scale multiplies it, as the kernel reads it.
@@ -767,8 +669,8 @@ def _verify_fused_fp32(
         "weight step": _close(
             moved_fused, moved_eager, 1e-3 * moved_eager.abs().max().item() + 2e-7 * weight_before.abs().max().item()
         ),
-        "exp_avg": _close(fused[2].float(), eager[2], 1e-6 * eager[2].abs().max().item(), moment_rtol),
-        "exp_avg_sq": _close(fused[3].float(), eager[3], 1e-6 * eager[3].abs().max().item(), moment_rtol),
+        "exp_avg": _close(fused[2].float(), eager[2], 1e-6 * eager[2].abs().max().item(), 1e-4),
+        "exp_avg_sq": _close(fused[3].float(), eager[3], 1e-6 * eager[3].abs().max().item(), 1e-4),
     }
     if not all(checks.values()):
         raise _FusedFp32Mismatch(
@@ -785,55 +687,6 @@ def _fp32_eager_reason(p: Tensor, fused_enabled: bool, shards: Sequence[Tensor] 
     return "a local shard is not fp32 on the weight's device with the weight's shape and contiguous: " + ", ".join(
         f"{t.dtype}/{t.device.type}/contiguous={t.is_contiguous()}" for t in shards or ()
     )
-
-
-def _narrow_restored_moments(optimizer: "AdamWBF16") -> None:
-    """Store a restored fp32 parameter's moments in bf16 again: ``Optimizer.load_state_dict`` casts every floating
-    state tensor to its parameter's dtype, so a checkpoint of a bf16-moments run comes back fp32 and one of an fp32
-    run is rounded to nearest here, once."""
-    for p, state in optimizer.state.items():
-        if p.dtype != torch.float32:
-            continue
-        for key in ("exp_avg", "exp_avg_sq"):
-            value = state.get(key)
-            if torch.is_tensor(value) and value.dtype != BF16_MOMENT_DTYPE:
-                state[key] = value.to(BF16_MOMENT_DTYPE)
-
-
-def _eager_bf16_moments_step(
-    p: Tensor,
-    grad: Tensor,
-    state: dict,
-    step_size: float,
-    bc2_sqrt: float,
-    eps: float,
-    wd_factor: float,
-    beta1: float,
-    beta2: float,
-    sr_seeds: tuple[int, int],
-    grad_scale: Tensor | None = None,
-    skip: Tensor | None = None,
-) -> None:
-    """Eager fp32 AdamW step whose two moments are stored in bf16: both are read widened to fp32, updated by the fp32
-    chain, and written back stochastically rounded. The weight reads the un-rounded moments and stays fp32, so a
-    run that is fp32 here and one that stores fp32 moments differ in the state's rounding alone."""
-    ea_seed, easq_seed = sr_seeds
-    p_data = to_local(p).detach()
-    exp_avg, exp_avg_sq = to_local(state["exp_avg"]), to_local(state["exp_avg_sq"])
-    grad_fp32 = _scaled_grad(to_local(grad), grad_scale).float()
-
-    ea = exp_avg.float().mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
-    easq = exp_avg_sq.float().mul_(beta2).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
-    # A fresh buffer, so a skipped step writes no weight: ``Tensor.float`` on an fp32 tensor is the tensor itself.
-    p_fp32 = p_data * wd_factor
-    denom = easq.sqrt().div_(bc2_sqrt).add_(eps)
-    p_fp32.addcdiv_(ea, denom, value=-step_size)
-    del denom
-
-    write_unless_skipped(exp_avg, stochastic_round_to_bf16(ea, seed=ea_seed), skip)
-    write_unless_skipped(exp_avg_sq, stochastic_round_to_bf16(easq, seed=easq_seed), skip)
-    write_unless_skipped(p_data, p_fp32, skip)
-    torch.autograd.graph.increment_version(p)
 
 
 def _eager_adam_remainder_step(
@@ -903,8 +756,7 @@ def _restore_remainder_state(optimizer: "AdamWBF16") -> None:
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """AdamW with stochastic rounding for bf16 and a fused step for contiguous CUDA shards. ``HALO_FUSED_FP32_ADAMW=0``
     keeps fp32 shards on the eager update, as does a failure of the fused fp32 kernel (its first launch is checked
-    against the eager update on a copy of one shard): the optimizer logs it and goes on eagerly. ``HALO_BF16_MOMENTS=1``
-    stores the fp32 shards' moments in bf16 (default off)."""
+    against the eager update on a copy of one shard): the optimizer logs it and goes on eagerly."""
 
     def __init__(
         self,
@@ -928,15 +780,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._fused_fp32 = use_triton and env_flag("HALO_FUSED_FP32_ADAMW", default=True)
-        self._bf16_moments = env_flag("HALO_BF16_MOMENTS", default=False)
-        if self._bf16_moments:
-            logger.warning(
-                "HALO_BF16_MOMENTS=1: AdamWBF16 stores the moments of every fp32 parameter in bf16, "
-                "stochastically rounded (exp_avg and exp_avg_sq), 4 B fewer per parameter than fp32 moments; "
-                "remainder masters (HALO_BF16_REMAINDER_MASTER) keep their fp32 moments"
-            )
-            # A restored state dict is cast to each parameter's dtype, which would widen the moments back to fp32.
-            self.register_load_state_dict_post_hook(_narrow_restored_moments)
         self._fp32_verified = False
         self._fp32_reported = False
         self._grad_scale: Tensor | None = None
@@ -1008,25 +851,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         for update in launch:
             p, grad, exp_avg, exp_avg_sq = update.tensors
             state = self.state[update.param]
-            group = self._group_of(update.param)
-            if exp_avg.dtype == BF16_MOMENT_DTYPE:
-                name = next(n for q, n in zip(group["params"], group["param_names"], strict=True) if q is update.param)
-                beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
-                _eager_bf16_moments_step(
-                    update.param,
-                    grad.float(),
-                    state,
-                    step_size,
-                    bc2_sqrt,
-                    eps,
-                    wd_factor,
-                    beta1,
-                    beta2,
-                    sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
-                    grad_scale,
-                    skip,
-                )
-                continue
             _eager_adam_fp32_step(
                 p.detach(),
                 grad.float(),
@@ -1089,11 +913,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if remainder:
                         state.update(new_remainder_state(p))
                     else:
-                        moment_dtype = (
-                            BF16_MOMENT_DTYPE if self._bf16_moments and p.dtype == torch.float32 else p.dtype
-                        )
-                        state["exp_avg"] = torch.zeros_like(p, dtype=moment_dtype)
-                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=moment_dtype)
+                        state["exp_avg"] = torch.zeros_like(p)
+                        state["exp_avg_sq"] = torch.zeros_like(p)
                 state["step"] += 1
                 grad = p.grad
                 divisor = 1
@@ -1180,22 +1001,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if is_compact:
                     # The clip scale and the EP divide multiply the widened gradient, as the fused kernel reads it.
                     grad_local = grad_local.float()
-                if p.dtype == torch.float32 and state["exp_avg"].dtype == BF16_MOMENT_DTYPE:
-                    _eager_bf16_moments_step(
-                        p,
-                        grad_local,
-                        state,
-                        step_size,
-                        bc2_sqrt,
-                        eps,
-                        wd_factor,
-                        beta1,
-                        beta2,
-                        sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
-                        scales[divisor],
-                        skip,
-                    )
-                    continue
                 _eager_adam_fp32_step(
                     to_local(p).detach(),
                     grad_local,
@@ -1242,10 +1047,9 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         )
         fp32_on_cuda = any(p.is_cuda for g in grouped for p in g["params"] if p.dtype == torch.float32)
         fp32_step = "fused Triton step" if fp32_on_cuda and optimizer._fused_fp32 else "eager step"
-        fp32_moments = "bf16 moments, SR" if optimizer._bf16_moments else "fp32 moments"
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
-            f"{fp32_count / 1e6:.1f}M fp32 params ({fp32_step}, {fp32_moments})"
+            f"{fp32_count / 1e6:.1f}M fp32 params ({fp32_step}, fp32 moments)"
         )
         if remainder_count:
             logger.warning(
