@@ -345,10 +345,12 @@ def _install_early_head_reduce(model: nn.Module) -> bool:
     where the root group is exactly the head's one weight, so no other gradient can be missed, and on no model with an
     MTP head. Anything else leaves the
     schedule as it was and says so. Returns whether the hook is armed."""
-    state = model._get_fsdp_state()
-    group = state._fsdp_param_group
+    get_state = getattr(model, "_get_fsdp_state", None)
+    group = get_state()._fsdp_param_group if get_state is not None else None
     head = _output_head(model)
-    if group is None or head is None:
+    if get_state is None:
+        reason = "the root is not an FSDP2 module"
+    elif group is None or head is None:
         reason = "the root holds no parameter group" if group is None else "the model has no output head module"
     elif find_mtp_head(model) is not None:
         reason = "the model has an MTP head, which reads the output head again after the trunk's backward"
