@@ -1,6 +1,6 @@
-"""CPU parity for the producer side FP8 emit (lever S12, P1): the norms' and the SwiGLU's in flight E4M3 operands
-against the stock cast chain, the operand linear against the stock FP8 linear, the gradients through the producer's
-bf16 edge, and the producer kernels' compilation without a GPU."""
+"""CPU parity for the producer side FP8 emit (lever S12, P1): the norms' in flight E4M3 operands against the
+stock cast chain, the operand linear against the stock FP8 linear, the gradients through the producer's bf16 edge,
+and the producer kernels' compilation without a GPU."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from halo.kernels.fused_add_rms_norm import (
     add_rms_norm_emit8,
     rms_norm_emit8,
 )
-from halo.kernels.fused_glu import _swiglu_emit8_backward_kernel, _swiglu_emit8_forward_kernel, swiglu_emit8
 from halo.kernels.lowp import fp8_cast
 from halo.kernels.lowp.fp8_cast import abs_max, cast
 
@@ -328,84 +327,6 @@ def test_the_dequant_fallback_stays_within_fp8_noise():
     assert error < 0.06
 
 
-def test_swiglu_emit8_matches_the_liger_chain():
-    """The eager fallback's activation is the stock torch chain Liger's kernel reproduces (the silu rounds to
-    bf16 before the multiply), and the operands are the stock cast of that activation."""
-    torch.manual_seed(9)
-    rows, width = 5, 32
-    gate = torch.randn(rows, width, dtype=torch.bfloat16)
-    up = torch.randn(rows, width, dtype=torch.bfloat16)
-    torch.testing.assert_close(
-        torch.nn.functional.silu(gate.float()).to(up.dtype) * up, torch.nn.functional.silu(gate) * up, rtol=0, atol=0
-    )
-    activation = torch.nn.functional.silu(gate) * up
-    scale = _primed_scale(activation)
-    amax_used = scale.amax.clone()
-    operand = swiglu_emit8(gate, up, scale)
-    assert operand is not None
-    carried = torch.zeros((), dtype=torch.float32)
-    ref_row, ref_tr, ref_deq = cast(activation, amax_used, carried=carried, extended=True)
-    assert ref_tr is not None
-    torch.testing.assert_close(operand.row.view(torch.uint8), ref_row.view(torch.uint8), rtol=0, atol=0)
-    torch.testing.assert_close(operand.transposed.view(torch.uint8), ref_tr.view(torch.uint8), rtol=0, atol=0)
-    torch.testing.assert_close(operand.deq, ref_deq, rtol=0, atol=0)
-    torch.testing.assert_close(scale.amax, carried.clamp_min(fp8_cast.AMAX_FLOOR), rtol=0, atol=0)
-
-
-def test_swiglu_emit8_end_to_end_matches_the_stock_combine(monkeypatch):
-    """The SwiGLU's operand through the down projection, gradients back to the gate and up inputs and the down
-    weight, against the stock combine plus stock linear. The forward is bit equal; the backward is Liger's
-    rounding of the same arithmetic, so it sits within bf16 noise."""
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    torch.manual_seed(10)
-    rows, width, hidden = 8, 32, 24
-    gate0 = torch.randn(rows, width, dtype=torch.bfloat16)
-    up0 = torch.randn(rows, width, dtype=torch.bfloat16)
-    w_down = torch.randn(hidden, width, dtype=torch.bfloat16)
-
-    # emit side
-    gate1 = gate0.detach().clone().requires_grad_(True)
-    up1 = up0.detach().clone().requires_grad_(True)
-    activation1 = torch.nn.functional.silu(gate1) * up1
-    scale = _primed_scale(activation1.detach().clone())
-    amax_used = scale.amax.clone()
-    operand = swiglu_emit8(gate1, up1, scale)
-    assert operand is not None
-    w1 = w_down.detach().clone().requires_grad_(True)
-    out1 = fp8_linear._FP8OperandLinearFunction.apply(
-        operand.row,
-        operand.grad_edge,
-        operand.transposed,
-        operand.deq,
-        w1,
-        fp8_linear.FP8State(
-            activation=fp8_linear._DelayedScale.like(gate1), gradient=fp8_linear._DelayedScale.like(gate1)
-        ),
-        True,
-    )
-    dgate1, dup1, dw1 = torch.autograd.grad(out1.sum(), (gate1, up1, w1))
-
-    # stock side: the torch chain, then the stock linear casting the bf16 activation
-    gate2 = gate0.detach().clone().requires_grad_(True)
-    up2 = up0.detach().clone().requires_grad_(True)
-    act2 = torch.nn.functional.silu(gate2) * up2
-    w2 = w_down.detach().clone().requires_grad_(True)
-    out2 = fp8_linear._FP8LinearFunction.apply(act2, w2, _stock_linear_state(act2, amax_used), True)
-    dgate2, dup2, dw2 = torch.autograd.grad(out2.sum(), (gate2, up2, w2))
-
-    torch.testing.assert_close(out1, out2, rtol=0, atol=0)
-    torch.testing.assert_close(dgate1, dgate2, rtol=2**-6, atol=2**-7)
-    torch.testing.assert_close(dup1, dup2, rtol=2**-6, atol=2**-7)
-    torch.testing.assert_close(dw1, dw2, rtol=2**-6, atol=2**-7)
-
-
-def test_swiglu_emit8_declines_an_unprimed_scale():
-    gate = torch.randn(3, 8, dtype=torch.bfloat16)
-    up = torch.randn(3, 8, dtype=torch.bfloat16)
-    scale = fp8_linear._DelayedScale.like(gate)
-    assert swiglu_emit8(gate, up, scale) is None
-
-
 _NORM_SIGNATURE = {
     "S_ptr": "*bf16",
     "Y_ptr": "*bf16",
@@ -484,41 +405,6 @@ _GRAD_SIGNATURE = {
             _add_rms_norm_backward_kernel,
             _GRAD_SIGNATURE,
             {"EMIT8": False, "COMPUTE_DW": False, "STAGES": 1, "BLOCK_SIZE": 128},
-        ),
-        (
-            _swiglu_emit8_forward_kernel,
-            {
-                "gate_ptr": "*bf16",
-                "up_ptr": "*bf16",
-                "row8_ptr": "*fp8e4nv",
-                "tr8_ptr": "*fp8e4nv",
-                "amax_in_ptr": "*fp32",
-                "amax_out_ptr": "*fp32",
-                "deq_ptr": "*fp32",
-                "n_rows": "i32",
-                "width": "i32",
-                "stride_gate": "i32",
-                "stride_up": "i32",
-                "BLOCK_SIZE": "constexpr",
-            },
-            {"BLOCK_SIZE": 16384},
-        ),
-        (
-            _swiglu_emit8_backward_kernel,
-            {
-                "dc_ptr": "*bf16",
-                "gate_ptr": "*bf16",
-                "up_ptr": "*bf16",
-                "dgate_ptr": "*bf16",
-                "dup_ptr": "*bf16",
-                "width": "i32",
-                "stride_gate": "i32",
-                "stride_up": "i32",
-                "stride_dgate": "i32",
-                "stride_dup": "i32",
-                "BLOCK_SIZE": "constexpr",
-            },
-            {"BLOCK_SIZE": 16384},
         ),
     ],
 )

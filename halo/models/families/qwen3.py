@@ -1,7 +1,7 @@
 """qwen3 dense family patches: the post-attention residual add and RMSNorm run as one fused kernel pair
-(``halo.kernels.fused_add_rms_norm``), and with the FP8 decoder installed each norm and the SwiGLU emit the next
-projections' E4M3 operand in flight (``halo.kernels.lowp.fp8_linear.FP8Operand``). ``HALO_S12_EMIT8=0`` runs every
-norm and the SwiGLU stock. The decoder layer's forward below says what each patch changes."""
+(``halo.kernels.fused_add_rms_norm``), and with the FP8 decoder installed that norm emits the next projections' E4M3
+operand in flight (``halo.kernels.lowp.fp8_linear.FP8Operand``). ``HALO_S12_EMIT8=0`` runs the norm stock. The
+decoder layer's forward below says what each patch changes."""
 
 from __future__ import annotations
 
@@ -17,12 +17,11 @@ from halo.kernels.fused_add_rms_norm import (
     fused_add_rms_norm_grad_emit,
     rms_norm_emit8,
 )
-from halo.kernels.fused_glu import swiglu_emit8
 from halo.kernels.lowp.fp8_linear import FP8Operand, operand_scale
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 _PATCHED_MARKER = "_halo_s7_fused_add_norm"
-# ``HALO_S12_EMIT8=0`` runs every norm and the SwiGLU stock, so every projection casts its own operands.
+# ``HALO_S12_EMIT8=0`` runs the norm stock, so every projection casts its own operands.
 _EMIT8_ENABLED = env_flag("HALO_S12_EMIT8", True)
 _ATTN_CONSUMERS = ("q_proj", "k_proj", "v_proj")
 
@@ -45,25 +44,13 @@ def _emit8_attn_input(self, hidden_states: torch.Tensor) -> torch.Tensor | FP8Op
 
 def _halo_mlp_forward(self, x: torch.Tensor | FP8Operand) -> torch.Tensor:
     """The MLP forward on the post attention norm's output, which may be the E4M3 operand the gate and up
-    projections consume in flight, with the SwiGLU emitting the down projection's operand in flight when
-    ``down_proj`` wants it, and the Liger bits everywhere the emit path declines."""
+    projections consume in flight, and the Liger bits everywhere the emit path declines."""
     mlp = self.mlp
     gate_proj, up_proj, down_proj = mlp.gate_proj, mlp.up_proj, mlp.down_proj
-    if (
-        not _EMIT8_ENABLED
-        or not isinstance(x, FP8Operand)
-        or gate_proj is None
-        or up_proj is None
-        or down_proj is None
-    ):
+    if not isinstance(x, FP8Operand) or gate_proj is None or up_proj is None or down_proj is None:
         return mlp(x)
     gate, up = gate_proj(x), up_proj(x)
-    # down_proj's contraction is the gate width, not the operand's: its input is the SwiGLU output.
-    scale_down = operand_scale([down_proj], gate.shape[0], gate.shape[1], gate)
-    operand = swiglu_emit8(gate, up, scale_down) if scale_down is not None else None
-    if operand is None:
-        return down_proj(torch.nn.functional.silu(gate) * up)
-    return down_proj(operand)
+    return down_proj(torch.nn.functional.silu(gate) * up)
 
 
 @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -81,10 +68,9 @@ def _fused_decoder_layer_forward(
     step on the dense row, instead of a separate add, a separate norm forward and a separate backward grad sum. Weight
     layout, parameter identities and the other norms (q/k norms, ``model.norm``, the input layernorm) are untouched.
 
-    S12: when the FP8 decoder is installed and the producer's gate arms it, each norm's output is also emitted as the
-    E4M3 operand its projections consume in flight, and the SwiGLU emits the down projection's operand the same way, so
-    the three bf16 activations of a block never land in memory. ``HALO_S12_EMIT8=0`` runs every norm and the SwiGLU
-    stock.
+    S12: when the FP8 decoder is installed and the producer's gate arms it, the norm's output is also emitted as the
+    E4M3 operand its projections consume in flight, so the bf16 activation of the block never lands in memory.
+    ``HALO_S12_EMIT8=0`` runs the norm stock.
     """
     residual = hidden_states
     # S12: the input layernorm, or its output as the E4M3 operand the q/k/v projections consume in flight.
@@ -101,8 +87,7 @@ def _fused_decoder_layer_forward(
     )
     # Fused post-attention pair: one add and one norm forward, one fused backward. The sum is the next residual,
     # the normed value feeds the MLP. S12: when the FP8 decoder is installed and every consumer wants it, the
-    # norm output is the E4M3 operand the gate and up projections take in flight, and the SwiGLU emits the down
-    # projection's operand the same way.
+    # norm output is the E4M3 operand the gate and up projections take in flight.
     scale_mlp = None
     if _EMIT8_ENABLED and hidden_states.dim() == 2:
         flat = hidden_states.view(-1, hidden_states.shape[-1])
