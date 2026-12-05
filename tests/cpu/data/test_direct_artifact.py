@@ -20,7 +20,7 @@ from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, _TRL_PACKERS, c
 from halo.data.pipeline.direct_artifact import DATA_FILE, DirectArtifactRefused, pack_into_artifact
 from halo.data.preprocessed import preparation
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from tests.common.models import QWEN3_0_6B
+from tests.common.models import NEMOTRON_3_5_LIGHTNING
 from tests.common.tokenizers import load_cached_tokenizer
 
 _SEQ_LENGTH = 64
@@ -250,7 +250,7 @@ def test_the_operation_log_lines_the_kit_clock_reads(tmp_path, caplog):
 def _bake(tmp_path, name: str, direct: bool, monkeypatch, texts: list[str]) -> Dataset:
     monkeypatch.setenv(direct_artifact.SWITCH, "1" if direct else "0")
     config = PreprocessingConfig(
-        model_name_or_path=QWEN3_0_6B,
+        model_name_or_path=NEMOTRON_3_5_LIGHTNING,
         mode="text",
         max_length=64,
         pack_sequences=True,
@@ -258,7 +258,10 @@ def _bake(tmp_path, name: str, direct: bool, monkeypatch, texts: list[str]) -> D
         num_proc=3,
     )
     preparation.preprocess_dataset(
-        Dataset.from_dict({"text": texts}), load_cached_tokenizer(QWEN3_0_6B), config, output_dir=str(tmp_path / name)
+        Dataset.from_dict({"text": texts}),
+        load_cached_tokenizer(NEMOTRON_3_5_LIGHTNING),
+        config,
+        output_dir=str(tmp_path / name),
     )
     return load_from_disk(str(tmp_path / name))["train"]
 
@@ -305,14 +308,14 @@ def test_a_bake_asks_for_the_cut_and_the_tokenize_stage_alone_does_not(tmp_path,
     assert native.data.table.equals(stock.data.table)
 
     config = PreprocessingConfig(
-        model_name_or_path=QWEN3_0_6B,
+        model_name_or_path=NEMOTRON_3_5_LIGHTNING,
         mode="text",
         max_length=64,
         pack_sequences=True,
         packing_strategy="bfd",
         num_proc=3,
     )
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    tokenizer = load_cached_tokenizer(NEMOTRON_3_5_LIGHTNING)
     dataset = Dataset.from_dict({"text": texts})
     monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
     full = real(dataset, tokenizer, config)
