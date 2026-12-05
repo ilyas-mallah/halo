@@ -37,6 +37,9 @@ def _run_script(monkeypatch, tmp_path, *, presharded: bool, kl_beta: float, use_
     )
     monkeypatch.setattr(offline_script, "load_script_datasets", lambda *a, **k: (splits, presharded))
     monkeypatch.setattr(offline_script, "default_padded_attn_implementation", lambda *a, **k: "sdpa")
+    monkeypatch.setattr(
+        offline_script, "apply_offline_grpo_liger_default", lambda *a, **k: None
+    )  # reads the hub config
     monkeypatch.setattr(offline_script, "load_model_and_tokenizer", model_load)
     offline_script.main()
 
