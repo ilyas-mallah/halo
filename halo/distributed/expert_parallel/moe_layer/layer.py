@@ -21,7 +21,13 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
-from halo.distributed.expert_parallel.placement import ExpertPlacement, place_greedily
+from halo.distributed.expert_parallel.placement import (
+    ExpertPlacement,
+    place_greedily,
+    place_lpt,
+    placement_fit,
+    rank_loads,
+)
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
@@ -395,7 +401,13 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
 
 
 def finalize_expert_placement(layers: list[EPMoELayerBase], optimizer) -> None:
-    """Fit once at an optimizer boundary. Expert replicas use the same stage-wide histogram."""
+    """Fit once at an optimizer boundary. Expert replicas use the same stage-wide histogram. The layers are fit in model
+    order and each ``place_lpt`` sees the rank load the earlier layers already put on every rank, so the saved
+    activations of all layers end up level across the ranks; ``HALO_EP_PLACEMENT_FIT=greedy`` fits each layer alone."""
+    lpt = placement_fit() == "lpt"
+    carried: dict[int, list[float]] = {}
+    busiest = 0.0
+    fitted = 0
     for layer in layers:
         if layer._placement is not None or layer.ep_size <= 1 or layer.ep_config.dispatch_ep_group is None:
             continue
@@ -405,4 +417,19 @@ def finalize_expert_placement(layers: list[EPMoELayerBase], optimizer) -> None:
         dist.all_reduce(loads, group=layer.ep_config.dp_scope_group)
         counts = loads.cpu().tolist()
         if any(counts):
-            layer.apply_placement(ExpertPlacement(place_greedily(counts, layer.ep_size), layer.ep_size), optimizer)
+            total = carried.setdefault(layer.ep_size, [0.0] * layer.ep_size)
+            row = place_lpt(counts, layer.ep_size, total) if lpt else place_greedily(counts, layer.ep_size)
+            per_rank = rank_loads(row, counts, layer.ep_size)
+            carried[layer.ep_size] = [a + b for a, b in zip(total, per_rank, strict=True)]
+            busiest += max(per_rank) / (sum(per_rank) / layer.ep_size)
+            fitted += 1
+            layer.apply_placement(ExpertPlacement(row, layer.ep_size), optimizer)
+    if fitted and is_global_main_process():
+        flat = next(iter(carried.values()))
+        logger.info(
+            "expert placement fit=%s: %d layers, busiest over mean per layer %.3f, rank totals over mean %s",
+            "lpt" if lpt else "greedy",
+            fitted,
+            busiest / fitted,
+            " ".join(f"{x * len(flat) / sum(flat):.3f}" for x in flat),
+        )
