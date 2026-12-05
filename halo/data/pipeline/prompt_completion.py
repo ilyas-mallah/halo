@@ -59,18 +59,6 @@ def _close_completions(
     return [ids[:max_completion_length] for ids in closed]
 
 
-def _encode_completions(
-    tokenizer: PreTrainedTokenizerBase, completions: Sequence[str], completion_cap: int | None
-) -> list[list[int]]:
-    """Each completion alone under ``completion_cap``. A fast tokenizer takes them as one batch call, which encodes
-    each text as the single call would (the same ids, cut by the same ``truncation_side``) and pays the Python round
-    trip once per row; any other tokenizer is called per text."""
-    options = {"truncation": completion_cap is not None, "max_length": completion_cap, "add_special_tokens": False}
-    if len(completions) > 1 and getattr(tokenizer, "is_fast", False):
-        return tokenizer(list(completions), **options)["input_ids"]
-    return [tokenizer(text, **options)["input_ids"] for text in completions]
-
-
 def tokenize_prompt_completions(
     prompt: str,
     completions: Sequence[str],
@@ -91,7 +79,12 @@ def tokenize_prompt_completions(
         prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
         # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
         completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
-        completion_ids = _encode_completions(tokenizer, completions, completion_cap)
+        completion_ids = [
+            tokenizer(
+                text, truncation=completion_cap is not None, max_length=completion_cap, add_special_tokens=False
+            )["input_ids"]
+            for text in completions
+        ]
 
     if lacks_emitted_bos(prompt_ids, tokenizer):
         prompt_ids = [tokenizer.bos_token_id] + prompt_ids
