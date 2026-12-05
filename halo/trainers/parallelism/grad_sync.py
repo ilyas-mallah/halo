@@ -80,8 +80,11 @@ def memoized_deferred_classification(
     ``train()`` call, a resume included) and the EP config. It is rebuilt, with one warning, when a memoized parameter has
     stopped requiring a gradient. A parameter that starts requiring one with no wrap in between is not seen; a run that
     toggles ``requires_grad`` between steps must leave the switch off."""
+    store = getattr(trainer, "_param_id_caches", None)
+    if store is None:  # a host with no cache store walks, as it did before the memo was the default
+        return trainer._classify_deferred_params(ep_cfg)
     key = (trainer._top_level_model(), getattr(trainer, "optimizer", None), getattr(trainer, "state", None), ep_cfg)
-    cached = trainer._param_id_caches.get(_MEMO_KEY)
+    cached = store.get(_MEMO_KEY)
     if cached is not None and all(held is now for held, now in zip(cached[0], key, strict=True)):
         lists = cached[1]
         if all(param.requires_grad for group in lists for param in group):
@@ -96,7 +99,7 @@ def memoized_deferred_classification(
             f"lists until the FSDP2 wrap, the optimizer, the trainer state or the EP config changes."
         )
     lists = trainer._classify_deferred_params(ep_cfg)
-    trainer._param_id_caches[_MEMO_KEY] = (key, lists)
+    store[_MEMO_KEY] = (key, lists)
     return lists
 
 

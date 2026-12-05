@@ -131,6 +131,14 @@ def test_the_memo_lists_equal_the_walk_in_content_and_order(monkeypatch):
     assert grad_sync.memoized_deferred_classification(trainer, trainer._ep_config) is memoized
 
 
+def test_a_host_with_no_cache_store_walks_every_time():
+    walks = []
+    host = SimpleNamespace(_classify_deferred_params=lambda cfg: walks.append(cfg) or ([], [], []))
+    for _ in range(2):
+        assert grad_sync.memoized_deferred_classification(host, "cfg") == ([], [], [])
+    assert walks == ["cfg", "cfg"]
+
+
 def test_the_memo_lives_in_the_one_store_the_wrap_clears(monkeypatch):
     monkeypatch.setenv(MEMO_GRAD_SWEEP_ENV, "1")
     trainer = _Trainer()
