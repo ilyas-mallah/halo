@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from functools import partial, wraps
 
 import torch
 from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
 
+from halo.distributed.expert_parallel.families.mistral4_retention import (
+    DEFAULT_MARGIN_BYTES,
+    DeviceMemory,
+    RetentionGate,
+    estimated_expert_rows,
+    gate_up_bytes,
+)
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.grouped_mm import grouped_mm
 from halo.log import warn_once
@@ -69,7 +76,13 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
         return out
 
 
-def _split_checkpoint(layer: Mistral4DecoderLayer, layer_count: int, total_budget: int, checkpoint):
+def _split_checkpoint(
+    layer: Mistral4DecoderLayer,
+    layer_index: int,
+    gate: RetentionGate,
+    total_budget: int,
+    checkpoint,
+):
     @wraps(checkpoint)
     def split(function, *args, **kwargs):
         # Transformers binds the decoder kwargs and the layer before invoking its checkpoint function.
@@ -85,15 +98,23 @@ def _split_checkpoint(layer: Mistral4DecoderLayer, layer_count: int, total_budge
         attn = layer.self_attn
         token_count = hidden_states.numel() // hidden_states.shape[-1]
         value_width = attn.v_head_dim
-        if value_width is None:
+        if value_width is None or not torch.is_grad_enabled():
             return checkpoint(function, *args)
         qkv_width = attn.num_heads * (2 * attn.qk_head_dim + value_width)
         # Allow for projections, attention operands, residuals and the fp32 input-norm intermediates.
         attention_bytes = token_count * (qkv_width + 3 * layer.hidden_size) * hidden_states.element_size()
-        budget = total_budget
-        if hidden_states.is_cuda:
-            budget = min(budget, torch.cuda.get_device_properties(hidden_states.device).total_memory // 16)
-        budget //= layer_count
+        mlp = layer.mlp
+        gate_up = gate_up_bytes(
+            estimated_expert_rows(token_count, mlp.top_k, mlp.ep_size, mlp.experts_per_rank, mlp.num_experts),
+            mlp.gate_up_proj.shape[-1],
+            hidden_states.element_size(),
+        )
+        budget = total_budget // gate.layer_count
+        # The gate plans a whole forward at its first layer, from one layer's bytes (every decoder layer has one
+        # shape): the attention bytes, and the gate-up output where the layer's own budget holds it.
+        if layer_index == 0:
+            retained = attention_bytes + (gate_up if attention_bytes + gate_up <= budget else 0)
+            gate.begin_forward(retained, token_count, hidden_states.device)
         if attention_bytes >= budget:
             warn_once(
                 logger,
@@ -102,6 +123,8 @@ def _split_checkpoint(layer: Mistral4DecoderLayer, layer_count: int, total_budge
                 f"Mistral4 split checkpoint estimates {attention_bytes} attention bytes. "
                 f"Per-layer budget is {budget} bytes.",
             )
+            return checkpoint(function, *args)
+        if not gate.retains(layer_index):
             return checkpoint(function, *args)
 
         residual = hidden_states
@@ -119,12 +142,23 @@ def _split_checkpoint(layer: Mistral4DecoderLayer, layer_count: int, total_budge
     return split
 
 
-def install_mistral4_split_checkpoint(model: torch.nn.Module, budget_bytes: int) -> None:
-    """Leave attention live and checkpoint the routed MLP, with a bounded replay of its gate-up projection."""
+def install_mistral4_split_checkpoint(
+    model: torch.nn.Module,
+    budget_bytes: int,
+    margin_bytes: int = DEFAULT_MARGIN_BYTES,
+    memory: Callable[[torch.device], DeviceMemory | None] | None = None,
+) -> RetentionGate | None:
+    """Leave attention live and checkpoint the routed MLP, with a bounded replay of its gate-up projection, in the
+    layers the returned gate retains. ``budget_bytes`` caps the retained bytes of all layers together, each layer's
+    share being its own budget."""
     layers = [
         layer
         for layer in model.modules()
         if isinstance(layer, Mistral4DecoderLayer) and isinstance(layer.mlp, EPMistral4MoELayer)
     ]
-    for layer in layers:
-        vars(layer)["_halo_checkpoint_wrapper"] = partial(_split_checkpoint, layer, len(layers), budget_bytes)
+    if not layers:
+        return None
+    gate = RetentionGate(len(layers), margin_bytes=margin_bytes, memory=memory)
+    for index, layer in enumerate(layers):
+        vars(layer)["_halo_checkpoint_wrapper"] = partial(_split_checkpoint, layer, index, gate, budget_bytes)
+    return gate
