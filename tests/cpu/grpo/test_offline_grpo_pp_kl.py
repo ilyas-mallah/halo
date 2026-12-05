@@ -89,6 +89,7 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
         _precompute_reference=False,
         # The non-PP side scores through TRL's full-logits path, the one PP's last stage replaces.
         _scores_full_logits=True,
+        _use_chunked_grpo_logprobs=False,
         _sign_metrics={"train": WorldMetrics(), "eval": WorldMetrics()},
         _SIGN_METRIC_KEYS=OfflineGRPOTrainer._SIGN_METRIC_KEYS,
         _pp_ref_sweep=None,
@@ -97,6 +98,7 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
     )
     for name in (
         "_get_per_token_logps",
+        "_policy_token_logps",
         "_compute_loss_inner",
         "_token_objective",
         "_reference_policy",
