@@ -16,6 +16,7 @@ from halo.data.preprocessed import input_overlap as overlap_module
 from halo.data.preprocessed import prepare_dataset_tool
 from halo.data.preprocessed.input_overlap import InputOverlap
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.sources import native_parquet
 from tests.common.tiny_models import word_level_tokenizer
 
 ROWS = [f"document {index}" for index in range(40)]
@@ -36,11 +37,14 @@ def _arguments(source):
     return prepare_dataset_tool.PrepareDatasetArguments(input=source, output="out")
 
 
-@pytest.fixture(autouse=True)
-def fresh_overlap(tmp_path, monkeypatch):
-    """A state of its own and a cold datasets cache; no child outlives its test."""
+@pytest.fixture(autouse=True, params=["native", "cache"])
+def fresh_overlap(request, tmp_path, monkeypatch):
+    """A state of its own and a cold datasets cache, the child decoding natively or through the stream cache; no child
+    outlives its test."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets-cache"))
+    monkeypatch.setenv(native_parquet.ENV, "1" if request.param == "native" else "0")
     monkeypatch.setattr(prepare_dataset_tool, "input_overlap", InputOverlap())
+    monkeypatch.setattr(native_parquet, "_adopted", {})
     yield
     assert not multiprocessing.active_children(), "a child outlived its test"
 
@@ -54,16 +58,20 @@ def _tokenizer_loading(monkeypatch, during):
 
 
 def _decodes_marked(monkeypatch, tmp_path):
-    """The child's decode, wrapped to append its pid to a file first; the file's lines are the decodes that ran."""
+    """The child's decode, native or through the cache, wrapped to append its pid to a file first; the file's lines are the
+    decodes that ran. A native decode the decoder refuses is a second line, the cache's."""
     marks = tmp_path / "decodes"
-    real = overlap_module.load_parquet_file
 
-    def decode(path):
-        with open(marks, "a") as handle:
-            handle.write(f"{os.getpid()} {int(gc.isenabled())}\n")
-        return real(path)
+    def marked(real):
+        def decode(path, *args, **kwargs):
+            with open(marks, "a") as handle:
+                handle.write(f"{os.getpid()} {int(gc.isenabled())}\n")
+            return real(path, *args, **kwargs)
 
-    monkeypatch.setattr(overlap_module, "load_parquet_file", decode)
+        return decode
+
+    monkeypatch.setattr(overlap_module, "load_parquet_file", marked(overlap_module.load_parquet_file))
+    monkeypatch.setattr(native_parquet, "decode_into", marked(native_parquet.decode_into))
     return lambda: [int(line.split()[0]) for line in marks.read_text().splitlines()] if marks.exists() else []
 
 
@@ -163,6 +171,7 @@ def test_a_failed_decode_raises_from_the_input_load_as_the_serial_load_does(tmp_
 def test_a_child_that_dies_before_it_publishes_leaves_the_load_to_the_input_load(tmp_path, monkeypatch):
     arguments = _arguments(_sample(tmp_path))
     monkeypatch.setattr(overlap_module, "load_parquet_file", lambda path: os._exit(3))
+    monkeypatch.setattr(native_parquet, "decode_into", lambda *args: os._exit(3))
     _tokenizer_loading(monkeypatch, lambda: None)
 
     prepare_dataset_tool.load_tokenizer(_config(tmp_path))
@@ -294,6 +303,40 @@ def test_a_local_file_of_another_format_is_not_decoded_as_parquet(tmp_path, monk
     prepare_dataset_tool.load_tokenizer(_config(tmp_path))
 
     assert decodes() == []
+
+
+def test_the_native_child_leaves_its_table_and_no_cache_the_other_child_leaves_the_cache(
+    request, tmp_path, monkeypatch
+):
+    native = request.node.callspec.params["fresh_overlap"] == "native"
+    arguments = _arguments(_sample(tmp_path))
+    _tokenizer_loading(monkeypatch, lambda: None)
+
+    prepare_dataset_tool.load_tokenizer(_config(tmp_path))
+    dataset = prepare_dataset_tool.load_input_dataset(arguments)["train"]
+
+    assert dataset["text"] == ROWS
+    assert (dataset.cache_files == []) == native, (
+        "the table came through the stream cache, or the cache was written for nothing"
+    )
+    assert os.path.isdir(tmp_path / "datasets-cache") != native
+
+
+def test_a_file_the_native_decoder_refuses_is_decoded_into_the_stream_cache(tmp_path, monkeypatch):
+    """Native, then the page group way: a null stops the native decode, the child then writes the cache."""
+    path = tmp_path / "nulls.parquet"
+    rows = [None if index % 5 == 0 else text for index, text in enumerate(ROWS)]
+    pq.write_table(pa.table({"text": pa.array(rows, pa.string())}), path)
+    arguments = _arguments(str(path))
+    decodes = _decodes_marked(monkeypatch, tmp_path)
+    _tokenizer_loading(monkeypatch, lambda: None)
+
+    prepare_dataset_tool.load_tokenizer(_config(tmp_path))
+    dataset = prepare_dataset_tool.load_input_dataset(arguments)["train"]
+
+    assert dataset["text"] == rows
+    assert dataset.cache_files, "the page group way writes the cache"
+    assert len(decodes()) == (2 if native_parquet.enabled() else 1)
 
 
 @pytest.mark.parametrize(

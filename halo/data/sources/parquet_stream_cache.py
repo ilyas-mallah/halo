@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from datasets import Dataset, concatenate_datasets
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir
+from halo.data.sources import native_parquet
 from halo.data.sources.parquet_page_groups import PageGroupReader, Uncovered
 from halo.hardware import available_cpu_count
 
@@ -23,11 +24,20 @@ logger = logging.getLogger(__name__)
 WINDOW_BYTES = 1 << 30
 
 
-def load_parquet_file(path: str) -> Dataset:
-    """``path``'s rows as a memory-mapped ``Dataset``, written to the cache first unless a complete one is there."""
+def identity_name(path: str) -> str:
+    """The name of ``path``'s decoded copy: its real path and stat identity."""
     stat, real = os.stat(path), os.path.realpath(path)
     identity = (real, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    name = hashlib.md5(repr(identity).encode()).hexdigest()
+    return hashlib.md5(repr(identity).encode()).hexdigest()
+
+
+def load_parquet_file(path: str) -> Dataset:
+    """``path``'s rows as a ``Dataset``: the table the input overlap decoded natively when it left one, else memory-mapped
+    from the cache, which is written first unless a complete one is there."""
+    name = identity_name(path)
+    decoded = native_parquet.take(name)
+    if decoded is not None:  # the input overlap's child decoded the file into a shared arena: no cache was written
+        return Dataset(decoded, fingerprint=name)
     os.makedirs(datasets_cache_dir(), exist_ok=True)
     cache = os.path.join(datasets_cache_dir(), f"{name}.arrow-stream")
     reused = os.path.isdir(cache)
