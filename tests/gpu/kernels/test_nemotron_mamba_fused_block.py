@@ -10,6 +10,7 @@ import torch
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.fla_launch import apply_fla_launch_options
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.nemotron_eager_mixer import eager_mixer
@@ -100,6 +101,7 @@ def _check_packed(device):
 @gpu_test_main(exact_world_size=1, prefix="mamba_fused_block")
 def run(ctx):
     apply_nemotron_h_patches()
+    apply_fla_launch_options()  # as model loading does, before the first FLA launch (finalization.py)
     checks: dict[str, bool] = {}
     for tokens in _TOKENS:
         for batch in (1, 2):
