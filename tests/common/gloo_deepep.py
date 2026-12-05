@@ -29,7 +29,9 @@ class _Handle:
 
 def _exchange(rows: torch.Tensor, send_counts: list[int], recv_counts: list[int], group) -> torch.Tensor:
     out = rows.new_empty((sum(recv_counts), *rows.shape[1:]))
-    dist.all_to_all_single(out, rows.contiguous(), output_split_sizes=recv_counts, input_split_sizes=send_counts, group=group)
+    dist.all_to_all_single(
+        out, rows.contiguous(), output_split_sizes=recv_counts, input_split_sizes=send_counts, group=group
+    )
     return out
 
 

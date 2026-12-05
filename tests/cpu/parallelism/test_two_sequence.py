@@ -40,7 +40,11 @@ def _build(ep_size: int, switch: bool, checkpointed: tuple[int, ...] = ()):
     model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"])
     if ep_size > 1:
         config = EPConfig(
-            ep_size, stage_world_size=ep_size, nvlink_domain_size=ep_size, use_grouped_gemm=False, experts_fsdp_managed=True
+            ep_size,
+            stage_world_size=ep_size,
+            nvlink_domain_size=ep_size,
+            use_grouped_gemm=False,
+            experts_fsdp_managed=True,
         )
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("HALO_W21", "1" if switch else "0")
@@ -259,6 +263,7 @@ def _off_worker(rank: int):
             model.zero_grad(set_to_none=True)
             (forward(input_ids=ids).last_hidden_state * cot).sum().backward()
 
+        step_of(backbone)  # the layers' first call warms their kernels, which no later call repeats
         installed = trace(lambda: step_of(backbone))
         stock = trace(lambda: step_of(lambda **kw: type(backbone).forward(backbone, **kw)))
         assert installed == stock and installed, "the step's op trace moved with the switch off"
@@ -282,3 +287,7 @@ def test_a_refusal_is_logged_once(caplog):
     warnings = [r for r in caplog.records if "runs as one batch" in r.getMessage()]
     assert len(warnings) == 1 and "no EP layer" in warnings[0].getMessage(), [r.getMessage() for r in caplog.records]
     assert sum(two_sequence.outcomes.values()) == 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -210,7 +210,11 @@ def _plan_call(backbone: nn.Module, input_ids, extras: tuple[str, ...]) -> tuple
 
 
 def _two_sequence_forward(backbone: NemotronHModel, original, **call):
-    input_ids, attention_mask, position_ids = call.get("input_ids"), call.get("attention_mask"), call.get("position_ids")
+    input_ids, attention_mask, position_ids = (
+        call.get("input_ids"),
+        call.get("attention_mask"),
+        call.get("position_ids"),
+    )
     extras = _call_extras(
         input_ids, position_ids, attention_mask, call.get("cache"), call.get("use_cache"), call.get("kwargs", {})
     )
@@ -225,7 +229,12 @@ def _two_sequence_forward(backbone: NemotronHModel, original, **call):
     if is_global_main_process():
         warn_once(logger, _warned, ("applied", plan.rows), "HALO_W21 on: rows cut %d + %d.", *plan.rows)
     return forward_row_groups(
-        backbone, plan.rows, LaneSchedule(input_ids.device), input_ids, attention_mask=attention_mask, position_ids=position_ids
+        backbone,
+        plan.rows,
+        LaneSchedule(input_ids.device),
+        input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
     )
 
 

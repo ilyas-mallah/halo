@@ -67,6 +67,8 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         register_forward_generation_hook(model)
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
         if two_sequence_enabled() and install_two_sequence(model):
-            logger.info("HALO_W21: the Nemotron-H backbone forwards a micro batch as two interleaved halves where it can")
+            logger.info(
+                "HALO_W21: the Nemotron-H backbone forwards a micro batch as two interleaved halves where it can"
+            )
 
     return model
