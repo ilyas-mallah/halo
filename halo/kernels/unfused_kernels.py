@@ -11,6 +11,7 @@ from halo.env import env_str
 FusedKernel = Literal[
     "block_residual",
     "dynamic_short_convolution",
+    "far_attention",
     "gate_lerp",
     "gated_output",
     "l2_clip",

@@ -25,6 +25,13 @@ from triton.runtime.errors import OutOfResources
 
 from halo.kernels.sink_rescale import fused_sink_rescale, supports_fused_sink_rescale
 from halo.kernels.unfused_kernels import is_kernel_fused
+from halo.models.attention.inkling2_far_attention import (
+    FarKernel,
+    far_split_plan,
+    merge_near_far,
+    resolve_far_kernel,
+    warm_far_attention,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +158,11 @@ def _batch_block_mask(
     return block_mask
 
 
+def _far_kernel_of(query: torch.Tensor) -> FarKernel | None:
+    """The kernel a full layer's far keys run on, None off CUDA and on devices without one."""
+    return resolve_far_kernel(_device_major(query.device)) if query.is_cuda else None
+
+
 def _relative_score_mod(position_bias: torch.Tensor):
     """Adds the ``[batch, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
     ``rel_extent``."""
@@ -230,7 +242,20 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    block_mask = _batch_block_mask(position_ids, attention_mask, sliding_window, batch, length)
+    far_kernel = _far_kernel_of(query)
+    far_split = far_split_plan(
+        query,
+        extent,
+        sliding_window=sliding_window,
+        padded=attention_mask is not None,
+        position_ids=position_ids,
+        kernel=far_kernel,
+    )
+    # The near keys of a split layer are a sliding layer's: the same window, so the same cached mask.
+    block_mask = _batch_block_mask(
+        position_ids, attention_mask, extent if far_split else sliding_window, batch, length
+    )
+    raw_query, raw_key, raw_value = query, key, value
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
@@ -261,6 +286,11 @@ def inkling2_relative_flex_attention(
         )
     lse = cast(AuxOutput, aux).lse
     assert lse is not None
+    if far_split:
+        merged = merge_near_far(
+            out[:, :, :length], lse[:, :, :length], raw_query, raw_key, raw_value, sinks, scaling, extent, far_kernel
+        )
+        return merged, None
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse[:, :, :length] - sinks.squeeze(-1).float())
     if supports_fused_sink_rescale(sink_share) and is_kernel_fused("sink_rescale"):
@@ -358,6 +388,9 @@ def warm_inkling2_relative_flex_kernels(
             )
             _compile_signature(call, device, dtype, position_ids)
             _compile_signature(call, device, dtype, batched_positions)
+    far_kernel = resolve_far_kernel(major) if device.type == "cuda" else None
+    for call in sorted(calls, key=str) if far_kernel is not None else ():
+        warm_far_attention(far_kernel, call.heads, call.kv_heads, call.head_dim, dtype, device)
     logger.info(
         f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
         "forward-only, singleton and batched)"
