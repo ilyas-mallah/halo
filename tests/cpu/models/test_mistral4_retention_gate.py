@@ -147,7 +147,13 @@ def _stub_layer():
     rank, gate_up_proj writing 4096 columns a row (the shapes the existing tests read as 528 MiB a layer at 6144)."""
     mlp = SimpleNamespace(top_k=TOP_K, ep_size=EP, experts_per_rank=LOCAL, num_experts=EXPERTS)
     mlp.gate_up_proj = torch.zeros(0, WIDTH)
-    return SimpleNamespace(hidden_size=HIDDEN, self_attn=_RetainedAttention(), mlp=mlp)
+    return SimpleNamespace(
+        hidden_size=HIDDEN,
+        self_attn=_RetainedAttention(),
+        mlp=mlp,
+        input_layernorm=lambda value: value,
+        post_attention_layernorm=lambda value: value,
+    )
 
 
 def _passthrough(layer, hidden_states):
@@ -189,12 +195,14 @@ def test_the_per_layer_share_switches_retention_at_the_threshold():
         assert gate.retained_layers == LAYERS and gate.retains(LAYERS - 1)
 
     # One token under the threshold the guard lets the layer through, so the retained path runs (and this stub fails).
+    # The third call is the plan the split would have taken: two steps measure, the third decides.
     under = THRESHOLD - 1
     assert under * PER_TOKEN < SHARE
     gate = RetentionGate(LAYERS, memory=_Device(46.5))
-    for _ in range(2):
+    for _ in range(3):
         gate.begin_forward(under * PER_TOKEN, under, cpu)
         gate.observe_backward_end()
+    assert gate.retains(LAYERS - 1)
     split = _split_checkpoint(layer, LAYERS - 1, gate, DEFAULT_SPLIT_CHECKPOINT_MIB * 2**20, _checkpoint)
     with pytest.raises(AssertionError, match="retained path"):
         split(partial(_passthrough, layer), torch.zeros(1, under, HIDDEN, dtype=torch.bfloat16))
