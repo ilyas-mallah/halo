@@ -2,15 +2,12 @@
 
 import os
 
-from halo.env import apply_max_connections, env_positive_int
+from halo.env import env_positive_int
 from halo.log import configure_root_logging
 
 # Tokenizer parallelism deadlocks against dataset multiprocessing; setdefault so a user export wins.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 configure_root_logging()
-
-# The driver latches the connection count when CUDA first initializes, which no import above this line does.
-apply_max_connections()
 
 import torch  # noqa: E402  after the logging setup above
 

@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
-from halo.env import nccl_timeout, requested_max_connections
+from halo.env import nccl_timeout
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
@@ -104,8 +104,7 @@ def init_distributed(backend: str = "nccl") -> bool:
         kwargs.update(rank=launcher_global_rank(), world_size=world)
     if backend == "nccl" and torch.cuda.is_available():
         # Pre-init, is_global_main_process() is true on every rank.
-        deliberate = requested_max_connections() is not None
-        if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != "1" and not deliberate and launcher_global_rank() == 0:
+        if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != "1" and launcher_global_rank() == 0:
             logger.warning(
                 "CUDA_DEVICE_MAX_CONNECTIONS is %r; Expert Parallelism is validated with 1, the image "
                 "default. Set it in the process environment: the driver latches it at initialization, "

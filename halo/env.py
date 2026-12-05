@@ -4,7 +4,6 @@ stdlib-only, but importing it runs ``halo/__init__.py``."""
 
 import logging
 import os
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -160,62 +159,6 @@ def env_pinned(name: str, value: str) -> Iterator[None]:
             os.environ.pop(name, None)
         else:
             os.environ[name] = previous
-
-
-# The driver reads the connection count once, when the process first initializes CUDA; the images bake in 1. A run that
-# wants another value for its own head sets this switch, so the same launch string leaves a base side, which has no
-# hook, at the image's value.
-MAX_CONNECTIONS_SWITCH = "HALO_CUDA_MAX_CONNECTIONS"
-MAX_CONNECTIONS_ENV = "CUDA_DEVICE_MAX_CONNECTIONS"
-# CUDA's own range for the variable.
-MAX_CONNECTIONS_RANGE = (1, 32)
-
-
-def requested_max_connections() -> int | None:
-    """The connection count ``HALO_CUDA_MAX_CONNECTIONS`` asks for, or ``None``: unset, blank, not an integer or outside
-    1 to 32 (the last two warn once and are ignored, so a typo leaves the image's value)."""
-    raw = os.environ.get(MAX_CONNECTIONS_SWITCH)
-    if not _is_set(raw):
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        value = None
-    low, high = MAX_CONNECTIONS_RANGE
-    if value is None or not low <= value <= high:
-        if MAX_CONNECTIONS_SWITCH not in _warned_flags:
-            _warned_flags.add(MAX_CONNECTIONS_SWITCH)
-            logger.warning(
-                f"Ignoring invalid {MAX_CONNECTIONS_SWITCH}={raw!r} (expected an integer from {low} to {high}); "
-                f"{MAX_CONNECTIONS_ENV} stays {os.environ.get(MAX_CONNECTIONS_ENV)!r}."
-            )
-        return None
-    return value
-
-
-def apply_max_connections() -> int | None:
-    """Write ``CUDA_DEVICE_MAX_CONNECTIONS`` from ``HALO_CUDA_MAX_CONNECTIONS`` in this process, and return the value
-    written. With the switch unset the call writes nothing.
-
-    The driver latches the variable when CUDA first initializes, so the call has to run before that: ``halo/__init__.py``
-    makes it ahead of its ``import torch``, and the first CUDA touch of a rank (the kernels' ``device_count`` probes,
-    ``deep_ep``) comes with a later import. If torch already initialized CUDA in this process the write would change
-    nothing, so it is refused with a warning and ``None`` is returned. Child processes inherit the value.
-
-    The connection count moves how the driver queues work from several streams, never what a kernel computes.
-    """
-    value = requested_max_connections()
-    if value is None:
-        return None
-    torch = sys.modules.get("torch")
-    if torch is not None and torch.cuda.is_initialized():
-        logger.warning(
-            f"{MAX_CONNECTIONS_SWITCH}={value} came after CUDA was initialized, so the driver keeps its value "
-            f"({os.environ.get(MAX_CONNECTIONS_ENV)!r}); set the variable in the launch environment instead."
-        )
-        return None
-    os.environ[MAX_CONNECTIONS_ENV] = str(value)
-    return value
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.

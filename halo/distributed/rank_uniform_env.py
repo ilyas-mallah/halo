@@ -18,13 +18,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
 )
 from halo.distributed.expert_parallel.placement import placement_probe_enabled, placement_warmup_steps
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import (
-    fs_probe_timeout,
-    nccl_timeout,
-    requested_max_connections,
-    store_timeout,
-    weight_sync_gather_ahead,
-)
+from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -42,7 +36,6 @@ def rank_uniform_settings() -> dict[str, object]:
     derives it from topology identically on every rank of a group."""
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
-        "HALO_CUDA_MAX_CONNECTIONS": requested_max_connections(),
         "HALO_EP_PLACEMENT_WARMUP": placement_warmup_steps(),
         "HALO_EP_PLACEMENT_PROBE": placement_probe_enabled(),
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
