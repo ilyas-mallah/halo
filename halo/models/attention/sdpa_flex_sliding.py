@@ -37,6 +37,7 @@ from halo.models.attention.selection import (
     layer_widths_fit_flash,
     preferred_flash_impl,
 )
+from halo.models.moe.family_specs import GEMMA4
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -754,6 +755,15 @@ def sliding_flash_enabled() -> bool:
     return env_flag("HALO_SLIDING_FLASH", True)
 
 
+def _windowed_flash_is_gemma4_lever(module: torch.nn.Module) -> bool:
+    """Whether the windowed flash entry may take ``module``'s sliding calls: it is Gemma 4's lever (its sliding layers
+    are 256 wide while the model stays on this dispatch for its 512-wide global ones), so another family's windowed
+    calls keep the path the base runs, on every device. A module that declares no config is no family's layer, so the
+    entry's own geometry checks stay the decider for it."""
+    model_type = getattr(getattr(module, "config", None), "model_type", None)
+    return model_type is None or model_type in GEMMA4.model_types
+
+
 def _windowed_flash_serves(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -860,10 +870,10 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, a windowed sliding call on the
-    flash varlen entry, the other masked causal calls on FlexAttention, wide-head global calls on FFPA where it is
-    installed, the rest on ``sdpa``. FFPA takes a call only from its token floor and the chunked kernel only past
-    the matmul attention's budget (``HALO_SHAPE_GATE``); under either the call runs the path the base runs."""
+    """Mem-efficient-only causal global calls within the budget on matmul attention, a Gemma 4 windowed sliding call
+    on the flash varlen entry, the other masked causal calls on FlexAttention, wide-head global calls on FFPA where
+    it is installed, the rest on ``sdpa``. FFPA takes a call only from its token floor and the chunked kernel only
+    past the matmul attention's budget (``HALO_SHAPE_GATE``); under either the call runs the path the base runs."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -889,7 +899,7 @@ def flex_sliding_attention(
             return out, None
     elif ffpa_call and ffpa_attention_enabled() and is_hopper_gpu():
         _warn_ffpa_kept_below(query)
-    if eligible and sliding_window:
+    if eligible and sliding_window and _windowed_flash_is_gemma4_lever(module):
         cu_seqlens = _windowed_flash_serves(query, key, value, attention_mask, sliding_window)
         if cu_seqlens is not None:
             return _windowed_flash_attention(query, key, value, cu_seqlens, sliding_window, scale), None
@@ -1002,21 +1012,15 @@ def _warm_ffpa(call: AttentionCall, device: torch.device, dtype: torch.dtype) ->
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, run the windowed flash entry over each sliding
-    call and FFPA over each 512-wide global one, so no rank builds one mid-run, and record the deterministic mode they
-    compiled under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call, run the windowed flash entry over each of
+    Gemma 4's sliding calls and FFPA over each 512-wide global one, so no rank builds one mid-run, and record the
+    deterministic mode they compiled under. Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
     ffpa = ffpa_attention_calls(model) if ffpa_attention_enabled() and is_hopper_gpu() else set()
-    # The flash varlen entry has no CPU kernel, and a run's own calls reach it only on CUDA tensors
-    # (``flex_sliding_attention`` gates on ``query.is_cuda``), so a warm-up on another device skips it.
-    windowed = (
-        windowed_flash_calls(model)
-        if sliding_flash_enabled() and _window_flash_kernel() is not None and (device is None or device.type == "cuda")
-        else set()
-    )
+    windowed = set() if not sliding_flash_enabled() or _window_flash_kernel() is None else windowed_flash_calls(model)
     if not calls and not windowed and not ffpa:  # no graph for a later mode to miss
         return
     if device is None:
@@ -1051,7 +1055,10 @@ def warm_flex_sliding_kernels(
 
 
 def windowed_flash_calls(model: torch.nn.Module) -> set[AttentionCall]:
-    """The sliding calls whose own geometry the flash limit admits, one warm-up per call."""
+    """A Gemma 4 model's sliding calls whose own geometry the flash limit admits, one warm-up per call; another
+    family's model warms none, keeping the path the base runs."""
+    if not _windowed_flash_is_gemma4_lever(model):
+        return set()
     return {
         call
         for call in attention_calls(model)
