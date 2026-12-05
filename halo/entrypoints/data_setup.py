@@ -721,7 +721,7 @@ def prepare_script_preference_data(
     )
     # Imported here, not at module scope: the module pulls a tracking client, a pandas table and the Ulysses model,
     # and a run that never generates imports none of it before its first log line.
-    from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415 — deferred
+    from halo.callbacks.generate_examples import GenerateExamplesCallback
 
     generate_callback = GenerateExamplesCallback.from_config(args, training_config, generate_dataset, tokenizer)
     return train_dataset, eval_dataset, generate_callback
