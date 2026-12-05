@@ -7,6 +7,7 @@ placement gate run without quack or a GPU."""
 
 import logging
 import os
+import sys
 from types import SimpleNamespace
 from typing import cast
 
@@ -308,6 +309,20 @@ def test_the_cache_dir_is_anchored_outside_the_repo_before_quack_is_imported(mon
     qe.anchor_quack_cache_dir()
     assert os.environ["QUACK_CACHE_DIR"] == str(tmp_path / "tmp" / "quack_cache")
     assert not os.environ["QUACK_CACHE_DIR"].startswith(os.getcwd())
+
+
+def test_a_quack_imported_before_halo_gets_the_anchored_dir_too(monkeypatch, tmp_path):
+    """quack's module constant was read at its own import, from an unset variable: it is set from the anchor."""
+    cache_utils = SimpleNamespace(CACHE_DIR=None)
+    monkeypatch.setitem(sys.modules, "quack.cache_utils", cache_utils)
+    monkeypatch.setattr(qe.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.delenv("QUACK_CACHE_DIR", raising=False)
+    qe.anchor_quack_cache_dir()
+    assert str(tmp_path / "quack_cache") == cache_utils.CACHE_DIR
+    cache_utils.CACHE_DIR = "/chosen/by/quack"
+    qe.anchor_quack_cache_dir()
+    assert cache_utils.CACHE_DIR == "/chosen/by/quack"
 
 
 def test_without_quack_installed_the_cache_dir_is_left_alone(monkeypatch):

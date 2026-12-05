@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
+import sys
 
 import torch
 from torch.autograd import Function
@@ -34,9 +36,14 @@ _ALPHA, _LIMIT = 1.702, 7.0
 def anchor_quack_cache_dir() -> None:
     """quack reads ``QUACK_CACHE_DIR`` once, as it is imported: point it at ``$HF_HOME/quack_cache`` (else the temp dir)
     unless the run exports it, so the kernels the first step compiles land in a writable node local directory outside
-    the repo that every rank of the node shares under quack's file lock."""
-    if importlib.util.find_spec("quack") is not None:
-        anchor_jit_cache_dir("QUACK_CACHE_DIR", "quack_cache")
+    the repo that every rank of the node shares under quack's file lock. A quack some other import brought in first
+    has read the variable already, so its module constant is set too."""
+    if importlib.util.find_spec("quack") is None:
+        return
+    anchor_jit_cache_dir("QUACK_CACHE_DIR", "quack_cache")
+    cache_utils = sys.modules.get("quack.cache_utils")
+    if cache_utils is not None and getattr(cache_utils, "CACHE_DIR", "") is None and os.environ.get("QUACK_CACHE_DIR"):
+        cache_utils.CACHE_DIR = os.environ["QUACK_CACHE_DIR"]
 
 
 anchor_quack_cache_dir()
