@@ -76,8 +76,8 @@ _announced = False
 
 
 def async_hook_reduce_enabled() -> bool:
-    """``HALO_ASYNC_HOOK_REDUCE=1``: the in-backward hooks launch their all-reduce asynchronously (default off)."""
-    return env_flag("HALO_ASYNC_HOOK_REDUCE", False)
+    """On unless ``HALO_ASYNC_HOOK_REDUCE=0``: the in-backward hooks launch their all-reduce asynchronously."""
+    return env_flag("HALO_ASYNC_HOOK_REDUCE", True)
 
 
 def announce_async_hook_reduce() -> None:

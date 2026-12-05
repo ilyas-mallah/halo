@@ -160,7 +160,7 @@ class EPExpertComputeMixin:
         the low half of their fp32 master. Refused beside expert LoRA, whose adapters are fp32 masters of their own."""
         if self._expert_lora_attrs:
             raise RuntimeError(
-                f"{type(self).__name__}: {REMAINDER_MASTER_ENV}=1 does not support expert LoRA adapters; unset it."
+                f"{type(self).__name__}: {REMAINDER_MASTER_ENV}=1 does not support expert LoRA adapters; set it to 0."
             )
         params = [param for _, param in self._base_expert_named_params() if param.requires_grad]
         for param in params:

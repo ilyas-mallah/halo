@@ -10,10 +10,21 @@ from dataclasses import dataclass
 
 import torch
 
+from halo.env import env_non_negative_int
+
 logger = logging.getLogger(__name__)
 
 GIB = 2**30
 DEFAULT_MARGIN_BYTES = 8 * GIB
+# The budget in MiB of ``HALO_MISTRAL_SPLIT_CHECKPOINT_MIB`` when it is unset (job 2 and the stack job ran 24576); 0 is off.
+DEFAULT_SPLIT_CHECKPOINT_MIB = 24576
+
+
+def split_checkpoint_budget_mib() -> int:
+    """``HALO_MISTRAL_SPLIT_CHECKPOINT_MIB``: the retained activations' budget in MiB, 24576 unset, 0 off."""
+    return env_non_negative_int("HALO_MISTRAL_SPLIT_CHECKPOINT_MIB", DEFAULT_SPLIT_CHECKPOINT_MIB)
+
+
 # The balanced row count of a rank over what its busiest step received on the head's first run (29.7 k over 24.6 k).
 GATE_UP_ROW_SKEW = 1.25
 # Optimizer state exists from the second step on, and a step's peak holds it only then.

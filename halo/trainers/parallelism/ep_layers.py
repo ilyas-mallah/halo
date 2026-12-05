@@ -8,7 +8,11 @@ from collections.abc import Callable
 from typing import Any
 
 from halo.distributed.expert_parallel.families.mistral4 import install_mistral4_split_checkpoint
-from halo.distributed.expert_parallel.families.mistral4_retention import DEFAULT_MARGIN_BYTES, RetentionGate
+from halo.distributed.expert_parallel.families.mistral4_retention import (
+    DEFAULT_MARGIN_BYTES,
+    RetentionGate,
+    split_checkpoint_budget_mib,
+)
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.env import env_non_negative_int
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -133,7 +137,7 @@ class EPLayersMixin:
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
         model = self.model
-        budget_mib = env_non_negative_int("HALO_MISTRAL_SPLIT_CHECKPOINT_MIB", 0)
+        budget_mib = split_checkpoint_budget_mib()
         if budget_mib and use_reentrant and not (config.is_cp_mode or config.is_pp_mode or config.is_tp_mode):
             margin_mib = env_non_negative_int("HALO_MISTRAL_RETAIN_MARGIN_MIB", DEFAULT_MARGIN_BYTES // 2**20)
             self._retention_gate = install_mistral4_split_checkpoint(model, budget_mib * 2**20, margin_mib * 2**20)

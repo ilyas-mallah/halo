@@ -287,7 +287,7 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
 
 
 def _forward_prefetch_enabled() -> bool:
-    return env_flag("HALO_FSDP_FORWARD_PREFETCH", False)
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 
 
 def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]], calls: list[int]) -> None:
@@ -324,7 +324,7 @@ def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]
 
 
 def _early_head_reduce_enabled() -> bool:
-    return env_flag("HALO_LM_HEAD_OWN_FSDP_UNIT", False)
+    return env_flag("HALO_LM_HEAD_OWN_FSDP_UNIT", True)
 
 
 def _output_head(model: nn.Module) -> nn.Module | None:
@@ -493,7 +493,7 @@ def _media_parameter_ids(model: nn.Module) -> frozenset[int]:
 def _presence_skip_media(model: nn.Module) -> frozenset[int] | None:
     """The media parameters' ids when ``HALO_SKIP_PRESENCE_AGREEMENT`` is on and the run is marked text-only (see
     :func:`_agree_unsharded_grad_presence`), else None, which keeps the agreement. Logs which it is, once, on rank 0."""
-    if not env_flag(SKIP_PRESENCE_AGREEMENT_ENV):
+    if not env_flag(SKIP_PRESENCE_AGREEMENT_ENV, True):
         return None
     marked = any(
         getattr(candidate, TEXT_ONLY_RUN_ATTR, False) for candidate in (model, base_transformers_model(model))

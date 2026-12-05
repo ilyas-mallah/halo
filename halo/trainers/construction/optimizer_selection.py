@@ -68,7 +68,7 @@ def mark_ep_expert_masters(model: torch.nn.Module) -> int:
             if param.dtype != torch.bfloat16:
                 raise RuntimeError(
                     f"{REMAINDER_MASTER_ENV}=1: {path}.{name} is {param.dtype}, not the bf16 a remainder master "
-                    f"stores. Unset {REMAINDER_MASTER_ENV}."
+                    f"stores. Set {REMAINDER_MASTER_ENV}=0."
                 )
             mark_remainder_master(param)
             marked += param.numel()

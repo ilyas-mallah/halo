@@ -30,6 +30,11 @@ MEMO_GRAD_SWEEP_ENV = "HALO_MEMO_GRAD_SWEEP"
 _MEMO_KEY = "deferred_sweep_classification"
 
 
+def memo_grad_sweep_enabled() -> bool:
+    """On unless ``HALO_MEMO_GRAD_SWEEP=0``: the deferred sweep classifies the parameters once and reuses the lists."""
+    return env_flag(MEMO_GRAD_SWEEP_ENV, True)
+
+
 def register_grad_sync_step_hook(
     trainer, flag_attr: str, enabled: Callable[[], bool], action: Callable[[], None]
 ) -> None:
@@ -210,7 +215,7 @@ class GradientSyncMixin:
             )
         expert_params, world_params, replica_params = (
             memoized_deferred_classification(self, ep_cfg)
-            if env_flag(MEMO_GRAD_SWEEP_ENV)
+            if memo_grad_sweep_enabled()
             else self._classify_deferred_params(ep_cfg)
         )
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)

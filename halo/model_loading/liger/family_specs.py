@@ -126,8 +126,10 @@ MISTRAL4_NATIVE_RMSNORM_ENV = "HALO_MISTRAL_NATIVE_RMSNORM"
 
 
 def mistral4_rms_norm_kernel() -> _RmsNormKernel:
-    """The norm kernel of the Mistral 4 spec: Liger's, unless ``HALO_MISTRAL_NATIVE_RMSNORM`` is on, which serves it
-    through torch's fused ``F.rms_norm`` (``native``) under the same llama casting mode. The two agree to bf16 rounding,
+    """The norm kernel of the Mistral 4 spec: Liger's, unless ``HALO_MISTRAL_NATIVE_RMSNORM=1``, which serves it
+    through torch's fused ``F.rms_norm`` (``native``) under the same llama casting mode. Off by default and kept off
+    on the final step time head: it shifts the step 1 forward (a few activations one ulp apart reroute top 4 of 128
+    experts) and with it the step 1 loss, so it is not bit equal to the stock path. The two agree to bf16 rounding,
     not to the bit: Liger and torch reduce the fp32 sum of squares and take the reciprocal root in their own order, so
     a few activations land one bf16 ulp apart. The native norm costs the host an aten launch where Liger's Triton
     launch costs the main thread 456 us a call. Read once, when this module imports; torch without ``F.rms_norm``

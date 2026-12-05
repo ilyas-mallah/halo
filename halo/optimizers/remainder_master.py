@@ -20,8 +20,10 @@ _HIGH_UNIT = 1 << 16
 
 
 def remainder_master_enabled() -> bool:
-    """Off unless ``HALO_BF16_REMAINDER_MASTER`` is set: expert masters stay fp32 parameters."""
-    return env_flag(REMAINDER_MASTER_ENV, default=False)
+    """On unless ``HALO_BF16_REMAINDER_MASTER=0``, which keeps the expert masters as fp32 parameters. Where a run cannot
+    step remainder masters (expert LoRA, gradient accumulation above 1, an optimizer but AdamWBF16, an expert that did
+    not load as bf16) the build raises and names the switch."""
+    return env_flag(REMAINDER_MASTER_ENV, default=True)
 
 
 def split_fp32(value: Tensor) -> tuple[Tensor, Tensor]:
@@ -103,11 +105,11 @@ def reject_unsupported_run(model: torch.nn.Module, args, *, bf16_optimizer: bool
         raise RuntimeError(
             f"{REMAINDER_MASTER_ENV}=1 marked {len(marked)} expert parameter(s) (first {marked[0]!r}) but this run "
             f"builds no AdamWBF16, which owns their remainders: another optimizer would step the bf16 weights as "
-            f"the whole master. Unset {REMAINDER_MASTER_ENV}."
+            f"the whole master. Set {REMAINDER_MASTER_ENV}=0."
         )
     accumulation = getattr(args, "gradient_accumulation_steps", 1) or 1
     if accumulation != 1:
         raise RuntimeError(
             f"{REMAINDER_MASTER_ENV}=1 with gradient_accumulation_steps={accumulation}: the expert gradients would "
-            f"accumulate in bf16 where an fp32 master sums them in fp32. Unset {REMAINDER_MASTER_ENV} or use 1."
+            f"accumulate in bf16 where an fp32 master sums them in fp32. Set {REMAINDER_MASTER_ENV}=0 or use 1."
         )

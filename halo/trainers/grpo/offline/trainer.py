@@ -347,9 +347,10 @@ class OfflineGRPOTrainer(
     def create_optimizer(self, model=None):
         if env_flag("HALO_MISTRAL_BF16_EXPERT_GRADS") and remainder_master_enabled():
             raise ValueError(
-                f"HALO_MISTRAL_BF16_EXPERT_GRADS=1 and {REMAINDER_MASTER_ENV}=1 are both set: refused. The remainder "
-                f"master already stores the expert gradients in bf16 (the grouped GEMM's own weight gradient) beside "
-                f"bf16 expert parameters, and the compact gradient path needs fp32 expert parameters. Unset "
+                f"HALO_MISTRAL_BF16_EXPERT_GRADS=1 with the remainder master on ({REMAINDER_MASTER_ENV} is on unless "
+                f"set to 0): refused. The remainder master already stores the expert gradients in bf16 (the grouped "
+                f"GEMM's own weight gradient) beside bf16 expert parameters, and the compact gradient path needs fp32 "
+                f"expert parameters. Set {REMAINDER_MASTER_ENV}=0 to use the compact path, or unset "
                 f"HALO_MISTRAL_BF16_EXPERT_GRADS; the retention gate (HALO_MISTRAL_SPLIT_CHECKPOINT_MIB) runs with "
                 f"the remainder master without it."
             )
