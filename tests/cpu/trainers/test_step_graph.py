@@ -269,6 +269,28 @@ def test_steps_before_the_warm_up_run_eager_and_keep_their_peak(cuda):
     assert trainer._step_graph is None and trainer._step_graph_peak == 3 * 2**30
 
 
+def test_an_fp8_warm_up_moves_the_capture_past_the_steps_that_arm_fp8(cuda, caplog):
+    """A warm up spends the eager budget: its bf16 step comes before the two armed steps that prime the scales and arm
+    the emit caches, so the capture waits out all three and records an armed step."""
+    trainer, calls = cuda
+    trainer.fp8_warmup_steps = 1
+    trainer._install_step_graph()
+    trainer.state.global_step = 0
+    with caplog.at_level(logging.INFO, logger=step_graph.__name__):
+        for _ in range(EAGER_STEPS + 1):
+            trainer.training_step(trainer.model, _batch())
+            trainer.state.global_step += 1
+        assert trainer._step_graph is None, "the warm up's bf16 step and the two armed ones stay eager"
+        trainer.training_step(trainer.model, _batch(), torch.tensor(3.0))
+    assert trainer._step_graph is not None
+    eager = ("forward", sorted(_batch()))
+    captured = ("forward", sorted(key for key in _batch() if key != "attention_mask"))
+    assert [call for call in calls if call[0] == "forward"] == [eager] * (EAGER_STEPS + 1) + [captured], (
+        "three steps ran eager, and the capture's own forward is the fourth"
+    )
+    assert f"captured step {EAGER_STEPS + 1}" in caplog.text, "the log names the step the capture landed on"
+
+
 def test_the_capture_records_the_whole_step_then_replays_it(cuda):
     trainer, calls = _installed(cuda)
     trainer.sink.fraction("accuracy", 1.0, 1)

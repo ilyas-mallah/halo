@@ -413,7 +413,9 @@ class SFTScriptArguments(
         super()._validate_fields()
         # Below one: a split that took every channel would leave nothing for the FP8 GEMM.
         require_finite(type(self).__name__, ge=0, lt=1, sft_fp8_outlier_share=self.sft_fp8_outlier_share)
-        # A warm up counts optimizer steps, so a float or a negative would stand in for one that never ends.
+        # A warm up counts optimizer steps, so a float or a negative would stand in for one that never ends. No upper
+        # bound: the step graph's capture waits the warm up out (``step_graph.training_step``), so a count of any size
+        # still captures an armed step.
         require_int(type(self).__name__, ge=0, sft_fp8_warmup_steps=self.sft_fp8_warmup_steps)
         unknown = sorted(set(self.sft_fp8_outlier_roles) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
         if unknown:

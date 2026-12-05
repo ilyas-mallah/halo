@@ -256,10 +256,10 @@ def _layout(inputs, num_items_in_batch) -> dict:
 
 
 class StepGraphMixin:
-    """Captures the step in a CUDA graph after :data:`EAGER_STEPS` eager steps, then replays it per step. A replay
-    keeps the eager step's host work: the trainer's loss and metric records, the clip norm's non-finite verdict, the
-    optimizer's step counts and skip bookkeeping. A batch the graph cannot replay frees it, and the run goes on
-    eager."""
+    """Captures the step in a CUDA graph after :data:`EAGER_STEPS` eager steps, and after a trainer's own FP8 warm up
+    past them, then replays it per step. A replay keeps the eager step's host work: the trainer's loss and metric
+    records, the clip norm's non-finite verdict, the optimizer's step counts and skip bookkeeping. A batch the graph
+    cannot replay frees it, and the run goes on eager."""
 
     # Declared on the trainer class itself, as a subclass's own loss may read the host between forward and step.
     SUPPORTS_STEP_GRAPH: ClassVar[bool] = False
@@ -312,13 +312,16 @@ class StepGraphMixin:
         return self._step_graph_clip(parameters, max_norm, norm_type)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
-        """From step :data:`EAGER_STEPS` on, the captured step replayed over this batch; the first such step captures
-        it. A batch of another layout, or one the graph cannot take, runs eager and turns the graph off for the rest of
-        the run: a step whose batches differ has no single captured step to replay, and the trainer's own step, its
-        token and attention accounting included, ran before this one was reached."""
+        """From step :data:`EAGER_STEPS` and the trainer's own warm up on, the captured step replayed over this batch;
+        the first such step captures it. A batch of another layout, or one the graph cannot take, runs eager and turns
+        the graph off for the rest of the run: a step whose batches differ has no single captured step to replay, and
+        the trainer's own step, its token and attention accounting included, ran before this one was reached."""
         if self._step_graph_off is not None:
             return super().training_step(model, inputs, num_items_in_batch)
-        if self.state.global_step < EAGER_STEPS:
+        # A trainer-declared FP8 warm up (fp8_warmup_steps, zero for every trainer without one) spends the eager budget:
+        # its bf16 steps come ahead of the first armed step, which primes the scales, and the armed step after it, which
+        # arms the emit caches, and both must stay eager or the capture bakes the unprimed path into every replay.
+        if self.state.global_step < EAGER_STEPS + getattr(self, "fp8_warmup_steps", 0):
             loss = super().training_step(model, inputs, num_items_in_batch)
             self._step_graph_peak = max(self._step_graph_peak, torch.cuda.max_memory_allocated())
             return loss

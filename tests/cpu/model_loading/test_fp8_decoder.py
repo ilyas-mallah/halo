@@ -307,5 +307,10 @@ def test_sft_refuses_a_warm_up_that_is_not_a_step_count(steps):
         SFTScriptArguments(sft_fp8_warmup_steps=steps)
 
 
+def test_sft_accepts_a_warm_up_longer_than_the_step_graphs_eager_steps():
+    """The capture waits the warm up out, so no count is refused for the graph's sake."""
+    assert SFTScriptArguments(sft_fp8_warmup_steps=7).sft_fp8_warmup_steps == 7
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
