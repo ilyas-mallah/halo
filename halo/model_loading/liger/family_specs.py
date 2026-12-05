@@ -1,6 +1,6 @@
-"""Per-family Liger coverage. A role is listed only where the kernel reproduces the family's forward bit-for-bit;
-anything else is left off with the reason recorded here, since a different activation or normalization changes the
-model."""
+"""Per-family Liger coverage. A role is listed only where the kernel computes the family's own function at its own
+rounding points; a deviation is recorded at the entry, and anything else is left off with the reason recorded here,
+since a different activation or normalization changes the model."""
 
 from __future__ import annotations
 
@@ -60,6 +60,9 @@ class LigerFamilySpec:
     # Upstream flags a delegating spec passes as False because it fills that role itself, where upstream's
     # variant is not the family's function or does not survive the EP layer.
     upstream_off: tuple[str, ...] = ()
+    # Role flags (`rms_norm`, `swiglu`, `rope`) the offline GRPO step turns on by default on Hopper when the run leaves
+    # `use_liger_kernel` off, as the reference rows do.
+    offline_grpo_default: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not (self.modeling_module or self.remote_classes):
@@ -96,6 +99,13 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
                 f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
             )
+        declared_roles = {"rms_norm": self.rms_norm, "swiglu": self.glu_mlp, "rope": self.rope}
+        for flag in self.offline_grpo_default:
+            if not declared_roles.get(flag):
+                raise ValueError(
+                    f"LigerFamilySpec for {self.model_types} turns {flag!r} on by default in offline GRPO "
+                    f"without declaring that role; the flags that can are {sorted(declared_roles)}."
+                )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
         for flag in self.upstream_off:
@@ -270,12 +280,23 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
-    # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
-    # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,
-    # declares no role: the run keeps the scoped cross-entropy. The composite's own head scales and softcaps.
+    # Muse Glimmer. The four sandwich norms are `MuseGlimmerTextCenteredRMSNorm`: fp32 statistics and `1 + w` scale, one
+    # cast back, Gemma's mode with offset 1. The MLP is `down(silu(gate) * up)`, and the rotary is split-half over the
+    # full head width on the layers that carry one. Upstream's applier also swaps the tower's plain final norm, its
+    # weightless q/k and embedding norms (Liger falls back to torch there) and the vision LayerNorm, which stay eager
+    # here: they are one call a forward, or not LigerRMSNorm's function at this spec's offset. The head scales and
+    # softcaps its logits, so no fused loss. Rounding points: the fused GLU rounds `silu(gate) * up` once where the
+    # eager module rounds the activation first, and the rope kernel's bf16 multiply-adds may contract; the norm differs
+    # from eager by the reduction order of its row mean alone.
     LigerFamilySpec(
         model_types=("muse_glimmer", "muse_glimmer_text"),
         modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        rms_norm=("MuseGlimmerTextCenteredRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_offset=1.0,
+        glu_mlp=("MuseGlimmerTextMLP",),
+        rope=True,
+        offline_grpo_default=("rms_norm", "swiglu", "rope"),
     ),
     # Inkling. `InklingMLP` scales its output by a trained `global_scale`, so the fused GLU would
     # drop a parameter; positions enter as a learned relative-logit bias, so there is no rotary.

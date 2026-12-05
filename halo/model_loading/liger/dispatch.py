@@ -15,7 +15,7 @@ from transformers import AutoConfig
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -107,6 +107,13 @@ def _toolkit_applier(model_type: str | None, applier) -> LigerApplier | None:
             f"so which flags it hands upstream is unknown. Register the family through a LigerFamilySpec."
         )
     return applier
+
+
+def find_toolkit_liger_spec(model_config) -> LigerFamilySpec | None:
+    """The toolkit's :class:`LigerFamilySpec` for ``model_config``'s family, a multimodal wrapper through its text tower;
+    ``None`` where upstream's applier serves the family, or none does."""
+    applier = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
+    return None if applier is None else applier.spec
 
 
 def liger_ep_disables_fused_glu(needs_ep_layers: bool, model_config) -> bool:
