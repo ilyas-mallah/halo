@@ -319,7 +319,7 @@ def test_an_arena_that_holds_some_pages_but_not_all_stops_the_decode(tmp_path, l
     path = tmp_path / "rows.parquet"
     pq.write_table(_strings(text=_texts()), path, use_dictionary=False, data_page_size=20_000)
     assert _status(library, path) == 0
-    assert _status(library, path, capacity=200_000) != 0
+    assert _status(library, path, capacity=600_000) != 0
 
 
 def test_the_input_overlap_off_switch_leaves_the_native_decoder_unused(tmp_path, monkeypatch):
