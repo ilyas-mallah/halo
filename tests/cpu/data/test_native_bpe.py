@@ -546,6 +546,24 @@ def test_a_library_built_in_a_process_that_may_start_none_makes_its_class_table_
     assert built is not None and native_bpe_classes.classes_file(built).is_file()
 
 
+def test_a_build_with_no_helper_does_not_spin_while_the_compiler_runs(monkeypatch, tmp_path):
+    fake = tmp_path / "cc"
+    fake.write_text('#!/bin/sh\nsleep 0.5\nwhile [ "$1" != -o ]; do shift; done\necho junk > "$2"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    source = tmp_path / "unit.c"
+    source.write_text("int x;\n")
+    polls, real = [0], subprocess.Popen.poll
+
+    def counting(self, *args, **kwargs):
+        polls[0] += 1
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "poll", counting)
+    compiled_library.build_library((source,), (("-c",), ("-shared",)), tmp_path / "s")
+    assert polls[0] < 1000, "it looked at the compiler a few hundred times in half a second, not tens of thousands"
+
+
 def test_a_failed_class_table_stops_the_compiler(monkeypatch, tmp_path):
     fake = tmp_path / "cc"
     fake.write_text("#!/bin/sh\nsleep 30\n")
