@@ -1,20 +1,16 @@
-"""The lever stacked on the Gemma entry (the dense MLP overlap) and the CUDA connection count are each behind a
-switch that is off unless a launch sets it, and with both off the model load leaves transformers' Gemma 4 layer, the
-kernel warm-up registry, the module graph, the logits and the CUDA connection count as they were. The load's own entry
-point runs in a fresh interpreter because a patch replaces a class's forward for every instance in the process.
+"""The CUDA connection count is behind a switch that is off unless a launch sets it, and with it off the model load
+leaves transformers' Gemma 4 layer, the kernel warm-up registry, the module graph, the logits and the CUDA connection
+count as they were. The load's own entry point runs in a fresh interpreter because a patch replaces module-level
+functions for every model the process loads.
 """
 
 import ast
 
 import pytest
 
-from halo.models.families import gemma4
 from tests.common.repo import REPO_ROOT, probe_findings
 
-SWITCHES = (
-    "HALO_EP_SHARED_OVERLAP",
-    "HALO_CUDA_MAX_CONNECTIONS",
-)
+SWITCHES = ("HALO_CUDA_MAX_CONNECTIONS",)
 _MARKER = "GEMMA4_R4_OFF_FINDINGS:"
 
 _PROBE = f"""
@@ -59,9 +55,6 @@ if layer.forward is not forward:
     findings.append("the layer's forward changed")
 if _warmups != warmups:
     findings.append("a kernel warm-up was registered")
-for name in ("_halo_gemma4_dense_mlp_overlap",):
-    if hasattr(layer, name) or hasattr(layer.forward, name):
-        findings.append(f"the layer carries {{name}}")
 
 torch.manual_seed(0)
 _, after = build()
@@ -78,14 +71,8 @@ def test_with_every_switch_off_the_load_changes_nothing():
     assert probe_findings(_PROBE, _MARKER) == []
 
 
-def test_every_switch_defaults_off(monkeypatch):
-    for name in SWITCHES:
-        monkeypatch.delenv(name, raising=False)
-    assert not gemma4.uses_dense_mlp_overlap()
-
-
 def test_the_model_load_reaches_the_gemma_levers_through_one_entry_point():
-    """``model_preparation`` calls the family entry point and neither lever's installer, so no call site can install a
+    """``model_preparation`` calls the family entry point and no lever's installer, so no call site can install a
     lever without asking its switch."""
     tree = ast.parse((REPO_ROOT / "halo/model_loading/model_preparation.py").read_text(encoding="utf-8"))
     called = {
@@ -94,18 +81,6 @@ def test_the_model_load_reaches_the_gemma_levers_through_one_entry_point():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id.startswith("apply_gemma4")
     }
     assert called == {"apply_gemma4_family_patches"}
-
-
-def test_the_family_entry_point_asks_each_switch(monkeypatch):
-    calls: list[str] = []
-    monkeypatch.setattr(gemma4, "apply_gemma4_dense_mlp_overlap", lambda: calls.append("overlap"))
-    for name in SWITCHES:
-        monkeypatch.delenv(name, raising=False)
-    gemma4.apply_gemma4_family_patches()
-    assert calls == []
-    monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", "1")
-    gemma4.apply_gemma4_family_patches()
-    assert calls == ["overlap"]
 
 
 if __name__ == "__main__":

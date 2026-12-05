@@ -192,8 +192,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
         apply_zaya_patches()
-    # Else its decoder layer runs its dense MLP inline before the MoE dispatch off the same residual, and its rotary
-    # is five launches. Each lever acts only when its own variable asks (HALO_EP_SHARED_OVERLAP, HALO_GEMMA4_FUSED_QKV).
+    # Else its rotary is five launches and writes three planes. The lever acts only when its own variable asks
+    # (HALO_GEMMA4_FUSED_QKV).
     if model_type_matches(model_config, "gemma4"):
         apply_gemma4_family_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
