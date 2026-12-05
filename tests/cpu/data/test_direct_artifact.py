@@ -108,6 +108,23 @@ def test_rows_schema_and_sidecars_equal_the_stock_pack_and_save(tmp_path, strate
     assert sorted(os.listdir(tmp_path / "direct" / "train")) == sorted(os.listdir(tmp_path / "stock" / "train"))
 
 
+@pytest.mark.parametrize("strategy", sorted(_TRL_PACKERS))
+def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, monkeypatch, strategy):
+    """Each window packed by the compiled library leaves the bytes of the same artifact packed by TRL alone."""
+    documents = _documents(4_321, seed=11)
+    files = {}
+    for name, library in (("stock", "0"), ("compiled", None)):
+        if library is None:
+            monkeypatch.delenv("HALO_NATIVE_PACK_LIBRARY", raising=False)
+        else:
+            monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", library)
+        pack_into_artifact(
+            documents, str(tmp_path / name), seq_length=_SEQ_LENGTH, strategy=strategy, split="train", num_proc=3
+        )
+        files[name] = (tmp_path / name / "train" / DATA_FILE).read_bytes()
+    assert files["compiled"] == files["stock"]
+
+
 def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path):
     documents = _documents(3_333, seed=5)
     pack_into_artifact(
