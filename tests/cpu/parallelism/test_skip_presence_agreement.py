@@ -232,5 +232,15 @@ def test_a_real_two_rank_fsdp2_step_takes_the_same_gradients_with_the_agreement_
             assert verdict["deviating_count"] > 0 and verdict["deviating_equal"], where
 
 
+def test_a_missing_model_or_one_that_takes_no_attribute_stays_unmarked():
+    plain = object()
+    mark_text_only_run(None)
+    mark_text_only_run(plain)
+    assert not hasattr(plain, fsdp.TEXT_ONLY_RUN_ATTR)
+    marked = torch.nn.Linear(1, 1)
+    mark_text_only_run(marked)
+    assert getattr(marked, fsdp.TEXT_ONLY_RUN_ATTR) is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

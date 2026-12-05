@@ -398,8 +398,14 @@ def _install_early_head_reduce(model: nn.Module) -> bool:
 def mark_text_only_run(model: nn.Module) -> None:
     """Record that no rank of this run will ever hand the model media: the data path is text (its ``is_vlm`` verdict,
     agreed across ranks) or refuses image columns. Called by the entrypoint once that is settled and before the trainer
-    wraps the model; :func:`apply_fsdp2_per_layer` reads it under ``HALO_SKIP_PRESENCE_AGREEMENT``."""
-    setattr(model, TEXT_ONLY_RUN_ATTR, True)
+    wraps the model; :func:`apply_fsdp2_per_layer` reads it under ``HALO_SKIP_PRESENCE_AGREEMENT``. A missing model, or
+    one that takes no attribute, stays unmarked and keeps the agreement."""
+    if model is None:
+        return
+    try:
+        setattr(model, TEXT_ONLY_RUN_ATTR, True)
+    except AttributeError:
+        return
 
 
 def _text_only_presence_is_uniform(trainable: list, local: list[bool], media: frozenset[int]) -> bool:
