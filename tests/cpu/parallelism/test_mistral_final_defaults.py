@@ -228,7 +228,7 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         "retained_layers": gate.retained_layers if gate is not None else 0,
         "async_reduces": len(reduces),
         "prefetch_said": "HALO_FSDP_FORWARD_PREFETCH=1: " in said,
-        "head_reduce_said": "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said,
+        "head_reduce_said": "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said and "not armed" not in said,
         "memo": memo_grad_sweep_enabled(),
         "skip_presence": _presence_skip_media(model) is not None,
     }

@@ -21,7 +21,12 @@ from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
 from halo.distributed.expert_parallel.moe_layer import grad_sync
-from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
+from halo.distributed.fsdp import (
+    IdentityParamSet,
+    apply_fsdp2_per_layer,
+    mark_text_only_run,
+    mixed_precision_policy,
+)
 from halo.distributed.grad_reduce import finish_async_grad_reduces
 from halo.models.attention.mistral4_query_scale import install_query_scale_skip, positions_below
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -133,6 +138,7 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
 
     wrap_logger = logging.getLogger("halo.distributed.fsdp")
     wrap_logger.addHandler(_Lines(logging.WARNING))
+    mark_text_only_run(model)  # the entrypoint marks an offline GRPO run text-only before the wrap
     if fsdp:
         # The row's wrap: the EP layers (experts, router, shared expert) stay out, everything else is sharded.
         left_out = IdentityParamSet(p for layer in model.model.layers for p in layer.mlp.parameters())
@@ -206,6 +212,7 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
             # The two FSDP switches each said what they did at the wrap: scheduled or armed, never silent.
             said = " | ".join(on[rank]["wrap_lines"])
             assert "HALO_FSDP_FORWARD_PREFETCH=1: " in said and "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said, said
+            assert "not armed" not in said, said
             assert not off[rank]["wrap_lines"] or "HALO_" not in " ".join(off[rank]["wrap_lines"])
         # Bit equal at step 1: every switch on leaves the forward of the first step unchanged.
         assert on[rank]["losses"][0] == off[rank]["losses"][0], (on[rank]["losses"], off[rank]["losses"])
