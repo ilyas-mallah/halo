@@ -75,6 +75,9 @@ def run_rows(
     """Train ``steps`` steps (one per ``batch_size`` rows, the last batch holding what is left) over ``rows`` on the real
     SFT trainer; ``stack`` arms the fused add and norm and the FP8 projections as the script's default selects them."""
     steps = steps if steps is not None else -(-len(rows) // batch_size)
+    if any("labels" in row for row in rows):
+        # One column for the dataset: a row without baked labels trains every position, as the collator would have.
+        rows = [row if "labels" in row else {**row, "labels": list(row["input_ids"])} for row in rows]
     longest = max(len(row["input_ids"]) for row in rows)
     max_length = max_length or longest
     config = tiny_qwen3_config(max(longest, max_length))
