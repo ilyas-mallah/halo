@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: T201, PLC0415, B023, B007
 """One GPU microbenchmark: quack varlen grouped GEMM against the head's F.grouped_mm expert path.
 
 Compares, for one gpt-oss-20b expert layer on one EP8 rank (4 local experts, hidden 2880, intermediate 2880):

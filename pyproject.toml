@@ -178,9 +178,6 @@ ignore = [
 "tests/**" = ["E402", "T20", "E741", "B007", "B023", "SIM117"]
 # Scripts are CLIs — prints are the interface.
 "scripts/**" = ["T20"]
-# Measurement scripts for one GPU launch: printed results are the interface, imports follow the optional stack, and
-# closures run inside the iteration that binds their loop variable.
-"bench/**" = ["T20", "PLC0415", "B023", "B007"]
 # Build-time image checks: printing each result is their interface.
 "docker/**/verify_*.py" = ["T20"]
 # Build-time config-parity gate + its fixture generator: printed results are the interface.
