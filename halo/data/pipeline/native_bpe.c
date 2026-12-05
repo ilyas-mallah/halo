@@ -462,7 +462,90 @@ static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
     return at;
 }
 
+/* The ASCII letters of letters(): end of uppers* lowers+ (or the start p when that fails) and end of the uppers run.
+   0 when a byte over 0x7f follows a run, which only the class table can place. */
+static int letters_ascii(const uint8_t *p, const uint8_t *end, const uint8_t **lower, const uint8_t **upper) {
+    const uint8_t *u = p;
+    if (p < end && *p >= 'A' && *p <= 'Z')
+        u = skip_range(p, end, 'A', 'Z');
+    if (u < end && *u >= 0x80)
+        return 0;
+    *upper = u;
+    *lower = p;
+    if (u < end && *u >= 'a' && *u <= 'z') {
+        const uint8_t *l = skip_range(u, end, 'a', 'z');
+        if (l < end && *l >= 0x80)
+            return 0;
+        *lower = l;
+    }
+    return 1;
+}
+
+/* piece_end for the CASED_WORDS grammar when start and every byte that decides the piece are ASCII, NULL when one is not
+   (then piece_end reads the piece again with the class table). The same steps as piece_end, on the ASCII classes. */
+static const uint8_t *piece_end_ascii(const Model *model, const uint8_t *start, const uint8_t *end) {
+    const uint8_t *classes = model->classes, *after = start + 1;
+    unsigned first = classes[*start];
+    int lead = !(first & (LETTER | NUMBER | NEWLINE));
+    if (lead || (first & LETTER)) {
+        const uint8_t *led_lower = after, *led_upper = after;
+        if (lead && !letters_ascii(after, end, &led_lower, &led_upper))
+            return NULL;
+        const uint8_t *at = led_lower;
+        if (at == after) {
+            const uint8_t *bare_lower = start, *bare_upper = start;
+            if ((first & (UPPERS | LOWERS)) && !letters_ascii(start, end, &bare_lower, &bare_upper))
+                return NULL;
+            at = bare_lower > start ? bare_lower : (led_upper > after ? led_upper : bare_upper);
+        }
+        if (at > start)
+            return model->contractions ? apostrophe(at, end) : at;
+    }
+    if (first & NUMBER) {
+        const uint8_t *at = after;
+        for (int i = 1; i < model->max_digits && at < end; ++i) {
+            if (*at >= 0x80)
+                return NULL;
+            if (!(classes[*at] & NUMBER))
+                break;
+            ++at;
+        }
+        return at;
+    }
+    const uint8_t *symbols = *start == ' ' ? after : start, *at = symbols;
+    for (; at < end; ++at) {
+        if (*at >= 0x80)
+            return NULL;
+        if (classes[*at] & (SPACE | LETTER | NUMBER))
+            break;
+    }
+    if (at > symbols) {
+        while (at < end && (*at == '\r' || *at == '\n' || *at == '/'))
+            ++at;
+        return at;
+    }
+    const uint8_t *newline = first & NEWLINE ? after : NULL, *last = start;
+    for (at = after; at < end; ++at) {
+        if (*at >= 0x80)
+            return NULL;
+        unsigned cls = classes[*at];
+        if (!(cls & SPACE))
+            break;
+        last = at;
+        if (cls & NEWLINE)
+            newline = at + 1;
+    }
+    if (newline)
+        return newline;
+    return at == end || last == start ? at : last;
+}
+
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
+    if (model->style == CASED_WORDS && model->ascii_runs && *start < 0x80) {
+        const uint8_t *found = piece_end_ascii(model, start, end);
+        if (found)
+            return found;
+    }
     if (model->style == SENTENCEPIECE) { /* A literal U+2581 extends a space run. Keep the > </ merge together. */
         const uint8_t *at = start + 1;
         while (at < end && !(*at == ' ' && at[-1] != ' ' &&
