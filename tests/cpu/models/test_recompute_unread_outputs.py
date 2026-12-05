@@ -159,13 +159,17 @@ def test_install_is_idempotent_and_leaves_the_other_linears_alone():
     assert "forward" in vars(layer.tail) and "forward" not in vars(layer.head)
 
 
-@pytest.mark.parametrize("value", [None, "0", "off"])
-def test_the_arm_is_off_unless_the_env_flag_turns_it_on(monkeypatch, value):
-    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
-    if value is not None:
-        monkeypatch.setenv("HALO_RECOMPUTE_DEAD_TAILS", value)
+@pytest.mark.parametrize("value", ["0", "off"])
+def test_the_arm_is_off_when_the_env_flag_turns_it_off(monkeypatch, value):
+    monkeypatch.setenv("HALO_RECOMPUTE_DEAD_TAILS", value)
     layer = _checkpointed(_Layer())
     assert install_unread_output_linears(layer) == 0 and "forward" not in vars(layer.tail)
+
+
+def test_the_arm_is_on_when_the_env_flag_is_unset(monkeypatch):
+    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
+    layer = _checkpointed(_Layer())
+    assert install_unread_output_linears(layer) == 1 and "forward" in vars(layer.tail)
 
 
 def _nemotron_h(dtype: torch.dtype) -> NemotronHForCausalLM:
@@ -235,7 +239,7 @@ def test_the_enable_log_counts_the_linears_that_skip_their_recompute(monkeypatch
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     assert f"{len(model.model.layers)} linears skip their recompute matmul" in caplog.text
     caplog.clear()
-    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
+    monkeypatch.setenv("HALO_RECOMPUTE_DEAD_TAILS", "0")
     model = _nemotron_h(torch.float32)
     with caplog.at_level("INFO", logger=gradient_checkpointing.logger.name):
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
@@ -243,7 +247,7 @@ def test_the_enable_log_counts_the_linears_that_skip_their_recompute(monkeypatch
 
 
 def test_with_the_switch_off_the_step_trace_is_the_one_before_the_lever(monkeypatch):
-    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
+    monkeypatch.setenv("HALO_RECOMPUTE_DEAD_TAILS", "0")
     before = _nemotron_h_step(monkeypatch, torch.float32, armed=False)
     after = _nemotron_h_step(monkeypatch, torch.float32, armed=True)
     assert after[3] == before[3]

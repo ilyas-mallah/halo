@@ -185,8 +185,8 @@ def install_unread_output_linears(layer: nn.Module) -> int:
     """For a layer under a reentrant checkpoint, whose recompute never reads its output: the plain ``nn.Linear``s at the
     dotted paths its class lists in ``UNREAD_RECOMPUTE_OUTPUTS``, which feed that output alone, skip their matmul in the
     recompute. A path the layer lacks, an adapted or otherwise replaced linear and a non-reentrant checkpoint are left
-    alone. Idempotent. Returns the number of linears now installed, 0 unless ``HALO_RECOMPUTE_DEAD_TAILS`` is on."""
-    if not env_flag("HALO_RECOMPUTE_DEAD_TAILS") or _declares_non_reentrant(layer._gradient_checkpointing_func):
+    alone. Idempotent. Returns the number of linears now installed, 0 under ``HALO_RECOMPUTE_DEAD_TAILS=0``."""
+    if not env_flag("HALO_RECOMPUTE_DEAD_TAILS", True) or _declares_non_reentrant(layer._gradient_checkpointing_func):
         return 0
     installed = 0
     for path in getattr(type(layer), "UNREAD_RECOMPUTE_OUTPUTS", ()):
