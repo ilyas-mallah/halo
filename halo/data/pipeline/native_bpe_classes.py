@@ -39,7 +39,8 @@ def classes_file(library: Path) -> Path:
 
 def shipped_classes() -> np.ndarray | None:
     """The table committed for this ``tokenizers`` and Unicode data version, or None (it is the regex engine's answer,
-    so another version of either builds its own); ``native_bpe_ship.py`` writes it."""
+    so another version of either builds its own); the build command in ``agent-docs/reference/configuration-reference.md``
+    writes it."""
     shipped = SHIPPED / f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}.zlib"
     try:
         classes = np.frombuffer(zlib.decompress(shipped.read_bytes()), dtype=np.uint8)

@@ -37,7 +37,6 @@ from halo.distributed.fsdp import (
 )
 from halo.distributed.grad_reduce import async_hook_reduce_enabled, finish_async_grad_reduces
 from halo.model_loading.liger.family_specs import mistral4_rms_norm_kernel
-from halo.models.attention.mistral4_query_scale import install_query_scale_skip, positions_below
 from halo.optimizers.remainder_master import REMAINDER_KEY, is_remainder_master, remainder_master_enabled
 from halo.trainers.construction.optimizer_selection import build_optimizer
 from halo.trainers.parallelism.ep_layers import EPLayersMixin
@@ -164,7 +163,6 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
     host = _Host(model, ep)
     host._install_ep_gradient_checkpointing()
     gate = host._retention_gate
-    installed = install_query_scale_skip()
     fsdp_lines = _Lines(logging.WARNING)
     logging.getLogger("halo.distributed.fsdp").addHandler(fsdp_lines)
     if fsdp:
@@ -199,8 +197,7 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
     losses, norms, grad_sums = [], [], []
     for step in range(STEPS):
         ids, positions = _batch(rank, step)
-        kwargs = positions_below(positions.max().item() + 1) if installed else {}
-        loss = model(input_ids=ids, position_ids=positions, use_cache=False, **kwargs).logits.float().square().mean()
+        loss = model(input_ids=ids, position_ids=positions, use_cache=False).logits.float().square().mean()
         loss.backward()
         # The trainer's sweep: finish the asynchronous hook reduces first, then average what the hooks left alone.
         finish_async_grad_reduces()

@@ -161,7 +161,8 @@ def test_the_committed_library_is_the_one_these_sources_build():
     name = compiled_library.library_name(native_bpe._UNITS, native_bpe._FLAGS, native_bpe._HEADERS)
     committed = sorted(path.name for path in native_bpe_classes.SHIPPED.glob("native_bpe-*.so"))
     assert committed == [f"{name}.so"], (
-        "rebuild it: python -m halo.data.pipeline.native_bpe_ship, and commit prebuilt/"
+        "rebuild it: the build command under 'Rebuilding a shipped native library' in"
+        " agent-docs/reference/configuration-reference.md, and commit prebuilt/"
     )
 
 

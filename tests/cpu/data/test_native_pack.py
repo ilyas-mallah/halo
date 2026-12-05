@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The compiled packer (:mod:`halo.data.pipeline.native_pack`) builds the rows TRL's ``bfd`` and ``bfd_split`` packers
-build, in their order, and ``coordinated_pack`` takes it for one process."""
+"""The compiled packer (:mod:`halo.data.pipeline.native_pack`) builds the rows TRL's ``bfd`` packer builds, in their
+order, and ``coordinated_pack`` takes it for one process."""
 
 from __future__ import annotations
 
@@ -77,16 +77,15 @@ def _assert_same_rows(table: pa.Table, expected: pa.Table) -> None:
         assert got.flatten().to_numpy().tolist() == want.flatten().to_numpy().tolist(), name
 
 
-@pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
 @pytest.mark.parametrize("seq_length", [1, 4096])  # every row cut into one token, then rows that mostly fit
 @pytest.mark.parametrize("shape", ["mixed", "ties"])  # empty and over-length rows, then equal lengths and their ties
 @pytest.mark.parametrize("batch_rows", [13])
-def test_the_rows_and_their_order_are_trls(strategy, seq_length, shape, batch_rows):
+def test_the_rows_and_their_order_are_trls(seq_length, shape, batch_rows):
     lengths = _lengths(np.random.default_rng(seq_length * 31 + batch_rows), 900, seq_length, batch_rows, shape)
     column = _chunked(lengths, (3, 250, 251, 700))
-    table = native_pack.pack_column(column, seq_length, strategy, batch_rows, 3)
+    table = native_pack.pack_column(column, seq_length, "bfd", batch_rows, 3)
     assert table is not None
-    _assert_same_rows(table, _trl(column, seq_length, strategy, batch_rows))
+    _assert_same_rows(table, _trl(column, seq_length, "bfd", batch_rows))
 
 
 def test_spaces_over_many_words_of_the_mark_set_still_find_the_best_fit():

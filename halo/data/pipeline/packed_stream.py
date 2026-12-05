@@ -133,7 +133,7 @@ def _map(fd: int, size: int) -> list | None:
 def write(
     column: pa.ChunkedArray, seq_length: int, strategy: str, fd: int, offset: int, window_rows: int, workers: int
 ) -> int | None:
-    """Pack ``column`` with TRL's ``bfd`` or ``bfd_split`` rows, each ``window_rows`` documents alone, and write its record
+    """Pack ``column`` with TRL's ``bfd`` rows, each ``window_rows`` documents alone, and write its record
     batches into ``fd`` from ``offset``; the offset after the last one, or None, the file's bytes after ``offset`` then
     not to be trusted, when the library, the column or the sizes are not the ones this writes."""
     lib = native_pack._library()
@@ -141,9 +141,7 @@ def write(
         return None
     if column.type != _IDS or column.null_count or not len(column) or any(c.values.null_count for c in column.chunks):
         return None
-    unit_starts, unit_lengths, units_before = native_pack._units(
-        *native_pack._row_starts(column), seq_length, strategy == "bfd_split"
-    )
+    unit_starts, unit_lengths, units_before = native_pack._units(*native_pack._row_starts(column), seq_length)
     if not len(unit_lengths) or int(unit_lengths.sum(dtype=np.int64)) >= 2**31:
         return None
     bounds = units_before[[*range(0, len(column), window_rows), len(column)]]

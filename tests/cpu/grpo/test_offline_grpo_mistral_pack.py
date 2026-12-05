@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from transformers import Mistral3Config, Mistral4Config, MistralConfig, modeling_flash_attention_utils
 from transformers.models.mistral4 import modeling_mistral4
-from transformers.models.mistral4.modeling_mistral4 import Mistral4Attention, Mistral4TopkRouter
+from transformers.models.mistral4.modeling_mistral4 import Mistral4TopkRouter
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -101,12 +101,6 @@ def test_the_gate_stays_silent_when_it_holds_or_the_tower_is_not_mistral4(gate_l
 def test_chunked_scoring_off_is_logged(gate_log):
     assert decide_mistral_fa4_packing(*_gate_inputs(None), chunked_scoring=False) is False
     assert "use_chunked_grpo_logprobs is off" in gate_log.text
-
-
-@pytest.fixture(autouse=True)
-def restore_attention_forward(monkeypatch):
-    """The trainer installs the query-scale skip on the class, for the whole process: put the stock forward back."""
-    monkeypatch.setattr(Mistral4Attention, "forward", Mistral4Attention.forward)
 
 
 @pytest.fixture
@@ -264,7 +258,14 @@ def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, scale_calls
         "max_grad_delta", max((grad - packed_grads[name]).abs().max().item() for name, grad in dense_grads.items())
     )
 
-    # Rows all under the original maximum: the packed forward builds no scale, and scores what the dense rows do.
+    # Rows all under the original maximum: the base path builds the llama-4 scale on both paths, exactly one at every
+    # one of those positions, and the packed forward scores what the dense rows do.
+    rope = model.config.get_text_config().rope_parameters
+    beta, original_max = rope.get("llama_4_scaling_beta"), rope.get("original_max_position_embeddings")
+    scale = modeling_mistral4.get_llama_4_attn_scale(torch.arange(original_max)[None], beta, original_max)
+    assert torch.equal(scale, torch.ones_like(scale)), "the base scale is not exactly one below the original maximum"
+    stepped = modeling_mistral4.get_llama_4_attn_scale(torch.tensor([[original_max]]), beta, original_max)
+    assert float(stepped.max()) > 1.0, "the base scale does not step at the original maximum"
     short_batch = _batch(tokenizer, tuple(row for row in ROWS if sum(row) <= 32))
     short_losses, short_scale_calls = {}, {}
     for pack in (False, True):
@@ -273,7 +274,7 @@ def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, scale_calls
         model.zero_grad(set_to_none=True)
         short_losses[pack] = trainer.compute_loss(model, short_batch).detach()
         short_scale_calls[pack] = len(scale_calls)
-    assert short_scale_calls[False] > 0 and short_scale_calls[True] == 0, short_scale_calls
+    assert short_scale_calls[False] > 0 and short_scale_calls[True] > 0, short_scale_calls
     torch.testing.assert_close(short_losses[True], short_losses[False], rtol=0, atol=2e-6)
 
     model.eval()

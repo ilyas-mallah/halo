@@ -22,7 +22,6 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.mistral4_query_scale import positions_below
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
@@ -425,10 +424,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         widths = [max(n_comp, 1) for n_comp in n_comps]
         markers = SegmentMarkers(cu_seq_lens=True) if pack_fa4_rows else segment_markers_for(unwrapped_model.config)
         rows = build_packed_rows(input_ids, spans, widths, markers)
-        if pack_fa4_rows and spans:
-            # Positions restart per row, so none reaches the longest row's length: Mistral4 layers skip the llama-4
-            # query scale (exactly one below its original maximum) when that is under it.
-            rows = rows._replace(kwargs={**rows.kwargs, **positions_below(max(hi - lo for lo, hi in spans))})
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])

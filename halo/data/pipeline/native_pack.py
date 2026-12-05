@@ -1,5 +1,5 @@
-"""Best fit decreasing packing of token rows in compiled code: the rows and order of TRL's ``bfd`` and ``bfd_split``
-packers, built in the process by threads."""
+"""Best fit decreasing packing of token rows in compiled code: the rows and order of TRL's ``bfd`` packer, built in the
+process by threads."""
 
 import ctypes
 import functools
@@ -18,7 +18,7 @@ LIBRARY_ENV = "HALO_NATIVE_PACK_LIBRARY"  # a built library to use; 0 packs the 
 _SOURCE = Path(__file__).with_suffix(".c")
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
 _FLAGS = (("-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"), ("-shared", "-Wl,-z,defs"))  # compile, then link
-_STRATEGIES = ("bfd", "bfd_split")
+_STRATEGIES = ("bfd",)
 _IDS = pa.list_(pa.int32())
 _MAX_BYTES = 1 << 30  # a larger corpus stays in memory-mapped cache files
 
@@ -75,18 +75,9 @@ def _row_starts(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
     return starts, lengths
 
 
-def _units(starts: np.ndarray, lengths: np.ndarray, seq_length: int, split: bool):
-    """The packed pieces of the rows, the empty rows left out: each row cut at ``seq_length`` (``bfd``) or in
-    pieces of up to it (``bfd_split``). Their addresses and lengths, and the count of pieces before each row."""
-    if split:
-        pieces = -(-lengths // seq_length)
-        rows = np.repeat(np.arange(len(lengths)), pieces)
-        within = np.arange(len(rows)) - (np.cumsum(pieces) - pieces)[rows]
-        return (
-            starts[rows] + (within * seq_length * 4).astype(np.uintp),
-            np.minimum(lengths[rows] - within * seq_length, seq_length).astype(np.int32),
-            np.concatenate(([0], np.cumsum(pieces))),
-        )
+def _units(starts: np.ndarray, lengths: np.ndarray, seq_length: int):
+    """The packed pieces of the rows, the empty rows left out: each row cut at ``seq_length``. Their addresses and
+    lengths, and the count of pieces before each row."""
     kept = lengths > 0
     return starts[kept], np.minimum(lengths[kept], seq_length).astype(np.int32), np.concatenate(([0], np.cumsum(kept)))
 
@@ -100,7 +91,7 @@ def pack_column(
         return None
     if column.type != _IDS or column.null_count or not len(column) or any(c.values.null_count for c in column.chunks):
         return _stock("the packer takes a column of int32 id lists without nulls")
-    unit_starts, unit_lengths, units_before = _units(*_row_starts(column), seq_length, strategy == "bfd_split")
+    unit_starts, unit_lengths, units_before = _units(*_row_starts(column), seq_length)
     bounds = units_before[[*range(0, len(column), batch_rows), len(column)]]
     tokens = np.concatenate(([0], np.cumsum(unit_lengths, dtype=np.int64)))
     if not tokens[-1]:
