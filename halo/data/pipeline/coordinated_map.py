@@ -579,7 +579,7 @@ def coordinated_pack(
     )
     if in_process is not None:
         stamp_cache_key(in_process, cache_file_name)
-        return in_process
+        return _restore_source_format(in_process, documents)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
@@ -610,7 +610,11 @@ def coordinated_pack(
             num_proc=num_proc,
             cache_file_name=cache_file_name,
         )
-    # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
+    return _restore_source_format(packed, documents)
+
+
+def _restore_source_format(packed: Dataset, documents: Dataset) -> Dataset:
+    """TRL's own restore: the input's format, its format columns joined by the ones the packer added."""
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
     return packed.with_format(
