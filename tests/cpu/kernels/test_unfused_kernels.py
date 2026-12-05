@@ -21,9 +21,9 @@ def test_unset_keeps_every_fusion(monkeypatch):
 
 
 def test_listed_names_turn_off_and_the_rest_stay_on(monkeypatch):
-    monkeypatch.setenv("HALO_UNFUSED_KERNELS", " rms_norm, message_residual ,")
-    assert resolve_unfused_kernels() == {"rms_norm", "message_residual"}
-    assert not is_kernel_fused("rms_norm") and not is_kernel_fused("message_residual")
+    monkeypatch.setenv("HALO_UNFUSED_KERNELS", " rms_norm, sink_rescale ,")
+    assert resolve_unfused_kernels() == {"rms_norm", "sink_rescale"}
+    assert not is_kernel_fused("rms_norm") and not is_kernel_fused("sink_rescale")
     assert is_kernel_fused("block_residual")
 
 

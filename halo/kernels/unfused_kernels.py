@@ -16,7 +16,6 @@ FusedKernel = Literal[
     "gate_lerp",
     "gated_output",
     "l2_clip",
-    "message_residual",
     "residual_add",
     "rms_norm",
     "short_convolution",
