@@ -4,6 +4,7 @@ Run ``python -m halo.data.pipeline.native_bpe_ship`` after a change to the C sou
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 import zlib
@@ -29,7 +30,9 @@ def main() -> None:
     table.write_bytes(zlib.compress(build_classes().tobytes(), 9))
     needed = subprocess.run(["objdump", "-T", str(target)], capture_output=True, text=True).stdout
     versions = sorted({word.strip("()") for line in needed.splitlines() for word in line.split() if "GLIBC_" in word})
-    print(f"{target.name} {target.stat().st_size} bytes, needs {versions}; {table.name} {table.stat().st_size} bytes")
+    sys.stdout.write(
+        f"{target.name} {target.stat().st_size} bytes, needs {versions}; {table.name} {table.stat().st_size} bytes\n"
+    )
 
 
 if __name__ == "__main__":
