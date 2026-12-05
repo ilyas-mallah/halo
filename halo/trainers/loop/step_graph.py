@@ -3,14 +3,18 @@ launch gap between them, and an optimizer that declares ``CAPTURES_STEP_GRAPH`` 
 while the host keeps the eager step's bookkeeping. A trainer declares it (``SUPPORTS_STEP_GRAPH``); where the step is
 not capturable it runs eager, and the main process logs why."""
 
+import functools
 import logging
+import time
 import types
 from typing import ClassVar
 
 import torch
+import torch.nn.functional as F
 from accelerate.utils import is_peft_model
 from torch import nn
 from torch.nn.modules.dropout import _DropoutNd
+from torch.utils.checkpoint import checkpoint
 
 from halo.env import env_flag
 from halo.kernels.lowp.fp8_linear import set_launch_free
@@ -43,10 +47,136 @@ def _captures_step_graph(optimizer) -> bool:
     return bool(getattr(optimizer, "CAPTURES_STEP_GRAPH", False))
 
 
+# Torch lines on which dropout under a CUDA graph capture was measured: a checkpointed recompute draws the forward's
+# masks (bitwise), each replay draws fresh ones, and twenty captured steps stay in the kit's loss band. Proof: HF job
+#  on one H200 (torch 2.11.0+cu130, one tiny PEFT Qwen3 with 28 lora_dropout modules, checkpoint
+# non reentrant and reentrant, the checkpoint's default RNG preservation), notes in
+# optimization/hf/sft-step-time/lever-notes/sft-lora-dropout-capture-result.md. torch's checkpoint has no capture branch:
+# it works through the CUDA generator's own state calls, so another torch line may differ and is declined.
+VERIFIED_DROPOUT_TORCH: tuple[str, ...] = ("2.11.",)
+# The checkpoint arguments the proof covered; any other (a generator, a context function) is declined.
+_VERIFIED_CHECKPOINT_KEYWORDS = frozenset({"use_reentrant", "preserve_rng_state"})
+# The self test's mask: the row's rate, bf16 as the row, and a size at which the rate's standard deviation is 8.5e-4, so
+# the tolerance is about six of them.
+SELF_TEST_P = 0.05
+SELF_TEST_NUMEL = 1 << 16
+SELF_TEST_RATE_TOLERANCE = 0.005
+
+
+def _dropout_pair(w: torch.Tensor, use_reentrant: bool) -> torch.Tensor:
+    """One checkpointed dropout and its backward. The output is the forward's mask (``w`` is ones, scaled by
+    ``1 / (1 - p)``), and ``w.grad`` is the mask the backward's recompute drew, so the two are equal iff the recompute
+    redrew the forward's."""
+    y = checkpoint(lambda t: F.dropout(t, SELF_TEST_P, training=True), w, use_reentrant=use_reentrant)
+    y.sum().backward()
+    return y
+
+
+def _mask_problem(y: torch.Tensor, grad: torch.Tensor, use_reentrant: bool) -> str | None:
+    """What is wrong with one pair: a recompute that drew other masks, or a rate that is not the module's p."""
+    if not torch.equal(y, grad):
+        return f"the recompute drew other masks than the forward (use_reentrant={use_reentrant})"
+    zeros = float((y == 0).float().mean())
+    if abs(zeros - SELF_TEST_P) > SELF_TEST_RATE_TOLERANCE:
+        return f"{zeros:.4f} of a mask is zero, not p={SELF_TEST_P} within {SELF_TEST_RATE_TOLERANCE}"
+    return None
+
+
+def _captured_pairs(device: torch.device, use_reentrant: bool) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """The pair of two replays of one captured checkpointed dropout step, each as copies."""
+    w = torch.ones(SELF_TEST_NUMEL, device=device, dtype=torch.bfloat16, requires_grad=True)
+    side = torch.cuda.Stream(device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        _dropout_pair(w, use_reentrant)
+    torch.cuda.current_stream(device).wait_stream(side)
+    w.grad = None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+        y = _dropout_pair(w, use_reentrant)
+    pairs = []
+    for _ in range(2):
+        graph.replay()
+        torch.cuda.synchronize(device)
+        pairs.append((y.detach().clone(), w.grad.detach().clone()))
+    graph.reset()
+    return pairs
+
+
+def _dropout_self_test_problem(device: torch.device) -> str | None:
+    """The proof's three answers, on the device in front of this run, for both checkpoint forms."""
+    for use_reentrant in (False, True):
+        first, second = _captured_pairs(device, use_reentrant)
+        for y, grad in (first, second):
+            if (problem := _mask_problem(y, grad, use_reentrant)) is not None:
+                return problem
+        if torch.equal(first[0], second[0]):
+            return f"a replay drew the mask of the one before it (use_reentrant={use_reentrant})"
+    return None
+
+
+@functools.cache
+def dropout_self_test() -> str | None:
+    """None where a checkpointed dropout, captured in a graph on this device, passes the proof's checks, else what
+    failed. Once per process, a few milliseconds, on one tiny layer. The run's RNG stream is left as it was: the test runs
+    inside ``fork_rng`` (CPU and this CUDA device restored on exit, the seed it sets with them), and both states are read
+    before and after and compared, a difference being a failure."""
+    if not torch.cuda.is_available():
+        return "no CUDA device to run it on"
+    try:
+        device = torch.device("cuda", torch.cuda.current_device())
+        start = time.perf_counter()
+        cpu_before, cuda_before = torch.get_rng_state(), torch.cuda.get_rng_state(device)
+        with torch.random.fork_rng(devices=[device.index]):
+            torch.manual_seed(0)
+            problem = _dropout_self_test_problem(device)
+        if not (
+            torch.equal(cpu_before, torch.get_rng_state())
+            and torch.equal(cuda_before, torch.cuda.get_rng_state(device))
+        ):
+            problem = problem or "it changed the run's RNG state"
+        elapsed = 1000 * (time.perf_counter() - start)
+    except Exception as error:
+        return f"it could not run: {type(error).__name__}: {error}"
+    if problem is None and is_global_main_process():
+        logger.info(
+            f"Step graph dropout self test passed in {elapsed:.0f} ms (p={SELF_TEST_P}, both checkpoint forms)"
+        )
+    return problem
+
+
+def _unverified_checkpoint_reason(trainer) -> str | None:
+    """Why the checkpoint the run configured is not the one the proof covered: ``preserve_rng_state`` off, any other
+    argument (a generator, a context function), or a function that is not torch's own checkpoint. None where nothing is
+    declared or all of it is covered."""
+    declared = [(getattr(trainer.args, "gradient_checkpointing_kwargs", None) or {}, "gradient_checkpointing_kwargs")]
+    for module in trainer.model.modules():
+        function = getattr(module, "_gradient_checkpointing_func", None)
+        if function is None or getattr(module, "gradient_checkpointing", False) is not True:
+            continue
+        while (wrapped := getattr(function, "__wrapped__", None)) is not None:
+            function = wrapped
+        if getattr(function, "func", function) is not checkpoint:
+            return f"the checkpoint function {function!r} is not torch.utils.checkpoint.checkpoint"
+        declared.append((getattr(function, "keywords", None) or {}, "the checkpoint function"))
+    for keywords, source in declared:
+        # Keys halo reads itself (every_n_layers, offload) never reach torch's checkpoint, so the args are screened for
+        # the RNG ones only; the installed function's own keywords must all be covered.
+        if keywords.get("preserve_rng_state", True) is not True:
+            return f"{source} sets preserve_rng_state off, so a recompute does not restore the forward's RNG"
+        if source != "gradient_checkpointing_kwargs" and not set(keywords) <= _VERIFIED_CHECKPOINT_KEYWORDS:
+            return f"{source} passes {sorted(set(keywords) - _VERIFIED_CHECKPOINT_KEYWORDS)}, beyond what the proof covered"
+        if any("generator" in key for key in keywords):
+            return f"{source} passes a generator, a custom RNG the proof did not cover"
+    return None
+
+
 def _dropout_reason(trainer) -> str | None:
-    """Why live dropout keeps the step out of a graph: a captured recompute under checkpointing is not shown to draw the
-    forward's masks, and a PEFT adapter's dropout is the same draw. None where the model drops nothing, or neither
-    case applies. A capture that replays the eager masks (RNG state registered with the graph's generator) lifts this."""
+    """Why live dropout keeps the step out of a graph. None where the model drops nothing, or neither a PEFT adapter's
+    dropout nor a checkpointed recompute is involved, and where the capture is verified: torch on
+    :data:`VERIFIED_DROPOUT_TORCH`, the checkpoint one the proof covered (no ``preserve_rng_state`` off, no generator),
+    and :func:`dropout_self_test` passing on this device. The proof is one run on torch 2.11 over one tiny model; what the
+    real row does under it is measured by its own pair."""
     model = trainer.model
     dropouts = {name: m.p for name, m in model.named_modules() if isinstance(m, _DropoutNd) and m.p > 0}
     attention = getattr(getattr(model, "config", None), "attention_dropout", 0.0) or 0.0
@@ -56,17 +186,22 @@ def _dropout_reason(trainer) -> str | None:
         return None
     name, rate = next(iter(dropouts.items()))
     if is_peft_model(model) and any("lora_dropout" in key for key in dropouts):
-        return (
-            f"a PEFT model with lora_dropout above 0 ({name} p={rate}) draws masks the graph is not shown to repeat "
-            f"in a recompute"
-        )
-    if getattr(trainer.args, "gradient_checkpointing", False) or any(
+        cause = f"a PEFT model with lora_dropout above 0 ({name} p={rate})"
+    elif getattr(trainer.args, "gradient_checkpointing", False) or any(
         getattr(m, "gradient_checkpointing", False) is True for m in model.modules()
     ):
+        cause = f"gradient checkpointing recomputes the forward over live dropout ({name} p={rate})"
+    else:
+        return None
+    if not torch.__version__.startswith(VERIFIED_DROPOUT_TORCH):
         return (
-            f"gradient checkpointing recomputes the forward over live dropout ({name} p={rate}), whose masks the graph "
-            f"is not shown to repeat"
+            f"{cause} draws masks the graph is shown to repeat only on torch {'/'.join(VERIFIED_DROPOUT_TORCH)}x, "
+            f"and this is torch {torch.__version__}"
         )
+    if (reason := _unverified_checkpoint_reason(trainer)) is not None:
+        return f"{cause} under a checkpoint the proof did not cover: {reason}"
+    if (failure := dropout_self_test()) is not None:
+        return f"dropout self test failed: {failure}"
     return None
 
 
