@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C c
 @pytest.fixture(scope="module")
 def stock():
     backend = _tokenizer(_O200K, True)
-    backend.post_processor = processors.ByteLevel(trim_offsets=True)  # as the Mistral file has, so the load edits no part
+    backend.post_processor = processors.ByteLevel(trim_offsets=True)  # as the Mistral file has: no template made
     return backend
 
 
@@ -146,7 +146,7 @@ def _folder(stock, tmp_path):
     saved = PreTrainedTokenizerFast(tokenizer_object=stock, eos_token="</s>", bos_token="<s>", pad_token="<s>")
     saved.save_pretrained(folder)
     config = json.loads((folder / "tokenizer_config.json").read_text())
-    config.pop("added_tokens_decoder", None)  # as the Mistral snapshot's config, which the tool loads with an empty map
+    config.pop("added_tokens_decoder", None)  # as the Mistral snapshot's, loaded with an empty map
     (folder / "tokenizer_config.json").write_text(json.dumps(config))
     return folder
 
@@ -197,19 +197,37 @@ def _ahead(monkeypatch, tmp_path, folder):
     native_bpe.build_ahead(str(folder))
 
 
+def _arrow(tokenizer, texts):
+    column = pa.chunked_array([pa.array(texts, pa.string())])
+    return tokenize_text_arrow(column, tokenizer, 64, True, False, 2)
+
+
 def test_the_arrow_encode_never_loads_the_vocabulary_and_matches_the_stock_ids(stock, tmp_path, monkeypatch):
     folder = _folder(stock, tmp_path)
     reference = _load(folder, lazy=False)
     _ahead(monkeypatch, tmp_path, folder)
     tokenizer = _load(folder)
-    column = pa.chunked_array([pa.array([t for t in _TEXTS if t] * 3, pa.string())])
-    encoded = tokenize_text_arrow(column, tokenizer, 64, True, False, 2)
+    texts = [t for t in _TEXTS if t and len(t) < 200] * 3
+    encoded = _arrow(tokenizer, texts)
     assert encoded is not None
     table, serialized = encoded
-    assert not tokenizer.backend_tokenizer.loaded, "no token id came from the full tokenizer"
-    assert serialized == tokenizer.backend_tokenizer.header_text() + tokenizer.backend_tokenizer.digest()
-    expected = [[*row[:63], reference.eos_token_id] for row in reference([t for t in _TEXTS if t] * 3)["input_ids"]]
+    backend = tokenizer.backend_tokenizer
+    assert not backend.loaded, "no token id came from the full tokenizer"
+    assert serialized == backend.header_text() + backend.digest()
+    expected = [[*row[:63], reference.eos_token_id] for row in reference(texts)["input_ids"]]
     assert table["input_ids"].to_pylist() == expected
+
+
+def test_a_row_the_encoder_leaves_to_the_stock_way_loads_the_vocabulary_and_matches(stock, tmp_path, monkeypatch):
+    folder = _folder(stock, tmp_path)
+    reference = _load(folder, lazy=False)
+    _ahead(monkeypatch, tmp_path, folder)
+    tokenizer = _load(folder)
+    texts = [t for t in _TEXTS if t]  # holds pieces over the encoder's longest
+    encoded = _arrow(tokenizer, texts)
+    assert encoded is not None and tokenizer.backend_tokenizer.loaded
+    expected = [[*row[:63], reference.eos_token_id] for row in reference(texts)["input_ids"]]
+    assert encoded[0]["input_ids"].to_pylist() == expected
 
 
 def test_a_header_edited_after_the_load_is_checked_against_the_file_as_before(stock, tmp_path, monkeypatch):
@@ -220,7 +238,7 @@ def test_a_header_edited_after_the_load_is_checked_against_the_file_as_before(st
     tokenizer.backend_tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)  # not the file's text
     assert not tokenizer.backend_tokenizer.unchanged
     texts = [t for t in _TEXTS if t]
-    encoded = tokenize_text_arrow(pa.chunked_array([pa.array(texts, pa.string())]), tokenizer, 64, True, False, 2)
+    encoded = _arrow(tokenizer, texts)
     assert encoded is not None and tokenizer.backend_tokenizer.loaded, "the full tokenizer made the tables' check"
     expected = [[*row[:63], reference.eos_token_id] for row in reference(texts)["input_ids"]]
     assert encoded[0]["input_ids"].to_pylist() == expected
