@@ -2,6 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from halo.kernels.lowp import fp8_linear
 
@@ -447,6 +448,262 @@ def test_a_capture_does_not_create_the_scale_state_inside_the_graph_pool(monkeyp
     monkeypatch.setattr(fp8_linear, "_capturing", lambda: False)
     state = linear._scales(like)
     assert state is not None and linear._scales(like) is state
+
+
+def _outlier_inputs(rows, contraction=16, cols=8, outliers=(3,)):
+    """Small integers an E4M3 grid holds exactly at the abs-max of the ordinary channels, with a few channels three
+    orders of magnitude above them. The outliers' weights are small, so the product of the rest is not swamped in the
+    BF16 output: it is exact in FP8 at the ordinary channels' own scale and not at the outliers'. The rows repeat one
+    block of sixteen, so every column's abs-max is the same at any row count."""
+    rng = torch.Generator().manual_seed(5)
+    block = torch.randint(-2, 3, (16, contraction), generator=rng).float()
+    block[:, list(outliers)] = 3000.0 * torch.randint(1, 3, (16, len(outliers)), generator=rng) / 2
+    w = torch.randint(-2, 3, (cols, contraction), generator=rng).float()
+    w[:, list(outliers)] = 2.0**-8
+    return block.repeat(-(-rows // 16), 1)[:rows].bfloat16(), w.bfloat16()
+
+
+def test_the_split_reconstructs_the_exact_product_where_the_rest_is_exact_in_fp8(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    x, w = _outlier_inputs(16)
+    out, input_amax, weight_amax = fp8_linear._split_matmul(x, w, 0.01)
+    torch.testing.assert_close(out, F.linear(x, w), rtol=0, atol=0)
+    assert float(input_amax) == float(x.abs().amax()) and float(weight_amax) == float(w.abs().amax())
+    # the same operands through one tensor scale land the outlier's abs-max on every ordinary channel
+    plain = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
+    assert not torch.equal(plain, F.linear(x, w))
+
+
+def test_the_split_takes_the_channels_that_carry_the_most_output(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    chosen = []
+    real = fp8_linear.cast
+
+    def record(x, amax, **kwargs):
+        if kwargs.get("keep") is not None and x.shape[0] == 16:
+            chosen.append(sorted((kwargs["keep"] == 0).nonzero().flatten().tolist()))
+        return real(x, amax, **kwargs)
+
+    monkeypatch.setattr(fp8_linear, "cast", record)
+    x, w = _outlier_inputs(16, contraction=64, outliers=(5, 40))
+    fp8_linear._split_matmul(x, w, 0.01)
+    assert chosen[0] == sorted({5, 40} | set(chosen[0])) and len(chosen[0]) == fp8_linear.outlier_channels(64, 0.01)
+    assert {5, 40} <= set(chosen[0])
+
+
+@pytest.mark.parametrize("rows", [16, 64, 256])
+def test_the_split_does_not_depend_on_the_row_count(monkeypatch, rows):
+    """Rows repeat one block, so every column's abs-max is the same at any count: the choice, the scales and each row
+    of the output are then the same at 16, 64 and 256 rows."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    reference_x, w = _outlier_inputs(16, contraction=64, outliers=(5, 40))
+    reference, _, _ = fp8_linear._split_matmul(reference_x, w, 0.01)
+    x, _ = _outlier_inputs(rows, contraction=64, outliers=(5, 40))
+    out, _, _ = fp8_linear._split_matmul(x, w, 0.01)
+    torch.testing.assert_close(out[:16], reference, rtol=0, atol=0)
+    torch.testing.assert_close(out, reference.repeat(rows // 16, 1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 7, 33, 100])
+def test_the_split_forward_takes_a_row_count_that_is_not_a_multiple_of_sixteen(monkeypatch, rows):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    x, w = _outlier_inputs(rows, contraction=48, outliers=(2, 30))
+    out, _, _ = fp8_linear._split_matmul(x, w, 0.01)
+    assert out.shape == (rows, w.shape[0])
+    torch.testing.assert_close(out, F.linear(x, w), rtol=0, atol=0)
+
+
+def test_the_split_backward_quantizes_at_the_whole_abs_maxes(monkeypatch):
+    """A backward that replayed the forward's rest-of-the-channels scale would clip the outlier channels to 448."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(3)
+    x, w = _outlier_inputs(32, contraction=64, cols=48, outliers=(5,))
+    x = (x.float() + 0.01 * torch.randn(32, 64, generator=rng)).bfloat16().requires_grad_()
+    w = w.requires_grad_()
+    g = torch.randn(32, 48, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    assert [call[1:] for call in _scaled_mm.calls] == [(48, 64), (64, 48), (48, 64)] or len(_scaled_mm.calls) == 3
+    ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
+    for actual, expected in ((dx, ref_dx), (dw, ref_dw)):
+        assert (actual.float() - expected.float()).norm() / expected.float().norm() < 0.1
+
+
+def test_the_split_cuts_the_forward_error_of_an_outlier_heavy_input(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    rng = torch.Generator().manual_seed(9)
+    x = torch.randn(256, 512, generator=rng)
+    x[:, [7, 300]] *= 400.0
+    w = torch.randn(128, 512, generator=rng)
+    x, w = x.bfloat16(), w.bfloat16()
+    reference = F.linear(x, w).float()
+
+    def error(out):
+        return float((out.float() - reference).norm() / reference.norm())
+
+    split, _, _ = fp8_linear._split_matmul(x, w, 0.01)
+    plain = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
+    assert error(split) < 0.6 * error(plain)
+
+
+@pytest.mark.parametrize(
+    ("contraction", "share", "expected"),
+    [(2560, 0.01, 32), (4096, 0.01, 48), (9728, 0.01, 104), (16, 0.01, 8), (8, 0.5, 7)],
+)
+def test_the_exact_channel_count_is_a_share_with_a_floor_and_a_granule(contraction, share, expected):
+    assert fp8_linear.outlier_channels(contraction, share) == expected
+
+
+def test_a_split_projection_is_priced_above_the_same_projection_without_it():
+    plain = fp8_linear._cost_wins(2048, 2560, 9728, True)
+    assert plain and not fp8_linear._cost_wins(2048, 2560, 9728, True, outlier_share=0.5)
+    assert fp8_linear._cost_wins(16384, 2560, 9728, True, outlier_share=0.01)
+    assert fp8_linear._forward_bytes(4096, 2560, 9728, outlier_share=0.01) > fp8_linear._forward_bytes(
+        4096, 2560, 9728
+    )
+
+
+def test_a_projection_that_splits_is_never_handed_a_producer_operand(monkeypatch):
+    monkeypatch.setattr(fp8_linear, "fused_casts", lambda t: True)
+    monkeypatch.setattr(fp8_linear, "eligible", lambda *args, **kwargs: True)
+    like = torch.randn(6, 8, dtype=torch.bfloat16)
+    linears = []
+    for share in (0.0, 0.01):
+        linear = nn.Linear(8, 12, bias=False)
+        fp8_linear.FP8Linear.convert_(linear, fp8_backward=True, outlier_share=share)
+        linear.__dict__["_fp8_state"] = _state(like)
+        linear.__dict__["_fp8_state"].activation.primed = True
+        linears.append(linear)
+    assert fp8_linear.operand_scale(linears[:1], 6, 8, like) is not None
+    assert fp8_linear.operand_scale(linears[1:], 6, 8, like) is None
+    assert fp8_linear.grad_operand_scale(linears[1:]) is None
+
+
+@pytest.mark.parametrize(
+    ("contraction", "expected"),
+    [
+        (1, 0),
+        (2, 1),
+        (4, 3),
+        (5, 4),
+        (8, 7),
+        (9, 8),
+        (16, 8),
+        (17, 8),
+        (100, 8),
+        (800, 8),
+        (801, 16),
+        (1601, 24),
+        (2560, 32),
+        (9728, 104),
+    ],
+)
+def test_the_exact_channel_count_at_the_edges_of_small_widths(contraction, expected):
+    """At least four channels, a multiple of eight above that, a share of the width past 800, and always one channel
+    left for FP8 however narrow the projection is."""
+    count = fp8_linear.outlier_channels(contraction, 0.01)
+    assert count == expected
+    assert count < contraction or contraction == 0
+    assert count >= min(4, contraction - 1)
+
+
+@pytest.mark.parametrize("contraction", [1, 2, 5, 9])
+def test_a_projection_too_narrow_to_split_still_returns_the_fp8_product(monkeypatch, contraction):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    rng = torch.Generator().manual_seed(contraction)
+    x = torch.randn(12, contraction, generator=rng).bfloat16()
+    w = torch.randn(6, contraction, generator=rng).bfloat16()
+    out, _, _ = fp8_linear._split_matmul(x, w, 0.01)
+    reference = F.linear(x, w).float()
+    assert out.shape == reference.shape
+    assert (out.float() - reference).norm() / reference.norm() < 0.06
+
+
+@pytest.mark.parametrize("rows", [7, 15, 16, 17, 33, 100])
+@pytest.mark.parametrize(("contraction", "cols"), [(48, 24), (96, 40), (800, 16), (801, 8)])
+def test_the_split_stays_within_the_fp8_error_of_the_bf16_linear(monkeypatch, rows, contraction, cols):
+    """Forward and both gradients, at row counts that are not a multiple of sixteen and widths around the edge where
+    the exact share leaves its floor."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    rng = torch.Generator().manual_seed(rows * 1000 + contraction)
+    x = torch.randn(rows, contraction, generator=rng).bfloat16()
+    x[:, 3] *= 60.0
+    x = x.requires_grad_()
+    w = torch.randn(cols, contraction, generator=rng).bfloat16().requires_grad_()
+    g = torch.randn(rows, cols, generator=rng).bfloat16()
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    reference = F.linear(x, w)
+    ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)
+    for actual, expected, bound in ((y, reference, 0.05), (dx, ref_dx, 0.12), (dw, ref_dw, 0.12)):
+        assert actual.dtype == torch.bfloat16 and actual.shape == expected.shape
+        assert (actual.float() - expected.float()).norm() / expected.float().norm() < bound
+
+
+def test_the_split_reads_no_scalar_to_the_host(monkeypatch):
+    """A captured step cannot synchronize: no op of the split may read a value to the host or return a shape that
+    depends on one."""
+    seen = []
+
+    class Record(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen.append(func.overloadpacket.__name__)
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    x, w = _outlier_inputs(32, contraction=64, outliers=(5, 40))
+    x.requires_grad_()
+    with Record():
+        out = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    assert out.shape == (32, 8)
+    assert {"topk", "index_select", "index_fill_", "addmm_"} <= set(seen)
+    host_reads = {"_local_scalar_dense", "item", "nonzero", "equal", "is_nonzero", "masked_select", "unique"}
+    assert not host_reads & set(seen)
+
+
+def test_the_split_forward_is_deterministic_and_does_not_depend_on_the_row_order(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    rng = torch.Generator().manual_seed(21)
+    x = torch.randn(48, 128, generator=rng)
+    x[:, [9, 70]] *= 90.0
+    x = x.bfloat16()
+    w = torch.randn(32, 128, generator=rng).bfloat16()
+    first, _, _ = fp8_linear._split_matmul(x, w, 0.01)
+    again, _, _ = fp8_linear._split_matmul(x, w, 0.01)
+    assert torch.equal(first, again)
+    order = torch.randperm(48, generator=rng)
+    shuffled, _, _ = fp8_linear._split_matmul(x[order], w, 0.01)
+    assert torch.equal(shuffled, first[order])
+
+
+def test_a_split_call_neither_reads_nor_moves_the_delayed_scale(monkeypatch):
+    """The split casts at the call's own abs-maxes, so a captured step has no delayed state to carry across replays."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
+    x, w = _outlier_inputs(32, contraction=64, outliers=(5,))
+    state = _state(x)
+    before = (state.activation.amax.clone(), state.activation.next_amax.clone())
+    fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
+    assert torch.equal(state.activation.amax, before[0]) and torch.equal(state.activation.next_amax, before[1])
+
+
+def test_a_rejected_split_call_declines_to_the_bf16_linear_and_its_gradients(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
+
+    monkeypatch.setattr(torch, "_scaled_mm", refuse)
+    rng = torch.Generator().manual_seed(4)
+    x = torch.randn(20, 64, generator=rng).bfloat16().requires_grad_()
+    w = torch.randn(16, 64, generator=rng).bfloat16().requires_grad_()
+    g = torch.randn(20, 16, generator=rng).bfloat16()
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    reference = F.linear(x, w)
+    ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)
+    for actual, expected in ((y, reference), (dx, ref_dx), (dw, ref_dw)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
