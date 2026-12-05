@@ -255,7 +255,7 @@ def main():
 
     # Imported here, not at module scope: the callback's module pulls a tracking client, a pandas table and the
     # Ulysses model, and a run that never generates imports none of it before its first log line.
-    from halo.callbacks.generate_examples import GenerateExamplesCallback
+    from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415
 
     callbacks = configure_balancing_and_build_callbacks(
         args,
