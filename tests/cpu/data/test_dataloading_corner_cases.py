@@ -11,7 +11,7 @@ from datasets import Dataset
 from transformers import ProcessorMixin
 
 from halo.data.pipeline.coordinated_map import coordinated_map
-from halo.data.pipeline.map_cache_key import _closure_fingerprint, _tokenizer_identity
+from halo.data.pipeline.map_cache_key import _closure_fingerprint, tokenizer_identity
 from halo.data.preprocessed.metadata import is_preprocessed_dataset
 from halo.data.sources import s3_dataset_store
 from halo.data.sources.s3_dataset_store import (
@@ -194,8 +194,8 @@ def test_nested_processor_descends_one_level_only():
             self.tokenizer = Inner()
             self.chat_template = template
 
-    sig_a = _tokenizer_identity(Outer("A"))
-    sig_b = _tokenizer_identity(Outer("B"))
+    sig_a = tokenizer_identity(Outer("A"))
+    sig_b = tokenizer_identity(Outer("B"))
     assert sig_a is not None and sig_a != sig_b
 
 
