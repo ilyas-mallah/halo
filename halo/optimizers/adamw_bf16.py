@@ -17,6 +17,13 @@ from torch import Tensor
 
 from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
+from halo.optimizers.remainder_master import (
+    REMAINDER_KEY,
+    is_remainder_master,
+    join_fp32,
+    new_remainder_state,
+    split_fp32,
+)
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
@@ -33,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 # Key of this optimizer's rounding noise; Muon keys its own, so the two never share a stream.
 _SR_KEY = 0xB165EED
+# The gradient dtypes the fused remainder step reads: the kernel widens each to fp32 as it loads it.
+_FUSED_GRAD_DTYPES = (torch.bfloat16, torch.float32)
 # One thread per Philox lane of four elements, which beats Triton's default 4 warps on a memory-bound step.
 _ADAM_NUM_WARPS = SR_BLOCK_SIZE // 4 // 32
 # Rows of the int64 index table (_launch_tables): first program, element count, seed, each role's element offset.
@@ -43,7 +52,10 @@ _ROW_P = tl.constexpr(3)
 _ROW_GRAD = tl.constexpr(4)
 _ROW_EA = tl.constexpr(5)
 _ROW_EASQ = tl.constexpr(6)
+# The int16 remainder's offset, present only in a remainder master's launch (a fifth role).
+_ROW_REM = tl.constexpr(7)
 _ROLE_ROWS = tuple(row.value for row in (_ROW_P, _ROW_GRAD, _ROW_EA, _ROW_EASQ))
+_REMAINDER_ROLE_ROWS = (*_ROLE_ROWS, _ROW_REM.value)
 _INDEX_ROWS = _ROW_EASQ.value + 1
 # Rows of the fp32 scalar table, in _FusedUpdate.hparams order.
 _ROW_BETA1 = tl.constexpr(0)
@@ -72,6 +84,7 @@ _ADAM_MAX_REGISTERS = 32
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
+_REMAINDER_DIVISIBILITY_FLAGS = (*_DIVISIBILITY_FLAGS, "REM_ALIGNED")
 
 
 @triton.constexpr_function
@@ -270,12 +283,105 @@ def _adam_fp32_kernel(
         tl.store(p_base + p_off + offsets, p, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_tensors"])
+def _adam_fp32_remainder_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    rem_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    REM_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """:func:`_adam_fp32_kernel` over a master held as a bf16 weight and an int16 remainder (``remainder_master``): the
+    fp32 value is rebuilt from the two in registers, updated as that kernel updates it, and written back as its round
+    to nearest even bf16 and the remainder that restores the rest. The gradient stays at its own dtype until it is
+    read, and the clip scale multiplies it in fp32, so no rounding of the scaled gradient to bf16 enters."""
+    tensor, n_elements, first_block, end_block = _program_blocks(
+        index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+    )
+    if HAS_SKIP:
+        end_block = tl.where(tl.load(skip_ptr), first_block, end_block)
+    p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+    grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+    ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+    easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+    rem_off = tl.load(index_table + _ROW_REM * num_tensors + tensor)
+    beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+    beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+    step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+    inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+    eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+    wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+    if P_ALIGNED:
+        p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+    if GRAD_ALIGNED:
+        grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+    if EA_ALIGNED:
+        ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+    if EASQ_ALIGNED:
+        easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+    if REM_ALIGNED:
+        rem_off = tl.multiple_of(rem_off, _DIVISIBILITY // rem_base.dtype.element_ty.itemsize)
+
+    one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+    one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+
+    for block in range(first_block, end_block):
+        offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        high = tl.load(p_base + p_off + offsets, mask=mask)
+        rem = tl.load(rem_base + rem_off + offsets, mask=mask)
+        # The bf16 bits sign-extend into the top half of an int32 and the signed remainder adds to it.
+        p = ((high.to(tl.int16, bitcast=True).to(tl.int32) << 16) + rem.to(tl.int32)).to(tl.float32, bitcast=True)
+        grad = tl.load(grad_base + grad_off + offsets, mask=mask).to(tl.float32)
+        if HAS_GRAD_SCALE:
+            grad = grad * tl.load(grad_scale_ptr)
+        ea = tl.load(ea_base + ea_off + offsets, mask=mask)
+        easq = tl.load(easq_base + easq_off + offsets, mask=mask)
+
+        # Match the CUDA ATen add, addcmul and addcdiv kernels' rounding, as the fp32 kernel does.
+        ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+        if one_minus_beta2 == 1.0:
+            easq = tl.fma(grad, grad, beta2 * easq)
+        else:
+            easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+        denom = tl.math.sqrt_rn(easq) * inv_bc2_sqrt + eps
+        p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p * wd_factor)
+        tl.store(ea_base + ea_off + offsets, ea, mask=mask)
+        tl.store(easq_base + easq_off + offsets, easq, mask=mask)
+
+        # Round to nearest even for the weight the GEMM reads, as integer arithmetic on the bits, so the rounding is the
+        # same on every backend (the interpreter's float to bf16 cast truncates). The rest of the bits is the
+        # remainder. That lies in [-32768, 32768]; the one value an int16 cannot hold (a tie rounded down) clamps to
+        # 32767. A NaN keeps its class: its carry must not reach the exponent.
+        bits = p.to(tl.int32, bitcast=True)
+        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+        rounded = tl.where(p != p, (bits | 0x400000) & -65536, rounded)
+        tl.store(p_base + p_off + offsets, (rounded >> 16).to(tl.int16).to(tl.bfloat16, bitcast=True), mask=mask)
+        tl.store(rem_base + rem_off + offsets, tl.minimum(bits - rounded, 32767).to(tl.int16), mask=mask)
+
+
 class _FusedUpdate(NamedTuple):
     param: Tensor
-    tensors: tuple[Tensor, Tensor, Tensor, Tensor]  # local p, grad, exp_avg, exp_avg_sq
+    tensors: tuple[Tensor, ...]  # local p, grad, exp_avg, exp_avg_sq, and a remainder master's int16 remainder
     hparams: tuple[float, float, float, float, float, float, float, float]  # _ROW_BETA1 .. _ROW_ONE_MINUS_BETA2
     seed: int
-    divisible: tuple[bool, bool, bool, bool, bool]  # _divisibility(tensors)
+    divisible: tuple[bool, ...]  # _divisibility(tensors)
 
     @property
     def group_key(self) -> tuple:
@@ -306,7 +412,7 @@ def _flagged_fp32_operands(
     return torch.full((), -0.0, dtype=torch.float32, device=skip.device), *factors
 
 
-def _divisibility(tensors: Sequence[Tensor]) -> tuple[bool, bool, bool, bool, bool]:
+def _divisibility(tensors: Sequence[Tensor]) -> tuple[bool, ...]:
     """What Triton would mark divisible in a launch over ``tensors`` alone: the element count, each tensor's start."""
     divisor = _DIVISIBILITY.value
     return (tensors[0].numel() % divisor == 0, *(tensor.data_ptr() % divisor == 0 for tensor in tensors))
@@ -317,7 +423,9 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     distinct = set(divisible)
     if len(distinct) != 1:
         raise ValueError(f"a fused AdamWBF16 launch takes one specialization, got {sorted(distinct)}")
-    return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
+    flags = distinct.pop()
+    names = _DIVISIBILITY_FLAGS if len(flags) == len(_DIVISIBILITY_FLAGS) else _REMAINDER_DIVISIBILITY_FLAGS
+    return dict(zip(names, flags, strict=True))
 
 
 def _local_shards(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -326,14 +434,18 @@ def _local_shards(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, Tenso
     return to_local(p), to_local(grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"])
 
 
+def _remainder_shards(p: Tensor, state: dict) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return (*_local_shards(p, state), to_local(state[REMAINDER_KEY]))
+
+
 def _fused_update(
-    p: Tensor, name: str, state: dict, group: dict, tensors: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
+    p: Tensor, name: str, state: dict, group: dict, tensors: tuple[Tensor, ...] | None = None
 ) -> _FusedUpdate:
     if tensors is None:
-        tensors = _local_shards(p, state)
+        tensors = _remainder_shards(p, state) if is_remainder_master(p) else _local_shards(p, state)
     step = state["step"]
-    # The kernel derives both noise streams from the first seed.
-    fp32 = p.dtype == torch.float32
+    # The kernel derives both noise streams from the first seed. A remainder master steps as an fp32 one.
+    fp32 = p.dtype == torch.float32 or is_remainder_master(p)
     seed = 0 if fp32 else sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
     beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
     # CUDA ATen implements division by a host scalar with a rounded reciprocal.
@@ -349,9 +461,10 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
     bases = [tensor.data_ptr() for tensor in updates[0].tensors]
     sizes = [tensor.element_size() for tensor in updates[0].tensors]
     per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
-    rows: list[list[int]] = [[] for _ in range(_INDEX_ROWS)]
+    role_rows = _ROLE_ROWS if len(bases) == len(_ROLE_ROWS) else _REMAINDER_ROLE_ROWS
+    rows: list[list[int]] = [[] for _ in range(max(_INDEX_ROWS, max(role_rows) + 1))]
     first_programs, numels, seeds = rows[_ROW_FIRST_PROGRAM], rows[_ROW_NUMEL], rows[_ROW_SEED]
-    offsets = [rows[row] for row in _ROLE_ROWS]
+    offsets = [rows[row] for row in role_rows]
     num_programs = 0
     for update in updates:
         n = update.tensors[0].numel()
@@ -387,14 +500,15 @@ def _launch_fused(
             f"a fused AdamWBF16 launch searches a power-of-two table no smaller than its tensors: got a table of "
             f"{table_size} for {len(updates)} tensors"
         )
-    p, grad, exp_avg, exp_avg_sq = updates[0].tensors
-    kernel = _adam_fp32_kernel if p.dtype == torch.float32 else _adam_bf16_sr_kernel
-    options = {"enable_fp_fusion": False} if p.dtype == torch.float32 else {}
+    tensors = updates[0].tensors
+    p, grad = tensors[:2]
+    if len(tensors) > len(_ROLE_ROWS):
+        kernel = _adam_fp32_remainder_kernel
+    else:
+        kernel = _adam_fp32_kernel if p.dtype == torch.float32 else _adam_bf16_sr_kernel
+    options = {"enable_fp_fusion": False} if kernel is not _adam_bf16_sr_kernel else {}
     kernel[(num_programs,)](
-        p,
-        grad,
-        exp_avg,
-        exp_avg_sq,
+        *tensors,
         index,
         hparams,
         len(updates),
@@ -475,6 +589,70 @@ def _eager_adam_bf16_step(
     torch.autograd.graph.increment_version(p)
 
 
+def _eager_adam_remainder_step(
+    p: Tensor,
+    state: dict,
+    step_size: float,
+    bc2_sqrt: float,
+    eps: float,
+    wd_factor: float,
+    beta1: float,
+    beta2: float,
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+) -> None:
+    """The eager fp32 update of one remainder master: rebuild the fp32 value, step it as an fp32 parameter steps, store
+    its bf16 half and remainder. The gradient is widened before the clip scale multiplies it, so the scaled gradient is
+    not rounded to bf16 as the bf16 parameters' eager step rounds it."""
+    p_high = to_local(p).detach()
+    remainder = to_local(state[REMAINDER_KEY])
+    exp_avg = to_local(state["exp_avg"])
+    exp_avg_sq = to_local(state["exp_avg_sq"])
+    grad = to_local(p.grad).float()
+    if grad_scale is not None:
+        grad = grad * grad_scale
+    master = join_fp32(p_high, remainder)
+    if skip is not None:
+        # The identity decays and an infinite eps, as the fp32 eager step flags a skipped step.
+        flagged = _flagged_fp32_operands(skip, torch.float32, beta1, beta2, wd_factor, eps)
+        skipped_grad, beta1_decay, beta2_decay, master_decay, denom_eps = flagged
+        grad = torch.where(skip, skipped_grad, grad)
+    else:
+        beta1_decay, beta2_decay, master_decay, denom_eps = beta1, beta2, wd_factor, eps
+    exp_avg.mul_(beta1_decay).add_(grad, alpha=1.0 - beta1)
+    exp_avg_sq.mul_(beta2_decay).addcmul_(grad, grad, value=1.0 - beta2)
+    master.mul_(master_decay)
+    denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
+    master.addcdiv_(exp_avg, denom, value=-step_size)
+    new_high, new_remainder = split_fp32(master)
+    write_unless_skipped(p_high, new_high, skip)
+    write_unless_skipped(remainder, new_remainder, skip)
+    torch.autograd.graph.increment_version(p)
+
+
+def _stash_remainder_state(optimizer: "AdamWBF16", state_dict: dict) -> None:
+    """torch's ``load_state_dict`` casts every floating state tensor to its parameter's dtype and moves every other to
+    its device, which would turn a remainder master's int16 remainder and fp32 moments into bf16. Keep the saved
+    tensors of those parameters for :func:`_restore_remainder_state`, which puts them back as saved."""
+    saved_state = state_dict["state"]
+    stash = {}
+    for saved_group, group in zip(state_dict["param_groups"], optimizer.param_groups, strict=False):
+        for saved_id, p in zip(saved_group["params"], group["params"], strict=False):
+            if is_remainder_master(p) and saved_id in saved_state:
+                stash[p] = {key: value for key, value in saved_state[saved_id].items() if torch.is_tensor(value)}
+    optimizer._exact_state = stash
+
+
+def _restore_remainder_state(optimizer: "AdamWBF16") -> None:
+    stash, optimizer._exact_state = optimizer._exact_state, {}
+    for p, saved in stash.items():
+        state = optimizer.state[p]
+        local = to_local(p)
+        for key, value in saved.items():
+            if key != "step":
+                state[key] = value.to(device=local.device)
+
+
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """AdamW with stochastic rounding for bf16 and a fused step for contiguous CUDA shards. ``HALO_FUSED_FP32_ADAMW=0``
     keeps fp32 shards on the eager update."""
@@ -502,6 +680,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._use_triton = use_triton
         self._fused_fp32 = use_triton and env_flag("HALO_FUSED_FP32_ADAMW", default=True)
         self._grad_scale: Tensor | None = None
+        self._exact_state: dict[Tensor, dict[str, Tensor]] = {}
+        self.register_load_state_dict_pre_hook(_stash_remainder_state)
+        self.register_load_state_dict_post_hook(_restore_remainder_state)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -532,21 +713,33 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
+                remainder = is_remainder_master(p)
                 if not state:
                     state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p)
-                    state["exp_avg_sq"] = torch.zeros_like(p)
+                    if remainder:
+                        state.update(new_remainder_state(p))
+                    else:
+                        state["exp_avg"] = torch.zeros_like(p)
+                        state["exp_avg_sq"] = torch.zeros_like(p)
                 state["step"] += 1
                 if p.grad is None:
                     continue
 
                 tensors = None
                 if p.is_cuda and (
-                    (p.dtype == torch.bfloat16 and self._use_triton) or (p.dtype == torch.float32 and self._fused_fp32)
+                    (p.dtype == torch.bfloat16 and self._use_triton and not remainder)
+                    or (p.dtype == torch.float32 and self._fused_fp32)
+                    or (remainder and self._use_triton and self._fused_fp32)
                 ):
-                    tensors = _local_shards(p, state)
+                    tensors = _remainder_shards(p, state) if remainder else _local_shards(p, state)
                     local_shape = tensors[0].shape
-                    if p.dtype == torch.float32 and not all(
+                    if remainder:
+                        # The weight and gradient keep the run's dtypes; the moments and the remainder their own.
+                        exact = all(t.shape == local_shape and t.is_contiguous() and t.device == p.device for t in tensors)
+                        exact = exact and tensors[2].dtype == tensors[3].dtype == torch.float32
+                        exact = exact and tensors[4].dtype == torch.int16 and tensors[1].dtype in _FUSED_GRAD_DTYPES
+                        tensors = tensors if exact else None
+                    elif p.dtype == torch.float32 and not all(
                         t.dtype == p.dtype and t.device == p.device and t.shape == local_shape and t.is_contiguous()
                         for t in tensors
                     ):
@@ -563,6 +756,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
+                if remainder:
+                    _eager_adam_remainder_step(
+                        p, state, step_size, bc2_sqrt, eps, wd_factor, beta1, beta2, grad_scale, skip
+                    )
+                    continue
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
                         p,
@@ -622,7 +820,10 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         weight_decay=args.weight_decay,
     )
     if is_global_main_process():
-        bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
+        remainder_count = sum(p.numel() for g in grouped for p in g["params"] if is_remainder_master(p))
+        bf16_params = [
+            p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16 and not is_remainder_master(p)
+        ]
         bf16_count = sum(p.numel() for p in bf16_params)
         fp32_count = sum(p.numel() for g in grouped for p in g["params"] if p.dtype == torch.float32)
         launch_device = next((p.device for p in bf16_params if p.is_cuda), None)
@@ -637,4 +838,9 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params ({fp32_step})"
         )
+        if remainder_count:
+            logger.warning(
+                f"✓ AdamWBF16 optimizer: {remainder_count / 1e6:.1f}M expert params are bf16 weights with an int16 "
+                f"remainder (fp32 master, fp32 moments, {'fused step' if optimizer._fused_fp32 else 'eager step'})"
+            )
     return optimizer
