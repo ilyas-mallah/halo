@@ -70,6 +70,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
     # ``HALO_EP_QUACK_GEMM`` read when the layer is built; active once the first warm-up agreed on every rank.
     _quack_gemm_mode = "off"
     _quack_active = False
+    _quack_warm_error: str | None = None
     _quack_active_before_recompute = False
     # ``HALO_EP_QUACK_RECOMPUTE`` read at layer build: the hybrid layer may run with the recompute.
     _quack_recompute = True
@@ -403,8 +404,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 self._gptoss_glu,
                 recompute=self._quack_recomputes(),
             )
-        except Exception:
-            logger.exception("HALO_EP_QUACK_GEMM: a quack kernel failed to compile or run on this rank")
+        except Exception as exc:
+            self._quack_warm_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            logger.exception(
+                "HALO_EP_QUACK_GEMM: a quack kernel failed to compile or run on this rank: %s", self._quack_warm_error
+            )
             return False
         return True
 
@@ -422,7 +426,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
         elif reason == _QUACK_SUPERSEDED or (self._quack_gemm_mode == "auto" and reason is not None):
             level, outcome = logging.WARNING, f"{mode} keeps the default expert GEMMs: {reason}"
         else:
-            why = reason or "a quack kernel failed on at least one rank, see that rank's log"
+            why = reason or (
+                f"a quack kernel failed on this rank: {self._quack_warm_error}"
+                if self._quack_warm_error
+                else "a quack kernel failed on another rank, see that rank's log"
+            )
             level, outcome = logging.ERROR, f"{mode} FELL BACK to the default expert GEMMs: {why}"
             if self._quack_recomputes():
                 outcome += " (the expert activation recompute stays on, on the default GEMMs)"

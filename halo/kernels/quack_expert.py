@@ -121,6 +121,12 @@ def varlen_k_gemm(a_t: torch.Tensor, b: torch.Tensor, cu: torch.Tensor, *, tuned
 def gate_up_epilogue(x, w_int, cu, bias_int, *, tuned: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """One varlen GEMM over the interleaved weight: the biased preactivation ``h`` and the clamped GLU ``y``."""
     rows, width = x.shape[0], w_int.shape[-1]
+    if rows in (bias_int.shape[0], width):
+        # quack 0.6.4 `_infer_kind` reads the [E, N] bias as a tile when rows == E and cannot tell row from column when
+        # rows == N, and a varlen launch has no tile loads: the plain GEMM takes the bias explicitly, the Triton GLU follows.
+        # Alternative (needs a device to verify): `ops={"bias": RowVecLoad("bias")}` on the epilogue pins the operand.
+        h = varlen_m_gemm(x, w_int, cu, bias=bias_int, tuned=tuned)
+        return h, interleaved_glu_forward(h, GluCombine.gptoss(_ALPHA, _LIMIT))
     h = torch.empty(rows, width, device=x.device, dtype=x.dtype)
     y = torch.empty(rows, width // 2, device=x.device, dtype=x.dtype)
     swiglu_oai_limit_bias_mod(x, w_int, None, out={"D": h, "postact": y}, cu_seqlens_m=cu, tuned=tuned, bias=bias_int)
@@ -286,6 +292,7 @@ def warm_quack_expert(
     size, an uneven set with an empty group and a total that is no tile multiple. Zero operands, grad on. The compile
     key carries no row count (the churn probe of the bench): these cover every dispatch. ``recompute`` runs the
     recompute Function, which also launches the stride 2 Triton GLU forward in backward."""
+    # The one row a group set has `experts` rows, the count `gate_up_epilogue` hands to the plain GEMM (see its guard).
     for sizes in ([1] * experts, [129] * experts, [3, 0, 131, 1][:experts] + [1] * max(0, experts - 4)):
         rows = sum(sizes)
         offs = torch.cumsum(torch.tensor(sizes, device=device, dtype=torch.int64), 0).to(torch.int32)
