@@ -153,18 +153,20 @@ system-turn line stating the episode's `reasoning_effort`, which the hub templat
 ## Expert placement
 
 `HALO_EP_PLACEMENT_WARMUP=N` counts each EP layer's routing for the first `N` steps. At the next optimizer boundary
-every rank fits one table a layer, which hands the busiest experts to the lightest ranks (`place_greedily`), and
-matches each layer's rank blocks to ranks by the load carried from earlier layers, so no rank piles up the busy blocks
-of every layer and the activations a rank saves stay level. The expert weights and their optimizer rows move once with
-an all to all. The router keeps its own ids; the layer maps them to slots after the load is recorded, which is a
-permutation of which rank computes an expert, so each expert's GEMM reads the same rows in the same order.
+every rank fits one table a layer (`place_keeping_rows`): each expert stays in its own local row (`e % experts_per_rank`)
+and a rank holds one expert of each such class, the heaviest of a class going to the rank that has carried the least, so
+the optimizer's stochastic rounding noise, keyed by the element's offset in the local shard, stays with the expert. Each
+layer's rank blocks are then matched to ranks by the load carried from earlier layers, so no rank piles up the busy
+blocks of every layer and the activations a rank saves stay level. The expert weights and their optimizer rows move once
+with an all to all. The router keeps its own ids; the layer maps them to slots after the load is recorded, which only
+permutes which rank computes an expert, so each expert's GEMM reads the same rows in the same order.
 
 What the permutation moves: the grouping of the per token sum (an expert output joins its rank's partial before the
-ranks' partials are added), and the stochastic rounding noise of a bf16 expert weight, which `AdamWBF16` keys by the
-element's offset in the local shard. Nothing else.
+ranks' partials are added). The rounding noise does not move, and nothing else does (`HALO_EP_PLACEMENT_PROBE=1` logs the
+loss of the fit step's batch before and after the move).
 
 The plan runs once, on every rank, before any row moves (`halo/trainers/parallelism/expert_placement.py`). It takes the
-reserved peak the rank measured over the warm-up, adds the activations that follow the load a rank carries (its placed
+reserved peak the rank measured over the warm-up, adds the activations (the reserved peak less the static state) that follow the load a rank carries (its placed
 load over its contiguous load, summed over the layers) and the tokens a forward may carry beyond what the warm-up saw,
 then the device memory outside torch's allocator and four copies of the largest tensor the move sends. It admits only
 below 95 percent of the card. A refusal on any rank, an expert tensor outside plain unquantized rows, a gradient still
