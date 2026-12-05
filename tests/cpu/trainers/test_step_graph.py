@@ -14,6 +14,7 @@ from halo.model_loading.liger import sync_free_cross_entropy
 from halo.trainers.loop import step_graph
 from halo.trainers.loop.step_graph import EAGER_STEPS, StepGraphMixin, unreplayable_reason
 from halo.trainers.metrics.world_metrics import WorldMetrics
+from halo.trainers.sft import DistributedSFTTrainer
 
 
 class _Graph:
@@ -492,8 +493,6 @@ def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkey
 
 def test_the_sft_trainer_declares_the_step_graph_on_its_own_class():
     """``unreplayable_reason`` reads the class's own dict, so a merge that drops the line turns every SFT run eager."""
-    from halo.trainers.sft import DistributedSFTTrainer
-
     assert vars(DistributedSFTTrainer).get("SUPPORTS_STEP_GRAPH") is True
 
 
