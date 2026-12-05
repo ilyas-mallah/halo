@@ -69,7 +69,9 @@ def _template() -> tuple[bytes, list[tuple[int, int]]] | None:
         found = [
             at
             for at in range(len(headers[0]) - 7)
-            if all(struct.unpack_from("<q", header, at)[0] == value for header, value in zip(headers, triple, strict=True))
+            if all(
+                struct.unpack_from("<q", header, at)[0] == value for header, value in zip(headers, triple, strict=True)
+            )
         ]
         if not found:
             return None
@@ -85,8 +87,7 @@ def _template() -> tuple[bytes, list[tuple[int, int]]] | None:
 
 
 def message_header(rows: int, ids: int, lengths: int) -> bytes | None:
-    """The bytes before the body of the record batch of ``rows`` packed rows of ``ids`` ids made of ``lengths`` documents,
-    """
+    """The bytes before the body of the record batch of ``rows`` packed rows of ``ids`` ids of ``lengths`` documents."""
     found = _template()
     if found is None:
         return None
@@ -159,7 +160,11 @@ def write(
         if first == end:
             return 0
         return lib.native_pack_plan(
-            unit_lengths.ctypes.data + 4 * first, end - first, seq_length, orders[index].ctypes.data, in_bins[index].ctypes.data
+            unit_lengths.ctypes.data + 4 * first,
+            end - first,
+            seq_length,
+            orders[index].ctypes.data,
+            in_bins[index].ctypes.data,
         )
 
     with ThreadPoolExecutor(max(1, min(workers, windows))) as pool:
