@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.lanes import current_lane
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -50,8 +51,8 @@ def _release_uninitialized_memory_fill() -> None:
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
-    grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        ctx.dispatcher.backend.contiguous_input(grad_recv_x), grad_recv_topk_weights, ctx.handle
+    grad_x, grad_topk_weights = ctx.backend.dispatch_backward(
+        ctx.backend.contiguous_input(grad_recv_x), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -60,7 +61,7 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    grad_x = ctx.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -75,10 +76,12 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
+        backend = dispatcher.backend
+        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
         ctx.dispatcher = dispatcher
+        ctx.backend = backend
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
@@ -94,10 +97,12 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = dispatcher.backend.contiguous_input(x)
+        backend = dispatcher.backend
+        x = backend.contiguous_input(x)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        combined_x = backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
+        ctx.backend = backend
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         return combined_x
@@ -121,8 +126,10 @@ class ReplayDispatchFunction(torch.autograd.Function):
         cached_recv_topk_idx,
         cached_recv_topk_weights,
         cached_handle,
+        backend=None,
     ):
         ctx.dispatcher = dispatcher
+        ctx.backend = backend or dispatcher.backend
         ctx.handle = cached_handle
         ctx.input_dtype = x.dtype
         return cached_recv_x, cached_recv_topk_idx, cached_recv_topk_weights, cached_handle
@@ -130,22 +137,23 @@ class ReplayDispatchFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None, None, None
+        return grad_x, None, grad_topk_weights, None, None, None, None, None, None
 
 
 class ReplayCombineFunction(torch.autograd.Function):
     """A combine replayed from its cached result during the GC recompute; its backward is the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x):
+    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, backend=None):
         ctx.dispatcher = dispatcher
+        ctx.backend = backend or dispatcher.backend
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None
+        return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -162,7 +170,8 @@ class DeepEPDispatcher:
         self.spans_domains = ep_config.spans_domains
         self._noop = self.ep_size <= 1
         self._live = False
-        self.backend: DeepEPBackend | None = None
+        # One backend per micro batch lane; lane 0 is the only one outside a two sequence forward.
+        self._backends: dict[int, DeepEPBackend] = {}
 
         if self._noop:
             if is_global_main_process():
@@ -174,6 +183,22 @@ class DeepEPDispatcher:
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
+
+    @property
+    def backend(self) -> DeepEPBackend | None:
+        """The current lane's backend, built on a lane's first call: its buffer is the lane's own."""
+        lane = current_lane()
+        backend = self._backends.get(lane)
+        if backend is None and lane and not self._noop:
+            backend = self._backends[lane] = build_ep_backend(self, self.ep_config.ep_buffer_backend, lane=lane)
+        return backend
+
+    @backend.setter
+    def backend(self, value: DeepEPBackend | None) -> None:
+        if value is None:
+            self._backends.pop(0, None)
+        else:
+            self._backends[0] = value
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →
@@ -201,6 +226,7 @@ class DeepEPDispatcher:
                 slot["recv_topk_idx"],
                 slot["recv_topk_weights"],
                 slot["handle"],
+                slot["backend"],
             )
             return (*replayed, slot["recv_counts"])
         self._ensure_buffer(x.shape[0], topk_idx.shape[1])
@@ -211,6 +237,7 @@ class DeepEPDispatcher:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
             slot.update(
+                backend=self.backend,
                 recv_x=recv_x.detach(),
                 recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
@@ -249,8 +276,9 @@ class DeepEPDispatcher:
                 # Unread by the layer's backward: a one element stride 0 tensor of the output's shape stands in for it.
                 shape, dtype, device = slot["combined_spec"]
                 combined = torch.empty_strided(shape, (0,) * len(shape), dtype=dtype, device=device)
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, combined)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, combined, slot["backend"])
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+        slot.update(backend=self.backend)
         if getattr(owner, "combined_output_unread", False):
             slot.update(combined_spec=(combined.shape, combined.dtype, combined.device))
         else:
@@ -264,7 +292,8 @@ class DeepEPDispatcher:
             return
         self._live = False  # first, against re-entry
         _live_dispatchers.pop(id(self), None)
-        self.backend.destroy(free_buffer=free_buffer)
+        for backend in list(self._backends.values()):
+            backend.destroy(free_buffer=free_buffer)
 
     def __del__(self, _is_finalizing=sys.is_finalizing):
         # Interpreter teardown can clear this module's globals before the finalizer runs, so the

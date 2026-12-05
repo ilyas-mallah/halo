@@ -131,8 +131,11 @@ class _ElasticArena(_Arena):
     """A DeepEP V2 ``ElasticBuffer``: receive-side and grow-only, ``ep_size × tokens/rank × (2·hidden + 4·top_k)``;
     shared only under the capacity dedup, which fixes one capacity for the whole forward."""
 
-    def __init__(self, group, key: tuple, padded_hidden: int, num_topk: int, num_qps: int, deterministic: bool):
+    def __init__(
+        self, group, key: tuple, padded_hidden: int, num_topk: int, num_qps: int, deterministic: bool, lane: int = 0
+    ):
         super().__init__(group, key)
+        self.lane = lane
         self.padded_hidden = padded_hidden
         self.num_topk = num_topk
         self.num_qps = num_qps
@@ -279,8 +282,10 @@ class _ElasticBackend(DeepEPBackend):
 
     _arena: _ElasticArena | None
 
-    def __init__(self, dispatcher: DeepEPDispatcher):
+    def __init__(self, dispatcher: DeepEPDispatcher, lane: int = 0):
         super().__init__(dispatcher)
+        # A lane above 0 is a micro batch of the two sequence forward, which sends through a buffer of its own.
+        self._lane = lane
         self._num_topk = 0
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
@@ -303,8 +308,10 @@ class _ElasticBackend(DeepEPBackend):
             self._arena.release(free_buffer=True)
             self._arena = None
         if self._arena is None:
+            # Lane 0 keeps the key it has always had; another lane's buffer is shared by that lane's layers alone.
+            lane_key = (self._lane,) if self._lane else ()
             self._arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
+                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic, *lane_key
             )
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
@@ -528,13 +535,16 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x
 
 
-def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBackend:
-    """A legacy one is checked against the dispatch group first, the backstop for a hand-built ``EPConfig``."""
+def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str, lane: int = 0) -> DeepEPBackend:
+    """A legacy one is checked against the dispatch group first, the backstop for a hand-built ``EPConfig``. A lane above
+    0 (the two sequence forward) takes the elastic backend, whose buffers are built per call shape."""
     if backend not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
         raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
+    if lane and backend == "legacy":
+        raise ValueError("The legacy DeepEP buffer is one chunked pipeline per group and cannot serve a second lane.")
     if backend != "legacy":
-        return _ElasticBackend(dispatcher)
+        return _ElasticBackend(dispatcher, lane)
     reject_legacy_backend_topology(
         dispatcher.ep_size,
         is_cross_node=dispatcher.spans_domains,
