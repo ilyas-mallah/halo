@@ -3,18 +3,22 @@ stock."""
 
 import logging
 
+import torch
+
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.optimizers.adamw_bf16 import adamw_bf16_optimizer_from_args
 from halo.optimizers.param_groups import build_tensor_type_grouped_optimizer
-from halo.optimizers.remainder_master import (
-    mark_ep_expert_masters,
-    reject_unsupported_run,
-    remainder_master_enabled,
-)
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     STOCK_ADAMW_OPTIMIZERS,
     optim_name,
     register_custom_optimizers,
+)
+from halo.optimizers.remainder_master import (
+    REMAINDER_MASTER_ENV,
+    mark_remainder_master,
+    reject_unsupported_run,
+    remainder_master_enabled,
 )
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_conflicting_optimizer_choice
@@ -49,6 +53,28 @@ def resolve_bf16_optimizer(explicit: bool | None, config, training_args, *, repl
     return True
 
 
+def mark_ep_expert_masters(model: torch.nn.Module) -> int:
+    """Mark the base expert parameters of every EP layer whose config meets ``fp32_experts`` with remainder masters, and
+    return how many. Run where the optimizer is built, since the loaders may have replaced the Parameter objects the
+    layers marked at construction. A trainable expert parameter that is not bf16 there raises: it would step as a bf16
+    parameter with stochastic rounding, which is neither master."""
+    marked = 0
+    for path, layer in named_ep_layers(model):
+        if not layer.ep_config.remainder_master_experts:
+            continue
+        for name, param in layer._base_expert_named_params():
+            if not param.requires_grad:
+                continue
+            if param.dtype != torch.bfloat16:
+                raise RuntimeError(
+                    f"{REMAINDER_MASTER_ENV}=1: {path}.{name} is {param.dtype}, not the bf16 a remainder master "
+                    f"stores. Unset {REMAINDER_MASTER_ENV}."
+                )
+            mark_remainder_master(param)
+            marked += param.numel()
+    return marked
+
+
 def build_optimizer(
     model,
     args,
@@ -61,9 +87,10 @@ def build_optimizer(
 ):
     """The toolkit's optimizer for this run, or ``None`` where the base Trainer's stock build applies."""
     optim = optim_name(args.optim)
-    if has_ep_layers and remainder_master_enabled():
-        mark_ep_expert_masters(model)
-    reject_unsupported_run(model, args, bf16_optimizer=bf16_optimizer)
+    if remainder_master_enabled():
+        if has_ep_layers:
+            mark_ep_expert_masters(model)
+        reject_unsupported_run(model, args, bf16_optimizer=bf16_optimizer)
     if bf16_optimizer:
         return adamw_bf16_optimizer_from_args(model, args, decay_parameters)
     if optim in NAMED_OPTIMIZER_BUILDERS:

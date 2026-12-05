@@ -16,7 +16,6 @@ from halo.optimizers.remainder_master import (
     canonical_fp32,
     join_fp32,
     is_remainder_master,
-    mark_ep_expert_masters,
     mark_remainder_master,
     master_fp32,
     reject_unsupported_run,
@@ -24,6 +23,8 @@ from halo.optimizers.remainder_master import (
     split_fp32,
 )
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
+from halo.trainers.construction import optimizer_selection
+from halo.trainers.construction.optimizer_selection import mark_ep_expert_masters
 from tests.common.repo import probe_findings
 from tests.cpu.optimizers.test_adamw_bf16_fused_launch import _compiled_asm, _CudaParameter
 
@@ -449,8 +450,6 @@ def test_unmarked_optimizer_state_keeps_its_old_dtype_for_fp32_and_bf16_params()
 
 
 def test_the_optimizer_build_marks_the_experts_of_remainder_layers_and_refuses_a_wrong_dtype(monkeypatch):
-    from halo.distributed.expert_parallel.moe_layer import layer as layer_module
-
     def fake_layer(weight_dtype, remainder=True):
         weight = nn.Parameter(torch.zeros(4, dtype=weight_dtype))
         frozen = nn.Parameter(torch.zeros(4, dtype=weight_dtype), requires_grad=False)
@@ -460,16 +459,16 @@ def test_the_optimizer_build_marks_the_experts_of_remainder_layers_and_refuses_a
         ), weight, frozen
 
     layer, weight, frozen = fake_layer(torch.bfloat16)
-    monkeypatch.setattr(layer_module, "named_ep_layers", lambda model: [("model.layers.0.mlp", layer)])
+    monkeypatch.setattr(optimizer_selection, "named_ep_layers", lambda model: [("model.layers.0.mlp", layer)])
     assert mark_ep_expert_masters(nn.Module()) == 4
     assert is_remainder_master(weight) and not is_remainder_master(frozen)
 
     off, off_weight, _ = fake_layer(torch.bfloat16, remainder=False)
-    monkeypatch.setattr(layer_module, "named_ep_layers", lambda model: [("model.layers.0.mlp", off)])
+    monkeypatch.setattr(optimizer_selection, "named_ep_layers", lambda model: [("model.layers.0.mlp", off)])
     assert mark_ep_expert_masters(nn.Module()) == 0 and not is_remainder_master(off_weight)
 
     wrong, _, _ = fake_layer(torch.float32)
-    monkeypatch.setattr(layer_module, "named_ep_layers", lambda model: [("model.layers.0.mlp", wrong)])
+    monkeypatch.setattr(optimizer_selection, "named_ep_layers", lambda model: [("model.layers.0.mlp", wrong)])
     with pytest.raises(RuntimeError, match="not the bf16"):
         mark_ep_expert_masters(nn.Module())
 
