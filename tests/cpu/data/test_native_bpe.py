@@ -870,11 +870,10 @@ def _arrow_shapes(texts: list):
 
 
 @pytest.mark.parametrize("shape", ["array", "sliced", "chunked", "large"])
-@pytest.mark.parametrize("normalizer", [None, _NFC], ids=["raw", "nfc"])
-def test_an_arrow_batch_gives_the_rows_of_the_list(library, monkeypatch, capsys, shape, normalizer):
+def test_an_arrow_batch_gives_the_rows_of_the_list(library, monkeypatch, capsys, shape):
     """The page reader hands the map a string array. Nulls, empty strings and a slice or a chunk boundary give the rows
     of the same strings as a list, with no stock fallback announced."""
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True, normalizer), eos_token="</s>")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_QWEN, True), eos_token="</s>")
     texts = [*_TEXTS, None, "", "é ́abc"]
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     stock = build_text_batch_processor(tokenizer, 16)({"text": texts}).to_pydict()

@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, load_dataset
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import native_bpe, parquet_pages, text_rows
@@ -28,7 +28,7 @@ from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrateg
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_packed
-from tests.cpu.data.test_native_bpe import _O200K, _TEXTS, _tokenizer
+from tests.cpu.data.test_native_bpe import _QWEN, _TEXTS, _tokenizer
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
@@ -149,8 +149,9 @@ def test_the_pack_inside_the_map_runs_beside_the_tokenizers_load(tmp_path, monke
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="<|end|>").save_pretrained(folder)
-    texts = [text for text in _TEXTS if text and len(text.encode()) <= 384]  # a saved encoder takes no stock rows
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_QWEN, True), eos_token="<|end|>").save_pretrained(folder)
+    # A saved encoder takes no stock row: none holds a piece over the cap, and NFC leaves each row as it is.
+    texts = [t for t in _TEXTS if t and len(t.encode()) <= 384 and normalizers.NFC().normalize_str(t) == t]
     texts *= 2 * PACK_BATCH_ROWS // len(texts) + 1
     pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
     config = PreprocessingConfig(

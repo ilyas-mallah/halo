@@ -23,13 +23,13 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading.tokenizer_backend import DeferredTokenizer
-from tests.cpu.data.test_native_bpe import _O200K, _TEXTS, _tokenizer
+from tests.cpu.data.test_native_bpe import _NFC, _QWEN, _TEXTS, _tokenizer
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
 
 def test_a_deferred_tokenizer_loads_at_first_use_and_is_that_tokenizer(tmp_path):
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(tmp_path)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_QWEN, True)).save_pretrained(tmp_path)
     loads = []
     tokenizer = DeferredTokenizer(lambda: loads.append(1) or PreTrainedTokenizerFast.from_pretrained(tmp_path))
     assert type(tokenizer) is DeferredTokenizer and not loads
@@ -43,7 +43,6 @@ def test_a_deferred_tokenizer_loads_at_first_use_and_is_that_tokenizer(tmp_path)
     assert asked("ab cd")["input_ids"] == ids and type(asked) is PreTrainedTokenizerFast and loads == [1]
 
 
-_NFC = {"type": "NFC"}
 _DECOMPOSED = "cafe" + chr(0x301) + " au lait"
 
 
@@ -53,12 +52,12 @@ def bake(request, tmp_path, monkeypatch):
     lists for each page map whether it ran beside the load and whether its rows were kept. A parameter gives the
     tokenizer's normalizer and more texts for the file, which holds no other row that normalizer changes.
     ``run.stock()`` gives the rows of the stock read's map."""
-    normalizer, extra = getattr(request, "param", (None, ()))
+    normalizer, extra = getattr(request, "param", (_NFC, ()))
     nfc = normalizers.NFC().normalize_str
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
     folder = tmp_path / "tokenizer"
-    backend = _tokenizer(_O200K, True, normalizer)
+    backend = _tokenizer(_QWEN, True, normalizer)
     PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|end|>").save_pretrained(folder)
     # A piece over the encoder's 384 byte cap goes to the stock rows, which a saved encoder has no tokenizer for.
     texts = [t for t in _TEXTS if len(t.encode()) <= 384 and (normalizer is None or nfc(t) == t)] * 40 + list(extra)
@@ -153,12 +152,12 @@ def test_a_row_nfc_changes_runs_again_with_the_tokenizer(bake):
 _LONG = "a" * 2000 + " and a tail"
 
 
-@pytest.mark.parametrize("bake", [(None, (_LONG,))], indirect=True)
+@pytest.mark.parametrize("bake", [(_NFC, (_LONG,))], indirect=True)
 def test_a_piece_over_the_cap_runs_again_with_the_tokenizer(bake):
     run, calls = bake
     first, _ = run()
     second, _ = run()
-    encoder = native_bpe.build_native_bpe(_tokenizer(_O200K, True))
+    encoder = native_bpe.build_native_bpe(_tokenizer(_QWEN, True))
     assert encoder.encode([_LONG], None, None, None) is not None, "control: with its tokenizer the row goes stock"
     saved = native_bpe.NativeBpe(encoder.library, None, encoder.tables, "saved")
     assert saved.encode([_LONG], None, None, None) is None, "control: a saved encoder has no tokenizer for it"
@@ -168,7 +167,7 @@ def test_a_piece_over_the_cap_runs_again_with_the_tokenizer(bake):
 def test_a_saved_nfc_encoder_takes_the_rows_nfc_keeps(tmp_path, monkeypatch):
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
-    backend = _tokenizer(_O200K, True, _NFC)
+    backend = _tokenizer(_QWEN, True, _NFC)
     PreTrainedTokenizerFast(tokenizer_object=backend).save_pretrained(tmp_path / "t")
     loaded = native_bpe.build_native_bpe(backend)
     facts = {"tables": native_bpe_tables.tables_name(backend.to_str()), "eos": None}
