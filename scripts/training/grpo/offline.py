@@ -3,20 +3,13 @@
 
 from functools import partial
 
-from datasets import DatasetDict
-
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
-from halo.data.pipeline.coordinated_map import (
-    coordinated_dataset_transform,
-    coordinated_map,
-    resolve_map_num_proc,
-    staged_map,
-)
+from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.render_columns import render_column_checks_across_ranks
@@ -59,28 +52,6 @@ def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_e
         [("completions", completion) for completion in row["completions"]],
     )
     return row
-
-
-def _render_offline_splits(
-    dataset,
-    tokenizer,
-    template_knobs: dict[str, str | None],
-    num_proc: int,
-):
-    """Every split's chat render, ready to be published. The prepared copy is what a later launch reads, so this runs
-    on the load rank alone and maps plainly: a coordinated call inside would hold its peers outside this join."""
-    workers = num_proc if num_proc > 1 else None
-    return DatasetDict(
-        {
-            name: staged_map(
-                split,
-                partial(render_offline_grpo_row, tokenizer=tokenizer, **template_knobs),
-                num_proc=workers,
-                desc="Applying chat templates",
-            )
-            for name, split in dataset.items()
-        }
-    )
 
 
 def _load_kl_reference(
@@ -183,22 +154,12 @@ def main():
 
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
 
-    # Published once: every later launch reads the rendered splits back instead of re-rendering 8192 rows.
-    ds_processed = coordinated_dataset_transform(
+    ds_processed = coordinated_map(
         ds,
-        partial(
-            _render_offline_splits,
-            ds,
-            tokenizer=tokenizer,
-            template_knobs=template_column_kwargs(args),
-            num_proc=map_kwargs["num_proc"],
-        ),
-        "offline GRPO chat render",
-        cache_key_extras={"tokenizer": tokenizer, **template_column_kwargs(args)},
-        functions=(_render_offline_splits, render_offline_grpo_row),
+        partial(render_offline_grpo_row, tokenizer=tokenizer, **template_column_kwargs(args)),
+        desc="Applying chat templates",
+        **map_kwargs,
     )
-    if not isinstance(ds_processed, DatasetDict):
-        raise TypeError(f"offline GRPO chat render published {type(ds_processed).__name__}, not a DatasetDict.")
 
     # Only when the callback will consume it: the prep tokenizes the whole test split.
     generate_dataset = (

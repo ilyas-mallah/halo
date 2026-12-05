@@ -82,16 +82,14 @@ class _RenderMapReached(Exception):
 
 
 def test_main_renders_each_rows_level(monkeypatch, tmp_path):
-    """``main()``'s prepared pass is the one path from the configured level column to the template, over both
-    splits."""
+    """``main()``'s map is the one path from the configured level column to the template."""
     args = OfflineGRPOScriptArguments(dataset="org/offline", reasoning_effort_field="effort")
     config = OfflineGRPOConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none")
-    row = {**ROW, "effort": "high"}
-    splits = DatasetDict(train=Dataset.from_list([row]), test=Dataset.from_list([row]))
+    splits = DatasetDict(train=Dataset.from_list([ROW]), test=Dataset.from_list([ROW]))
     tokenizer = EffortTemplateTokenizer()
 
-    def reach(_dataset, transform, *_args, **kwargs):
-        raise _RenderMapReached(transform, kwargs.get("functions"))
+    def reach(dataset, function, **_kwargs):
+        raise _RenderMapReached(function)
 
     stubs = {
         "parse_script_args": lambda *_: (args, config, ModelArguments(model_name_or_path="local"), SimpleNamespace()),
@@ -103,18 +101,16 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
         "configure_adapter_training": lambda *a, **k: None,
         "_load_kl_reference": lambda *a, **k: None,
         "log_model_info": lambda *a, **k: None,
-        "coordinated_dataset_transform": reach,
+        "coordinated_map": reach,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(offline_script, name, stub)
     with pytest.raises(_RenderMapReached) as reached:
         offline_script.main()
 
-    # The prepared copy's name holds the source of the code that renders it.
-    assert {fn.__name__ for fn in reached.value.args[1]} == {"_render_offline_splits", "render_offline_grpo_row"}
-    prepared = reached.value.args[0]()
-    assert prepared["train"][0]["prompt"] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
-    assert prepared["test"][0]["completions"] == ["<|assistant|>4<|end|>", "<|assistant|>five<|end|>"]
+    render = reached.value.args[0]
+    row = {**ROW, "completions": [list(c) for c in ROW["completions"]], "effort": "high"}
+    assert render(row)["prompt"] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
 
 
 def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, tmp_path):
@@ -136,12 +132,13 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
     )
     config = OfflineGRPOConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none")
     splits = DatasetDict(train=Dataset.from_list([row]), test=Dataset.from_list([row]))
+    maps = []
 
-    def render_the_splits(_dataset, transform, *_args, **_kwargs):
-        return transform()
-
-    def reach_the_generation_map(_dataset, function, **_kwargs):
-        raise _RenderMapReached(function)
+    def reach_the_generation_map(dataset, function, **_kwargs):
+        maps.append(function)
+        if len(maps) == 2:
+            raise _RenderMapReached(function)
+        return dataset
 
     stubs = {
         "parse_script_args": lambda *_: (args, config, ModelArguments(model_name_or_path="local"), SimpleNamespace()),
@@ -153,7 +150,6 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
         "configure_adapter_training": lambda *a, **k: None,
         "_load_kl_reference": lambda *a, **k: None,
         "log_model_info": lambda *a, **k: None,
-        "coordinated_dataset_transform": render_the_splits,
         "coordinated_map": reach_the_generation_map,
     }
     for name, stub in stubs.items():

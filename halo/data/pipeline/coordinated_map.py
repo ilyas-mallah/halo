@@ -9,7 +9,7 @@ import os
 import shutil
 import types
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any
 
 import datasets
@@ -40,7 +40,6 @@ from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_exampl
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
-from halo.log import warn_once
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
@@ -369,7 +368,6 @@ def _cached_map_or_filter(
         worker_fn = _WorkerCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
     else:
         worker_fn = contextlib.nullcontext(fn)
-
     with worker_fn as fn:
         work = _map_or_filter_work(
             operation,
@@ -401,58 +399,6 @@ def coordinated_map(
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
     the function's source and closure do not show."""
     return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
-
-
-_staged_pickle_fallbacks: set[str] = set()
-
-
-def staged_map(
-    dataset: Dataset, map_fn: Callable, desc: str | None = None, num_proc: int | None = None, **map_kwargs
-) -> Dataset:
-    """NOT collective: ``dataset.map`` for a transform that :func:`coordinated_dataset_transform` runs on the load rank
-    alone, where a coordinated call would hold the peers outside its join. It keeps what :func:`coordinated_map` does
-    to a map besides its cache: the callable inherited by forked workers or else pickled once for all of them, and the
-    typed map of a dataset with a ``Json`` column. Where the workers are not forked, a callable their pickler refuses
-    takes ``datasets``' own map, with one warning."""
-    operation_name = f"staged map operation ({desc})" if desc else "staged map operation"
-    reject_self_capturing_fn(map_fn, num_proc, operation_name)
-    pinned = map_kwargs.get("features")
-    json_typed = pinned is None and has_json_columns(dataset)
-    pinned = pinned if pinned is not None and has_json_leaves(pinned) else None
-    if not _maps_in_workers(num_proc) or inspect.iscoroutinefunction(map_fn):
-        work = _map_or_filter_work(
-            "map",
-            dataset,
-            map_fn,
-            desc,
-            map_kwargs,
-            json_typed=json_typed,
-            pinned=pinned,
-            operation_name=operation_name,
-        )
-        return work(num_proc=None)
-    worker_fn = _WorkerCallable(map_fn, map_kwargs.get("fn_kwargs"), operation_name)
-    if not worker_fn.inherited:
-        try:
-            # The one pickle every worker shares, taken here so a callable that cannot take it is found before the map.
-            worker_fn.pickled()
-        except Exception as error:
-            warn_once(
-                logger,
-                _staged_pickle_fallbacks,
-                operation_name,
-                "%s: the callable does not pickle for the workers once (%s: %s); mapping it as datasets does.",
-                operation_name,
-                type(error).__name__,
-                str(error)[:300],
-            )
-            return dataset.map(map_fn, desc=desc, num_proc=num_proc, **map_kwargs)
-    map_kwargs.pop("fn_kwargs", None)
-    with worker_fn as fn:
-        work = _map_or_filter_work(
-            "map", dataset, fn, desc, map_kwargs, json_typed=json_typed, pinned=pinned, operation_name=operation_name
-        )
-        return work(num_proc=num_proc)
 
 
 def coordinated_filter(
@@ -566,20 +512,17 @@ def scratch_dataset_maps(staging_dir: str):
 
 
 def coordinated_dataset_transform(
-    dataset: Dataset | DatasetDict,
-    transform: Callable[[], Dataset | DatasetDict],
+    dataset: Dataset,
+    transform: Callable[[], Dataset],
     operation_name: str,
     cache_key_extras: dict,
-    functions: Sequence[Callable] = (),
-) -> Dataset | DatasetDict:
+) -> Dataset:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
-    fingerprints; a row pipeline's whole prep) once per filesystem scope, publishing it for other ranks and later
-    runs, which then read the prepared copy back instead of remapping. ``transform`` runs on the load rank alone, so
-    it issues no collective: map plainly inside it, which stages into the publication's own scratch directory.
-    ``functions`` are the callables the transform's rows pass through: their source is in the copy's name."""
+    fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
+    load rank alone, so it issues no collective."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
-        ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token, functions)
+        ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
     )
 
     def prepare_into(tmp_path: str) -> None:
@@ -587,7 +530,7 @@ def coordinated_dataset_transform(
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
             transform().save_to_disk(tmp_path)
 
-    def publish_and_load() -> Dataset | DatasetDict:
+    def publish_and_load() -> Dataset:
         publish_cached_download(
             target,
             f"{target}.lock",
@@ -599,11 +542,7 @@ def coordinated_dataset_transform(
         return load_from_disk(target)
 
     result = run_load_rank_first(publish_and_load, operation_name)
-    if isinstance(result, DatasetDict):
-        for split, split_ds in result.items():
-            stamp_cache_key(split_ds, f"{os.path.basename(target)}|{split}")
-    else:
-        stamp_cache_key(result, os.path.basename(target))
+    stamp_cache_key(result, os.path.basename(target))
     return result
 
 
