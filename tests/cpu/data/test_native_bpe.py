@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -86,6 +87,14 @@ def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None, corpus=_CORPU
     return Tokenizer.from_str(json.dumps(spec))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def built_in_the_run():
+    """The tests of the build build in the run; the committed library has its own tests."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(native_bpe.SHIPPED_ENV, "0")
+        yield
+
+
 @pytest.fixture(scope="module")
 def library(tmp_path_factory):
     return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
@@ -133,6 +142,82 @@ def test_split_behaviors_and_a_bos_template(library, behavior, invert, add_bos):
     assert ids.tolist() == [token for row in stock for token in row]
     if add_bos:
         assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
+
+
+def test_a_process_that_may_start_none_builds_the_class_table_itself(monkeypatch):
+    def refused(self, *args, **kwargs):
+        raise AssertionError("daemonic processes are not allowed to have children")
+
+    monkeypatch.setattr(multiprocessing.context.ForkProcess, "start", refused)
+    classes = native_bpe_classes.build_classes(2)
+    assert classes.tobytes() == native_bpe_classes.build_classes(1).tobytes()
+
+
+def _shipped_here() -> bool:
+    return native_bpe_classes.shipped_classes() is not None
+
+
+def test_the_committed_library_is_the_one_these_sources_build():
+    name = compiled_library.library_name(native_bpe._UNITS, native_bpe._FLAGS, native_bpe._HEADERS)
+    committed = sorted(path.name for path in native_bpe_classes.SHIPPED.glob("native_bpe-*.so"))
+    assert committed == [f"{name}.so"], (
+        "rebuild it: python -m halo.data.pipeline.native_bpe_ship, and commit prebuilt/"
+    )
+
+
+def test_the_committed_class_table_is_the_one_the_regex_engine_gives():
+    shipped = native_bpe_classes.shipped_classes()
+    if shipped is None:
+        pytest.skip("no table is committed for this tokenizers and Unicode data version: the run builds its own")
+    assert shipped.tobytes() == native_bpe_classes.build_classes().tobytes()
+
+
+@pytest.mark.skipif(not _shipped_here(), reason="no class table is committed for this tokenizers version")
+def test_a_committed_library_is_loaded_instead_of_built_and_encodes_as_stock(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV, raising=False)
+    handed = []
+    library = native_bpe.build_native_bpe_library(tmp_path, on_reader=handed.append)
+    assert library is not None and library.parent == native_bpe_classes.SHIPPED and handed == [library]
+    assert '"reason": "committed"' in capfd.readouterr().err and not list(tmp_path.iterdir()), "nothing was built"
+    backend = _tokenizer(_TEKKEN, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    stock = [e.ids for e in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    assert native.encode(_TEXTS, None, None, None)[1].tolist() == [t for row in stock for t in row]
+    assert native_bpe_classes.unicode_classes(library).tobytes() == native_bpe_classes.shipped_classes().tobytes()
+    before = sorted(native_bpe_classes.SHIPPED.iterdir())
+    monkeypatch.setattr(native_bpe.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert native_bpe.build_native_bpe(backend, str(library), text=backend.to_str()) is not None
+    assert sorted(native_bpe_classes.SHIPPED.iterdir()) == before, "a launch writes nothing in the tree"
+    assert list(tmp_path.glob("tables-*.npz")), "its tables are cached in the temp directory"
+
+
+def test_a_committed_library_that_does_not_load_is_built_in_the_run_and_says_so(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV)
+    real = compiled_library.load_library
+
+    def refuse(path):
+        if native_bpe_classes.SHIPPED in path.parents:
+            raise OSError("wrong ELF class")
+        return real(path)
+
+    monkeypatch.setattr(compiled_library, "load_library", refuse)
+    library = native_bpe.build_native_bpe_library(tmp_path)
+    err = capfd.readouterr().err
+    assert library is not None and library.parent.parent == tmp_path, "built here"
+    assert "WARNING native_bpe does not use the committed" in err and "wrong ELF class" in err
+    assert '"reason": "built"' in err
+
+
+def test_the_committed_library_is_not_used_when_turned_off_or_when_the_class_table_is_not_committed(
+    monkeypatch, tmp_path
+):
+    built = native_bpe.build_native_bpe_library(tmp_path / "off")  # turned off by the module's fixture
+    assert built is not None and built.parent.parent == tmp_path / "off"
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV)
+    monkeypatch.setattr(native_bpe_classes, "shipped_classes", lambda: None)
+    monkeypatch.setattr(native_bpe, "shipped_classes", lambda: None)
+    built = native_bpe.build_native_bpe_library(tmp_path / "no-table")
+    assert built is not None and built.parent.parent == tmp_path / "no-table"
 
 
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch, capsys):
@@ -336,6 +421,73 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
             break
         time.sleep(0.1)
     assert not _running(child)
+
+
+def test_the_reader_is_handed_on_while_the_class_table_still_builds(monkeypatch, tmp_path):
+    marker, real = tmp_path / "handed-on", native_bpe.save_classes
+
+    def slow_classes(library):  # holds the class table until the reader has been handed on
+        for _ in range(300):
+            if marker.exists():
+                break
+            time.sleep(0.1)
+        return real(library)
+
+    def hand_on(reader):
+        assert reader.name == "native_bpe_json-alone.so" and reader.parent.name.endswith(f".work-{os.getpid()}")
+        lib = native_bpe._load_reader(str(reader))
+        assert lib.native_bpe_parse and not hasattr(lib, "native_bpe_open"), "the reader and nothing else"
+        marker.write_text("1")
+
+    monkeypatch.setattr(native_bpe, "save_classes", slow_classes)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on)
+    assert built is not None and marker.exists() and native_bpe_classes.classes_file(built).is_file()
+    assert native_bpe._load(str(built)).native_bpe_open and native_bpe._load_reader(str(built)).native_bpe_parse
+    marker.unlink()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on) == built
+    assert not marker.exists(), "a library that is reused is not handed on"
+
+
+def test_the_units_compile_at_once_and_a_failing_one_fails_the_build(monkeypatch, tmp_path, capsys):
+    fake = tmp_path / "cc"  # the unit of the reader fails; the others would finish after it
+    fake.write_text(
+        '#!/bin/sh\nfor a; do case "$a" in *native_bpe_json.c) echo broken >&2; exit 3;; esac; done\nsleep 20\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    start = time.monotonic()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    assert time.monotonic() - start < 10, "the other units were stopped, not waited for"
+    assert "exited 3" in capsys.readouterr().err
+
+
+def test_a_library_built_in_a_process_that_may_start_none_makes_its_class_table_itself(monkeypatch, tmp_path):
+    class Refused:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("daemonic processes are not allowed to have children")
+
+    refusing = types.SimpleNamespace(Pipe=lambda duplex: (1, 2), Process=Refused)
+    monkeypatch.setattr(compiled_library, "get_context", lambda method: refusing)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s")
+    assert built is not None and native_bpe_classes.classes_file(built).is_file()
+
+
+def test_a_build_with_no_helper_does_not_spin_while_the_compiler_runs(monkeypatch, tmp_path):
+    fake = tmp_path / "cc"
+    fake.write_text('#!/bin/sh\nsleep 0.5\nwhile [ "$1" != -o ]; do shift; done\necho junk > "$2"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    source = tmp_path / "unit.c"
+    source.write_text("int x;\n")
+    polls, real = [0], subprocess.Popen.poll
+
+    def counting(self, *args, **kwargs):
+        polls[0] += 1
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "poll", counting)
+    compiled_library.build_library((source,), (("-c",), ("-shared",)), tmp_path / "s")
+    assert polls[0] < 1000, "it looked at the compiler a few hundred times in half a second, not tens of thousands"
 
 
 def test_a_failed_class_table_stops_the_compiler(monkeypatch, tmp_path):
@@ -723,7 +875,7 @@ def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(librar
     native = native_bpe.NativeBpe(ahead.library, backend, ahead.tables, None)
     column = pa.chunked_array([pa.array(["quick<|new|>fox"])])
     entered, release = threading.Event(), threading.Event()
-    encode = native.lib.native_bpe_encode_arrow
+    encode = native.lib.native_bpe_encode_column
 
     def pause_first(model, *args):
         if not entered.is_set():
@@ -737,7 +889,7 @@ def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(librar
     def encode_rows():
         return native.encode_arrow(column, None, None, 2, with_mask=False)
 
-    monkeypatch.setattr(native.lib, "native_bpe_encode_arrow", pause_first)
+    monkeypatch.setattr(native.lib, "native_bpe_encode_column", pause_first)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(encode_rows)
         try:
@@ -806,13 +958,15 @@ def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
     assert table["input_ids"].combine_chunks().values.to_numpy().tolist() == stock
 
 
-def test_the_class_table_is_the_one_a_whole_range_scan_gives():
-    """The union scan covers every class, so its table is the table six scans of the whole range give."""
-    union = native_bpe_classes.build_classes()
+@pytest.mark.parametrize("shards", [1, 3, 4])
+def test_the_class_table_is_the_one_a_whole_range_scan_gives(shards):
+    """The union scan covers every class and blocks of code points are independent, so a sharded table is the one six
+    scans of the whole range give."""
+    built = native_bpe_classes.build_classes(shards)
     direct = np.zeros(0x110000, dtype=np.uint8)
     for bit in range(len(native_bpe_classes.CLASSES)):
         direct[native_bpe_classes._class_points(bit)] |= 1 << bit
-    assert np.array_equal(union, direct)
+    assert np.array_equal(built, direct)
 
 
 def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, caplog):
@@ -820,12 +974,31 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     backend = _tokenizer(_TEKKEN, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     rows = ["a" * 400 if i == 127 else f"sample row {i}" for i in range(1300)]
-    column = pa.chunked_array([pa.array(rows)])
+    first = pa.array(["ignored first", *rows[:900], "ignored last"]).slice(1, 900)
+    empty = pa.array([], type=pa.string())
+    column = pa.chunked_array([empty, first, empty, pa.array(rows[900:])])
     table = native.encode_arrow(column, 21, 17, 4, with_mask=True)
     expected = [e.ids[:21] + [17] for e in backend.encode_batch_fast(rows, add_special_tokens=False)]
     assert table["input_ids"].to_pylist() == expected
     assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
     assert "stock fallback" not in caplog.text
+
+
+def test_arrow_validates_each_live_row_even_after_the_token_cap(library, capsys):
+    backend = _tokenizer(_TEKKEN, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    compiled_library.report_unavailable.cache_clear()
+    offsets = pa.py_buffer(np.array([0, 3, 5, 6], dtype=np.int32))
+    # The null row holds invalid bytes, and the next code point straddles the two live rows.
+    raw = pa.py_buffer(b"\xed\xa0\x80a\xc3\xa9")
+    chunk = pa.Array.from_buffers(pa.string(), 3, [pa.py_buffer(b"\x06"), offsets, raw])
+    assert native.encode_arrow(pa.chunked_array([chunk]), 1, None, 2, with_mask=False) is None
+    assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
+
+    valid_offsets = pa.py_buffer(np.array([0, 3, 6, 6], dtype=np.int32))
+    valid = pa.Array.from_buffers(pa.string(), 3, [pa.py_buffer(b"\x06"), valid_offsets, raw])
+    table = native.encode_arrow(pa.chunked_array([valid]), 1, None, 2, with_mask=False)
+    assert table["input_ids"].to_pylist() == [backend.encode("aé", add_special_tokens=False).ids[:1]]
 
 
 if __name__ == "__main__":

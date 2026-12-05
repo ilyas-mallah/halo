@@ -27,7 +27,7 @@ _CHUNK_PATH, _CHUNK_OFFSET, _CHUNK_META, _CHUNK_CRYPTO, _CHUNK_ENCRYPTED_META = 
 # the group's; statistics, page index and bloom filter offsets are dropped.
 _META_KEPT = (1, 2, 3, 4, 8)
 _META_VALUES, _META_UNCOMPRESSED, _META_COMPRESSED, _META_DATA_OFFSET, _META_DICTIONARY_OFFSET = 5, 6, 7, 9, 11
-_PAGE_TYPE, _PAGE_UNCOMPRESSED, _PAGE_COMPRESSED, _PAGE_V1, _PAGE_V2 = 1, 2, 3, 5, 8
+_PAGE_TYPE, _PAGE_UNCOMPRESSED, _PAGE_COMPRESSED, _PAGE_V1, _DICTIONARY_HEADER, _PAGE_V2 = 1, 2, 3, 5, 7, 8
 _ARROW_SCHEMA = b"ARROW:schema"
 _HEADER_READ = 1 << 10  # the first read of a page header; one carrying long statistics is read again, larger
 _HEADER_MAX = 1 << 24
@@ -45,6 +45,12 @@ class _Page:
     end: int  # where the body ends
     decoded: int  # header and decompressed body
     values: int
+    body: int = 0  # where the body starts, after the header
+    compressed: int = 0  # body bytes in the file
+    uncompressed: int = 0  # body bytes once decompressed
+    encoding: int = -1  # the page's value encoding
+    levels: int = -1  # the encoding of its definition levels, for a data page v1
+    v1: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,52 @@ class PageGroupReader:
         if table.num_rows != expected:
             raise Uncovered(f"the groups decode to {table.num_rows} rows where the footer holds {expected}")
         return table
+
+    def native_plan(self) -> tuple[list[dict], list[tuple[int, int]]]:
+        """The pages of every column chunk for the native decoder (native_parquet.py), row group major, then column, a
+        dictionary page before its data pages, and for each data page the (row group, column) it fills. Raises
+        :class:`Uncovered` for a column that is not a flat string or binary one, a codec other than Snappy or none, or a page
+        that is not a data page v1."""
+        descriptors = self.file.schema
+        for column, field in enumerate(self.schema):
+            if not (pa.types.is_string(field.type) or pa.types.is_binary(field.type)):
+                raise Uncovered(f"column {field.name} is not a string or binary column")
+            if (
+                descriptors.column(column).physical_type != "BYTE_ARRAY"
+                or descriptors.column(column).max_definition_level > 1
+            ):
+                raise Uncovered(f"column {field.name} is not a flat byte array column")
+        pages: list[dict] = []
+        owners: list[tuple[int, int]] = []
+        for row_group, chunks in enumerate(self._chunks):
+            for column, (dictionary, data_pages) in enumerate(chunks):
+                codec = self.file.metadata.row_group(row_group).column(column).compression
+                if codec not in ("SNAPPY", "UNCOMPRESSED"):
+                    raise Uncovered(f"column {self.schema.field(column).name} is compressed with {codec}")
+                max_def = descriptors.column(column).max_definition_level
+                dictionary_at = -1
+                for page in ((dictionary,) if dictionary else ()) + tuple(data_pages):
+                    if not page.v1:
+                        raise Uncovered("a data page v2")
+                    is_dictionary = page is dictionary
+                    if is_dictionary:
+                        dictionary_at = len(pages)
+                    pages.append(
+                        {
+                            "body": page.body,
+                            "compressed": page.compressed,
+                            "uncompressed": page.uncompressed,
+                            "values": page.values,
+                            "encoding": page.encoding,
+                            "codec": 1 if codec == "SNAPPY" else 0,
+                            "max_def": max_def,
+                            "dictionary": int(is_dictionary),
+                            "dict_page": -1 if is_dictionary else dictionary_at,
+                            "levels": page.levels,
+                        }
+                    )
+                    owners.append((row_group, column))
+        return pages, owners
 
     def _read_footer(self) -> list[Field]:
         size = os.fstat(self._fd).st_size
@@ -152,7 +204,25 @@ class PageGroupReader:
             kind = find(header, _PAGE_TYPE).value
             inner = find(header, _PAGE_V1 if kind == _DATA_PAGE else _PAGE_V2)
             values = find(inner.value, 1).value if inner is not None else 0
-            page = _Page(at, body_end, length + find(header, _PAGE_UNCOMPRESSED).value, values)
+            if kind == _DICTIONARY_PAGE:
+                dictionary_header = find(header, _DICTIONARY_HEADER)
+                encoding = find(dictionary_header.value, 2) if dictionary_header is not None else None
+                values = find(dictionary_header.value, 1).value if dictionary_header is not None else 0
+            else:
+                encoding = find(inner.value, 2) if inner is not None else None
+            levels = find(inner.value, 3) if kind == _DATA_PAGE and inner is not None else None
+            page = _Page(
+                at,
+                body_end,
+                length + find(header, _PAGE_UNCOMPRESSED).value,
+                values,
+                body=at + length,
+                compressed=find(header, _PAGE_COMPRESSED).value,
+                uncompressed=find(header, _PAGE_UNCOMPRESSED).value,
+                encoding=encoding.value if encoding is not None else -1,
+                levels=levels.value if levels is not None else -1,
+                v1=kind in (_DATA_PAGE, _DICTIONARY_PAGE),
+            )
             if kind == _DICTIONARY_PAGE and dictionary is None and not pages:
                 dictionary = page
             elif kind in (_DATA_PAGE, _DATA_PAGE_V2) and inner is not None:

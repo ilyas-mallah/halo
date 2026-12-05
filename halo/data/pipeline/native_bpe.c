@@ -1,125 +1,36 @@
-#include <pthread.h>
-#include <stdatomic.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include "native_bpe.h"
 
-/* Class bits in CLASSES order (native_bpe_classes.py). */
-enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32 };
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
-typedef struct {
-    uint64_t key;
-    int32_t rank, id;
-} Merge;
-
-typedef struct {
-    uint32_t hash, length, offset;
-    int32_t id;
-} Word;
-
-enum { MAX_PIECE = 384 };
-typedef struct {
-    int32_t id, prev, next; /* prev and next are -1 at the ends */
-    int32_t rank, joined;   /* rank and result of the merge with the next symbol, rank INT32_MAX when none */
-} Symbol;
-
-typedef struct {
-    int32_t byte_ids[256];
-    const uint8_t *classes;
-    Merge *merges;
-    size_t merge_mask;
-    Word *words; /* whole piece lookup, only when the model skips merges for known words */
-    size_t word_mask;
-    const uint8_t *spellings;
-    uint8_t added_first[256];
-    const int32_t *added_single;
-    const uint32_t *added_buckets; /* ADDED_BUCKETS (65537, native_bpe_tables.py) spelling indices */
-    const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
-    const int32_t *added_ids;
-    const uint8_t *added_text;
-} Model;
-
-static size_t table_size(size_t count) {
-    size_t size = 16;
-    while (size < 2 * count)
-        size *= 2;
-    return size;
-}
-static uint32_t hash_bytes(const uint8_t *text, size_t length) {
-    uint32_t hash = 2166136261u;
-    for (size_t i = 0; i < length; ++i)
-        hash = (hash ^ text[i]) * 16777619u;
-    return hash;
-}
-static uint64_t pair_key(int32_t left, int32_t right) { return (uint64_t)(uint32_t)left << 32 | (uint32_t)right; }
-static size_t mix(uint64_t key) {
-    key ^= key >> 31;
-    key *= UINT64_C(0x9e3779b97f4a7c15);
-    return (size_t)(key ^ key >> 29);
-}
-
-void native_bpe_free(Model *model) {
-    free(model->merges);
-    free(model->words);
-    free(model);
-}
-enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, SINGLE };
-enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT };
-
-Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *classes) {
-    Model *model = calloc(1, sizeof(*model));
-    if (!model)
-        return NULL;
-    const int32_t *merges = t[MERGES], *word_ids = t[WORD_IDS];
-    const uint32_t *word_offsets = t[WORD_OFFSETS];
-    *model = (Model){.classes = classes, .spellings = t[SPELLINGS], .added_single = t[SINGLE],
-                     .added_buckets = t[BUCKETS], .added_offsets = t[ADDED_OFFSETS],
-                     .added_ids = t[ADDED_IDS], .added_text = t[ADDED_TEXT]};
-    memcpy(model->byte_ids, t[BYTE_IDS], sizeof(model->byte_ids));
-    size_t merge_size = table_size((size_t)n[MERGE_COUNT]);
-    model->merge_mask = merge_size - 1;
-    model->merges = malloc(merge_size * sizeof(Merge));
-    if (!model->merges)
-        goto fail;
-    for (int64_t i = 0; i < n[ADDED_COUNT]; ++i)
-        model->added_first[model->added_text[model->added_offsets[i]]] = 1;
-    memset(model->merges, -1, merge_size * sizeof(Merge)); /* rank -1 marks a free slot */
-    for (int64_t rank = 0; rank < n[MERGE_COUNT]; ++rank) {
-        uint64_t key = pair_key(merges[3 * rank], merges[3 * rank + 1]);
-        size_t slot = mix(key) & model->merge_mask;
-        while (model->merges[slot].rank >= 0 && model->merges[slot].key != key)
-            slot = (slot + 1) & model->merge_mask;
-        model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]}; /* a repeated pair: its last rank */
-    }
-    if (n[WORD_COUNT]) {
-        size_t word_size = table_size((size_t)n[WORD_COUNT]);
-        model->word_mask = word_size - 1;
-        model->words = calloc(word_size, sizeof(Word));
-        if (!model->words)
-            goto fail;
-        for (int64_t i = 0; i < n[WORD_COUNT]; ++i) {
-            uint32_t start = word_offsets[i], length = word_offsets[i + 1] - start;
-            uint32_t hash = hash_bytes(model->spellings + start, length);
-            size_t slot = hash & model->word_mask;
-            while (model->words[slot].length)
-                slot = (slot + 1) & model->word_mask;
-            model->words[slot] = (Word){hash, length, start, word_ids[i]};
-        }
-    }
-    return model;
-fail:
-    native_bpe_free(model);
-    return NULL;
-}
-
-static int32_t whole_word(const Model *model, const uint8_t *text, size_t length, uint32_t hash) {
-    for (size_t slot = hash & model->word_mask;; slot = (slot + 1) & model->word_mask) {
+/* The id of the vocabulary entry spelled text, else -1. hash is piece_hash(text, length), key the words of a spelling of
+   up to 16 bytes. */
+static int32_t whole_word(const Model *model, const uint8_t *text, size_t length, uint64_t hash, const uint64_t *key) {
+    for (size_t slot = (hash >> 32) & model->word_mask;; slot = (slot + 1) & model->word_mask) {
         const Word *word = &model->words[slot];
         if (!word->length)
             return -1;
-        if (word->hash == hash && word->length == length && !memcmp(model->spellings + word->offset, text, length))
+        if (word->hash != (uint32_t)hash || word->length != length)
+            continue;
+        const uint8_t *spelling = model->spellings + word->offset;
+        if (key) {
+            uint64_t own[2];
+            short_key(spelling, length, 0, own);
+            if (own[0] == key[0] && own[1] == key[1])
+                return word->id;
+        } else if (!memcmp(spelling, text, length)) {
             return word->id;
+        }
     }
+}
+/* whole_word of a spelling the caller holds no key of. */
+static int32_t whole_word_of(const Model *model, const uint8_t *text, size_t length) {
+    uint64_t key[2];
+    if (length > SHORT_PIECE)
+        return whole_word(model, text, length, long_hash(text, length), NULL);
+    short_key(text, length, 0, key);
+    return whole_word(model, text, length, key_hash(key, length), key);
 }
 
 static void link(const Model *model, Symbol *symbol, const Symbol *symbols) {
@@ -127,7 +38,7 @@ static void link(const Model *model, Symbol *symbol, const Symbol *symbols) {
     if (symbol->next < 0)
         return;
     uint64_t key = pair_key(symbol->id, symbols[symbol->next].id);
-    for (size_t slot = mix(key) & model->merge_mask;; slot = (slot + 1) & model->merge_mask) {
+    for (size_t slot = merge_slot(model, key);; slot = (slot + 1) & model->merge_mask) {
         const Merge *merge = &model->merges[slot];
         if (merge->rank < 0)
             return;
@@ -173,15 +84,19 @@ static int merge_piece(const Model *model, Symbol *symbols, const uint8_t *text,
     if (n > MAX_PIECE)
         return -1;
     for (size_t i = 0; i < n; ++i)
-        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1};
-    for (size_t i = 0; i < n; ++i)
-        link(model, &symbols[i], symbols);
+        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1,
+                              .rank = INT32_MAX};
+    for (size_t i = 0; i + 1 < n; ++i) { /* the links between byte tokens are in a table of every pair of bytes */
+        const struct Pair *pair = &model->byte_pairs[text[i] << 8 | text[i + 1]];
+        symbols[i].rank = pair->rank;
+        symbols[i].joined = pair->joined;
+    }
     return merge_symbols(model, symbols, out);
 }
 
 /* A worker's own state: the merge symbols and a two way cache of short pieces and their ids. A slot holds the piece's
    bytes, zero padded, and its length, compared whole, so a hit returns what the merge returned; a collision evicts. */
-enum { CACHE_SETS = 1 << 15, CACHE_BYTES = 16, CACHE_IDS = 3 };
+enum { CACHE_SET_BITS = 15, CACHE_SETS = 1 << CACHE_SET_BITS, CACHE_BYTES = 16, CACHE_IDS = 3 };
 typedef struct {
     uint64_t text[2];
     uint8_t length, count; /* length 0 marks an empty slot */
@@ -192,7 +107,30 @@ typedef struct {
     CacheSlot cache[2 * CACHE_SETS];
 } Scratch;
 
-static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text, size_t n, int32_t *out) {
+/* The set of the cache a piece falls in, from the top bits of one multiplicative hash of its words. */
+static size_t cache_set(const uint64_t key[2]) {
+    return (size_t)(((key[0] ^ key[1] * UINT64_C(0x9e3779b97f4a7c15)) * UINT64_C(0xff51afd7ed558ccd)) >> (64 - CACHE_SET_BITS));
+}
+
+/* The ids of a piece the cache does not hold, from the vocabulary or the merges, then into the cache when they are three
+   or fewer. Out of line: a piece the cache holds, which is most of them, does not reach it. */
+__attribute__((noinline)) static int encode_miss(const Model *model, Scratch *scratch, const uint8_t *text, size_t n,
+                                                 const uint64_t key[2], CacheSlot *set, int32_t *out) {
+    int count = 1;
+    if (!model->words ||
+        (out[0] = n <= CACHE_BYTES ? whole_word(model, text, n, key_hash(key, n), key) : whole_word_of(model, text, n)) < 0)
+        count = merge_piece(model, scratch->symbols, text, n, out);
+    if (set && count > 0 && count <= CACHE_IDS) {
+        set[1] = set[0];
+        set[0] = (CacheSlot){.text = {key[0], key[1]}, .length = (uint8_t)n, .count = (uint8_t)count};
+        memcpy(set[0].ids, out, (size_t)count * sizeof(int32_t));
+    }
+    return count;
+}
+
+/* room is the number of bytes readable from text on, the rest of the row. */
+__attribute__((always_inline)) static inline int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text,
+                                                              size_t n, size_t room, int32_t *out) {
     if (n == 1) {
         out[0] = model->byte_ids[text[0]];
         return 1;
@@ -200,13 +138,16 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
     CacheSlot *set = NULL;
     uint64_t key[2] = {0, 0};
     if (n <= CACHE_BYTES) {
-        memcpy(key, text, n);
-        set = &scratch->cache[2 * (mix(key[0] ^ (key[1] + n) * UINT64_C(0x9e3779b97f4a7c15)) & (CACHE_SETS - 1))];
+        short_key(text, n, room, key);
+        set = &scratch->cache[2 * cache_set(key)];
         for (int way = 0; way < 2; ++way) {
             CacheSlot *slot = &set[way];
-            if (slot->length == n && slot->text[0] == key[0] && slot->text[1] == key[1]) {
+            if (slot->text[0] == key[0] && slot->text[1] == key[1] && slot->length == n) {
                 int count = slot->count;
-                memcpy(out, slot->ids, (size_t)count * sizeof(int32_t));
+                if (count == 1)
+                    out[0] = slot->ids[0];
+                else
+                    memcpy(out, slot->ids, (size_t)count * sizeof(int32_t));
                 if (way) { /* the latest hit leads its set */
                     CacheSlot hit = set[1];
                     set[1] = set[0];
@@ -216,15 +157,7 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
             }
         }
     }
-    int count = 1;
-    if (!model->words || (out[0] = whole_word(model, text, n, hash_bytes(text, n))) < 0)
-        count = merge_piece(model, scratch->symbols, text, n, out);
-    if (set && count > 0 && count <= CACHE_IDS) {
-        set[1] = set[0];
-        set[0] = (CacheSlot){.text = {key[0], key[1]}, .length = (uint8_t)n, .count = (uint8_t)count};
-        memcpy(set[0].ids, out, (size_t)count * sizeof(int32_t));
-    }
-    return count;
+    return encode_miss(model, scratch, text, n, key, set, out);
 }
 
 static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **next) {
@@ -258,10 +191,31 @@ typedef struct {
     const uint8_t *upper; /* end of the uppers run */
 } Letters;
 
+/* The first byte at or after at outside low to high. Sixteen bytes at a time with SSE2. */
+static const uint8_t *skip_range(const uint8_t *at, const uint8_t *end, uint8_t low, uint8_t high) {
+#ifdef __SSE2__
+    const __m128i below = _mm_set1_epi8((char)(low - 1)), above = _mm_set1_epi8((char)(high + 1));
+    for (; end - at >= 16; at += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)at);
+        unsigned mask = (unsigned)_mm_movemask_epi8(_mm_and_si128(_mm_cmpgt_epi8(v, below), _mm_cmplt_epi8(v, above)));
+        if (mask != 0xffff)
+            return at + __builtin_ctz(~mask);
+    }
+#endif
+    while (at < end && *at >= low && *at <= high)
+        ++at;
+    return at;
+}
+
 static Letters letters(const Model *model, const uint8_t *at, const uint8_t *end) {
     const uint8_t *last_both = at, *next;
     unsigned cls = class_at(model, at, end, &next);
     while (cls & UPPERS) {
+        if (model->ascii_runs && *at < 0x80) { /* A to Z, which are not LOWERS */
+            at = skip_range(at, end, 'A', 'Z');
+            cls = class_at(model, at, end, &next);
+            continue;
+        }
         at = next;
         if (cls & LOWERS)
             last_both = at;
@@ -270,12 +224,104 @@ static Letters letters(const Model *model, const uint8_t *at, const uint8_t *end
     Letters found = {last_both, at};
     if (cls & LOWERS) {
         while (cls & LOWERS) {
-            at = next;
+            at = model->ascii_runs && *at < 0x80 ? skip_range(at, end, 'a', 'z') : next;
             cls = class_at(model, at, end, &next);
         }
         found.lower = at;
     }
     return found;
+}
+
+/* The ASCII letters of letters(): end of uppers* lowers+ (or the start p when that fails) and end of the uppers run.
+   0 when a byte over 0x7f follows a run, which only the class table can place. */
+static int letters_ascii(const uint8_t *p, const uint8_t *end, const uint8_t **lower, const uint8_t **upper) {
+    const uint8_t *u = p;
+    if (p < end && *p >= 'A' && *p <= 'Z')
+        u = p + 1 < end && p[1] >= 'a' && p[1] <= 'z' ? p + 1 : skip_range(p, end, 'A', 'Z'); /* one capital, the usual case */
+    if (u < end && *u >= 0x80)
+        return 0;
+    *upper = u;
+    *lower = p;
+    if (u < end && *u >= 'a' && *u <= 'z') {
+        const uint8_t *l = skip_range(u, end, 'a', 'z');
+        if (l < end && *l >= 0x80)
+            return 0;
+        *lower = l;
+    }
+    return 1;
+}
+
+/* piece_end for the Tekken grammar when start and every byte that decides the piece are ASCII, NULL when one is not
+   (then piece_end reads the piece again with the class table). The same steps as piece_end, on the ASCII classes. */
+static const uint8_t *piece_end_ascii(const Model *model, const uint8_t *start, const uint8_t *end) {
+    const uint8_t *classes = model->classes, *after = start + 1;
+    /* The two commonest pieces first: a run of lowercase letters, and a space or a mark before one. Each is what the steps
+       below give, without the work of the cases it is not. */
+    const uint8_t *word = start;
+    if (*start == ' ' && after < end && *after >= 'a' && *after <= 'z')
+        word = after;
+    else if (!(*start >= 'a' && *start <= 'z'))
+        word = NULL;
+    if (word) {
+        const uint8_t *at = skip_range(word, end, 'a', 'z');
+        if (at < end && *at >= 0x80)
+            return NULL;
+        return at;
+    }
+    /* A capital and lowercase letters, with or without the space before it. */
+    const uint8_t *capital = *start == ' ' ? after : start;
+    if (end - capital >= 2 && *capital >= 'A' && *capital <= 'Z' && capital[1] >= 'a' && capital[1] <= 'z') {
+        const uint8_t *at = skip_range(capital + 1, end, 'a', 'z');
+        if (at < end && *at >= 0x80)
+            return NULL;
+        return at;
+    }
+    unsigned first = classes[*start];
+    if (!(first & (SPACE | LETTER | NUMBER | NEWLINE)) && after < end && *after == ' ')
+        return after; /* one mark before a space: the run of marks ends there and no newline or slash follows */
+    int lead = !(first & (LETTER | NUMBER | NEWLINE));
+    if (lead || (first & LETTER)) {
+        const uint8_t *led_lower = after, *led_upper = after;
+        if (lead && !letters_ascii(after, end, &led_lower, &led_upper))
+            return NULL;
+        const uint8_t *at = led_lower;
+        if (at == after) {
+            const uint8_t *bare_lower = start, *bare_upper = start;
+            if ((first & (UPPERS | LOWERS)) && !letters_ascii(start, end, &bare_lower, &bare_upper))
+                return NULL;
+            at = bare_lower > start ? bare_lower : (led_upper > after ? led_upper : bare_upper);
+        }
+        if (at > start)
+            return at;
+    }
+    if (first & NUMBER)
+        return after;
+    const uint8_t *symbols = *start == ' ' ? after : start, *at = symbols;
+    for (; at < end; ++at) {
+        if (*at >= 0x80)
+            return NULL;
+        if (classes[*at] & (SPACE | LETTER | NUMBER))
+            break;
+    }
+    if (at > symbols) {
+        while (at < end && (*at == '\r' || *at == '\n' || *at == '/'))
+            ++at;
+        return at;
+    }
+    const uint8_t *newline = first & NEWLINE ? after : NULL, *last = start;
+    for (at = after; at < end; ++at) {
+        if (*at >= 0x80)
+            return NULL;
+        unsigned cls = classes[*at];
+        if (!(cls & SPACE))
+            break;
+        last = at;
+        if (cls & NEWLINE)
+            newline = at + 1;
+    }
+    if (newline)
+        return newline;
+    return at == end || last == start ? at : last;
 }
 
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
@@ -313,11 +359,31 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
         return newline;
     return at == end || last == start ? at : last;
 }
+/* The first byte at or after at that begins an added token, or end. Sixteen bytes at a time when the added tokens
+   begin with four distinct bytes or fewer, one table lookup per byte otherwise. */
+static const uint8_t *scan_first(const Model *model, const uint8_t *at, const uint8_t *end) {
+#ifdef __SSE2__
+    if (model->first_count) {
+        const __m128i a = _mm_set1_epi8((char)model->first_bytes[0]), b = _mm_set1_epi8((char)model->first_bytes[1]),
+                      c = _mm_set1_epi8((char)model->first_bytes[2]), d = _mm_set1_epi8((char)model->first_bytes[3]);
+        for (; end - at >= 16; at += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)at);
+            __m128i hit = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, a), _mm_cmpeq_epi8(v, b)),
+                                       _mm_or_si128(_mm_cmpeq_epi8(v, c), _mm_cmpeq_epi8(v, d)));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask)
+                return at + __builtin_ctz((unsigned)mask);
+        }
+    }
+#endif
+    while (at < end && !model->added_first[*at])
+        ++at;
+    return at;
+}
+
 static const uint8_t *next_added(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **stop,
                                  int32_t *id) {
-    for (; at < end; ++at) {
-        if (!model->added_first[*at])
-            continue;
+    for (; (at = scan_first(model, at, end)) < end; ++at) {
         if (end - at >= 2) {
             unsigned bucket = at[0] << 8 | at[1];
             uint32_t limit = model->added_buckets[bucket + 1];
@@ -347,13 +413,16 @@ static int is_valid(const uint8_t *valid, size_t row) {
 static int32_t encode_row(const Model *model, Scratch *scratch, const uint8_t *at, const uint8_t *end,
                           int64_t cap, int32_t eos, int32_t *out) {
     int64_t length = 0;
+    const int ascii = model->ascii_runs;
     while (at < end && length < cap) {
         const uint8_t *stop = end;
         int32_t id = -1;
         const uint8_t *until = next_added(model, at, end, &stop, &id);
         while (at < until && length < cap) {
-            const uint8_t *next = piece_end(model, at, until);
-            int n = encode_piece(model, scratch, at, (size_t)(next - at), out + length);
+            const uint8_t *next = ascii && *at < 0x80 ? piece_end_ascii(model, at, until) : NULL;
+            if (!next)
+                next = piece_end(model, at, until);
+            int n = encode_piece(model, scratch, at, (size_t)(next - at), (size_t)(end - at), out + length);
             if (n < 0)
                 return -1;
             length += n;
@@ -403,21 +472,32 @@ typedef struct {
     int32_t row, slot;
 } RefusedRow;
 
-/* One independent range in an Arrow string chunk. Each worker writes its final contiguous ids and list offsets. */
 typedef struct {
-    const int32_t *offsets;
-    const uint8_t *text, *valid;
-    size_t start, count;
-    int32_t *out, *ends;
-    RefusedRow *refused;
-    size_t kept, n_refused;
+    const uint8_t *offsets, *text, *valid;
+    size_t offsets_size, text_size, valid_size, start, count;
+} ArrowChunk;
+
+typedef struct {
+    size_t chunk, row, count, ids_at, ends_at, refused_at;
+    size_t kept, n_refused, ids_count;
 } ArrowRange;
 
 typedef struct {
-    const Model *model;
+    int32_t *ids, *ends;
+    RefusedRow *refused;
     ArrowRange *ranges;
+    size_t ids_capacity, rows, ranges_capacity;
+} ArrowOutput;
+
+enum { ARROW_SCRATCH = -1, ARROW_INVALID = -2, ARROW_WORKSPACE = -3 };
+
+typedef struct {
+    const Model *model;
+    const ArrowChunk *chunks;
+    ArrowOutput *output;
     size_t count;
     _Atomic size_t next;
+    _Atomic int invalid;
     int64_t cap;
     int32_t eos;
 } ArrowWork;
@@ -427,50 +507,145 @@ typedef struct {
     Scratch *scratch;
 } Worker;
 
+static int32_t arrow_offset(const ArrowChunk *chunk, size_t row) {
+    int32_t value;
+    memcpy(&value, chunk->offsets + row * sizeof(value), sizeof(value));
+    return value;
+}
+
+static int valid_utf8(const uint8_t *at, const uint8_t *end) {
+    while (at < end) {
+        if ((size_t)(end - at) >= sizeof(uint64_t)) {
+            uint64_t word;
+            memcpy(&word, at, sizeof(word));
+            if (!(word & UINT64_C(0x8080808080808080))) {
+                at += sizeof(word);
+                continue;
+            }
+        }
+        unsigned first = *at++;
+        if (first < 0x80)
+            continue;
+        if (first < 0xc2 || first > 0xf4)
+            return 0;
+        size_t tail = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        if ((size_t)(end - at) < tail)
+            return 0;
+        unsigned low = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+        unsigned high = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf;
+        if (*at < low || *at > high)
+            return 0;
+        ++at;
+        for (size_t i = 1; i < tail; ++i)
+            if ((*at++ & 0xc0) != 0x80)
+                return 0;
+    }
+    return 1;
+}
+
+static int encode_range(const ArrowWork *work, Scratch *scratch, ArrowRange *range) {
+    const ArrowChunk *chunk = &work->chunks[range->chunk];
+    size_t first = chunk->start + range->row;
+    int32_t start = arrow_offset(chunk, first), limit = arrow_offset(chunk, first + range->count);
+    int32_t *ids = work->output->ids + range->ids_at, *ends = work->output->ends + range->ends_at;
+    RefusedRow *refused = work->output->refused + range->refused_at;
+    int32_t total = 0;
+    ends[0] = 0;
+    for (size_t i = 0; i < range->count; ++i) {
+        size_t row = first + i;
+        int32_t end = arrow_offset(chunk, row + 1);
+        if (end < start || end > limit)
+            return 0;
+        if (start < end && is_valid(chunk->valid, row)) {
+            const uint8_t *text = chunk->text;
+            if (!valid_utf8(text + start, text + end))
+                return 0;
+            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, ids + total);
+            if (length < 0) {
+                refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
+            } else if (length > 0) {
+                total += length;
+                ends[++range->kept] = total;
+            }
+        }
+        start = end;
+    }
+    range->ids_count = (size_t)total;
+    return 1;
+}
+
 static void *encode_ranges(void *arg) {
     ArrowWork *work = ((Worker *)arg)->work;
     Scratch *scratch = ((Worker *)arg)->scratch;
-    for (;;) {
+    while (!atomic_load_explicit(&work->invalid, memory_order_relaxed)) {
         size_t index = atomic_fetch_add_explicit(&work->next, 1, memory_order_relaxed);
         if (index >= work->count)
-            return NULL;
-        ArrowRange *range = &work->ranges[index];
-        int32_t total = 0;
-        range->ends[0] = 0;
-        for (size_t i = 0; i < range->count; ++i) {
-            size_t row = range->start + i;
-            int32_t start = range->offsets[row], end = range->offsets[row + 1];
-            if (start == end || !is_valid(range->valid, row))
-                continue;
-            const uint8_t *text = range->text;
-            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, range->out + total);
-            if (length < 0) {
-                range->refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
-            } else if (length > 0) {
-                total += length;
-                range->ends[++range->kept] = total;
-            }
-        }
+            break;
+        if (!encode_range(work, scratch, &work->output->ranges[index]))
+            atomic_store_explicit(&work->invalid, 1, memory_order_relaxed);
     }
+    return NULL;
 }
 
-/* Returns 0, or -1 with no range encoded when the workers' scratch cannot be allocated. */
-int native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count, size_t workers,
-                            int64_t cap, int32_t eos) {
+/* Prefix capacities reserve nonoverlapping output spans. Workers write compact ids within each span. */
+static int64_t schedule_ranges(const ArrowChunk *chunks, size_t count, ArrowOutput *output,
+                               size_t grain, size_t workspace) {
+    size_t jobs = 0, ids = 0, rows = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const ArrowChunk *chunk = &chunks[i];
+        if (!chunk->count)
+            continue;
+        size_t limit = chunk->start + chunk->count;
+        if (limit < chunk->start || !chunk->offsets || limit >= chunk->offsets_size / sizeof(int32_t) ||
+            (chunk->valid && (limit - 1) / 8 >= chunk->valid_size) || chunk->count > output->rows - rows)
+            return ARROW_INVALID;
+        int32_t start = arrow_offset(chunk, chunk->start);
+        for (size_t row = 0; row < chunk->count;) {
+            size_t n = chunk->count - row;
+            if (n > grain)
+                n = grain;
+            int32_t end = arrow_offset(chunk, chunk->start + row + n);
+            if (start < 0 || end < start || (size_t)end > chunk->text_size || (end > start && !chunk->text))
+                return ARROW_INVALID;
+            size_t capacity = (size_t)(end - start) + n;
+            if (capacity > workspace)
+                return ARROW_WORKSPACE;
+            if (jobs >= output->ranges_capacity || capacity > output->ids_capacity - ids)
+                return ARROW_INVALID;
+            output->ranges[jobs] = (ArrowRange){i, row, n, ids, rows + jobs, rows, 0, 0, 0};
+            ++jobs;
+            ids += capacity;
+            rows += n;
+            row += n;
+            start = end;
+        }
+    }
+    return (int64_t)jobs;
+}
+
+/* Returns the output range count or a negative status. No outputs may be used on error. */
+int64_t native_bpe_encode_column(const Model *model, const ArrowChunk *chunks, size_t count, ArrowOutput *output,
+                                 size_t grain, size_t workspace, size_t workers, int64_t cap, int32_t eos) {
+    if (!grain || workspace > INT32_MAX)
+        return ARROW_INVALID;
+    int64_t jobs = schedule_ranges(chunks, count, output, grain, workspace);
+    if (jobs <= 0)
+        return jobs;
     enum { MAX_THREADS = 64 };
     pthread_t threads[MAX_THREADS];
     Worker workers_of[MAX_THREADS];
-    ArrowWork work = {.model = model, .ranges = ranges, .count = count, .cap = cap, .eos = eos};
+    ArrowWork work = {.model = model, .chunks = chunks, .output = output, .count = (size_t)jobs, .cap = cap, .eos = eos};
     atomic_init(&work.next, 0);
+    atomic_init(&work.invalid, 0);
     if (workers > MAX_THREADS)
         workers = MAX_THREADS;
-    if (workers > count)
-        workers = count;
+    if (workers > (size_t)jobs)
+        workers = (size_t)jobs;
     if (workers < 1)
         workers = 1;
     Scratch *scratch = calloc(workers, sizeof(Scratch));
     if (!scratch)
-        return -1;
+        return ARROW_SCRATCH;
     size_t started = 0;
     for (size_t i = 0; i < workers; ++i)
         workers_of[i] = (Worker){&work, &scratch[i]};
@@ -483,396 +658,5 @@ int native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count
     for (size_t i = 0; i < started; ++i)
         pthread_join(threads[i], NULL);
     free(scratch);
-    return 0;
-}
-
-/* A tokenizer.json read for its model's vocab and merges without building Python objects. Anything it does not read
-   the same way json.loads does (a duplicate key, a lone surrogate, a mixed merge format, a missing id) fails, and the
-   caller parses the text in Python instead. */
-typedef struct {
-    uint8_t *data;
-    size_t size, capacity;
-} Bytes;
-
-typedef struct {
-    uint8_t *tokens;  /* the vocab spellings in UTF-8, back to back, in text order */
-    int64_t *offsets; /* count + 1 */
-    int32_t *ids;
-    int64_t count;
-    int32_t *merges; /* left, right and joined ids of each merge, in rank order */
-    int64_t merge_count;
-    int64_t vocab_span[2], merges_span[2]; /* byte spans of the two values in the text, -1 when absent */
-    uint32_t *slots;                       /* token index + 1 by hash, 0 when free */
-    size_t slot_mask;
-} Parsed;
-
-typedef struct {
-    const uint8_t *at, *end;
-    int failed, depth;
-} Json;
-
-enum { MAX_DEPTH = 256 };
-
-static int reserve(Bytes *bytes, size_t more) {
-    if (bytes->size + more <= bytes->capacity)
-        return 1;
-    size_t capacity = bytes->capacity ? bytes->capacity : 4096;
-    while (capacity < bytes->size + more)
-        capacity *= 2;
-    uint8_t *data = realloc(bytes->data, capacity);
-    if (!data)
-        return 0;
-    bytes->data = data;
-    bytes->capacity = capacity;
-    return 1;
-}
-
-static int append(Bytes *bytes, const void *source, size_t length) {
-    if (!reserve(bytes, length))
-        return 0;
-    memcpy(bytes->data + bytes->size, source, length);
-    bytes->size += length;
-    return 1;
-}
-
-static void skip_space(Json *json) {
-    while (json->at < json->end && (*json->at == ' ' || *json->at == '\n' || *json->at == '\r' || *json->at == '\t'))
-        ++json->at;
-}
-
-static int take(Json *json, uint8_t c) {
-    skip_space(json);
-    if (json->at < json->end && *json->at == c) {
-        ++json->at;
-        return 1;
-    }
-    return 0;
-}
-
-static int hex4(const uint8_t *at, uint32_t *value) {
-    *value = 0;
-    for (int i = 0; i < 4; ++i) {
-        unsigned c = at[i], digit = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : 16;
-        if (digit > 15)
-            return 0;
-        *value = *value << 4 | digit;
-    }
-    return 1;
-}
-
-static size_t utf8(uint32_t cp, uint8_t *out) {
-    if (cp < 0x80) {
-        out[0] = (uint8_t)cp;
-        return 1;
-    }
-    if (cp < 0x800) {
-        out[0] = (uint8_t)(0xc0 | cp >> 6);
-        out[1] = (uint8_t)(0x80 | (cp & 0x3f));
-        return 2;
-    }
-    if (cp < 0x10000) {
-        out[0] = (uint8_t)(0xe0 | cp >> 12);
-        out[1] = (uint8_t)(0x80 | (cp >> 6 & 0x3f));
-        out[2] = (uint8_t)(0x80 | (cp & 0x3f));
-        return 3;
-    }
-    out[0] = (uint8_t)(0xf0 | cp >> 18);
-    out[1] = (uint8_t)(0x80 | (cp >> 12 & 0x3f));
-    out[2] = (uint8_t)(0x80 | (cp >> 6 & 0x3f));
-    out[3] = (uint8_t)(0x80 | (cp & 0x3f));
-    return 4;
-}
-
-/* A JSON string at the cursor, decoded and appended to out when out is not NULL. */
-static int read_string(Json *json, Bytes *out) {
-    if (!take(json, '"'))
-        return 0;
-    for (;;) {
-        const uint8_t *run = json->at;
-        while (json->at < json->end && *json->at != '"' && *json->at != '\\' && *json->at >= 0x20)
-            ++json->at;
-        if (out && !append(out, run, (size_t)(json->at - run)))
-            return 0;
-        if (json->at >= json->end || *json->at < 0x20)
-            return 0;
-        if (*json->at++ == '"')
-            return 1;
-        if (json->at >= json->end)
-            return 0;
-        uint8_t escape = *json->at++, simple = 0;
-        switch (escape) {
-        case '"': case '\\': case '/': simple = escape; break;
-        case 'b': simple = '\b'; break;
-        case 'f': simple = '\f'; break;
-        case 'n': simple = '\n'; break;
-        case 'r': simple = '\r'; break;
-        case 't': simple = '\t'; break;
-        case 'u': break;
-        default: return 0;
-        }
-        if (simple) {
-            if (out && !append(out, &simple, 1))
-                return 0;
-            continue;
-        }
-        uint32_t cp, low;
-        if (json->end - json->at < 4 || !hex4(json->at, &cp))
-            return 0;
-        json->at += 4;
-        if (cp >= 0xdc00 && cp < 0xe000)
-            return 0; /* a lone low surrogate */
-        if (cp >= 0xd800 && cp < 0xdc00) {
-            if (json->end - json->at < 6 || json->at[0] != '\\' || json->at[1] != 'u' || !hex4(json->at + 2, &low)
-                || low < 0xdc00 || low >= 0xe000)
-                return 0; /* a lone high surrogate */
-            json->at += 6;
-            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
-        }
-        uint8_t encoded[4];
-        if (out && !append(out, encoded, utf8(cp, encoded)))
-            return 0;
-    }
-}
-
-static int skip_value(Json *json);
-
-static int skip_container(Json *json, uint8_t close, int keyed) {
-    if (++json->depth > MAX_DEPTH)
-        return 0;
-    if (take(json, close)) {
-        --json->depth;
-        return 1;
-    }
-    do {
-        if (keyed && (!read_string(json, NULL) || !take(json, ':')))
-            return 0;
-        if (!skip_value(json))
-            return 0;
-    } while (take(json, ','));
-    --json->depth;
-    return take(json, close);
-}
-
-static int skip_value(Json *json) {
-    skip_space(json);
-    if (json->at >= json->end)
-        return 0;
-    uint8_t c = *json->at;
-    if (c == '"')
-        return read_string(json, NULL);
-    if (c == '{') {
-        ++json->at;
-        return skip_container(json, '}', 1);
-    }
-    if (c == '[') {
-        ++json->at;
-        return skip_container(json, ']', 0);
-    }
-    const uint8_t *start = json->at;
-    while (json->at < json->end && (strchr("+-.0123456789eE", *json->at) || (*json->at >= 'a' && *json->at <= 'z')))
-        ++json->at;
-    return json->at > start;
-}
-
-static int read_id(Json *json, int32_t *id) {
-    skip_space(json);
-    int64_t value = 0;
-    const uint8_t *start = json->at;
-    while (json->at < json->end && *json->at >= '0' && *json->at <= '9' && value <= INT32_MAX)
-        value = value * 10 + (*json->at++ - '0');
-    if (json->at == start || value > INT32_MAX || (json->at - start > 1 && *start == '0'))
-        return 0;
-    if (json->at < json->end && strchr(".eE", *json->at))
-        return 0; /* a float id stays with the Python parse */
-    *id = (int32_t)value;
-    return 1;
-}
-
-static uint32_t *find_slot(const Parsed *parsed, const uint8_t *token, size_t length) {
-    for (size_t slot = mix(hash_bytes(token, length)) & parsed->slot_mask;; slot = (slot + 1) & parsed->slot_mask) {
-        uint32_t index = parsed->slots[slot];
-        if (!index)
-            return &parsed->slots[slot];
-        const uint8_t *spelled = parsed->tokens + parsed->offsets[index - 1];
-        if ((size_t)(parsed->offsets[index] - parsed->offsets[index - 1]) == length && !memcmp(spelled, token, length))
-            return &parsed->slots[slot];
-    }
-}
-
-int32_t native_bpe_parsed_id(const Parsed *parsed, const uint8_t *token, size_t length) {
-    uint32_t index = *find_slot(parsed, token, length);
-    return index ? parsed->ids[index - 1] : -1;
-}
-
-static int read_vocab(Json *json, Parsed *parsed) {
-    Bytes tokens = {0}, offsets = {0}, ids = {0};
-    int64_t zero = 0;
-    int ok = take(json, '{') && append(&offsets, &zero, sizeof(zero));
-    if (ok && !take(json, '}')) {
-        do {
-            int32_t id;
-            ok = read_string(json, &tokens) && take(json, ':') && read_id(json, &id) && append(&ids, &id, sizeof(id));
-            int64_t end = (int64_t)tokens.size;
-            ok = ok && append(&offsets, &end, sizeof(end));
-        } while (ok && take(json, ','));
-        ok = ok && take(json, '}');
-    }
-    parsed->tokens = tokens.data, parsed->offsets = (int64_t *)offsets.data, parsed->ids = (int32_t *)ids.data;
-    parsed->count = (int64_t)(ids.size / sizeof(int32_t));
-    if (!ok || parsed->count >= INT32_MAX)
-        return 0;
-    size_t size = 16;
-    while (size < 2 * (size_t)parsed->count)
-        size *= 2;
-    parsed->slot_mask = size - 1;
-    if (!(parsed->slots = calloc(size, sizeof(uint32_t))))
-        return 0;
-    int32_t top = 0;
-    for (int64_t i = 0; i < parsed->count; ++i) {
-        uint32_t *slot = find_slot(parsed, parsed->tokens + parsed->offsets[i], (size_t)(parsed->offsets[i + 1] - parsed->offsets[i]));
-        if (*slot)
-            return 0; /* a key listed twice */
-        *slot = (uint32_t)i + 1;
-        top = parsed->ids[i] > top ? parsed->ids[i] : top;
-    }
-    if (parsed->count && (int64_t)top >= 64 * parsed->count)
-        return 0; /* ids this sparse stay with the Python parse */
-    uint8_t *seen = calloc((size_t)top / 8 + 1, 1);
-    if (!seen)
-        return 0;
-    int unique = 1;
-    for (int64_t i = 0; i < parsed->count && unique; ++i) {
-        uint32_t id = (uint32_t)parsed->ids[i];
-        unique = !(seen[id / 8] >> (id % 8) & 1);
-        seen[id / 8] |= (uint8_t)(1u << (id % 8));
-    }
-    free(seen);
-    return unique; /* an id two spellings share stays with the Python parse */
-}
-
-/* The merges as left and right spellings: "left right" strings split at the first space, or two string lists. */
-static int read_merges(Json *json, Bytes *sides, Bytes *ends) {
-    if (!take(json, '['))
-        return 0;
-    if (take(json, ']'))
-        return 1;
-    int listed = -1;
-    do {
-        skip_space(json);
-        int list = json->at < json->end && *json->at == '[';
-        if (listed >= 0 && list != listed)
-            return 0;
-        listed = list;
-        size_t start = sides->size;
-        int64_t middle, end;
-        if (list) {
-            if (!take(json, '[') || !read_string(json, sides))
-                return 0;
-            middle = (int64_t)sides->size;
-            if (!take(json, ',') || !read_string(json, sides) || !take(json, ']'))
-                return 0;
-        } else {
-            if (!read_string(json, sides) || sides->size == start)
-                return 0;
-            const uint8_t *space = memchr(sides->data + start, ' ', sides->size - start);
-            if (!space)
-                return 0;
-            middle = space - sides->data;
-            memmove((uint8_t *)space, space + 1, sides->size - (size_t)middle - 1);
-            --sides->size;
-        }
-        end = (int64_t)sides->size;
-        if (!append(ends, &middle, sizeof(middle)) || !append(ends, &end, sizeof(end)))
-            return 0;
-    } while (take(json, ','));
-    return take(json, ']');
-}
-
-static int resolve_merges(Parsed *parsed, const Bytes *sides, const Bytes *ends) {
-    int64_t count = (int64_t)(ends->size / (2 * sizeof(int64_t))), start = 0;
-    const int64_t *bounds = (const int64_t *)ends->data;
-    parsed->merge_count = count;
-    if (!(parsed->merges = malloc((size_t)(count ? count : 1) * 3 * sizeof(int32_t))))
-        return 0;
-    for (int64_t i = 0; i < count; ++i) {
-        int64_t middle = bounds[2 * i], end = bounds[2 * i + 1];
-        const uint8_t *left = sides->data + start;
-        int32_t *merge = &parsed->merges[3 * i];
-        merge[0] = native_bpe_parsed_id(parsed, left, (size_t)(middle - start));
-        merge[1] = native_bpe_parsed_id(parsed, sides->data + middle, (size_t)(end - middle));
-        merge[2] = native_bpe_parsed_id(parsed, left, (size_t)(end - start)); /* the spellings are back to back */
-        start = end;
-        if (merge[0] < 0 || merge[1] < 0 || merge[2] < 0)
-            return 0;
-    }
-    return 1;
-}
-
-static int read_model(Json *json, Parsed *parsed, const uint8_t *text, Bytes *sides, Bytes *ends) {
-    if (!take(json, '{'))
-        return 0;
-    if (take(json, '}'))
-        return 1;
-    do {
-        Bytes key = {0};
-        int ok = read_string(json, &key) && take(json, ':');
-        int vocab = ok && key.size == 5 && !memcmp(key.data, "vocab", 5);
-        int merges = ok && key.size == 6 && !memcmp(key.data, "merges", 6);
-        free(key.data);
-        if (!ok)
-            return 0;
-        skip_space(json);
-        int64_t *span = vocab ? parsed->vocab_span : merges ? parsed->merges_span : NULL;
-        if (span && span[0] >= 0)
-            return 0; /* a key listed twice */
-        if (span)
-            span[0] = json->at - text;
-        if (!(vocab ? read_vocab(json, parsed) : merges ? read_merges(json, sides, ends) : skip_value(json)))
-            return 0;
-        if (span)
-            span[1] = json->at - text;
-    } while (take(json, ','));
-    return take(json, '}');
-}
-
-void native_bpe_parsed_free(Parsed *parsed) {
-    if (!parsed)
-        return;
-    free(parsed->tokens);
-    free(parsed->offsets);
-    free(parsed->ids);
-    free(parsed->merges);
-    free(parsed->slots);
-    free(parsed);
-}
-
-/* NULL when the text is not read here; the caller then parses it in Python. */
-Parsed *native_bpe_parse(const uint8_t *text, size_t size) {
-    Parsed *parsed = calloc(1, sizeof(Parsed));
-    if (!parsed)
-        return NULL;
-    parsed->vocab_span[0] = parsed->merges_span[0] = -1;
-    Json json = {.at = text, .end = text + size};
-    Bytes sides = {0}, ends = {0};
-    int models = 0, ok = take(&json, '{');
-    if (ok && !take(&json, '}')) {
-        do {
-            Bytes key = {0};
-            ok = read_string(&json, &key) && take(&json, ':');
-            int model = ok && key.size == 5 && !memcmp(key.data, "model", 5);
-            free(key.data);
-            ok = ok && (model ? ++models == 1 && read_model(&json, parsed, text, &sides, &ends) : skip_value(&json));
-        } while (ok && take(&json, ','));
-        ok = ok && take(&json, '}');
-    }
-    skip_space(&json);
-    ok = ok && json.at == json.end && parsed->vocab_span[0] >= 0 && parsed->merges_span[0] >= 0;
-    ok = ok && resolve_merges(parsed, &sides, &ends);
-    free(sides.data);
-    free(ends.data);
-    if (!ok) {
-        native_bpe_parsed_free(parsed);
-        return NULL;
-    }
-    return parsed;
+    return atomic_load_explicit(&work.invalid, memory_order_relaxed) ? ARROW_INVALID : jobs;
 }
