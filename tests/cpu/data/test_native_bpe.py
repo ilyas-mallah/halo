@@ -563,12 +563,21 @@ def test_threaded_arrow_tokenization_matches_stock(library, monkeypatch, tmp_pat
     config.num_proc = 4
     direct = tokenization.tokenize_dataset(dataset, tokenizer, config)
 
+    # The tokenize stage on its own keeps every id, packed config or not: the rows are the stock rows.
     assert direct.features == stock.features
+    assert direct[:] == stock[:]
+
     if pack_sequences:
-        # a bfd document is cut at max_length ids by the encoder (its EOS follows the cut) and by the pack: the rows agree to there
-        assert [row[:max_length] for row in direct[:]["input_ids"]] == [row[:max_length] for row in stock[:]["input_ids"]]
+        # A bake that packs with bfd asks the encoder to stop at max_length ids (its EOS follows the cut): its rows hold
+        # the stock rows' first max_length ids, which the pack cuts to anyway.
+        baked = tokenization.tokenize_dataset(dataset, tokenizer, config, stop_at_max_length=True)
+        assert [row[:max_length] for row in baked[:]["input_ids"]] == [row[:max_length] for row in stock[:]["input_ids"]]
+        assert max(len(row) for row in baked[:]["input_ids"]) <= max_length + 1
+        assert sum(len(row) for row in baked[:]["input_ids"]) < sum(len(row) for row in stock[:]["input_ids"])
     else:
-        assert direct[:] == stock[:]
+        # nothing is cut for the padded rows beyond the stock truncation, flag or not
+        flagged = tokenization.tokenize_dataset(dataset, tokenizer, config, stop_at_max_length=True)
+        assert flagged[:] == stock[:]
 
 
 def _same(left, right) -> bool:
