@@ -2,6 +2,7 @@
 module."""
 
 import logging
+import os
 from itertools import chain
 from typing import Any, ClassVar, Literal
 
@@ -19,7 +20,14 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, finalize_expert_placement
-from halo.distributed.expert_parallel.placement import placement_memory_plan
+from halo.distributed.expert_parallel.placement import (
+    ENV_RECOMPUTE_EXPERT_ACT,
+    placement_fit,
+    placement_memory_plan,
+    plan_has_room,
+    recompute_auto_margin_bytes,
+    recompute_expert_act_mode,
+)
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
@@ -112,6 +120,20 @@ from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
+
+_GIB = 1024**3
+
+
+def _recomputes_expert_act(layer: object) -> bool:
+    """Whether ``layer`` runs the expert activation recompute now: the switch is on and the layer can take it."""
+    return bool(getattr(layer, "_recompute_expert_act", False)) and layer.expert_act_recompute_blocker() is None  # type: ignore[attr-defined]
+
+
+def _can_recompute_expert_act(layer: object) -> bool:
+    """Whether ``layer`` has the expert activation recompute to turn on and nothing in its way."""
+    blocker = getattr(layer, "expert_act_recompute_blocker", None)
+    return blocker is not None and blocker() is None
+
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
@@ -710,21 +732,34 @@ class DistributedTrainerMixin(
             max(0, total - free - torch.cuda.memory_reserved(device)),
             4 * bank,
             fused_head=fused_loss_applied(self.model.config),
+            lpt=placement_fit() == "lpt",
+            recompute=bool(layers) and all(_recomputes_expert_act(layer) for layer in layers),
         )
 
     def _finish_expert_placement_warmup(self, ep_config: EPConfig) -> None:
         """Collective across all ranks before any layer can move its expert rows."""
         layers = self._ep_layers()
-        local_ok, predicted, limit = self._expert_placement_memory_plan(ep_config, layers)
-        engage = rank_consensus(local_ok).all_ok
+        plan = self._expert_placement_memory_plan(ep_config, layers)
+        engage = rank_consensus(plan[0]).all_ok
+        (local_ok, predicted, limit), engage, recompute = self._decide_expert_act_recompute(
+            ep_config, layers, plan, engage
+        )
         logger.info(
-            "RANK %d: expert placement %s (local admitted=%s, predicted device peak=%s bytes, limit=%s bytes)",
+            "RANK %d: expert placement %s (local admitted=%s, predicted device peak=%s bytes, limit=%s bytes, fit=%s)",
             get_global_rank(),
             "enabled" if engage else "refused",
             local_ok,
             predicted or None,
             limit or None,
+            placement_fit(),
         )
+        if get_global_rank() == 0:
+            logger.warning(
+                "Expert activation recompute (%s=%s): %s",
+                ENV_RECOMPUTE_EXPERT_ACT,
+                os.environ.get(ENV_RECOMPUTE_EXPERT_ACT, "unset, auto"),
+                recompute,
+            )
         if predicted and torch.cuda.is_available():
             self._ep_placement_peak_plan = predicted, limit
         if engage:
@@ -733,6 +768,40 @@ class DistributedTrainerMixin(
             ep_config.warmup_placement_steps = 0
             for layer in layers:
                 layer._placement_loads = None
+
+    def _decide_expert_act_recompute(
+        self, ep_config: EPConfig, layers: list[EPMoELayerBase], plan: tuple[bool, int, int], engage: bool
+    ) -> tuple[tuple[bool, int, int], bool, str]:
+        """COLLECTIVE under ``auto``. Returns the plan and the engagement to go on with, and one line saying what the
+        recompute does and why. ``auto`` leaves it off while the gate admits the point with
+        ``HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB`` to spare, and turns it on, on every layer of every rank, where the gate
+        refuses or holds less than that without it and admits with its credit. A point the gate refuses even with it
+        keeps the stock path."""
+        mode = recompute_expert_act_mode()
+        if layers and all(_recomputes_expert_act(layer) for layer in layers):
+            return plan, engage, "ON, the knob is 1"
+        if mode == "off":
+            return plan, engage, "off, the knob is 0"
+        if mode == "on":
+            return plan, engage, "off, the knob is 1 but these layers cannot run it"
+        margin = recompute_auto_margin_bytes()
+        if rank_consensus(plan_has_room(plan, margin)).all_ok:
+            return (
+                plan,
+                engage,
+                f"off, auto: the gate admits this point with {margin / _GIB:g} GiB to spare without it",
+            )
+        if not layers or not all(_can_recompute_expert_act(layer) for layer in layers):
+            return plan, engage, "off, auto: these layers cannot run it"
+        for layer in layers:
+            layer.enable_expert_act_recompute()
+        credited = self._expert_placement_memory_plan(ep_config, layers)
+        if rank_consensus(credited[0]).all_ok:
+            why = "refuses" if not engage else f"admits with under {margin / _GIB:g} GiB to spare"
+            return credited, True, f"ON, auto: without it the gate {why} this point, with its credit it admits it"
+        for layer in layers:
+            layer.disable_expert_act_recompute()
+        return plan, engage, "off, auto: the gate refuses this point even with it"
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

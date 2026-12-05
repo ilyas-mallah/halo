@@ -150,9 +150,9 @@ def test_placement_fit_env(monkeypatch, fit, expected):
     assert placement_fit() == expected
 
 
-def test_placement_fit_defaults_to_greedy_and_refuses_an_unknown_name(monkeypatch):
+def test_placement_fit_defaults_to_lpt_and_refuses_an_unknown_name(monkeypatch):
     monkeypatch.delenv(ENV_FIT, raising=False)
-    assert placement_fit() == "greedy"
+    assert placement_fit() == "lpt"
     monkeypatch.setenv(ENV_FIT, "copies")
     with pytest.raises(ValueError, match=ENV_FIT):
         placement_fit()
@@ -215,21 +215,23 @@ def test_two_ranks_that_hold_the_same_counts_build_the_same_tables(stub_all_redu
     assert [layer.rows for layer in first] == [layer.rows for layer in second]
 
 
-def test_the_gate_stays_where_it_was_until_a_launch_sets_the_lpt_saving():
-    """The saving constant ships at 0.0: 4096x5 and 32768x1 stay refused, 8192x2 admitted, on the head's own card."""
-    assert placement_module._LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS == 0.0
+def test_the_lpt_credit_is_80_percent_of_the_measured_saving_and_admits_4096x5_with_a_thin_margin():
+    """93.6 GiB (greedy) minus 83.4 (LPT) over 16 units of 1,024 tokens, times 0.8 (Modal pair 20261205-062834)."""
+    assert pytest.approx(0.8 * (93.6 - 83.4) / 16) == placement_module._LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
 
+    def plan(width, rows):
+        return placement_memory_plan(width, rows, CARD, 0, 0, EXTERNAL_AND_EXCHANGE, fused_head=True, lpt=True)
+
+    ok, predicted, limit = plan(4096, 5)
+    assert ok and 2 * GIB < limit - predicted < 5 * GIB
+    assert plan(8192, 2)[0] and not plan(32768, 1)[0]
+
+
+def test_the_gate_without_lpt_is_the_heads_line():
     def admitted(width, rows):
         return placement_memory_plan(width, rows, CARD, 0, 0, EXTERNAL_AND_EXCHANGE, fused_head=True)[0]
 
     assert admitted(8192, 2) and not admitted(4096, 5) and not admitted(32768, 1)
-
-
-def test_a_proposed_saving_of_0_70_gib_admits_4096x5_and_still_refuses_32768x1(monkeypatch):
-    monkeypatch.setattr(placement_module, "_LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS", 0.70)
-    ok, predicted, limit = placement_memory_plan(4096, 5, CARD, 0, 0, EXTERNAL_AND_EXCHANGE, fused_head=True)
-    assert ok and 5 * GIB < limit - predicted < 9 * GIB
-    assert not placement_memory_plan(32768, 1, CARD, 0, 0, EXTERNAL_AND_EXCHANGE, fused_head=True)[0]
 
 
 def test_the_gate_credit_env_lowers_the_head_line_and_unset_leaves_it(monkeypatch):

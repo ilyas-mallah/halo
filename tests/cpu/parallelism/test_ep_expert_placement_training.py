@@ -341,7 +341,9 @@ def test_runtime_memory_plan_uses_card_capacity_and_optimizer_transient():
                 cast(DistributedTrainerMixin, trainer), cast(EPConfig, config), [cast(EPMoELayerBase, layer)] * 24
             )
         props.assert_called_once_with(3)
-        assert actual == placement_memory_plan(8192, 2, total, 24 * gib, 2 * gib, 4 * moment.nbytes, fused_head=fused)
+        assert actual == placement_memory_plan(
+            8192, 2, total, 24 * gib, 2 * gib, 4 * moment.nbytes, fused_head=fused, lpt=True
+        )
 
 
 @pytest.mark.parametrize(

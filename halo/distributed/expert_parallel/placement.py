@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Sequence
 
@@ -10,15 +11,22 @@ import torch.distributed as dist
 
 # Number of warm-up steps whose routing loads are gathered to fit a per layer table; 0 keeps the contiguous layout.
 ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
-# Which fit lays the table: "greedy" (default on this branch, the per layer ``place_greedily`` the head ships) or "lpt"
-# (``place_lpt`` with the rank load carried through the layers), so one tree runs both arms of an A/B.
+# Which fit lays the table: "lpt" (default, ``place_lpt`` with the rank load carried through the layers) or "greedy" (the
+# per layer ``place_greedily`` the earlier head shipped), so one tree runs both arms of an A/B.
 ENV_FIT = "HALO_EP_PLACEMENT_FIT"
-# GiB per 1,024 tokens subtracted from the gate's head line (0 unless set). An A/B arm sets it where a lever has freed
-# memory the gate cannot yet price (LPT, expert activation recompute), so the gate can admit a point it refuses today.
+# Extra GiB per 1,024 tokens subtracted from the gate's head line on top of the measured credits below (0 unless set).
 ENV_GATE_CREDIT = "HALO_EP_PLACEMENT_GATE_CREDIT_GIB_PER_1K"
+# ``HALO_EP_RECOMPUTE_EXPERT_ACT``: "auto" (default) turns the expert activation recompute on at the placement step only
+# where the gate would otherwise refuse or hold a thin margin, "1" always, "0" never.
+ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
+# Under ``auto``, the GiB a point's predicted pressure must sit under the limit before the recompute stays off.
+ENV_RECOMPUTE_AUTO_MARGIN = "HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB"
+_RECOMPUTE_AUTO_MARGIN_GIB = 5.0
 # "1" copies the slot table to each device once; unset or 0 copies it on every ``slot_ids`` call, as the head does.
 ENV_SLOT_CACHE = "HALO_EP_SLOT_TABLE_CACHE"
 _GIB = 1024**3
+logger = logging.getLogger(__name__)
+_warned_modes: set[str] = set()
 
 
 # The head's peak allocated on the gpt-oss-20b-sft-ep8 row, as a constant and a growth with the tokens one rank
@@ -39,31 +47,47 @@ _FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS = 1.0
 # showed beside its own allocated peak is 22.3 GiB at 2,048x8 (132.6 reserved over 110.25 allocated), 16 percent of
 # the 140.4 GiB H200. A share of the card, not of the point, so nothing here is keyed on a shape.
 _RESERVE_SHARE_PERCENT = 16
-# What the line above gives back per 1,024 tokens once the table carries the rank load through the layers. The line was
-# fit on tables from ``place_greedily``, which hand rank 0 the hottest expert of every layer and held it 11.2 GiB
-# (0.70 a 1,024 tokens) over the contiguous layout at 16,384 tokens. ``place_lpt`` flattens the rank totals, so the
-# line should drop by about that much. Kept at 0.0, the gate unchanged, until a launch of this table at 8192x2 reads
-# the placed peak per rank: set it to (greedy peak - LPT peak) / 16 GiB, and not above it.
-_LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS = 0.0
+# What the line above gives back per 1,024 tokens, read off the Modal 8x H200 pair at 8192x2 (16,384 tokens a rank, 16
+# units of 1,024), peak allocated GiB: the greedy table 93.6, the LPT table 83.4, LPT with the expert activation
+# recompute 75.3 (``/modal-final/20261205-062834-gptoss-lab-pair/summary.json``, launches 04, 08, 10).
+# The line was fit on greedy tables, so LPT gives back (93.6 - 83.4) / 16 and the recompute a further (83.4 - 75.3) / 16.
+# The gate takes 80 percent of each, so a point has to clear the line with the other fifth in hand.
+_CREDIT_SAFETY = 0.8
+_LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (93.6 - 83.4) / 16
+_RECOMPUTE_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (83.4 - 75.3) / 16
 
 
-def _head_reserved_bytes(tokens: int, total: int, fused_head: bool) -> int:
+def _head_reserved_bytes(
+    tokens: int, total: int, fused_head: bool, *, lpt: bool = False, recompute: bool = False
+) -> int:
     """The head reserved peak a point holding ``tokens`` per rank is held to, in bytes: the line above for its
-    allocated peak (less the fused head's saving when the run scores through it), plus the allocator's share of
-    ``total`` above it. Every shape at the same tokens per rank gets the same number, which is what makes the fit a
-    function of the point rather than a lookup of the judged one."""
+    allocated peak (less the fused head's saving when the run scores through it, the LPT table's when ``lpt`` and the
+    expert activation recompute's when ``recompute``), plus the allocator's share of ``total`` above it. Every shape at
+    the same tokens per rank gets the same number, which is what makes the fit a function of the point rather than a
+    lookup of the judged one."""
     per_1k = _HEAD_GIB_PER_1K_TOKENS - (_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS if fused_head else 0.0)
-    per_1k -= _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
+    per_1k -= _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS if lpt else 0.0
+    per_1k -= _RECOMPUTE_SAVED_GIB_PER_1K_TOKENS if recompute else 0.0
     per_1k -= max(0.0, float(os.environ.get(ENV_GATE_CREDIT, "0")))
     allocated = (_HEAD_FIXED_GIB + per_1k * tokens / 1024) * _GIB
     return int(allocated) + total * _RESERVE_SHARE_PERCENT // 100
 
 
 def placement_memory_plan(
-    width: int, rows: int, total: int, peak_reserved: int, external: int, exchange: int, *, fused_head: bool = False
+    width: int,
+    rows: int,
+    total: int,
+    peak_reserved: int,
+    external: int,
+    exchange: int,
+    *,
+    fused_head: bool = False,
+    lpt: bool = False,
+    recompute: bool = False,
 ) -> tuple[bool, int, int]:
     """Return admission, predicted device pressure and its limit in bytes for GPT-OSS 20B EP8. ``fused_head`` says
-    the run scores through Liger's fused linear cross entropy."""
+    the run scores through Liger's fused linear cross entropy, ``lpt`` that the table is fitted by ``place_lpt`` and
+    ``recompute`` that the layers recompute the expert GLU output in backward."""
     limit = total * 95 // 100
     if min(width, rows, total) <= 0:
         return False, 0, limit
@@ -71,7 +95,7 @@ def placement_memory_plan(
     # below; reserve slack reached 22.3 GiB. A point the line prices at or over the 95 percent limit refuses, which on
     # the 8x H200 row with the fused head is every point past about 19,000 tokens a rank, 4096x5 and 32768x1 among them. A refusal keeps
     # the contiguous layout, so it costs the placement's gain and never the launch.
-    bound = _head_reserved_bytes(width * rows, total, fused_head)
+    bound = _head_reserved_bytes(width * rows, total, fused_head, lpt=lpt, recompute=recompute)
     predicted = max(bound, peak_reserved) + external + exchange
     return predicted < limit, predicted, limit
 
@@ -81,9 +105,36 @@ def placement_warmup_steps() -> int:
     return max(0, int(os.environ.get(ENV_WARMUP, "0")))
 
 
+def plan_has_room(plan: tuple[bool, int, int], margin_bytes: int) -> bool:
+    """Whether a ``placement_memory_plan`` result admits the point with ``margin_bytes`` to spare under its limit."""
+    admitted, predicted, limit = plan
+    return admitted and predicted + margin_bytes < limit
+
+
+def recompute_auto_margin_bytes() -> int:
+    """The room ``HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB`` asks of a plan before ``auto`` leaves the recompute off."""
+    return int(max(0.0, float(os.environ.get(ENV_RECOMPUTE_AUTO_MARGIN, str(_RECOMPUTE_AUTO_MARGIN_GIB)))) * _GIB)
+
+
+def recompute_expert_act_mode() -> str:
+    """``HALO_EP_RECOMPUTE_EXPERT_ACT`` as ``auto`` (unset or ``auto``), ``on`` (1, true, yes, on) or ``off``. A value
+    it does not know warns once and reads as ``auto``."""
+    raw = os.environ.get(ENV_RECOMPUTE_EXPERT_ACT, "").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("1", "true", "yes", "on"):
+        return "on"
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    if raw not in _warned_modes:
+        _warned_modes.add(raw)
+        logger.warning("Ignoring invalid %s=%r (expected auto, 1 or 0); using auto.", ENV_RECOMPUTE_EXPERT_ACT, raw)
+    return "auto"
+
+
 def placement_fit() -> str:
-    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``greedy`` unless it says ``lpt``."""
-    fit = os.environ.get(ENV_FIT, "greedy").strip().lower()
+    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``lpt`` unless it says ``greedy``."""
+    fit = os.environ.get(ENV_FIT, "lpt").strip().lower()
     if fit not in ("lpt", "greedy"):
         raise ValueError(f"{ENV_FIT} must be 'lpt' or 'greedy', got {fit!r}")
     return fit

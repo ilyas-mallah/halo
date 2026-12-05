@@ -94,6 +94,22 @@ def test_the_switch_announces_itself_once(monkeypatch, caplog):
     assert sum(KNOB in r.message for r in caplog.records) == 1
 
 
+def test_the_placement_step_can_turn_the_recompute_on_for_a_layer_built_off_and_rearms_its_warmup(monkeypatch):
+    """``auto`` builds the layer off; ``enable_expert_act_recompute`` is what the gate's decision calls, and the layer
+    then trains bit for bit as the stock one through the recompute path."""
+    stock = _step(_layer(monkeypatch, None, False, "ep2", "defaults"))
+    layer = _layer(monkeypatch, None, False, "ep2", "defaults")
+    layer._expert_kernels_warmed = True
+    assert layer.expert_act_recompute_blocker() is None and not layer._recompute_expert_act
+    layer.enable_expert_act_recompute()
+    assert layer._recompute_expert_act and not layer._expert_kernels_warmed
+    calls = _spy_calls(monkeypatch)
+    turned_on = _step(layer)
+    assert calls and all(torch.equal(value, turned_on[name]) for name, value in stock.items())
+    layer.disable_expert_act_recompute()
+    assert not layer._recompute_expert_act
+
+
 def test_the_layer_keeps_one_activation_less_for_backward():
     """On the kernel branch (interpreted), the bytes autograd saves fall by exactly the GLU output's, so the saving is
     the activation and nothing else."""

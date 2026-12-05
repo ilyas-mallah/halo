@@ -125,7 +125,7 @@ class _CudaParameter(nn.Parameter):
 @pytest.fixture
 def capability(monkeypatch):
     _tensors_per_launch.cache_clear()
-    monkeypatch.setenv(adamw_bf16._HOPPER_MULTI_TENSOR_ENV, "1")
+    monkeypatch.delenv(adamw_bf16._HOPPER_MULTI_TENSOR_ENV, raising=False)
     yield lambda major_minor: monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
     _tensors_per_launch.cache_clear()
 
@@ -349,16 +349,16 @@ def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
-def test_hopper_steps_one_tensor_per_launch_unless_its_switch_is_one(monkeypatch, capability):
+def test_hopper_steps_many_tensors_per_launch_unless_its_switch_is_zero(monkeypatch, capability):
     capability((9, 0))
-    monkeypatch.delenv(adamw_bf16._HOPPER_MULTI_TENSOR_ENV, raising=False)
-    _tensors_per_launch.cache_clear()
-    assert _tensors_per_launch(torch.device("cuda", 0)) == 1
+    assert _tensors_per_launch(torch.device("cuda", 0)) == _MAX_TENSORS_PER_LAUNCH
     monkeypatch.setenv(adamw_bf16._HOPPER_MULTI_TENSOR_ENV, "1")
     _tensors_per_launch.cache_clear()
     assert _tensors_per_launch(torch.device("cuda", 0)) == _MAX_TENSORS_PER_LAUNCH
+    monkeypatch.setenv(adamw_bf16._HOPPER_MULTI_TENSOR_ENV, "0")
+    _tensors_per_launch.cache_clear()
+    assert _tensors_per_launch(torch.device("cuda", 0)) == 1
     capability((10, 3))
-    monkeypatch.delenv(adamw_bf16._HOPPER_MULTI_TENSOR_ENV, raising=False)
     _tensors_per_launch.cache_clear()
     assert _tensors_per_launch(torch.device("cuda", 0)) == _MAX_TENSORS_PER_LAUNCH
 

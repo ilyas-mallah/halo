@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.placement import ENV_RECOMPUTE_EXPERT_ACT, recompute_expert_act_mode
 from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
@@ -21,8 +22,8 @@ logger = logging.getLogger(__name__)
 
 # ``HALO_EP_RECOMPUTE_EXPERT_ACT=1`` saves the expert GLU's two halves and not its output for backward, which runs the
 # GLU again where the down projection's weight gradient reads it: bit for bit the same step, 0.527 GiB less held per
-# 1,024 tokens a rank over 24 layers. Off by default: it costs one extra GLU pass per layer.
-ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
+# 1,024 tokens a rank over 24 layers, one extra GLU pass per layer. ``auto`` (default) leaves it to the placement gate,
+# which turns it on at the placement step only where it needs the credit (``_finish_expert_placement_warmup``).
 _announced: set[str] = set()
 
 
@@ -49,7 +50,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         are attributes, since a substituted default corrupts every expert's clamp."""
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
         self._fold_expert_bias = env_flag("HALO_EP_FOLD_EXPERT_BIAS", False)
-        self._recompute_expert_act = env_flag(ENV_RECOMPUTE_EXPERT_ACT, False)
+        # Only an explicit 1 builds the layer recomputing; under ``auto`` the placement step turns it on when needed.
+        self._recompute_expert_act = recompute_expert_act_mode() == "on"
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
@@ -194,25 +196,39 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
 
-    def _recompute_expert_act_applies(self) -> bool:
-        """Whether the down projection is the plain bf16 grouped GEMM the recompute wraps: not under a low precision
-        compute, an adapter on ``down_proj`` or a frozen quantized bank, which each add their own saved tensors."""
+    def expert_act_recompute_blocker(self) -> str | None:
+        """Why the recompute cannot wrap this layer's down projection, or None when it can: it is the plain bf16 grouped
+        GEMM only, since a low precision compute, an adapter on ``down_proj`` or a frozen quantized bank each add their
+        own saved tensors."""
         lowp = self._lowp
-        reason = None
         if lowp is not None and lowp.enabled:
-            reason = "a low precision expert compute"
-        elif self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs:
-            reason = "an expert adapter on down_proj"
-        elif self.frozen_expert_banks():
-            reason = "frozen quantized expert banks"
+            return "a low precision expert compute"
+        if self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs:
+            return "an expert adapter on down_proj"
+        if self.frozen_expert_banks():
+            return "frozen quantized expert banks"
+        return None
+
+    def enable_expert_act_recompute(self) -> None:
+        """Turn the recompute on for the next forward, which warms the expert kernels again through the new path."""
+        self._recompute_expert_act = True
+        self._expert_kernels_warmed = False
+
+    def disable_expert_act_recompute(self) -> None:
+        """Undo :meth:`enable_expert_act_recompute` before any forward has used it."""
+        self._recompute_expert_act = False
+
+    def _recompute_expert_act_applies(self) -> bool:
+        """Whether this layer runs the recompute, with one rank 0 line saying so or why it does not."""
+        reason = self.expert_act_recompute_blocker()
         if reason is not None:
             _announce_once(
-                f"off:{reason}", f"{ENV_RECOMPUTE_EXPERT_ACT}=1 has no effect on this layer: it runs {reason}."
+                f"off:{reason}", f"{ENV_RECOMPUTE_EXPERT_ACT} is on but has no effect on this layer: it runs {reason}."
             )
             return False
         _announce_once(
             "on",
-            f"{ENV_RECOMPUTE_EXPERT_ACT}=1: the expert GLU output is recomputed in backward, not saved "
+            f"{ENV_RECOMPUTE_EXPERT_ACT} is on: the expert GLU output is recomputed in backward, not saved "
             f"(bit for bit the same step, one extra GLU pass per layer).",
         )
         return True
