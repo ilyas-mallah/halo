@@ -220,6 +220,8 @@ class OfflineRankBalanceMixin:
         """COLLECTIVE once. ``""`` when the deal runs, else why the run keeps the sampler's rows."""
         if not rank_balance_enabled():
             reason = f"{RANK_BALANCE_ENV}=0"
+        elif get_global_world_size() < 2:
+            reason = "this run has one rank"
         elif min_padded_share is None or not self._use_chunked_grpo_logprobs or self._pp_runner is not None:
             reason = "the unpadded step is not in use, so tokens are not what a rank pays for"
         elif self._unpadded_refusal() is not None:

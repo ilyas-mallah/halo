@@ -17,6 +17,7 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN, OfflineGRPODataCollatorWithPadding
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_loss_normalizer
+import halo.trainers.grpo.offline.rank_balance as rank_balance_module
 from halo.trainers.grpo.offline.rank_balance import (
     RANK_BALANCE_ENV,
     SPREAD_AFTER_KEY,
@@ -41,8 +42,9 @@ GROUP = 4
 # agree with themselves only to about 3e-7 of the largest one (test_offline_grpo_unpadded.py allows 2e-6 across paths).
 FP64_MODEL_RTOL = 2e-6
 FP32_MODEL_RTOL = 1e-4
-# The reduction itself, with no model in the way, is exact to float64 rounding.
-REDUCTION_RTOL = 1e-12
+# The reduction itself, with no model in the way: offline_loss sums in fp32 (cp_sum_rows), so its value and gradient
+# are the sampler step's to fp32 rounding.
+REDUCTION_RTOL = 1e-6
 
 
 def _features(rank: int, nprocs: int, *, with_reference: bool = False, seed: int = 5) -> list[dict]:
@@ -335,13 +337,12 @@ def _reduction_worker(rank: int, world: int, loss_type: str) -> None:
         denominator = sum(weights) * 64
     else:
         return  # grpo averages each row over its own tokens first, which the dapo form below does not state
-    # The step's denominator is an fp32 tensor (the loss's own), so the closed form agrees to fp32 rounding.
     assert loss == pytest.approx(numerator / denominator, rel=1e-5)
 
 
 @pytest.mark.parametrize("loss_type", ["dapo", "grpo", "dr_grpo"])
 @pytest.mark.parametrize("nprocs", [2, 3, 4])
-def test_the_reduction_of_the_dealt_step_is_the_sampler_steps_to_float64_rounding(nprocs, loss_type):
+def test_the_reduction_of_the_dealt_step_is_the_sampler_steps_to_fp32_rounding(nprocs, loss_type):
     run_gloo_ranks(_reduction_worker, nprocs, nprocs, loss_type)
 
 
@@ -405,11 +406,12 @@ def test_a_setup_where_ranks_share_rows_or_run_another_schedule_keeps_the_sample
     assert rank_balance_refusal(SimpleNamespace(**_PLAIN), **_EIGHT) is None
 
 
-def _single(monkeypatch, *, rows: int = ROWS_PER_RANK, env: str = "1"):
+def _single(monkeypatch, *, rows: int = ROWS_PER_RANK, env: str = "1", world: int = 8):
     monkeypatch.setenv(RANK_BALANCE_ENV, env)
     monkeypatch.setenv(UNPADDED_ENV, "1")
+    monkeypatch.setattr(rank_balance_module, "get_global_world_size", lambda: world)
     model = _model(torch.float32)
-    trainer = _trainer(model, "dapo", 0, 1, rows)
+    trainer = _trainer(model, "dapo", 0, world, rows)
     return trainer, _collate(_features(0, 2))
 
 
@@ -435,7 +437,7 @@ def test_the_off_switch_evaluation_and_the_padded_path_keep_the_samplers_rows(mo
 
 
 def test_one_rank_has_nothing_to_deal_and_says_so(monkeypatch):
-    trainer, batch = _single(monkeypatch)
+    trainer, batch = _single(monkeypatch, world=1)
     assert trainer._rank_balanced(batch, 0.1) is batch and "one rank" in trainer._rank_balance_state
 
 
