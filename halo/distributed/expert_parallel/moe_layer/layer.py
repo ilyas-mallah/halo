@@ -152,7 +152,7 @@ class EPMoELayerBase(
         self.expert_start = ep_config.expert_start_idx
         self.expert_end = ep_config.expert_end_idx
         self.hidden_dim = hidden_dim
-        self._placement_fit_open = ep_config.warmup_placement_steps > 0
+        self._placement_fit_open = getattr(ep_config, "warmup_placement_steps", 0) > 0
 
         self.expert_tp_size = ep_config.expert_tp_size
         self.expert_tp_rank = ep_config.expert_tp_rank
