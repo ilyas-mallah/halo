@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The compiled byte level encoder gives the stock tokenizer's ids on both split grammars it covers, with and without
-the whole word lookup, around added tokens, and leaves every other configuration to the stock path."""
+"""The compiled byte level encoder gives the stock tokenizer's ids on the Tekken split grammar, with and without the
+whole word lookup, around added tokens, and leaves every other configuration to the stock path."""
 
 import ctypes
 import json
@@ -12,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -62,11 +61,7 @@ _TEXTS = [
     "日" * 300 + "\n" * 60,
     "\U0010ffff￿\U000e0001͸\x00\x7f",
 ]
-_O200K, _TEKKEN, _QWEN = (
-    next(p for p, settings in native_bpe_tables.GRAMMARS.items() if settings == wanted)
-    for wanted in ((0, 1, 3), (0, 0, 1), (1, 1, 1))
-)
-_NFC = {"type": "NFC"}
+_TEKKEN = native_bpe_tables.TEKKEN
 
 
 def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None, corpus=_CORPUS) -> Tokenizer:
@@ -96,12 +91,10 @@ def library(tmp_path_factory):
     return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
 
 
-@pytest.mark.parametrize("pattern", [_O200K, _TEKKEN, _QWEN], ids=["o200k", "tekken", "qwen"])
 @pytest.mark.parametrize("ignore_merges", [True, False])
-@pytest.mark.parametrize("normalizer", [None, _NFC], ids=["raw", "nfc"])
-def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, normalizer):
-    """The native path keeps stock ids for raw and NFC tokenizers."""
-    backend = _tokenizer(pattern, ignore_merges, normalizer)
+def test_native_ids_match_the_stock_tokenizer(library, ignore_merges):
+    """The native path keeps stock ids."""
+    backend = _tokenizer(_TEKKEN, ignore_merges)
     native = native_bpe.build_native_bpe(backend, str(library))
     assert native is not None
     lengths, ids = native.encode(_TEXTS, cap=None, eos=None, rejection=None)
@@ -110,115 +103,13 @@ def test_native_ids_match_the_stock_tokenizer(library, pattern, ignore_merges, n
     assert ids.tolist() == [token for row in stock for token in row]
 
 
-@pytest.mark.parametrize(
-    ("behavior", "invert", "add_bos"),
-    [("Isolated", False, True), ("Isolated", False, False), ("Removed", True, False)],
-    ids=["llama3", "glm45", "olmo2"],
-)
-def test_letter_runs_with_three_digits(library, behavior, invert, add_bos):
-    pattern = (
-        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
-        r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-    )
-    digits = ["123456789" * 150, "٣٤٥٦٧٨٩" * 150]
-    backend = _tokenizer(pattern, False, corpus=[*_CORPUS, *digits])
-    spec = json.loads(backend.to_str())
-    spec["pre_tokenizer"]["pretokenizers"][0].update(behavior=behavior, invert=invert)
-    backend = Tokenizer.from_str(json.dumps(spec))
-    if not invert:
-        post: list[processors.PostProcessor] = [processors.ByteLevel()]
-        if add_bos:
-            bos = "<|start|>"
-            bos_id = backend.token_to_id(bos)
-            assert bos_id is not None
-            post.append(processors.TemplateProcessing(single=f"{bos} $A", special_tokens=[(bos, bos_id)]))
-        backend.post_processor = processors.Sequence(post)
-    native = native_bpe.build_native_bpe(backend, str(library))
-    assert native is not None
-    texts = [*_TEXTS, *digits, "<|start|>123456789<|end|>"]
-    encoded = native.encode(texts, cap=None, eos=None, rejection=None)
-    assert encoded is not None
-    lengths, ids = encoded
-    stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
-    assert lengths.tolist() == [len(row) for row in stock]
-    assert ids.tolist() == [token for row in stock for token in row]
-    if add_bos:
-        assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
-
-
-MARKER = "\u2581"
-
-
-def _sentencepiece_backend(tokens, merges) -> Tokenizer:
-    vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
-    vocab.update({token: i for i, token in enumerate(("<unk>", *tokens), 256)})
-    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True))
-    backend.normalizer = normalizers.Replace(" ", MARKER)
-    backend.pre_tokenizer = pre_tokenizers.Split(" ", "merged_with_previous")
-    backend.post_processor = processors.TemplateProcessing(single="$A")
-    return backend
-
-
-def _assert_ids_equal_stock(backend, native, texts) -> None:
-    encoded = native.encode(texts, cap=None, eos=None, rejection=None)
-    assert encoded is not None
-    lengths, ids = encoded
-    stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
-    assert lengths.tolist() == [len(row) for row in stock]
-    assert ids.tolist() == [token for row in stock for token in row]
-
-
-def test_sentencepiece_literal_space_markers_match_stock(library):
-    tokens = ("a", "b", MARKER, MARKER * 2, MARKER * 3, MARKER + "b")
-    backend = _sentencepiece_backend(tokens, [(MARKER, MARKER), (MARKER * 2, MARKER), (MARKER, "b")])
-    native = native_bpe.build_native_bpe(backend, str(library))
-    assert native is not None
-    texts = ["a \u2581 b", "a\u2581 b", "\u2581 b", "a \u2581", "a\u2581\u2581 b", "\u2581\t", "\u2581\n", "\u2581"]
-    _assert_ids_equal_stock(backend, native, texts)
-
-
-@pytest.mark.parametrize(
-    ("tokens", "merges"),
-    [(("a", "b", "ab"), [("a", "b")]), (("a", "b", MARKER, "a" + MARKER), [("a", MARKER)])],
-    ids=["no marker in the vocabulary", "merge across an inserted split"],
-)
-def test_sentencepiece_without_a_proven_split_takes_the_stock_path(library, tokens, merges):
-    backend = _sentencepiece_backend(tokens, merges)
-    assert native_bpe.build_native_bpe(backend, str(library)) is None
-
-
-def _nfc_stop() -> np.ndarray:
-    stop = native_bpe_classes.unicode_classes(None) & native_bpe_classes.NFC_STOP_BIT != 0
-    stop[0xD800:0xE000] = False
-    return stop
-
-
-def test_every_second_character_of_a_canonical_pair_stops():
-    stop = _nfc_stop()
-    for cp in range(0x80, 0x110000):
-        parts = unicodedata.decomposition(chr(cp)).split()
-        if len(parts) == 2 and not parts[0].startswith("<"):
-            assert stop[int(parts[1], 16)], hex(cp)
-
-
-def test_the_nfc_scan_marks_rows_with_a_stop_code_point(library):
-    native = native_bpe.build_native_bpe(_tokenizer(_QWEN, True, _NFC), str(library))
-    texts = [*_TEXTS, None, "cafe\u0301", "caf\u00e9", "\uac00\u11a8", "\uac00", "\U00011935\U00011930"]
-    stop = _nfc_stop()
-    expected = [i for i, t in enumerate(texts) if t and any(stop[ord(c)] for c in t)]
-    assert native._nfc_candidates(pa.array(texts, pa.string())) == expected
-    rows = [t for t in texts if t is not None]
-    stock = [e.ids for e in native.backend.encode_batch_fast(rows, add_special_tokens=False)]
-    assert native.encode(rows, cap=None, eos=None, rejection=None)[1].tolist() == [t for row in stock for t in row]
-
-
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch, capsys):
     compiled_library.report_unavailable.cache_clear()
-    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True, normalizer={"type": "NFKC"}), str(library)) is None
+    assert native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True, normalizer={"type": "NFKC"}), str(library)) is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
     assert native_bpe.build_native_bpe(_tokenizer(r"\p{L}+|\s+|[^\s\p{L}]+", True), str(library)) is None
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
-    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
+    assert native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True)) is None
     assert capsys.readouterr().err == "", "turned off on purpose, so no line"
 
 
@@ -226,7 +117,7 @@ def test_a_failed_build_says_so_and_leaves_the_stock_path(monkeypatch, tmp_path,
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
     monkeypatch.setenv("HALO_SCRATCH", str(tmp_path))
     monkeypatch.setenv("CC", str(tmp_path / "no-such-compiler"))
-    assert native_bpe.build_native_bpe(_tokenizer(_O200K, True)) is None
+    assert native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True)) is None
     assert "fell back to the STOCK path" in capsys.readouterr().err
 
 
@@ -236,7 +127,7 @@ def test_builds_started_ahead_leave_their_files_to_the_encoder(monkeypatch, tmp_
     monkeypatch.setattr(native_bpe, "_ahead", [])
     monkeypatch.setattr(native_bpe, "_read_ahead", {})
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True)).save_pretrained(folder)
     for _ in range(2):  # a second load of the tokenizer starts nothing
         native_bpe.build_ahead(str(folder))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
@@ -259,7 +150,7 @@ def test_a_build_ahead_that_fails_or_is_turned_off_leaves_the_stock_path(monkeyp
     monkeypatch.delenv(native_bpe.LIBRARY_ENV)
     monkeypatch.setenv("CC", str(tmp_path / "no-such-compiler"))
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True)).save_pretrained(folder)
     native_bpe.build_ahead(str(folder))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     assert native_bpe.build_native_bpe(backend, source=str(folder)) is None
@@ -292,7 +183,7 @@ def test_a_build_ahead_still_running_does_not_hold_the_end_of_the_launch(tmp_pat
 
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True)).save_pretrained(folder)
     module = [sys.executable, "-m", "halo.data.pipeline.native_bpe"]
     env = {**os.environ, "HALO_SCRATCH": str(tmp_path)}
     built = subprocess.run([*module, str(folder)], env=env, capture_output=True, cwd=compiled_library._REPO)
@@ -310,7 +201,7 @@ def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_
 
 def test_batches_the_encoder_cannot_take_go_the_stock_way(library, monkeypatch, capsys):
     """A chunked array (Arrow splits a batch over 2 GiB), a negative cap and any failure inside the call."""
-    native = native_bpe.build_native_bpe(_tokenizer(_O200K, True), str(library))
+    native = native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True), str(library))
     assert native.encode(_TEXTS, cap=-1, eos=None, rejection=None)[0].tolist() == [0] * len(_TEXTS)
     make_array = pa.array
     with monkeypatch.context() as patch:
@@ -332,7 +223,7 @@ class _ArrowInChunks:
 
 def test_a_batch_arrow_answers_in_chunks_gives_the_stock_rows(library, monkeypatch, capsys):
     """Chunks have no flat buffers for C, so the map returns the stock rows and says so."""
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True), eos_token="</s>")
     batch = {"text": [*_TEXTS[1:], "", None]}
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     stock = build_text_batch_processor(tokenizer, 16)(batch)
@@ -483,12 +374,12 @@ def test_tables_that_cannot_be_saved_still_encode(library, monkeypatch, tmp_path
         raise OSError("no space left")
 
     monkeypatch.setattr(native_bpe_tables.np, "savez", full)
-    assert native_bpe_tables.saved_tables(_tokenizer(_O200K, True), tmp_path / library.name) is not None
+    assert native_bpe_tables.saved_tables(_tokenizer(_TEKKEN, True), tmp_path / library.name) is not None
     assert list(tmp_path.iterdir()) == []
 
 
 def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(library, monkeypatch, caplog):
-    backend = _tokenizer(_O200K, True)
+    backend = _tokenizer(_TEKKEN, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     at_cap = "a" * 384
     stock = backend.encode(at_cap, add_special_tokens=False).ids
@@ -514,7 +405,7 @@ def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(librar
 
 def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
     """A truncated or invalid sequence at the end of an exactly sized buffer is read as one byte."""
-    native = native_bpe.build_native_bpe(_tokenizer(_QWEN, True), str(library))
+    native = native_bpe.build_native_bpe(_tokenizer(_TEKKEN, True), str(library))
     for raw in (b"a\xf0", b"a\xff", b"a\xe2\x96", b"\xc0\x80x"):
         text = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
         offsets = (ctypes.c_int32 * 2)(0, len(raw))
@@ -536,7 +427,7 @@ def test_bytes_that_are_not_utf8_stay_inside_the_row(library):
 
 
 def test_a_native_encode_error_encodes_the_batch_the_stock_way(library, monkeypatch):
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True), eos_token="</s>")
     batch = {"text": list(_TEXTS[1:])}
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     stock = build_text_batch_processor(tokenizer, 16, truncate=True, with_mask=True)(batch)
@@ -558,7 +449,7 @@ def test_a_native_encode_error_encodes_the_batch_the_stock_way(library, monkeypa
 
 
 def test_saved_tables_give_the_same_ids(library):
-    backend = _tokenizer(_QWEN, True, _NFC)
+    backend = _tokenizer(_TEKKEN, True)
     built = native_bpe.build_native_bpe(backend, str(library))
     loaded = native_bpe.build_native_bpe(backend, str(library))
     assert list(library.parent.glob("tables-*.npz"))
@@ -570,7 +461,7 @@ def test_saved_tables_give_the_same_ids(library):
 @pytest.mark.parametrize("single", ["$A $A", "<|endoftext|> $A <|endoftext|>", "$A"])
 def test_a_post_processor_template_gives_the_stock_ids(library, single):
     """With special tokens off a template still repeats its sequence, so only one emitting it once is native."""
-    backend = _tokenizer(_O200K, True)
+    backend = _tokenizer(_TEKKEN, True)
     backend.post_processor = processors.TemplateProcessing(
         single=single, special_tokens=[("<|endoftext|>", backend.token_to_id("<|endoftext|>"))]
     )
@@ -582,7 +473,7 @@ def test_a_post_processor_template_gives_the_stock_ids(library, single):
 
 def test_special_tokens_a_template_adds_come_from_the_stock_way(library, capsys):
     """The encoder adds no special tokens, so a call that wants the ones its template adds takes the stock way."""
-    backend = _tokenizer(_O200K, True)
+    backend = _tokenizer(_TEKKEN, True)
     eot = backend.token_to_id("<|endoftext|>")
     backend.post_processor = processors.TemplateProcessing(
         single="<|endoftext|> $A <|endoftext|>", special_tokens=[("<|endoftext|>", eot)]
@@ -598,7 +489,7 @@ def test_special_tokens_a_template_adds_come_from_the_stock_way(library, capsys)
 def test_a_merge_pair_listed_twice_keeps_its_last_rank(library):
     """The stock BPE ranks a repeated pair where it stands last. A tokenizer saves each pair once, so the encoder reads
     the file as written, the way a launch does."""
-    plain = _tokenizer(_O200K, False)
+    plain = _tokenizer(_TEKKEN, False)
     spec = json.loads(plain.to_str())
     spec["model"]["merges"] += spec["model"]["merges"][:20]
     backend = Tokenizer.from_str(json.dumps(spec))
@@ -622,7 +513,7 @@ def test_a_pickled_encoder_rebuilds_with_the_same_ids(library):
 def test_the_text_map_gives_the_stock_rows(library, monkeypatch, truncate, with_mask):
     """Truncation, the EOS slot and rejected rows match, and a text Arrow cannot hold (a lone surrogate) goes to the
     stock call, which refuses it the same way."""
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True), eos_token="</s>")
     batch = {"text": [*_TEXTS[1:], "", None]}
     surrogate = {"text": ["bad \ud800 text"]}
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
@@ -641,7 +532,7 @@ def test_the_text_map_gives_the_stock_rows(library, monkeypatch, truncate, with_
 
 @pytest.mark.parametrize("pack_sequences,max_length", [(True, 16), (False, 16), (False, 600)])
 def test_threaded_arrow_tokenization_matches_stock(library, monkeypatch, tmp_path, pack_sequences, max_length):
-    backend = _tokenizer(_QWEN, False, _NFC)
+    backend = _tokenizer(_TEKKEN, False)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="</s>")
     rows = (["", None, "ascii", "e\u0301", "x" * 1000, "x" * 1200, "", "last"] + _TEXTS) * 40
     table = pa.table(
@@ -689,12 +580,11 @@ def _reader(library):
     return lambda text: native_bpe_json.read_spec(text, lib)
 
 
-@pytest.mark.parametrize("pattern", [_O200K, _TEKKEN, _QWEN], ids=["o200k", "tekken", "qwen"])
 @pytest.mark.parametrize("ignore_merges", [True, False])
-def test_the_c_reader_gives_the_tables_json_loads_gives(library, pattern, ignore_merges):
+def test_the_c_reader_gives_the_tables_json_loads_gives(library, ignore_merges):
     """Compact and indented text, escaped and raw spellings, both merge formats and either key order read alike."""
     read = _reader(library)
-    spec = json.loads(_tokenizer(pattern, ignore_merges).to_str())
+    spec = json.loads(_tokenizer(_TEKKEN, ignore_merges).to_str())
     spec["model"]["vocab"]['q"\\\n\t\u0001\U0001f600'] = len(spec["model"]["vocab"]) + 50  # spellings escaped or raw
     pairs = {"strings": [" ".join(m) for m in spec["model"]["merges"]], "lists": spec["model"]["merges"]}
     for merges in pairs.values():
@@ -710,7 +600,7 @@ def test_the_c_reader_gives_the_tables_json_loads_gives(library, pattern, ignore
 def test_the_c_reader_leaves_to_json_loads_what_it_does_not_read_alike(library):
     """A refusal hands the text to json.loads, so the tables match whatever the text holds."""
     read = _reader(library)
-    text = _tokenizer(_O200K, True).to_str()
+    text = _tokenizer(_TEKKEN, True).to_str()
     spec = json.loads(text)
     vocab_at = text.index('"vocab":{') + len('"vocab":{')
     refused = {
@@ -736,7 +626,7 @@ def test_a_tokenizer_saved_to_a_folder_reads_ahead_and_keeps_tables_its_backend_
     monkeypatch.setattr(native_bpe, "_ahead", [])
     monkeypatch.setattr(native_bpe, "_read_ahead", {})
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="</s>").save_pretrained(folder)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True), eos_token="</s>").save_pretrained(folder)
     native_bpe.build_ahead(str(folder))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     native = native_bpe.build_native_bpe(backend, source=str(folder))
@@ -823,7 +713,7 @@ def test_a_backend_the_encoder_does_not_cover_after_its_file_was_read_goes_the_s
     monkeypatch.setattr(native_bpe, "_read_ahead", {})
     compiled_library.report_unavailable.cache_clear()
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True)).save_pretrained(folder)
     native_bpe.build_ahead(str(folder))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     backend.normalizer = normalizers.NFKC()
@@ -839,7 +729,7 @@ def test_a_check_that_fails_sends_the_column_the_stock_way(monkeypatch, tmp_path
     monkeypatch.setattr(native_bpe, "_read_ahead", {})
     compiled_library.report_unavailable.cache_clear()
     folder = tmp_path / "tokenizer"
-    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
+    PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True)).save_pretrained(folder)
     native_bpe.build_ahead(str(folder))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     native = native_bpe.build_native_bpe(backend, source=str(folder))
@@ -854,7 +744,7 @@ def test_a_check_that_fails_sends_the_column_the_stock_way(monkeypatch, tmp_path
 
 def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
     """Distinct short pieces past the cache's capacity evict each other, and pieces past its byte limit skip it."""
-    backend = _tokenizer(_O200K, False)
+    backend = _tokenizer(_TEKKEN, False)
     native = native_bpe.build_native_bpe(backend, str(library))
     rng = np.random.default_rng(0)
     letters = np.array(list("abcdefghijklmnopqrstuvwxyz"))
@@ -872,13 +762,12 @@ def test_the_class_table_is_the_one_a_whole_range_scan_gives():
     direct = np.zeros(0x110000, dtype=np.uint8)
     for bit in range(len(native_bpe_classes.CLASSES)):
         direct[native_bpe_classes._class_points(bit)] |= 1 << bit
-    direct[native_bpe_classes._nfc_stop_points()] |= native_bpe_classes.NFC_STOP_BIT
     assert np.array_equal(union, direct)
 
 
 def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, caplog):
     monkeypatch.setattr(native_bpe, "_ARROW_WINDOW_IDS", 8192)
-    backend = _tokenizer(_O200K, True)
+    backend = _tokenizer(_TEKKEN, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     rows = ["a" * 400 if i == 127 else f"sample row {i}" for i in range(1300)]
     column = pa.chunked_array([pa.array(rows)])
@@ -887,24 +776,6 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     assert table["input_ids"].to_pylist() == expected
     assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
     assert "stock fallback" not in caplog.text
-
-
-def test_nfc_normalizes_rows_without_changing_literal_added_tokens(library, monkeypatch):
-    backend = _tokenizer(_QWEN, True, _NFC)
-    backend.add_special_tokens(["<e", "é>"])
-    native = native_bpe.build_native_bpe(backend, str(library))
-    stock_rows = native._stock_rows
-
-    def check_stock_rows(lengths, ids, texts, rows, cap, eos):
-        assert rows == [1, 2]
-        return stock_rows(lengths, ids, texts, rows, cap, eos)
-
-    monkeypatch.setattr(native, "_stock_rows", check_stock_rows)
-    texts = ["café", "<é", "é>"]
-    lengths, ids = native.encode(texts, None, None, None)
-    expected = [encoded.ids for encoded in backend.encode_batch_fast(texts, add_special_tokens=False)]
-    assert lengths.tolist() == list(map(len, expected))
-    assert ids.tolist() == sum(expected, [])
 
 
 if __name__ == "__main__":

@@ -111,15 +111,9 @@ class NativeBpe:
         if self.model:
             self.lib.native_bpe_free(self.model)
             self.model = None
-        backend = self.backend
-        *settings, nfc = (int(v) for v in tables["settings"])
-        self.normalize = backend.normalizer.normalize_str if nfc else None
-        self.nfc_literals = (
-            tuple(token.content for token in backend.get_added_tokens_decoder().values()) if nfc else ()
-        )
         self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
-        counts = np.array([*(len(tables[name]) for name in COUNTS), *settings], dtype=np.int64)
+        counts = np.array([len(tables[name]) for name in COUNTS], dtype=np.int64)
         self.model = self.lib.native_bpe_open(pointers.ctypes.data, counts.ctypes.data, self.classes.ctypes.data)
         if not self.model:
             raise MemoryError("the native BPE tables could not be allocated")
@@ -158,27 +152,9 @@ class NativeBpe:
                 with self.lock:
                     if self.serialized is None and not self._adopt(*self._own_tables()):
                         return _stock("the encoder does not cover this tokenizer configuration")
-            texts, stock = texts_in, []
+            texts = texts_in
             try:
                 array = pa.array(texts, pa.string())
-                if self.normalize is not None and isinstance(array, pa.StringArray):
-                    edits = {}
-                    for i in self._nfc_candidates(array):
-                        original = texts[i]
-                        normalized = self.normalize(original)
-                        if original == normalized:
-                            continue
-                        # The stock tokenizer extracts literal added tokens before NFC.
-                        if any(token in original or token in normalized for token in self.nfc_literals):
-                            stock.append(i)
-                            edits[i] = None
-                        else:
-                            edits[i] = normalized
-                    if edits:
-                        texts = list(texts)
-                        for i, text in edits.items():
-                            texts[i] = text
-                        array = pa.array(texts, pa.string())
             except (pa.ArrowException, UnicodeError, TypeError):
                 return _stock("a batch Arrow cannot hold as one string array encodes the stock way")
             if not isinstance(array, pa.StringArray) or array.offset:  # a lone surrogate, or over 2 GiB in chunks
@@ -197,7 +173,7 @@ class NativeBpe:
             long = np.flatnonzero(lengths < 0).tolist()  # lengths -1: the row holds a piece over MAX_PIECE bytes
             lengths[lengths < 0] = 0
             ids = ids[:total]
-            rows = stock + long
+            rows = long
             if rows:
                 logger.info("The stock tokenizer encodes %d of this batch's rows", len(rows))
                 lengths, ids = self._stock_rows(lengths, ids, [texts_in[i] for i in rows], rows, cap, eos)
@@ -295,7 +271,7 @@ class NativeBpe:
         if check is not None:
             check.start()
         failed = self.lib.native_bpe_encode_arrow(
-            self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos, self.normalize is not None
+            self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos
         )
         if check is not None:
             check.join()
@@ -345,13 +321,6 @@ class NativeBpe:
 
         return arrays
 
-    def _nfc_candidates(self, array: pa.Array) -> list[int]:
-        """The rows holding a code point NFC may change; every other row is NFC already."""
-        validity, offsets, data = array.buffers()
-        marks = np.empty(len(array), dtype=np.uint8)
-        self.lib.native_bpe_nfc_rows(self.model, *_addresses(offsets, data, validity), len(array), marks.ctypes.data)
-        return np.flatnonzero(marks).tolist()
-
     def _stock_rows(self, lengths, ids, texts, rows, cap, eos):
         """Puts the stock ids of ``texts`` (cut at ``cap``, then ``eos``) in place of ``rows``."""
         pieces = np.split(ids, np.cumsum(lengths)[:-1])
@@ -379,8 +348,7 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_free.restype, lib.native_bpe_free.argtypes = None, [p]
     lib.native_bpe_encode.restype, lib.native_bpe_encode.argtypes = i64, [p, p, p, p, n, i64, i32, i32, p, p]
     lib.native_bpe_encode_arrow.restype = ctypes.c_int
-    lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32, ctypes.c_int]
-    lib.native_bpe_nfc_rows.restype, lib.native_bpe_nfc_rows.argtypes = None, [p, p, p, p, i64, p]
+    lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32]
     configure_reader(lib)
     return lib
 
