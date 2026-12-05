@@ -46,6 +46,13 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES
 
 PartialState()
 
+
+@pytest.fixture(autouse=True)
+def fp32_master_experts(monkeypatch):
+    """These tests are about fp32 expert masters; the final Mistral head's default keeps them as a remainder master."""
+    monkeypatch.setenv("HALO_BF16_REMAINDER_MASTER", "0")
+
+
 FAMILIES = ("qwen3_moe", "gpt_oss")
 PRECISION_CASES = (
     pytest.param(True, False, False, id="router"),
