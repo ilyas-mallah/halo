@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -279,6 +280,43 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+def _forward_prefetch_enabled() -> bool:
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", False)
+
+
+def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]], calls: list[int]) -> None:
+    """HALO_FSDP_FORWARD_PREFETCH=1: have each unit schedule the next unit's all-gather from its own pre-forward hook, so
+    that gather runs under this unit's compute rather than after the next unit enters its hook. One target per unit, the
+    next unit's representative: the root, a split child group and the MTP head keep their implicit schedule, the head
+    running past the trunk. ``calls`` above one (a looped model) runs the units in an order this schedule cannot follow,
+    and a layer the wrap never took, which a test harness's stand-in for ``fully_shard`` leaves plain, names no target at
+    all. Either case schedules nothing and says so, on every rank, so an arm that asked for the lever shows it did not
+    get it."""
+    if not _forward_prefetch_enabled():
+        return
+    if any(count != 1 for count in calls):
+        logger.warning(
+            "HALO_FSDP_FORWARD_PREFETCH=1: a layer is called more than once per forward, so no unit schedules a "
+            "forward prefetch and the gathers keep their implicit schedule"
+        )
+        return
+    scheduled = 0
+    for unit, following in zip(units, units[1:], strict=False):
+        schedule = getattr(layers[unit[0]], "set_modules_to_forward_prefetch", None)
+        if schedule is None:
+            logger.warning(
+                f"HALO_FSDP_FORWARD_PREFETCH=1: layer {unit[0]} is not an FSDP2 module, so the forward prefetch stops "
+                f"after {scheduled} unit(s) and the later gathers keep their implicit schedule"
+            )
+            return
+        schedule([layers[following[0]]])
+        scheduled += 1
+    logger.warning(
+        f"HALO_FSDP_FORWARD_PREFETCH=1: {scheduled} of {len(units)} trunk units schedule the next unit's all-gather "
+        f"from their own pre-forward hook"
+    )
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -376,7 +414,8 @@ def apply_fsdp2_per_layer(
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        units = _layer_units(trunk, splits, left_out, per_unit, calls)
         if head is not None:
             units.append([len(trunk)])
         for unit in units:
@@ -392,6 +431,7 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        _install_forward_prefetch(layers, units if head is None else units[:-1], calls)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
