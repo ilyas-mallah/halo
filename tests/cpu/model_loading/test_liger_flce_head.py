@@ -17,8 +17,6 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger import flce_head
 from halo.model_loading.liger.flce_head import (
     CHUNK_BUDGET_BYTES,
-    LONG_CHUNK_BUDGET_BYTES,
-    LONG_ROWS,
     flce_ce_scores,
     kernel_serves,
     plan_chunk_mem_const,
@@ -74,39 +72,26 @@ def _rows(count: int = 12, vocab: int = 32, hidden: int = 8):
     return rows, weight, targets
 
 
-# The rows a chunk holds for each call size at the scored shape: one chunk up to the budget, then 1,024 rows, then 512,
-# then the operator's own floor of 1,024 from 24,577 rows up, where its smallest plan is already past 256 MiB.
+# The rows a chunk holds for each call size at the scored shape: the whole plane while it fits 512 MiB, else 1,024 rows.
 @pytest.mark.parametrize(
     "tokens, rows_per_chunk",
-    [(1, 1), (3, 3), (100, 100), (1024, 1024), (4096, 1024), (5120, 1024), (5121, 512), (8192, 512), (32768, 512)]
-    + [(49152, 1024)],
+    [(1, 1), (3, 3), (100, 100), (1024, 1024), (4096, 1024), (5120, 1024), (5121, 1024), (8192, 1024)]
+    + [(16384, 1024), (32768, 1024), (49152, 1024)],
 )
 def test_the_byte_budget_sets_the_rows_of_a_chunk(tokens, rows_per_chunk):
-    """512 MiB of logits a chunk up to 5,120 rows, 256 MiB past it, the fewest chunks that fit."""
+    """512 MiB of logits a chunk at every row count, the fewest chunks that fit."""
     multiplier = plan_chunk_mem_const(tokens, HIDDEN, VOCAB, BF16_BYTES)
     assert chunk_rows(tokens, HIDDEN, VOCAB, multiplier) == rows_per_chunk
 
 
-@pytest.mark.parametrize("tokens", [1, 3, 100, 129, 1024, 3000, 4096, 5120, 5121, 8192, 16384, 32768])
-def test_every_planned_chunk_fits_its_budget_until_the_operators_floor(tokens):
-    budget = CHUNK_BUDGET_BYTES if tokens <= LONG_ROWS else LONG_CHUNK_BUDGET_BYTES
-    multiplier = plan_chunk_mem_const(tokens, HIDDEN, VOCAB, BF16_BYTES)
-    assert chunk_rows(tokens, HIDDEN, VOCAB, multiplier) * VOCAB * BF16_BYTES <= budget
-
-
-def test_past_the_floor_the_plan_is_the_operators_smallest_chunk_and_exceeds_the_long_budget():
-    """No multiplier below 1 exists, so at 49,152 rows the chunk is the 512 MiB the operator's own default holds."""
-    assert plan_chunk_mem_const(49152, HIDDEN, VOCAB, BF16_BYTES) == 1
-    assert chunk_rows(49152, HIDDEN, VOCAB, 1) * VOCAB * BF16_BYTES > LONG_CHUNK_BUDGET_BYTES
-
-
 @pytest.mark.parametrize("tokens", [1, 3, 100, 129, 1024, 3000, 4096, 5120, 5121, 8192, 16384, 32768, 49152])
-def test_the_plan_takes_the_largest_multiplier_that_fits(tokens):
-    """One more would hold a chunk past the budget, unless the whole plane is one chunk already."""
-    budget = CHUNK_BUDGET_BYTES if tokens <= LONG_ROWS else LONG_CHUNK_BUDGET_BYTES
+def test_every_planned_chunk_fits_the_budget_and_one_more_multiplier_would_not(tokens):
+    """The largest multiplier that fits: the next one holds a chunk past the budget, unless nothing changes."""
     multiplier = plan_chunk_mem_const(tokens, HIDDEN, VOCAB, BF16_BYTES)
+    rows = chunk_rows(tokens, HIDDEN, VOCAB, multiplier)
+    assert rows * VOCAB * BF16_BYTES <= CHUNK_BUDGET_BYTES
     wider = chunk_rows(tokens, HIDDEN, VOCAB, multiplier + 1)
-    assert wider * VOCAB * BF16_BYTES > budget or wider == chunk_rows(tokens, HIDDEN, VOCAB, multiplier)
+    assert wider * VOCAB * BF16_BYTES > CHUNK_BUDGET_BYTES or wider == rows
 
 
 def test_a_budget_no_multiplier_fits_plans_the_operators_floor():

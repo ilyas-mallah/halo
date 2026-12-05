@@ -135,7 +135,7 @@ loss-only forward on the built instance over its verified head transform once th
 `lm_head`, the cap and the cross-entropy so that a labelled training forward builds no `[T, V]` plane. CUDA rows go
 through Liger's fused linear cross-entropy (`halo/model_loading/liger/flce_head.py`): the cap runs in fp32 inside the
 kernel, the weight gradient accumulates in fp32 and is cast once, and `chunk_mem_const` is the largest multiplier whose
-logits chunk fits 512 MiB (256 MiB past 5,120 rows, never below the operator's own plan). Other rows take a torch row
+logits chunk fits 512 MiB, at every row count. Other rows take a torch row
 chunk loop in the rounded cap chain a BF16 head runs. It serves
 nothing else: generation, eval, `logits_to_keep`, `return_dict=False`, `inputs_embeds`, media inputs, an output
 embedding that is not a plain unbiased `Linear`, PEFT-wrapped embeddings, a run without CUDA, and any TP, PP or CP

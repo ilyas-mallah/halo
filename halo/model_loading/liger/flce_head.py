@@ -17,11 +17,8 @@ from halo.model_loading.liger.softcap_head import chunk_rows
 
 logger = logging.getLogger(__name__)
 
-# Transient logits a row chunk may hold; past ``LONG_ROWS`` rows the budget halves, as the whole run's other tensors
-# leave less room at the long points.
+# Transient logits a row chunk may hold, at every row count: 1,024 rows of the 262,144 wide bf16 plane.
 CHUNK_BUDGET_BYTES = 512 * 1024 * 1024
-LONG_CHUNK_BUDGET_BYTES = 256 * 1024 * 1024
-LONG_ROWS = 5120
 
 
 @dataclass(frozen=True)
@@ -33,16 +30,12 @@ class FlceScores:
     scored: torch.Tensor
 
 
-def chunk_budget_bytes(total_rows: int) -> int:
-    return CHUNK_BUDGET_BYTES if total_rows <= LONG_ROWS else LONG_CHUNK_BUDGET_BYTES
-
-
 def plan_chunk_mem_const(
     total_rows: int, hidden_size: int, vocab_size: int, element_bytes: int, budget_bytes: int | None = None
 ) -> int:
     """The largest multiplier whose chunk of ``chunk_rows`` logit rows fits ``budget_bytes``, so the fewest chunks, and
     1, the operator's own floor, when none does. A chunk grows with the multiplier until one row increase remains."""
-    budget = chunk_budget_bytes(total_rows) if budget_bytes is None else budget_bytes
+    budget = CHUNK_BUDGET_BYTES if budget_bytes is None else budget_bytes
     best = 1
     for multiplier in range(1, -(-vocab_size // hidden_size) + 1):
         if chunk_rows(total_rows, hidden_size, vocab_size, multiplier) * vocab_size * element_bytes > budget:
