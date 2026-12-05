@@ -150,7 +150,7 @@ def test_the_pack_inside_the_map_runs_beside_the_tokenizers_load(tmp_path, monke
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True), eos_token="<|end|>").save_pretrained(folder)
-    texts = [text for text in _TEXTS if text]
+    texts = [text for text in _TEXTS if text and len(text.encode()) <= 384]  # a saved encoder takes no stock rows
     texts *= 2 * PACK_BATCH_ROWS // len(texts) + 1
     pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
     config = PreprocessingConfig(

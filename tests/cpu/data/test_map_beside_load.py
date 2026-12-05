@@ -60,7 +60,8 @@ def bake(request, tmp_path, monkeypatch):
     folder = tmp_path / "tokenizer"
     backend = _tokenizer(_O200K, True, normalizer)
     PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|end|>").save_pretrained(folder)
-    texts = [text for text in _TEXTS if normalizer is None or nfc(text) == text] * 40 + list(extra)
+    # A piece over the encoder's 384 byte cap goes to the stock rows, which a saved encoder has no tokenizer for.
+    texts = [t for t in _TEXTS if len(t.encode()) <= 384 and (normalizer is None or nfc(t) == t)] * 40 + list(extra)
     pq.write_table(pa.table({"text": texts}), path := str(tmp_path / "in.parquet"), data_page_size=4096)
     config = PreprocessingConfig(model_name_or_path=str(folder), mode="text", pack_sequences=True, max_length=64)
     calls, tokenize = [], parquet_pages.ParquetPages.tokenize
@@ -158,7 +159,9 @@ def test_a_piece_over_the_cap_runs_again_with_the_tokenizer(bake):
     first, _ = run()
     second, _ = run()
     encoder = native_bpe.build_native_bpe(_tokenizer(_O200K, True))
-    assert encoder.encode([_LONG], None, None, None) is None, "control: the C encoder leaves the piece"
+    assert encoder.encode([_LONG], None, None, None) is not None, "control: with its tokenizer the row goes stock"
+    saved = native_bpe.NativeBpe(encoder.library, None, encoder.tables, "saved")
+    assert saved.encode([_LONG], None, None, None) is None, "control: a saved encoder has no tokenizer for it"
     assert calls[1:] == [(True, False), (False, True)] and second == first == run.stock()
 
 
