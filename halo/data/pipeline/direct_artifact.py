@@ -34,6 +34,7 @@ from datasets.fingerprint import Hasher
 from datasets.table import MemoryMappedTable
 from datasets.utils.py_utils import asdict
 
+from halo.data.pipeline import native_pack
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, _TRL_PACKERS
 from halo.env import env_flag
 from halo.runtime.ranks import get_global_rank
@@ -275,11 +276,20 @@ def pack_into_artifact(
     windows = -(-len(documents) // _PACK_BATCH_ROWS)
     workers = max(1, min(num_proc, windows))
 
+    probe = packer(rows[:_PROBE_ROWS], seq_length)
+    # The compiled packer builds a window's rows as the stock packer does; a window it does not take, or a schema that
+    # differs from the stock probe's, goes to the stock packer. Loaded here so the build happens once, before the forks.
+    compiled = native_pack.library_for(strategy)
+
     def pack_window(window: int) -> pa.Table:
         start = window * _PACK_BATCH_ROWS
-        return packer(rows[start : start + _PACK_BATCH_ROWS], seq_length)
+        batch = rows[start : start + _PACK_BATCH_ROWS]
+        if compiled:
+            packed = native_pack.pack_column(batch.column("input_ids"), seq_length, strategy, _PACK_BATCH_ROWS, 1)
+            if packed is not None and packed.schema.equals(probe.schema):
+                return packed
+        return packer(batch, seq_length)
 
-    probe = packer(rows[:_PROBE_ROWS], seq_length)
     features = Features.from_arrow_schema(probe.schema)
     if not features.arrow_schema.equals(probe.schema):
         raise DirectArtifactRefused(f"the packed schema {probe.schema} does not round trip through the features")
