@@ -8,12 +8,9 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
 
-# Read at import: the kernel is chosen once, so the warm-up compiles the one the run launches.
-ROUTE_SORT_NARROW_KEYS = env_flag("HALO_ROUTE_SORT_NARROW_KEYS", False)
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
@@ -126,49 +123,6 @@ def _place_kernel(
     tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
     row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
-
-
-# The sort with the (expert, lane) key packed in 32 bits and the lane order inverted by a second sort on the same width,
-# against the stock kernel's 64 bit keys. Bit equal to it; taken only when HALO_ROUTE_SORT_NARROW_KEYS is set.
-@triton.jit(do_not_specialize=["n_rows", "n_valid"])
-def _place_kernel_narrow(
-    experts_ptr,
-    weights_ptr,
-    shift_ptr,
-    dest_ptr,
-    sorted_token_ptr,
-    sorted_weight_ptr,
-    sorted_expert_ptr,
-    inv_map_ptr,
-    n_rows,
-    n_local,
-    n_valid,
-    TOP_K: tl.constexpr,
-    K_PAD: tl.constexpr,
-    ROWS: tl.constexpr,
-    E_PAD: tl.constexpr,
-    LANE_BITS: tl.constexpr,
-):
-    lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
-    pid = tl.program_id(0).to(tl.int64)
-    # Invert the sort in block coordinates, so the second key needs two lane indices and no global offset.
-    key_dtype: tl.constexpr = tl.uint32 if E_PAD < (1 << (32 - LANE_BITS)) else tl.uint64
-    key = tl.where(local, expert, n_local).to(key_dtype)
-    lane_mask: tl.constexpr = (1 << LANE_BITS) - 1
-    sorted_lane = (tl.sort((key << LANE_BITS) | lane) & lane_mask).to(tl.int32)
-    rank = tl.sort((sorted_lane << LANE_BITS) | lane) & lane_mask
-    shift = tl.load(shift_ptr + pid * E_PAD + expert, mask=local, other=0)
-    dest = tl.where(local, shift + rank, n_valid)
-    tl.store(sorted_token_ptr + dest, pid * ROWS + lane // K_PAD, mask=local)
-    tl.store(sorted_weight_ptr + dest, tl.load(weights_ptr + slot, mask=local), mask=local)
-    tl.store(sorted_expert_ptr + dest, expert, mask=local)
-    tl.store(dest_ptr + slot, dest, mask=exists)
-    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
-    tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
-
-
-if ROUTE_SORT_NARROW_KEYS:
-    _place_kernel = _place_kernel_narrow
 
 
 class _CountingSort(torch.autograd.Function):
