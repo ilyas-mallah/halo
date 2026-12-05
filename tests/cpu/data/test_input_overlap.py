@@ -1,6 +1,7 @@
 """The sample's decode beside the tokenizer's load: one local Parquet input decoded by a forked child that
 ``load_tokenizer`` starts after the library build's fork, and that ``load_input_dataset`` joins and then maps from."""
 
+import gc
 import multiprocessing
 import os
 import threading
@@ -59,11 +60,11 @@ def _decodes_marked(monkeypatch, tmp_path):
 
     def decode(path):
         with open(marks, "a") as handle:
-            handle.write(f"{os.getpid()}\n")
+            handle.write(f"{os.getpid()} {int(gc.isenabled())}\n")
         return real(path)
 
     monkeypatch.setattr(overlap_module, "load_parquet_file", decode)
-    return lambda: [int(pid) for pid in marks.read_text().split()] if marks.exists() else []
+    return lambda: [int(line.split()[0]) for line in marks.read_text().splitlines()] if marks.exists() else []
 
 
 def test_the_input_decodes_in_a_child_while_the_tokenizer_is_still_loading(tmp_path, monkeypatch):
@@ -246,6 +247,50 @@ def test_an_input_load_without_a_tokenizer_load_consumes_the_declaration(tmp_pat
     _tokenizer_loading(monkeypatch, lambda: None)
 
     prepare_dataset_tool.load_input_dataset(arguments)
+    prepare_dataset_tool.load_tokenizer(_config(tmp_path))
+
+    assert decodes() == []
+
+
+def test_the_child_forks_before_the_collector_pause(tmp_path, monkeypatch):
+    """The pause is the tokenizer load's: a child forked inside it would decode with the collector off."""
+    _decodes_marked(monkeypatch, tmp_path)
+    arguments = _arguments(_sample(tmp_path))
+    _tokenizer_loading(monkeypatch, lambda: None)
+    assert gc.isenabled()
+
+    prepare_dataset_tool.load_tokenizer(_config(tmp_path))
+    prepare_dataset_tool.load_input_dataset(arguments)
+
+    states = [int(line.split()[1]) for line in (tmp_path / "decodes").read_text().splitlines()]
+    assert states == [1], "the decode child inherited a collector the tokenizer load had paused"
+
+
+def test_a_child_whose_decode_fails_ends_quietly(tmp_path, monkeypatch):
+    """Its failure is the input load's to raise: the child leaves no traceback and exits with status 0."""
+    corrupt = tmp_path / "corrupt.parquet"
+    corrupt.write_bytes(b"not a parquet file")
+    _arguments(str(corrupt))
+    _tokenizer_loading(monkeypatch, lambda: None)
+
+    prepare_dataset_tool.load_tokenizer(_config(tmp_path))
+    child = prepare_dataset_tool.input_overlap._child
+    assert child is not None
+    child.join()
+
+    assert child.exitcode == 0
+    with pytest.raises(FileNotFoundError):
+        prepare_dataset_tool.load_input_dataset(_arguments(str(corrupt)))
+
+
+@pytest.mark.parametrize("name", ["rows.jsonl", "rows.csv", "rows.json"])
+def test_a_local_file_of_another_format_is_not_decoded_as_parquet(tmp_path, monkeypatch, name):
+    decodes = _decodes_marked(monkeypatch, tmp_path)
+    path = tmp_path / name
+    path.write_text('{"text": "document"}\n')
+    _arguments(str(path))
+    _tokenizer_loading(monkeypatch, lambda: None)
+
     prepare_dataset_tool.load_tokenizer(_config(tmp_path))
 
     assert decodes() == []
