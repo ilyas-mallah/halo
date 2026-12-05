@@ -8,6 +8,7 @@ import gc
 import types
 from unittest import mock
 
+import pytest
 import torch.nn as nn
 from transformers import TrainingArguments
 from trl import SFTTrainer
@@ -73,4 +74,4 @@ def test_what_was_loaded_stops_being_scanned_and_the_collector_stays_on():
 
 
 if __name__ == "__main__":
-    raise SystemExit(__import__("pytest").main([__file__, "-v"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))
