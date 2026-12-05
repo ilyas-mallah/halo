@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
+import copy
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -34,8 +35,10 @@ from halo.entrypoints.script import (
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
+from halo.trainers.grpo.offline.checkpointing_plan import add_checkpointing_plan
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.grpo.offline.unpadded_rows import unpadded_attn_default
 
 
 def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
@@ -117,8 +120,13 @@ def main():
     )
 
     # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
-    requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    requested_attn = unpadded_attn_default(
+        default_padded_attn_implementation(
+            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+        ),
+        model_config,
+        offline_grpo_config,
+        parallelism_config,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
@@ -185,8 +193,11 @@ def main():
         offline_grpo_config,
     )
 
+    # The checkpointing plan's token bound comes from the tokenized rows, so the plan is added after the trainer.
+    plan_later = copy.copy(args)
+    plan_later.gradient_checkpointing_plan = "off"
     callbacks = configure_balancing_and_build_callbacks(
-        args,
+        plan_later,
         offline_grpo_config,
         model,
         context,
@@ -209,6 +220,7 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor
+    add_checkpointing_plan(trainer, args, offline_grpo_config, model, context)
     run_trainer(trainer, context, method_name="Offline GRPO")
 
 
