@@ -263,6 +263,7 @@ def _tokenize_arrow_dataset(
         config.append_eos,
         config.pack_sequences,
         workers,
+        config.packing_strategy,
     )
     if encoded is None:
         return None
@@ -276,6 +277,7 @@ def _tokenize_arrow_dataset(
             config.max_length,
             config.append_eos,
             config.pack_sequences,
+            config.packing_strategy if config.pack_sequences else None,
             SEMANTICS,
         )
     )
