@@ -17,7 +17,6 @@ from halo.model_loading.lazy_safetensors.materialization import (
 from halo.model_loading.parallel.expert_fuser import ExpertFuser, FusionTask
 from halo.model_loading.parallel.fp32_masters import fp32_master_param_keys, verify_fp32_master_coverage
 from halo.model_loading.parallel.lazy_plan import LazyLoadPlan
-from halo.models.kernel_warmups import start_load_overlap_warmups
 from halo.runtime.consensus import DeferredRankFailure
 from halo.runtime.ranks import get_local_rank
 
@@ -72,8 +71,6 @@ def load_planned_weights(
     if preserve_checkpoint_precision:
         guard.run(partial(verify_fp32_master_coverage, master_state, masters, planned, source=model_path))
     report(plans, fused_keys)
-    # Beside the read, which leaves the GPU idle: the family's kernels compile now, not inside step 1.
-    kernel_warm = start_load_overlap_warmups(model, dtype, masters, torch.device(device))
     stream_planned_weights(
         model,
         plans,
@@ -86,7 +83,5 @@ def load_planned_weights(
         run=guard.run,
         label=label,
     )
-    if kernel_warm is not None:
-        kernel_warm.join()
     guard.reject()
     return bool(fused_keys) or any(plan.action is WeightAction.EXPERT_SHARD for plan in plans)

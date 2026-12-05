@@ -55,15 +55,6 @@ A PyTorch upgrade makes the compiled `deep_ep/_C*.so` ABI-incompatible (undefine
 `build/`, `*.egg-info`, `deep_ep/_C*.so` and any `site-packages/deep_ep*`, then rebuild with the same
 exports.
 
-## Import and JIT timing
-
-`import deep_ep` runs `check_nccl_so` and `init_jit` (the JIT's include, CUDA and NCCL paths) and loads `_C`; it builds
-no kernel. The elastic kernels (`dispatch`, `dispatch_copy_epilogue`, `combine`, `combine_reduce_epilogue`, the barrier)
-build with nvcc on their first launch, in `~/.deep_ep` or `EP_JIT_CACHE_DIR`, and `num_max_tokens_per_rank` is a
-template argument of the dispatch, so a build belongs to the arena's capacity, which the first forward's all-reduce
-sets. The arena's first build and a grow therefore compile inside the step that triggers them. An EP load starts
-`import deep_ep` on a background thread (`HALO_STARTUP_DEEPEP_IMPORT`), which moves only the import.
-
 ## Environment variables
 
 The DeepEP knobs (`EP_DISABLE_GIN`, `EP_SUPPRESS_NCCL_CHECK`, `CUDA_DEVICE_MAX_CONNECTIONS`,
