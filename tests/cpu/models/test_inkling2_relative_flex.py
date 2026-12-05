@@ -743,10 +743,6 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         assert "ignoring attn_implementation" not in caplog.text
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 _FORWARD_TILE = {"BLOCK_M": 64, "BLOCK_N": 128}
 
 
@@ -977,3 +973,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows_with_the_forward_tile
                     assert len(calls) == _layer_calls(model)
                     assert tiled in options
                     assert (kernel._PINNED_KERNEL_OPTIONS in options) == (mode == "full")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
