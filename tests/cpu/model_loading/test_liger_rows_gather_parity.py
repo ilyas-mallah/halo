@@ -286,7 +286,7 @@ def test_the_gpt_oss_chunk_plan_the_gather_changes():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_gather_parity_at_gpt_oss_widths(dtype):
     """Hidden 2880 and vocabulary 201,088 on 256 rows (a quarter masked), the chunk plan scaled down with them: the
-    gathered head agrees with the stock one to the dtype's rounding and is no further from the fp64 value."""
+    gathered head agrees with the stock one to the dtype's rounding and is no further from the higher precision value."""
     result = parity(256, dtype)
     rtol = {torch.float32: 1e-5, torch.bfloat16: 2e-2}[dtype]
     assert result["chunks_stock"][1] > result["chunks_gathered"][1]
@@ -294,6 +294,6 @@ def test_gather_parity_at_gpt_oss_widths(dtype):
     assert gap["loss"]["max_rel_to_max"] < rtol
     assert gap["grad_hidden"]["norm_rel"] < rtol
     assert gap["grad_weight"]["norm_rel"] < rtol
-    stock_error = result["stock_vs_fp64"]["grad_weight"]["norm_rel"]
-    gathered_error = result["gather_vs_fp64"]["grad_weight"]["norm_rel"]
+    stock_error = result["stock_vs_reference"]["grad_weight"]["norm_rel"]
+    gathered_error = result["gather_vs_reference"]["grad_weight"]["norm_rel"]
     assert gathered_error < 2 * stock_error + rtol

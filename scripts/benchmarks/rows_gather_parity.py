@@ -3,10 +3,10 @@
 
 Liger's fused linear cross-entropy needs Triton and a GPU, so ``cpu_fused_linear_ce`` runs its algorithm in torch: the
 same chunk plan (``chunk_mem_const``, hidden and vocabulary width), a bf16 or fp32 head GEMM per chunk, the
-cross-entropy in fp32 (fp64 for fp64 inputs) with its gradient written back in the logits dtype, and the weight gradient accumulated chunk by
-chunk in the weight's dtype. ``parity`` runs the stock call (every row reaches the head) and the gathered call (the
+cross-entropy in fp32 (fp64 for fp64 inputs) with its gradient written back in the logits dtype, and the weight
+gradient accumulated chunk by chunk in the weight's dtype. ``parity`` runs the stock call (every row reaches the head) and the gathered call (the
 supervised rows alone) on one batch and reports how far apart the loss, the hidden gradient and the weight gradient
-are, next to each one's distance from an fp64 reference of the same inputs.
+are, next to each one's distance from a higher precision reference of the same inputs.
 
     .venv/bin/python scripts/benchmarks/rows_gather_parity.py --rows 1024 --dtype bf16 --json out.json
 
@@ -20,7 +20,6 @@ import argparse
 import json
 
 import torch
-import torch.nn.functional as F
 
 from halo.model_loading.liger.cross_entropy import _supervised_rows
 
@@ -97,16 +96,36 @@ def cpu_fused_linear_ce(
     return loss, grad_hidden, grad_weight.to(weight.dtype)
 
 
-def reference_fp64(
-    hidden: torch.Tensor, weight: torch.Tensor, target: torch.Tensor, num_items_in_batch: int | None = None
+def reference(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    dtype: torch.dtype,
+    num_items_in_batch: int | None = None,
+    rows_per_chunk: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The same loss over the full logits plane in fp64, with autograd gradients: the value both paths approximate."""
-    x = hidden.double().requires_grad_(True)
-    w = weight.double().requires_grad_(True)
-    losses = F.cross_entropy(x @ w.t(), target, ignore_index=IGNORE, reduction="sum" if num_items_in_batch else "mean")
-    loss = losses / num_items_in_batch if num_items_in_batch else losses
-    loss.backward()
-    return loss.detach(), x.grad, w.grad
+    """The same loss and gradients over the full logits plane in ``dtype`` (fp64, or fp32 for bf16 inputs, whose
+    products fp32 holds exactly), a chunk of rows at a time: the value both paths approximate."""
+    w = weight.to(dtype)
+    n_non_ignore = max(int((target != IGNORE).sum()), 1)
+    divisor = num_items_in_batch or n_non_ignore
+    loss = torch.zeros((), dtype=dtype)
+    grad_hidden = torch.zeros(hidden.shape, dtype=dtype)
+    grad_weight = torch.zeros_like(w)
+    for start in range(0, hidden.shape[0], rows_per_chunk):
+        x = hidden[start : start + rows_per_chunk].to(dtype)
+        y = target[start : start + rows_per_chunk]
+        kept = y != IGNORE
+        z = x @ w.t()
+        safe = torch.where(kept, y, torch.zeros_like(y))
+        row = torch.logsumexp(z, dim=-1) - z.gather(1, safe[:, None])[:, 0]
+        loss += (row * kept).sum() / divisor
+        g = torch.softmax(z, dim=-1)
+        g[torch.arange(x.shape[0]), safe] -= 1.0
+        g = g * kept[:, None] / divisor
+        grad_hidden[start : start + rows_per_chunk] = g @ w
+        grad_weight += g.t() @ x
+    return loss, grad_hidden, grad_weight
 
 
 def make_batch(rows: int, dtype: torch.dtype, *, vocab: int = VOCAB, hidden: int = HIDDEN, masked=MASKED_FRACTION):
@@ -141,7 +160,7 @@ def _gap(a: torch.Tensor, b: torch.Tensor) -> dict:
 def parity(
     rows: int, dtype: torch.dtype, *, chunk_mem_const=GPT_OSS_CHUNK_MEM_CONST, accum_dtype=None, **batch
 ) -> dict:
-    """Stock against gathered on one batch, each against the fp64 reference."""
+    """Stock against gathered on one batch, each against a reference (fp64 for fp32 inputs, fp32 for bf16 inputs)."""
     x, w, target = make_batch(rows, dtype, **batch)
     stock = cpu_fused_linear_ce(x, w, target, chunk_mem_const=chunk_mem_const, accum_dtype=accum_dtype)
     selected = _supervised_rows(x, None, target)
@@ -151,7 +170,7 @@ def parity(
     gathered = cpu_fused_linear_ce(sx, w, st, chunk_mem_const=chunk_mem_const, accum_dtype=accum_dtype)
     scattered = torch.zeros_like(x)
     scattered[kept] = gathered[1]
-    truth = reference_fp64(x, w, target)
+    truth = reference(x, w, target, torch.float64 if dtype == torch.float32 else torch.float32)
     names = ("loss", "grad_hidden", "grad_weight")
     gathered_full = (gathered[0], scattered, gathered[2])
     return {
@@ -164,10 +183,11 @@ def parity(
         "chunks_gathered": chunk_plan(int(kept.sum()), w.shape[0], x.shape[1], chunk_mem_const),
         "stock_loss": float(stock[0]),
         "gathered_loss": float(gathered[0]),
-        "fp64_loss": float(truth[0]),
+        "reference_loss": float(truth[0]),
+        "reference_dtype": str(truth[0].dtype).removeprefix("torch."),
         "gather_vs_stock": {n: _gap(g, s) for n, g, s in zip(names, gathered_full, stock, strict=True)},
-        "stock_vs_fp64": {n: _gap(s, t) for n, s, t in zip(names, stock, truth, strict=True)},
-        "gather_vs_fp64": {n: _gap(g, t) for n, g, t in zip(names, gathered_full, truth, strict=True)},
+        "stock_vs_reference": {n: _gap(s, t) for n, s, t in zip(names, stock, truth, strict=True)},
+        "gather_vs_reference": {n: _gap(g, t) for n, g, t in zip(names, gathered_full, truth, strict=True)},
     }
 
 
