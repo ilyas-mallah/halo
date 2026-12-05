@@ -72,11 +72,19 @@ def packs_unpadded_rows(args, parallelism_config, model) -> bool:
     return unpadded_refusal(model, args.per_device_train_batch_size) is None
 
 
+def may_take_unpadded_step(args, parallelism_config) -> bool:
+    """Whether the run's own settings let the unpadded step run: the toggle on, more than one row a batch, and neither
+    pipeline nor context parallelism. The model may still refuse it (:func:`unpadded_refusal`)."""
+    return (
+        unpadded_min_share() is not None
+        and args.per_device_train_batch_size > 1
+        and not (parallelism_config.is_pp_mode or parallelism_config.is_cp_mode)
+    )
+
+
 def unpadded_attn_default(padded_default: str | None, model_config, args, parallelism_config) -> str | None:
     """The attention a run loads when its YAML pins none. sdpa cannot keep a packed row's documents apart, so a run the
     unpadded step may take loads the loader's own pick (the GPU's flash kernel) in place of the padded default."""
-    if padded_default != "sdpa" or model_config.attn_implementation or unpadded_min_share() is None:
+    if padded_default != "sdpa" or model_config.attn_implementation:
         return padded_default
-    if args.per_device_train_batch_size <= 1 or parallelism_config.is_pp_mode or parallelism_config.is_cp_mode:
-        return padded_default
-    return None
+    return None if may_take_unpadded_step(args, parallelism_config) else padded_default

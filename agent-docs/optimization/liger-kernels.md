@@ -28,7 +28,8 @@ Upstream Liger 0.8 covers Llama, Qwen2/3, Qwen3 MoE, Qwen3.5/3.6, Mistral, Mixtr
 [delegating spec](#upstream-covered-families-the-toolkit-extends).
 
 Halo covers the families below. Upstream has none of them except DeepSeek-V4 and Muse Glimmer, whose entries Halo's
-specs replace outright, since upstream's appliers swap roles the specs leave eager. In the table a check mark is patched
+specs replace outright, since upstream's appliers swap roles the specs leave eager (Glimmer's: the final norm, the
+weightless norms and the vision LayerNorm). In the table a check mark is patched
 and a dash is left unfused, with the reason.
 
 | Model | model_type | RMSNorm | GLU MLP | RoPE | CE | FLCE |
@@ -36,7 +37,7 @@ and a dash is left unfused, with the reason.
 | Mistral 4 | `mistral4` (a `mistral3` wrapper resolves through its text tower: `mistral4` here, `mistral` upstream) | ✅ | ✅ | — interleaved YARN; the llama-4 log scale follows it | ✅ | ✅ text-only checkpoints; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
 | Zaya | `zaya` | ✅ | — EP layer owns the experts | — partial rotary | ✅ | ✅ **default** |
 | DeepSeek-V4 | `deepseek_v4` | — no parity test covers the swap; the loaders cast the fp32-pinned weights to the run dtype, where the eager norm matches the kernel's output dtype | — clamped SwiGLU | — interleaved partial | ✅ | ✅ **default** |
-| Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | — no GPU row has compared upstream's swap of the `1 + w` norms with the eager forward | — not compared either | — not compared either | ✅ | — no `*ForCausalLM`; the composite's head scales and softcaps |
+| Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | ✅ the four `1 + w` sandwich norms (`MuseGlimmerTextCenteredRMSNorm`, `offset=1.0`, Gemma casting); not the tower's final norm (offset 0) nor the weightless q/k and embedding norms | ✅ | ✅ full-head-width split-half rotary on the sliding layers | ✅ | — no `*ForCausalLM`; the composite's head scales and softcaps |
 | GLM-4.7-Flash | `glm4_moe_lite` | ✅ torch's fused `F.rms_norm` in the llama casting mode (`rms_norm_kernel="native"`) | ✅ | — dual interleave/plain MLA | ✅ | ✅ **default** |
 | Laguna | `laguna` | ✅ | ✅ | — half-width on full-attention layers, full on sliding | ✅ | ✅ |
 | Qwen3.8-Flash-Next | `qwen4_exp_text` (the `qwen4_exp` wrapper resolves here) | — one class also runs the hyper-connection norms grouped per stream | — the EP layer owns the experts; the shared expert stays eager | — interleaved mrope | ✅ | ✅ text-only; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |

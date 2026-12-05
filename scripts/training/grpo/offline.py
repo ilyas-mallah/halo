@@ -34,6 +34,7 @@ from halo.entrypoints.script import (
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
+from halo.trainers.grpo.offline.liger_default import apply_offline_grpo_liger_default
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.offline.unpadded_rows import unpadded_attn_default
@@ -126,6 +127,7 @@ def main():
         offline_grpo_config,
         parallelism_config,
     )
+    apply_offline_grpo_liger_default(offline_grpo_config, model_config, parallelism_config)
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )

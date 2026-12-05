@@ -57,8 +57,9 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
-    # No GPU row has compared the kernel with the eager norms yet, so the spec declares no role.
-    "muse_glimmer": {"MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"},
+    # The tower's final norm and the weightless q/k and embedding norms: offset 0 against the spec's 1.0 of the sandwich
+    # norms, the final one once a forward, and the weightless ones are no LigerRMSNorm function.
+    "muse_glimmer": {"MuseGlimmerRMSNorm"},
     # It adds `1 + w` in the weight's dtype before the fp32 multiply, where Liger's Gemma mode adds it in fp32: a bf16
     # weight rounds differently.
     "muse_spark": {"MuseSparkTextCenteredRMSNorm"},
