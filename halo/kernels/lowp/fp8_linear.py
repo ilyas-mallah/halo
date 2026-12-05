@@ -52,6 +52,17 @@ def _unsupported(error: RuntimeError) -> bool:
     return isinstance(error, NotImplementedError) or any(marker in text for marker in _UNSUPPORTED_MARKERS)
 
 
+def _padded_rows(rows: int) -> int:
+    """The token count a cast and a GEMM take: ``rows`` rounded up to the scaled matmul's operand alignment.
+
+    The tail is zeros. A zero row of the input contributes nothing to the weight gradient, which sums over the rows, and
+    its own output and input gradient rows are dropped before the reshape, so padding changes no number the step uses;
+    what it changes is that an unaligned token count is a cost the gate prices and a shape it can accept, rather than
+    a shape it declines without a word.
+    """
+    return -(-rows // _ALIGNMENT) * _ALIGNMENT
+
+
 def _cost_wins(
     rows: int,
     contraction: int,
@@ -70,25 +81,37 @@ def _cost_wins(
     a backward the gradient pair plus the transposed weight and input the two backward GEMMs need. ``launches_paid`` is
     false for a step a CUDA graph replays, where the cast kernels are dispatched once at capture and no CPU launch of
     them is part of the step's cost: the same shapes then qualify at a smaller batch.
+
+    With an FP8 backward the token count is rounded up to the operand alignment, which is what the FP8 arm pays and the
+    BF16 arm does not, and an unaligned shape also pays the copy into its zero tail. Both are what the padded call
+    costs, so the verdict stays a function of ``(rows, contraction, cols)`` and never reads the input.
     """
+    padded = _padded_rows(rows) if fp8_backward else rows
     weights = contraction * cols
     inputs = rows * contraction
     gradients = rows * cols
+    padded_inputs = padded * contraction
+    padded_gradients = padded * cols
     flops = (6 if fp8_backward else 2) * rows * weights
     bf16_time = flops / _BF16_FLOPS
     rate, full_width = (_KV_FP8_FLOPS, _KV_RATE_WIDTH) if use_kv_cost else (_FP8_FLOPS, _FULL_RATE_WIDTH)
     width_efficiency = min(contraction, cols, full_width) / full_width
-    fp8_time = flops / (rate * width_efficiency)
+    fp8_time = (6 if fp8_backward else 2) * padded * weights / (rate * width_efficiency)
     # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
     if fp8_backward:
-        cast_bytes = (6 if retain_weight_transpose else 8) * weights + 6 * inputs + 4 * gradients
+        cast_bytes = (6 if retain_weight_transpose else 8) * weights + 6 * padded_inputs + 4 * padded_gradients
         launches = 8 if retain_weight_transpose else 9
     else:
-        cast_bytes = 5 * weights + 3 * inputs
+        cast_bytes = 5 * weights + 3 * padded_inputs
         launches = 5
     if reuse_input_cast:
-        cast_bytes -= 3 * inputs
+        cast_bytes -= 3 * padded_inputs
         launches -= 2
+    if padded != rows:
+        # The tail is copied, not gathered: the input in the forward (once for the siblings that share its cast), then
+        # the input again and the gradient in the backward, 2 bytes read and 2 written an element, over the rows that
+        # exist rather than over the tail the lines above already price.
+        cast_bytes += 4 * ((0 if reuse_input_cast else inputs) + inputs + gradients)
     # A replayed step pays a cast's GPU time and none of its CPU launches: the graph dispatched them at capture.
     fp8_time += cast_bytes / _CAST_BANDWIDTH + (launches * _LAUNCH_SECONDS if launches_paid else 0.0)
     return fp8_time <= bf16_time * (1 - _COST_MARGIN)
@@ -175,10 +198,15 @@ def eligible(
     retain_weight_transpose: bool = False,
     use_kv_cost: bool = False,
     reuse_input_cast: bool = False,
+    pad_rows: bool = False,
 ) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
-    own requirements, and the cost model's verdict."""
-    return _supports_scaled_mm(rows, contraction, cols, like, backward=fp8_backward) and _cost_wins(
+    own requirements, and the cost model's verdict.
+
+    ``pad_rows`` is the caller's promise to carry an unaligned token count through a zero tail, as the projection's own
+    function does. A caller that holds operands at the rows they have (an emitted operand) leaves it off and the
+    alignment stays a requirement of the FP8 backward."""
+    return _supports_scaled_mm(rows, contraction, cols, like, backward=fp8_backward, pad_rows=pad_rows) and _cost_wins(
         rows,
         contraction,
         cols,
@@ -190,13 +218,15 @@ def eligible(
     )
 
 
-def _supports_scaled_mm(rows: int, contraction: int, cols: int, like: torch.Tensor, *, backward: bool) -> bool:
+def _supports_scaled_mm(
+    rows: int, contraction: int, cols: int, like: torch.Tensor, *, backward: bool, pad_rows: bool = False
+) -> bool:
     return (
         rows > 0
         and min(contraction, cols) > 0
         and contraction % _ALIGNMENT == 0
         and cols % _ALIGNMENT == 0
-        and (not backward or rows % _ALIGNMENT == 0)
+        and (pad_rows or not backward or rows % _ALIGNMENT == 0)
         and fused_casts(like)
     )
 
@@ -482,6 +512,8 @@ class _FP8LinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, state, fp8_backward, retain_weight_transpose=False):
         flat = x.reshape(-1, weight.shape[1])
+        rows = flat.shape[0]
+        padded = _padded_rows(rows) if fp8_backward else rows
         ctx.input_shape = x.shape
         ctx.state = state
         ctx.fp8_backward = False
@@ -490,10 +522,14 @@ class _FP8LinearFunction(torch.autograd.Function):
         ctx.retain_weight_transpose = retain_weight_transpose and ctx.needs_input_grad[0]
         w8, w8t, sw = cast(weight, weight_amax, extended=ctx.retain_weight_transpose)
         shared = state.shared_activation
-        activation = shared.cast(x, flat, save_amax=fp8_backward) if shared is not None else None
+        # An unaligned token count carries a zero tail through the GEMM: an output row is its own input row's, so the
+        # tail changes no number and its rows are dropped below.
+        shared_hit = shared is not None and shared.has_cast(x)
+        operand = flat if padded == rows or shared_hit else F.pad(flat, (0, 0, 0, padded - rows))
+        activation = shared.cast(x, operand, save_amax=fp8_backward) if shared is not None else None
         if activation is None:
             input_amax = torch.empty_like(weight_amax) if fp8_backward else None
-            x8, _x8t, sx = state.activation.cast(flat, extended=False, used_amax=input_amax)
+            x8, _x8t, sx = state.activation.cast(operand, extended=False, used_amax=input_amax)
         else:
             x8, sx, input_amax = activation
         try:
@@ -503,7 +539,7 @@ class _FP8LinearFunction(torch.autograd.Function):
                 raise
             logger.warning(
                 "FP8 scaled matmul rejected for (%d, %d, %d). Using BF16 for this projection.",
-                flat.shape[0],
+                rows,
                 weight.shape[0],
                 weight.shape[1],
             )
@@ -522,7 +558,7 @@ class _FP8LinearFunction(torch.autograd.Function):
             ctx.save_for_backward(x, weight, input_amax, w8t if ctx.retain_weight_transpose else weight_amax, sx, sw)
         else:
             ctx.save_for_backward(x, weight)
-        return out.reshape(*x.shape[:-1], weight.shape[0])
+        return out[:rows].reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad):
@@ -530,13 +566,15 @@ class _FP8LinearFunction(torch.autograd.Function):
         x, weight, *scales = ctx.saved_tensors
         flat = x.reshape(-1, weight.shape[1])
         grad = grad.reshape(-1, weight.shape[0])
+        rows = grad.shape[0]
+        padded = _padded_rows(rows)
         if not ctx.fp8_backward:
             # The forward GEMM itself was declined, so the BF16 operands are what it saved.
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
         if grad.is_cuda and not _workspace_fits(
             grad,
             _backward_bytes(
-                grad.shape[0],
+                padded,
                 weight.shape[1],
                 weight.shape[0],
                 dgrad=needs[0],
@@ -553,13 +591,23 @@ class _FP8LinearFunction(torch.autograd.Function):
         # tensor this backward received, so its pair is the cast's own output at this scale, bit for bit. The pair
         # is taken before the workspace check and the advance happens only where the cast's would have, so every
         # decline branch leaves the scale where the stock cast chain leaves it.
-        pair = ctx.state.gradient.take_grad_pair(grad.shape[0], weight.shape[0])
+        pair = ctx.state.gradient.take_grad_pair(rows, weight.shape[0])
+        if padded != rows:
+            # An emitted pair holds the real rows and the padded GEMMs need the tail, so this projection casts the bf16
+            # gradient itself, which is where the stock chain leaves the scale.
+            pair = None
         try:
             if pair is not None:
                 g8, g8t, sg = pair
                 ctx.state.gradient.advance_after_emit()
             else:
-                g8, g8t, sg = ctx.state.gradient.cast(grad.contiguous(), extended=needs[1])
+                cast_grad = grad.contiguous()
+                if padded != rows:
+                    # The gradient's rows are the dgrad's M and the wgrad's K, so the two GEMMs take the same zero tail
+                    # and the tail adds nothing to a weight gradient that sums over them.
+                    cast_grad = F.pad(cast_grad, (0, 0, 0, padded - rows))
+                g8, g8t, sg = ctx.state.gradient.cast(cast_grad, extended=needs[1])
+                del cast_grad
             # The transposes are the ones the forward's casts would have written, replayed at the amax they used, or
             # the FP8 copy the forward's own cast retained.
             grad_x = None
@@ -572,13 +620,17 @@ class _FP8LinearFunction(torch.autograd.Function):
                 grad_x = _scaled(g8, w8t.t(), sg, sw)
                 del w8t
             del g8
-            grad_weight = _scaled(g8t, cast_transposed(flat, input_amax).t(), sg, sx) if needs[1] else None
+            grad_weight = None
+            if needs[1]:
+                flat_padded = flat if padded == rows else F.pad(flat, (0, 0, 0, padded - rows))
+                grad_weight = _scaled(g8t, cast_transposed(flat_padded, input_amax).t(), sg, sx)
+                del flat_padded
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
             logger.warning("FP8 scaled matmul rejected in backward. Using BF16 for this projection.")
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
-        grads = (grad_x.reshape(ctx.input_shape) if grad_x is not None else None), grad_weight, None, None, None
+        grads = (grad_x[:rows].reshape(ctx.input_shape) if grad_x is not None else None), grad_weight, None, None, None
         return grads[: len(ctx.needs_input_grad)]
 
 
@@ -722,9 +774,11 @@ class FP8Linear(nn.Linear):
             retain_weight_transpose=retain,
             use_kv_cost=self.use_kv_cost,
             reuse_input_cast=reuse_input_cast,
+            pad_rows=True,
         ):
             return F.linear(x, weight, self.bias)
-        if not _workspace_fits(flat, _forward_bytes(rows, contraction, cols, retain_weight_transpose=retain)):
+        padded = _padded_rows(rows) if self.fp8_backward else rows
+        if not _workspace_fits(flat, _forward_bytes(padded, contraction, cols, retain_weight_transpose=retain)):
             if not retain or not (
                 _cost_wins(
                     rows,
@@ -735,7 +789,7 @@ class FP8Linear(nn.Linear):
                     reuse_input_cast=reuse_input_cast,
                     launches_paid=not _LAUNCH_FREE,
                 )
-                and _workspace_fits(flat, _forward_bytes(rows, contraction, cols))
+                and _workspace_fits(flat, _forward_bytes(padded, contraction, cols))
             ):
                 logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
                 return F.linear(x, weight, self.bias)

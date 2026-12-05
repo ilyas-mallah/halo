@@ -449,5 +449,142 @@ def test_a_capture_does_not_create_the_scale_state_inside_the_graph_pool(monkeyp
     assert state is not None and linear._scales(like) is state
 
 
+def test_an_unaligned_token_count_is_a_cost_and_not_a_decline(monkeypatch):
+    """``rows % 16`` declined every projection of a step whose tokens are not a multiple of 16, silently and in both
+    directions. A caller that pads takes the shape on its cost; one that holds operands at the rows they have (an emitted
+    operand) still needs the alignment, and a forward alone never did."""
+    monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
+    x = torch.empty(1, dtype=torch.bfloat16)
+    assert [fp8_linear._padded_rows(rows) for rows in (1, 16, 3000, 3008, 5000, 9000)] == [
+        16,
+        16,
+        3008,
+        3008,
+        5008,
+        9008,
+    ]
+    # A hidden point at 9000 tokens arms the two wide MLP projections once the caller pads, where the modulo test declined
+    # the whole step; the narrow pair still misses on its GEMM rate, so the verdict is the cost's and not the alignment's.
+    assert fp8_linear.eligible(9000, 2560, 9728, x, pad_rows=True) is True
+    assert fp8_linear.eligible(9000, 2560, 1024, x, pad_rows=True) is False
+    assert fp8_linear.eligible(9000, 2560, 9728, x) is False, "a caller that does not pad keeps the alignment"
+    assert fp8_linear.eligible(9008, 2560, 9728, x) is True
+    # A forward alone never needed it, with or without the promise.
+    assert fp8_linear.eligible(9000, 2560, 9728, x, fp8_backward=False) is True
+    # Below the crossover the padded shape stays declined, and the cost is the reason.
+    assert fp8_linear.eligible(100, 2560, 9728, x, pad_rows=True) is False
+
+
+def test_an_unaligned_count_pays_for_its_tail_at_the_boundary():
+    """The aligned count that first wins is 1248 rows for the 2560 by 9728 projection. Every count that rounds up to it
+    does the same FP8 GEMMs over fewer real FLOPs and also copies a tail in, so none of them wins."""
+    assert fp8_linear._cost_wins(1248, 2560, 9728, True) is True
+    assert [fp8_linear._cost_wins(rows, 2560, 9728, True) for rows in (1233, 1240, 1247)] == [False, False, False]
+
+
+def test_an_unaligned_row_count_pads_its_gemms_and_drops_the_tail(monkeypatch):
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(31)
+    x = torch.randn(3000, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(3000, 48, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True)
+    dx, dw = torch.autograd.grad(y, (x, w), g)
+    # The forward's M, the dgrad's M and the wgrad's K all run at the padded token count.
+    assert _scaled_mm.calls == [(3008, 48, 32), (3008, 32, 48), (48, 32, 3008)]
+    assert y.shape == (3000, 48) and dx.shape == (3000, 32) and dw.shape == (48, 32)
+    ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
+    assert y.shape == (3000, 48) and ref_dx.shape == (3000, 32) and ref_dw.shape == (48, 32)
+    for actual, expected in ((y, F.linear(x, w)), (dx, ref_dx), (dw, ref_dw)):
+        assert actual.dtype == expected.dtype == torch.bfloat16
+        error = (actual.float() - expected.float()).norm() / expected.float().norm()
+        assert error < 0.1
+
+
+def test_the_zero_tail_moves_no_number_the_weight_gradient_uses(monkeypatch):
+    """The same call made on the padded token count with a real zero tail is the call the unaligned shape makes: one
+    weight gradient, one activation scale."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    rng = torch.Generator().manual_seed(37)
+    x = torch.randn(3000, 32, generator=rng, dtype=torch.bfloat16)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16)
+    g = torch.randn(3000, 48, generator=rng, dtype=torch.bfloat16)
+    x_wide = torch.cat([x, torch.zeros(8, 32, dtype=torch.bfloat16)])
+    g_wide = torch.cat([g, torch.zeros(8, 48, dtype=torch.bfloat16)])
+    narrow, wide = _state(x), _state(x_wide)
+    weight = w.clone().requires_grad_()
+    (dw,) = torch.autograd.grad(fp8_linear._FP8LinearFunction.apply(x, weight, narrow, True), (weight,), g)
+    (dw_wide,) = torch.autograd.grad(
+        fp8_linear._FP8LinearFunction.apply(x_wide, weight, wide, True), (weight,), g_wide
+    )
+    torch.testing.assert_close(dw, dw_wide, rtol=1e-5, atol=0)
+    torch.testing.assert_close(narrow.activation.amax, wide.activation.amax, rtol=0, atol=0)
+    torch.testing.assert_close(narrow.gradient.amax, wide.gradient.amax, rtol=0, atol=0)
+
+
+def test_the_scored_points_pad_nothing_so_their_calls_are_the_ones_measured(monkeypatch):
+    """Every scored point's tokens a micro batch are a multiple of 16, so no tail is emitted and the nine measured
+    calls keep the operands they were measured with."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    for rows in (1024, 2048, 4096, 8192, 16384, 32768):
+        assert fp8_linear._padded_rows(rows) == rows
+    pads = []
+    real_pad = F.pad
+    monkeypatch.setattr(fp8_linear.F, "pad", lambda *a, **k: pads.append(a) or real_pad(*a, **k))
+    rng = torch.Generator().manual_seed(41)
+    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True)
+    torch.autograd.grad(y, (x, w), g)
+    assert pads == []
+    assert _scaled_mm.calls == [(16, 48, 32), (16, 32, 48), (48, 32, 16)]
+
+
+def test_a_forward_alone_pads_nothing(monkeypatch):
+    """Only the FP8 backward needs the aligned count, so a forward alone keeps the rows it has."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    pads = []
+    real_pad = F.pad
+    monkeypatch.setattr(fp8_linear.F, "pad", lambda *a, **k: pads.append(a) or real_pad(*a, **k))
+    rng = torch.Generator().manual_seed(43)
+    x = torch.randn(3000, 32, generator=rng, dtype=torch.bfloat16)
+    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
+    assert pads == [] and y.shape == (3000, 48)
+    assert _scaled_mm.calls == [(3000, 48, 32)]
+
+
+def test_a_sibling_that_reuses_the_shared_cast_does_not_pad_again(monkeypatch):
+    """The first sibling pads the input and caches the cast at the padded count; the others read it."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    _scaled_mm.calls = []
+    pads = []
+    real_pad = F.pad
+    monkeypatch.setattr(fp8_linear.F, "pad", lambda *a, **k: pads.append(a[0].shape) or real_pad(*a, **k))
+    rng = torch.Generator().manual_seed(47)
+    x = torch.randn(40, 32, generator=rng, dtype=torch.bfloat16)
+    weights = [torch.randn(48, 32, generator=rng, dtype=torch.bfloat16) for _ in range(2)]
+    owner = nn.Module()
+    shared = fp8_linear.SharedActivationCast(owner)
+    shared.active = True
+    states = [
+        fp8_linear.FP8State(
+            activation=fp8_linear._DelayedScale.like(x),
+            gradient=fp8_linear._DelayedScale.like(x),
+            shared_activation=shared,
+        )
+        for _ in weights
+    ]
+    outputs = [fp8_linear._FP8LinearFunction.apply(x, w, s, True) for w, s in zip(weights, states, strict=True)]
+    assert [tuple(o.shape) for o in outputs] == [(40, 48), (40, 48)]
+    assert pads == [torch.Size([40, 32])], "one padded copy of the input for both siblings"
+    assert _scaled_mm.calls == [(48, 48, 32), (48, 48, 32)]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
