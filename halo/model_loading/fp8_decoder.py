@@ -41,10 +41,25 @@ def install_fp8_linears(
     include_boundary_blocks: bool = False,
     include_kv: bool = False,
     share_activation_cast: bool = False,
+    outlier_share: float = 0.0,
+    exact_projections: Sequence[str] = (),
 ) -> int:
-    """Retype the requested projections and return their count. The first and last blocks are opt-in."""
+    """Retype the requested projections and return their count. The first and last blocks are opt-in.
+
+    ``outlier_share`` is the share of each projection's contraction whose channels multiply in BF16 inside an FP8
+    call. ``exact_projections`` names projections that stay BF16 in every block.
+    """
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
+    unknown = sorted(set(exact_projections) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
+    if unknown:
+        raise ValueError(
+            f"Unknown FP8 exact projections {unknown}: choose from {ATTENTION_PROJECTIONS + MLP_PROJECTIONS}."
+        )
+    if not 0.0 <= outlier_share < 1.0:
+        raise ValueError(f"The FP8 outlier share must be in [0, 1), got {outlier_share}.")
+    if share_activation_cast and outlier_share:
+        raise ValueError("SFT FP8 activation cast sharing and the outlier split both cast the input: choose one.")
     implicit = group == "auto"
     if group == "off" and not include_kv:
         return 0
@@ -66,14 +81,18 @@ def install_fp8_linears(
                 attention = layer.get_submodule("self_attn")
                 if group in ("attention", "all", "auto"):
                     names = tuple(
-                        name for name in ATTENTION_PROJECTIONS if not include_kv or name not in KV_PROJECTIONS
+                        name
+                        for name in ATTENTION_PROJECTIONS
+                        if (not include_kv or name not in KV_PROJECTIONS) and name not in exact_projections
                     )
                     projections.update(dict.fromkeys(_projections(attention, names, "self_attn"), False))
                 if include_kv:
-                    projections.update(dict.fromkeys(_projections(attention, KV_PROJECTIONS, "self_attn"), True))
+                    kv = tuple(name for name in KV_PROJECTIONS if name not in exact_projections)
+                    projections.update(dict.fromkeys(_projections(attention, kv, "self_attn"), True))
             if group in ("mlp", "all", "auto"):
                 mlp = layer.get_submodule("mlp")
-                projections.update(dict.fromkeys(_projections(mlp, MLP_PROJECTIONS, "mlp"), False))
+                names = tuple(name for name in MLP_PROJECTIONS if name not in exact_projections)
+                projections.update(dict.fromkeys(_projections(mlp, names, "mlp"), False))
             if share_activation_cast:
                 for owner, names in ((attention, ("q_proj", "k_proj", "v_proj")), (mlp, ("gate_proj", "up_proj"))):
                     if owner is None:
@@ -94,6 +113,7 @@ def install_fp8_linears(
             retain_weight_transpose=retain_weight_transpose,
             use_kv_cost=use_kv_cost,
             shared_activation=shared.get(linear),
+            outlier_share=outlier_share,
         )
     return len(projections)
 
