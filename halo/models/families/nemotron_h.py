@@ -21,7 +21,9 @@ from halo.kernels.mamba2_mixer import MixerShape, mamba2_mixer
 from halo.kernels.mamba2_scan import mamba2_scan, scan_layout
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_load_overlap_warmup
 from halo.models.row_documents import row_documents
+from halo.models.startup_warm import WarmUnit
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -233,6 +235,105 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+# Tokens and row length of the synthetic row a warm unit launches: whole scan chunks, divisible by 16 as a real row is.
+_WARM_TOKENS = 256
+
+
+class _MixerWarmSpec(NamedTuple):
+    """What one Mamba mixer's kernels specialize on: its geometry, the conv taps, the time step limit, the run's dtype,
+    the dtypes of its five parameter tensors (a bias-less conv carries ``None``) and whether the backward keeps the scan
+    state."""
+
+    shape: MixerShape
+    projected_width: int
+    taps: int
+    time_step_limit: tuple[float, float]
+    dtype: torch.dtype
+    parameter_dtypes: tuple[torch.dtype | None, ...]
+    keep: bool
+
+
+def _mixer_warm_specs(model: nn.Module, dtype: torch.dtype, keep_fp32: frozenset[str]) -> list[_MixerWarmSpec]:
+    """One spec per distinct mixer, each at the dtypes the load gives its parameters and again at the run dtype, which
+    FSDP2's parameter dtype hands the kernels instead where it applies."""
+    specs: dict[_MixerWarmSpec, None] = {}
+    for prefix, module in model.named_modules():
+        if not isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            continue
+        tensors = {
+            "conv1d.weight": module.conv1d.weight,
+            "conv1d.bias": module.conv1d.bias,
+            "dt_bias": module.dt_bias,
+            "D": module.D,
+            "norm.weight": module.norm.weight,
+        }
+        shape = MixerShape(
+            module.num_heads,
+            module.head_dim,
+            module.n_groups,
+            module.ssm_state_size,
+            module.norm.variance_epsilon,
+            _WARM_TOKENS,
+        )
+        for as_loaded in (True, False):
+            dtypes = tuple(
+                None if tensor is None else torch.float32 if as_loaded and f"{prefix}.{name}" in keep_fp32 else dtype
+                for name, tensor in tensors.items()
+            )
+            spec = _MixerWarmSpec(
+                shape, module.in_proj.weight.shape[0], module.conv1d.weight.shape[-1],
+                tuple(module.time_step_limit), dtype, dtypes, module.keep_scan_intermediates,
+            )  # fmt: skip
+            specs[spec] = None
+    return list(specs)
+
+
+def _warm_mamba_mixer(spec: _MixerWarmSpec, device: torch.device) -> None:
+    """The fused mixer's forward and backward over zeros at two document layouts of one row, which compiles the conv,
+    scan and gated norm kernels at the launch's specialization. Both layouts pass a ``seq_idx``, as the packing
+    collator does."""
+    shape, tokens = spec.shape, _WARM_TOKENS
+    conv_weight_dtype, conv_bias_dtype, dt_bias_dtype, d_dtype, norm_dtype = spec.parameter_dtypes
+    conv_width = shape.inner + 2 * shape.keys
+    for starts in ((0, tokens), (0, tokens // 2, tokens)):
+        cu_seqlens_cpu = torch.tensor(starts)
+        documents = torch.repeat_interleave(torch.arange(len(starts) - 1), torch.diff(cu_seqlens_cpu))
+        packed = len(starts) > 2
+        layout = scan_layout(
+            1, tokens, cu_seqlens_cpu.to(device) if packed else None, cu_seqlens_cpu if packed else None, device
+        )
+        out = mamba2_mixer(
+            torch.zeros(1, tokens, spec.projected_width, device=device, dtype=spec.dtype, requires_grad=True),
+            torch.zeros(conv_width, spec.taps, device=device, dtype=conv_weight_dtype),
+            None if conv_bias_dtype is None else torch.zeros(conv_width, device=device, dtype=conv_bias_dtype),
+            torch.zeros(shape.heads, device=device, dtype=dt_bias_dtype),
+            -torch.ones(shape.heads, device=device, dtype=torch.float32),
+            torch.zeros(shape.heads, device=device, dtype=d_dtype),
+            torch.zeros(shape.inner, device=device, dtype=norm_dtype),
+            shape,
+            spec.time_step_limit,
+            documents.to(device).view(1, -1),
+            layout,
+            None,
+            spec.keep,
+        )
+        out.sum().backward()
+
+
+def build_load_warm_units(
+    model: nn.Module, dtype: torch.dtype, keep_fp32: frozenset[str], device: torch.device
+) -> list[WarmUnit]:
+    """The Mamba mixer kernels, 13 of the head's 20 Triton kernels, read from the meta shell. The expert and routing
+    kernels stay with the first forward's warm-up, which needs the loaded expert weights."""
+    return [
+        (
+            f"mamba mixer {spec.shape.heads}x{spec.shape.head_dim}, parameters {spec.parameter_dtypes}",
+            functools.partial(_warm_mamba_mixer, spec, device),
+        )
+        for spec in _mixer_warm_specs(model, dtype, keep_fp32)
+    ]
+
+
 def apply_nemotron_h_patches() -> None:
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
         return
@@ -269,6 +370,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_load_overlap_warmup(build_load_warm_units)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan onto the Triton scan, its time-step limit, Radio's lambda1, and PEFT's "
