@@ -4,9 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Class bits in CLASSES order (native_bpe_classes.py), NFC_STOP last. */
-enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32, NFC_STOP = 64 };
-enum { CASED_WORDS = 0, LETTER_RUNS = 1, SENTENCEPIECE = 2 }; /* as in native_bpe_tables.py */
+/* Class bits in CLASSES order (native_bpe_classes.py). */
+enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32 };
 
 typedef struct {
     uint64_t key;
@@ -38,7 +37,6 @@ typedef struct {
     const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
     const int32_t *added_ids;
     const uint8_t *added_text;
-    int style, contractions, max_digits;
 } Model;
 
 static size_t table_size(size_t count) {
@@ -66,7 +64,7 @@ void native_bpe_free(Model *model) {
     free(model);
 }
 enum { BYTE_IDS, MERGES, SPELLINGS, WORD_OFFSETS, WORD_IDS, ADDED_TEXT, ADDED_OFFSETS, ADDED_IDS, BUCKETS, SINGLE };
-enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT, STYLE, CONTRACTIONS, MAX_DIGITS };
+enum { MERGE_COUNT, WORD_COUNT, ADDED_COUNT };
 
 Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *classes) {
     Model *model = calloc(1, sizeof(*model));
@@ -74,8 +72,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
         return NULL;
     const int32_t *merges = t[MERGES], *word_ids = t[WORD_IDS];
     const uint32_t *word_offsets = t[WORD_OFFSETS];
-    *model = (Model){.classes = classes, .style = (int)n[STYLE], .contractions = (int)n[CONTRACTIONS],
-                     .max_digits = (int)n[MAX_DIGITS], .spellings = t[SPELLINGS], .added_single = t[SINGLE],
+    *model = (Model){.classes = classes, .spellings = t[SPELLINGS], .added_single = t[SINGLE],
                      .added_buckets = t[BUCKETS], .added_offsets = t[ADDED_OFFSETS],
                      .added_ids = t[ADDED_IDS], .added_text = t[ADDED_TEXT]};
     memcpy(model->byte_ids, t[BYTE_IDS], sizeof(model->byte_ids));
@@ -182,44 +179,6 @@ static int merge_piece(const Model *model, Symbol *symbols, const uint8_t *text,
     return merge_symbols(model, symbols, out);
 }
 
-/* One symbol per vocabulary character, one per UTF-8 byte of a character absent from the vocabulary (byte fallback).
-   Every space is one U+2581 marker; the merge step then joins markers ("▁▁") and the following word as the model says. */
-static int sentencepiece_piece(const Model *model, Symbol *symbols, const uint8_t *text, size_t n, int32_t *out) {
-    if (n > MAX_PIECE)
-        return -1;
-    static const uint8_t marker[3] = {0xe2, 0x96, 0x81};
-    int32_t marker_id = model->words ? whole_word(model, marker, 3, hash_bytes(marker, 3)) : -1;
-    size_t count = 0, i = 0;
-    while (i < n) {
-        if (text[i] == ' ') {
-            symbols[count++].id = marker_id;
-            ++i;
-            continue;
-        }
-        unsigned c = text[i];
-        size_t width = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
-        if (!width || i + width > n) {
-            symbols[count++].id = model->byte_ids[text[i++]];
-            continue;
-        }
-        int32_t id = model->words ? whole_word(model, text + i, width, hash_bytes(text + i, width)) : -1;
-        if (id >= 0) {
-            symbols[count++].id = id;
-        } else {
-            for (size_t j = 0; j < width; ++j)
-                symbols[count++].id = model->byte_ids[text[i + j]];
-        }
-        i += width;
-    }
-    for (size_t j = 0; j < count; ++j) {
-        symbols[j].prev = (int32_t)j - 1;
-        symbols[j].next = j + 1 < count ? (int32_t)j + 1 : -1;
-    }
-    for (size_t j = 0; j < count; ++j)
-        link(model, &symbols[j], symbols);
-    return count ? merge_symbols(model, symbols, out) : 0;
-}
-
 /* A worker's own state: the merge symbols and a two way cache of short pieces and their ids. A slot holds the piece's
    bytes, zero padded, and its length, compared whole, so a hit returns what the merge returned; a collision evicts. */
 enum { CACHE_SETS = 1 << 15, CACHE_BYTES = 16, CACHE_IDS = 3 };
@@ -234,7 +193,7 @@ typedef struct {
 } Scratch;
 
 static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text, size_t n, int32_t *out) {
-    if (n == 1 && model->style != SENTENCEPIECE) {
+    if (n == 1) {
         out[0] = model->byte_ids[text[0]];
         return 1;
     }
@@ -258,9 +217,7 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
         }
     }
     int count = 1;
-    if (model->style == SENTENCEPIECE)
-        count = sentencepiece_piece(model, scratch->symbols, text, n, out);
-    else if (!model->words || (out[0] = whole_word(model, text, n, hash_bytes(text, n))) < 0)
+    if (!model->words || (out[0] = whole_word(model, text, n, hash_bytes(text, n))) < 0)
         count = merge_piece(model, scratch->symbols, text, n, out);
     if (set && count > 0 && count <= CACHE_IDS) {
         set[1] = set[0];
@@ -339,28 +296,10 @@ static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
 }
 
 static const uint8_t *piece_end(const Model *model, const uint8_t *start, const uint8_t *end) {
-    if (model->style == SENTENCEPIECE) { /* A literal U+2581 extends a space run. Keep the > </ merge together. */
-        const uint8_t *at = start + 1;
-        while (at < end && !(*at == ' ' && at[-1] != ' ' &&
-               !(at[-1] == 0x81 && at - start >= 3 && at[-2] == 0x96 && at[-3] == 0xe2) &&
-               !(at[-1] == '>' && end - at > 2 && at[1] == '<' && at[2] == '/')))
-            ++at;
-        return at;
-    }
     const uint8_t *after;
     unsigned first = class_at(model, start, end, &after);
     int lead = !(first & (LETTER | NUMBER | NEWLINE));
-    if (model->style == LETTER_RUNS) {
-        const uint8_t *at = apostrophe(start, end), *next;
-        if (at > start)
-            return at;
-        at = lead && (class_at(model, after, end, &next) & LETTER) ? after : start;
-        if (at > start || (first & LETTER)) {
-            while (class_at(model, at, end, &next) & LETTER)
-                at = next;
-            return at;
-        }
-    } else if (lead || (first & LETTER)) {
+    if (lead || (first & LETTER)) {
         Letters led = lead ? letters(model, after, end) : (Letters){after, after};
         const uint8_t *at = led.lower;
         if (at == after) {
@@ -368,11 +307,11 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
             at = bare.lower > start ? bare.lower : (led.upper > after ? led.upper : bare.upper);
         }
         if (at > start)
-            return model->contractions ? apostrophe(at, end) : at;
+            return apostrophe(at, end);
     }
     if (first & NUMBER) {
         const uint8_t *at = after, *next;
-        for (int i = 1; i < model->max_digits && (class_at(model, at, end, &next) & NUMBER); ++i)
+        for (int i = 1; i < 3 && (class_at(model, at, end, &next) & NUMBER); ++i)
             at = next;
         return at;
     }
@@ -380,7 +319,7 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
     while (at < end && !(class_at(model, at, end, &next) & (SPACE | LETTER | NUMBER)))
         at = next;
     if (at > symbols) {
-        while (at < end && (*at == '\r' || *at == '\n' || (*at == '/' && model->style == CASED_WORDS)))
+        while (at < end && (*at == '\r' || *at == '\n' || *at == '/'))
             ++at;
         return at;
     }
@@ -421,25 +360,8 @@ static const uint8_t *next_added(const Model *model, const uint8_t *at, const ui
     return end;
 }
 
-static int needs_nfc(const Model *model, const uint8_t *at, const uint8_t *end) {
-    for (const uint8_t *next; at < end; at = next) {
-        if (*at < 0x80)
-            next = at + 1;
-        else if (class_at(model, at, end, &next) & NFC_STOP)
-            return 1;
-    }
-    return 0;
-}
-
 static int is_valid(const uint8_t *valid, size_t row) {
     return !valid || (valid[row / 8] >> (row % 8) & 1);
-}
-
-void native_bpe_nfc_rows(const Model *model, const int32_t *offsets, const uint8_t *text, const uint8_t *valid,
-                         int64_t count, uint8_t *marks) {
-    for (int64_t row = 0; row < count; ++row)
-        marks[row] = is_valid(valid, row) && offsets[row] != offsets[row + 1]
-            && needs_nfc(model, text + offsets[row], text + offsets[row + 1]);
 }
 
 /* The output has room for one id per byte and EOS. A negative length sends the row to stock. */
@@ -519,7 +441,6 @@ typedef struct {
     _Atomic size_t next;
     int64_t cap;
     int32_t eos;
-    int nfc;
 } ArrowWork;
 
 typedef struct {
@@ -543,8 +464,7 @@ static void *encode_ranges(void *arg) {
             if (start == end || !is_valid(range->valid, row))
                 continue;
             const uint8_t *text = range->text;
-            int32_t length = work->nfc && needs_nfc(work->model, text + start, text + end) ? -1
-                : encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, range->out + total);
+            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, range->out + total);
             if (length < 0) {
                 range->refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
             } else if (length > 0) {
@@ -557,11 +477,11 @@ static void *encode_ranges(void *arg) {
 
 /* Returns 0, or -1 with no range encoded when the workers' scratch cannot be allocated. */
 int native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count, size_t workers,
-                            int64_t cap, int32_t eos, int nfc) {
+                            int64_t cap, int32_t eos) {
     enum { MAX_THREADS = 64 };
     pthread_t threads[MAX_THREADS];
     Worker workers_of[MAX_THREADS];
-    ArrowWork work = {.model = model, .ranges = ranges, .count = count, .cap = cap, .eos = eos, .nfc = nfc};
+    ArrowWork work = {.model = model, .ranges = ranges, .count = count, .cap = cap, .eos = eos};
     atomic_init(&work.next, 0);
     if (workers > MAX_THREADS)
         workers = MAX_THREADS;
