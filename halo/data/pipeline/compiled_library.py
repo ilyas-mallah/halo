@@ -20,6 +20,16 @@ from halo.env import env_str
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
+_groups: list[int] = []  # the compiler process groups a build in this process runs, so a stop ends them
+
+
+def _stop(signum, frame) -> None:
+    """A SIGTERM while a build runs kills its compilers, in their own groups, then dies the default way."""
+    for group in _groups:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def build_library(
@@ -43,8 +53,10 @@ def build_library(
         work.mkdir(parents=True)
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         command = [cc or "cc", *flags, "-o", work / library.name, source]
+        signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compiler this build runs, in its own group
         # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
         with Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as built:
+            _groups.append(built.pid)
             try:
                 written = extras(work / library.name) if extras else []  # made while the compiler runs
                 errors = built.communicate(timeout=_BUILD_S)[1]
@@ -60,6 +72,7 @@ def build_library(
         report_unavailable(key, f"{type(error).__name__}: {error}")
         return None
     finally:
+        _groups.clear()
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
