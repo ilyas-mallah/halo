@@ -275,6 +275,17 @@ def test_a_baked_text_split_is_the_same_with_the_one_pass_off_and_on(tmp_path, m
     assert metadata["direct"] == metadata["stock"]
 
 
+def test_documents_at_the_cut_pack_to_the_stock_rows_when_the_encoder_stops_at_max_length(tmp_path, monkeypatch):
+    """The encoder stops a ``bfd`` document at ``max_length`` ids and adds its EOS after the cut, which the pack then cuts
+    again: documents of 60 to 75 ids (max_length is 64) leave the rows of the stock encode, which cuts ids and EOS."""
+    texts = [f"Doc {i}: " + "word " * (56 + i % 20) for i in range(2_000)]
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    stock = _bake(tmp_path, "stock", False, monkeypatch, texts)
+    monkeypatch.delenv("HALO_NATIVE_BPE_LIBRARY")
+    native = _bake(tmp_path, "native", True, monkeypatch, texts)
+    assert native.data.table.equals(stock.data.table)
+
+
 def test_a_refusal_in_a_bake_packs_the_stock_way(tmp_path, monkeypatch, caplog):
     texts = [f"Document {i}: " + "word " * (i % 17) for i in range(1_234)]
     stock = _bake(tmp_path, "stock", False, monkeypatch, texts)
