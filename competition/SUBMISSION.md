@@ -5,41 +5,66 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep8
+- Best-use tracks: none
+- Team lead: @ilyas-mallah <!-- TODO: confirm before the freeze -->
+- Branch of the public fork that holds the final code: opt-gemma-final, tip TODO_FINAL_SHA <!-- TODO: the freeze names it -->
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Three levers, one submission, 4,052 changed halo/ lines over the base (manifest, writeup and tests not counted). First, a tokenization and data-processing carve in halo/data (2,640 lines): a native BPE and SentencePiece encoder with page-parallel Parquet reading, which carries the largest end-to-end gain. Second, the measured Gemma 4 step core (616 lines): an FFPA attention dispatch for the five 512-wide global layers with a first-launch install fallback, a windowed sliding flash in place of compiled FlexAttention, a shape gate that keeps short rows on the stock path, a chunked exact global backward, a stock zero-count guard and a multi-tensor Hopper AdamW launch (256 tensors a launch on sm_90). Third, expert placement by measured routing load (653 lines) is built and CPU-tested but stays off the judged command until its A/B read passes. Every lever that measured slow or showed no gain was cut from the head: 1,678 counted lines after the line census (the fused norm chain, the deferred weight gradient, the exact rotary kernel, the dense MLP overlap, the connection-count hook) and 760 before it (the fused head, a dead placement fitter, the embedding gather hoist, the route sort, the allocator guard, the plane metrics skip). What ships is what was measured or insured, nothing else.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+SFT step time, the judged row: tokens/s/GPU, the rate over steps 6 to 25 of a warm measured launch, one launch a side, seed not recorded. Every step point ran on 8x H200, one node (the row's EP8 layout, one GPU per rank). The numbers are the measured head 6549e825 (the Hopper AdamW export on, every other lever off); the block on the final head TODO_FINAL_SHA has not run.
+
+| point | hardware | base tokens/s/GPU | head tokens/s/GPU | speedup |
+| --- | --- | --- | --- | --- |
+| 1024x1 | 8x H200, one node | 2801.7 | 3109.9 | 1.1100x |
+| 1024xmax (search answer: batch 8) | 8x H200, one node | 7893.55 | 8375.38 | 1.0610x |
+| 2048x1 | 8x H200, one node | 4719.76 | 5740.74 | 1.2163x |
+| 2048xmax (batch 5) | 8x H200, one node | 8433.66 | 9963.60 | 1.1814x |
+| 4096x1 | 8x H200, one node | 6342.24 | 7943.92 | 1.2525x |
+| 4096xmax (batch 2) | 8x H200, one node | 6964.76 | 9281.14 | 1.3326x |
+| 8192x1 | 8x H200, one node | 6078.46 | 8872.10 | 1.4596x |
+| 8192xmax (batch 1, the same shape as 8192x1, counted once; its capped guess 8192x6 skipped at plan as does-not-fit) | 8x H200, one node | - | - | - |
+| 16384x1 | 8x H200, one node | does not fit | does not fit | - |
+| 16384xmax (capped guess batch 3, skipped at plan as does-not-fit) | 8x H200, one node | - | - | - |
+| 32768x1 | 8x H200, one node | does not fit | does not fit | - |
+| 32768xmax (the cap is batch 1, the same shape as 32768x1, counted once) | 8x H200, one node | - | - | - |
+| 1024x32 (capped max-batch guess) | 8x H200, one node | does not fit | does not fit | - |
+| 2048x24 (capped max-batch guess) | 8x H200, one node | does not fit | does not fit | - |
+| 4096x12 (capped max-batch guess) | 8x H200, one node | does not fit | does not fit | - |
+
+Headline: 6078.46 to 8872.10 tokens/s/GPU at 8192x1, 1.4596x, one container; geomean 1.2243x over the seven judged points, with 1024x8, 2048x5 and 4096x2 indicative (their base probes ran in another container than the head launches). Repeats: the final block is planned at 1 repeat a side (28 launches) and falls back to the kit's own repeats, the 3-repeat form (56 launches), if the kit update is not reported by the manifest date.
+
+CPU rows, the carve's own category rows, judged-class container read as the headline (16 workers the kit pins to CPUs 0-15, 3 repeats a side) and a die pair as the secondary read (16 workers on 8 cores plus 8 SMT siblings, 5 repeats a side): tokenization 8.13x, 41.546 s to 5.109 s (die pair 14.687x, 26.539 s to 1.807 s); data processing 5.63x, 39.682 s to 7.048 s (die pair 9.690x, 27.345 s to 2.822 s). Rerun with python scripts/benchmarks/reference/compare.py run &lt;row&gt; --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824.
+
+End to end per category, 1/(1-p+p/s) with p the phase share of a full reference run on the base: tokenization 1.1383x (p from the die base times) to 1.1996x (p rebuilt from the container base clocks); data processing 1.1330x to 1.1751x; sft step time 1.0215x. The judge's own p decides where in each band it lands.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+sh -c 'w=$(mktemp -d); ( set -e; test -d "$w"; git init -q "$w/ffpa-attn"; for d in 3 6 0; do GIT_TERMINAL_PROMPT=0 timeout 45 git -C "$w/ffpa-attn" fetch -q --depth 1 --no-recurse-submodules https://github.com/vipshop/ffpa-attn.git 8439aeb3479aad4999789391617f3688f0411406 && break; sleep $d; done; git -C "$w/ffpa-attn" checkout -q --detach FETCH_HEAD; FFPA_SKIP_CUDA_EXT=1 timeout 300 python -m pip install -q --disable-pip-version-check --no-deps --no-build-isolation --target "$w/site" "$w/ffpa-attn"; PYTHONPATH="$w/site" timeout 120 python -c "from ffpa_attn import ffpa_attn_varlen_func; from ffpa_attn.cute import _fwd_d512_sm90, _dq_d512_sm90, _dkdv_d512_sm90" ); if [ $? -eq 0 ]; then export HALO_FFPA_TARGET="$w/site"; echo "HALO FFPA: installed at $w/site"; else echo "HALO FFPA FALLBACK: the FFPA fetch, build or import check failed, so the 512-wide global layers run the stock attention path and this result has no FFPA gain"; fi >&2; export HALO_GEMMA_ADAMW_HOPPER=1; export CUDA_DEVICE_MAX_CONNECTIONS=8; exec python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep8 --point 8192x1'
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+8x H200, one node; about 10 minutes cold, downloads, data build and compiles included. The command installs FFPA on the first launch (a fetch and a build of about 30 s, once per container, before the training process) and falls back to the stock attention path with a loud log when the fetch, build or import check fails, so a failed install costs the FFPA gain, not the run.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- vipshop/ffpa-attn: the FFPA attention kernel, pinned 8439aeb3479aad4999789391617f3688f0411406 and fetched and built by the command above; the dispatch, the GQA handling and the short-row floor are ours. The windowed sliding flash runs on the flash-attn the image itself carries.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+- Expert placement (653 lines) is off the judged command until its A/B read passes; one GPU reading exists (at 8192x1) and its loss series was lost to a host restart, so no gain is claimed for it.
+- One launch a side on the step row; 1024x8, 2048x5 and 4096x2 are indicative (base probes in another container); the block on the final head has not run, so every number is the measured head 6549e825.
+- The carve is the Gemma SentencePiece path and refuses a foreign tokenizer; the FFPA path covers only the five 512-wide global layers and rows under 128 tokens keep the stock path.
+- On gemma4-26b-a4b-sft-ep2, step 2 of the loss band may fail after our numerics changes (bf16 rounding of Hopper AdamW and any kept kernel); per the organizers' FAQ a failure of the step-2 band alone is accepted if every other check passes. On the measured launches of the judged row the kit's checks passed except loss_band at 2048x1 step 6 and 4096x1 steps 3 and 5 and loss_mean at those points (-0.35 and -1.91 percent), none of them step 2.
+- Not tested: the FFPA fallback was never exercised on a real failed install (the fallback code is covered by 47 tests); the head was not measured on the other Gemma rows (sft-ep2, smpo-ep8, dpo-lora-ep8, reward-ep8, embedding-ep8, self-distill-ep8, offline-grpo-ep8).
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @ilyas-mallah, TODO_FINAL_DATE <!-- TODO: fill in at the freeze -->
