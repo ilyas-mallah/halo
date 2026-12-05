@@ -145,6 +145,7 @@ def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path)
 
 
 def test_a_window_that_packs_to_no_row_leaves_no_message(tmp_path, monkeypatch):
+    monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")  # the injected packer is TRL's, so the windows use it
     documents = _documents(2_600, seed=4)
     view = documents.remove_columns("attention_mask").with_format("arrow")
     real = _TRL_PACKERS["bfd"]
@@ -163,6 +164,7 @@ def test_a_window_that_packs_to_no_row_leaves_no_message(tmp_path, monkeypatch):
 
 
 def test_a_worker_that_fails_refuses_and_leaves_nothing(tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")  # the injected packer is TRL's, so the windows use it
     documents = _documents(5_000, seed=9)
     real = _TRL_PACKERS["bfd"]
     calls = {"count": 0}
@@ -184,6 +186,7 @@ def test_a_worker_that_fails_refuses_and_leaves_nothing(tmp_path, monkeypatch, c
 
 
 def test_a_packer_that_changes_its_schema_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")  # the injected packer is TRL's, so the windows use it
     documents = _documents(2_100, seed=3)
     real = _TRL_PACKERS["bfd"]
 
