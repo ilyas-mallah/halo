@@ -112,6 +112,7 @@ def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class,
         tokenize_every_split,
         "offline GRPO tokenization",
         cache_key_extras=tokenize_kwargs,
+        functions=(tokenize_offline_grpo_rows, _tokenize_split),
     )
     if not isinstance(prepared, DatasetDict):
         raise TypeError(f"offline GRPO tokenization published {type(prepared).__name__}, not a DatasetDict.")

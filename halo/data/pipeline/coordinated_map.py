@@ -9,7 +9,7 @@ import os
 import shutil
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import datasets
@@ -421,14 +421,16 @@ def coordinated_dataset_transform(
     transform: Callable[[], Dataset | DatasetDict],
     operation_name: str,
     cache_key_extras: dict,
+    functions: Sequence[Callable] = (),
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
     fingerprints; a row pipeline's whole prep) once per filesystem scope, publishing it for other ranks and later
     runs, which then read the prepared copy back instead of remapping. ``transform`` runs on the load rank alone, so
-    it issues no collective: map plainly inside it, which stages into the publication's own scratch directory."""
+    it issues no collective: map plainly inside it, which stages into the publication's own scratch directory.
+    ``functions`` are the callables the transform's rows pass through: their source is in the copy's name."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
-        ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
+        ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token, functions)
     )
 
     def prepare_into(tmp_path: str) -> None:

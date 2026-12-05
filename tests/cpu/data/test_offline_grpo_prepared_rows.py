@@ -14,9 +14,15 @@ from datasets import fingerprint as hf_fingerprint
 
 import scripts.training.grpo.offline as offline_script
 from halo.data.pipeline.coordinated_map import coordinated_dataset_transform
+from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.trainers.grpo.offline import group_rows
 
 ROWS = 4
+RENDER_FUNCTIONS = (
+    offline_script._render_offline_splits,
+    offline_script.render_offline_grpo_row,
+    offline_script.render_offline_grpo_row_with_generation,
+)
 
 
 class TemplateTokenizer:
@@ -56,6 +62,17 @@ def cache(tmp_path, monkeypatch):
     return cache_dir
 
 
+def load_raw_splits(cache) -> DatasetDict:
+    """A fresh load of the raw splits, stamped as ``load_datasets`` stamps them (path, content and lengths): a split
+    left unstamped is keyed on its run, never reused."""
+    splits = DatasetDict(
+        {name: load_from_disk(os.path.join(os.path.dirname(str(cache)), name)) for name in ("train", "test")}
+    )
+    for name, split in splits.items():
+        stamp_cache_key(split, f"loaded_test_{name}")
+    return splits
+
+
 def data_args(**overrides):
     fields = {
         "max_prompt_length": 16,
@@ -70,15 +87,14 @@ def data_args(**overrides):
 
 def render_splits(tokenizer, cache):
     """The launch's render, published, from a fresh load of the raw splits."""
-    splits = DatasetDict(
-        {name: load_from_disk(os.path.join(os.path.dirname(str(cache)), name)) for name in ("train", "test")}
-    )
+    splits = load_raw_splits(cache)
     knobs = {"tools_field": None, "reasoning_effort_field": None}
     return coordinated_dataset_transform(
         splits,
         partial(offline_script._render_offline_splits, splits, tokenizer=tokenizer, template_knobs=knobs, num_proc=1),
         "test offline GRPO chat render",
         cache_key_extras={"tokenizer": tokenizer, **knobs},
+        functions=RENDER_FUNCTIONS,
     )
 
 
@@ -109,9 +125,7 @@ def test_a_changed_template_knob_keys_its_own_prepared_copy(monkeypatch, cache):
         "_render_offline_splits",
         lambda dataset, **kwargs: mapped.append(dataset) or dataset,
     )
-    splits = DatasetDict(
-        {name: load_from_disk(os.path.join(os.path.dirname(str(cache)), name)) for name in ("train", "test")}
-    )
+    splits = load_raw_splits(cache)
     coordinated_dataset_transform(
         splits,
         partial(
@@ -123,8 +137,35 @@ def test_a_changed_template_knob_keys_its_own_prepared_copy(monkeypatch, cache):
         ),
         "test offline GRPO chat render",
         cache_key_extras={"tokenizer": tokenizer, "tools_field": "tools", "reasoning_effort_field": None},
+        functions=RENDER_FUNCTIONS,
     )
     assert mapped, "a knob the render reads left the previous copy in place"
+
+
+def test_changed_code_keys_its_own_prepared_copy(cache):
+    """The copy's name holds the source of the functions its rows pass through: after an edit, a persistent cache never
+    serves the rows the earlier code wrote."""
+    splits = load_raw_splits(cache)
+    mapped = []
+
+    def build_v1():
+        mapped.append("v1")
+        return DatasetDict({name: split.map(lambda row: row) for name, split in splits.items()})
+
+    def build_v2():
+        mapped.append("v2")
+        return DatasetDict({name: split.map(lambda row: row) for name, split in splits.items()})
+
+    def publish(build, functions):
+        return coordinated_dataset_transform(splits, build, "test code keyed copy", {}, functions=functions)
+
+    publish(build_v1, (build_v1,))
+    publish(build_v1, (build_v1,))
+    assert mapped == ["v1"], "the same code and data must read the copy back"
+    publish(build_v2, (build_v2,))
+    assert mapped == ["v1", "v2"], "another source was served the earlier code's rows"
+    publish(build_v1, (build_v1,))
+    assert mapped == ["v1", "v2"]
 
 
 def fake_tokenized_split(dataset, name, *, num_proc, tokenize_kwargs):
@@ -140,12 +181,24 @@ def fake_tokenized_split(dataset, name, *, num_proc, tokenize_kwargs):
     )
 
 
+def test_tokenize_offline_splits_names_its_code(monkeypatch, cache):
+    """The tokenized copy's name holds the source of the expansion that built it."""
+    seen = {}
+
+    def publish(dataset, transform, operation, cache_key_extras, functions=()):
+        seen["functions"] = functions
+        return DatasetDict({"train": fake_tokenized_split(dataset["train"], "train", num_proc=1, tokenize_kwargs={})})
+
+    monkeypatch.setattr(group_rows, "coordinated_dataset_transform", publish)
+    splits = load_raw_splits(cache)
+    group_rows.tokenize_offline_splits(splits["train"], None, data_args(), TemplateTokenizer(), None, None)
+    assert {fn.__name__ for fn in seen["functions"]} == {"tokenize_offline_grpo_rows", "_tokenize_split"}
+
+
 def tokenize_once(monkeypatch, cache, **arg_overrides):
     """``tokenize_offline_splits`` on the rendered splits, with the expansion stubbed out."""
     monkeypatch.setattr(group_rows, "_tokenize_split", fake_tokenized_split)
-    splits = DatasetDict(
-        {name: load_from_disk(os.path.join(os.path.dirname(str(cache)), name)) for name in ("train", "test")}
-    )
+    splits = load_raw_splits(cache)
     return group_rows.tokenize_offline_splits(
         splits["train"], splits["test"], data_args(**arg_overrides), TemplateTokenizer(), None, None
     )
@@ -171,9 +224,7 @@ def test_a_degenerate_copy_read_back_from_disk_is_refused(monkeypatch, cache):
         "coordinated_dataset_transform",
         lambda *a, **k: DatasetDict({"train": Dataset.from_dict({"group_id": []})}),
     )
-    splits = DatasetDict(
-        {name: load_from_disk(os.path.join(os.path.dirname(str(cache)), name)) for name in ("train", "test")}
-    )
+    splits = load_raw_splits(cache)
     with pytest.raises(ValueError, match="removed every training group"):
         group_rows.tokenize_offline_splits(
             splits["train"], None, data_args(drop_degenerate_groups=True), TemplateTokenizer(), None, None

@@ -232,6 +232,7 @@ def main():
             "generation_max_length": generation_max_length,
             **template_column_kwargs(args),
         },
+        functions=(_render_offline_splits, render_offline_grpo_row, render_offline_grpo_row_with_generation),
     )
     if not isinstance(ds_processed, DatasetDict):
         raise TypeError(f"offline GRPO chat render published {type(ds_processed).__name__}, not a DatasetDict.")
