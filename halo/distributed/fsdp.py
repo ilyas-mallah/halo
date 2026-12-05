@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -279,6 +280,115 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+def _forward_prefetch_enabled() -> bool:
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", False)
+
+
+def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]], calls: list[int]) -> None:
+    """HALO_FSDP_FORWARD_PREFETCH=1: have each unit schedule the next unit's all-gather from its own pre-forward hook, so
+    that gather runs under this unit's compute rather than after the next unit enters its hook. One target per unit, the
+    next unit's representative: the root, a split child group and the MTP head keep their implicit schedule, the head
+    running past the trunk. ``calls`` above one (a looped model) runs the units in an order this schedule cannot follow,
+    and a layer the wrap never took, which a test harness's stand-in for ``fully_shard`` leaves plain, names no target at
+    all. Either case schedules nothing and says so, on every rank, so an arm that asked for the lever shows it did not
+    get it."""
+    if not _forward_prefetch_enabled():
+        return
+    if any(count != 1 for count in calls):
+        logger.warning(
+            "HALO_FSDP_FORWARD_PREFETCH=1: a layer is called more than once per forward, so no unit schedules a "
+            "forward prefetch and the gathers keep their implicit schedule"
+        )
+        return
+    scheduled = 0
+    for unit, following in zip(units, units[1:], strict=False):
+        schedule = getattr(layers[unit[0]], "set_modules_to_forward_prefetch", None)
+        if schedule is None:
+            logger.warning(
+                f"HALO_FSDP_FORWARD_PREFETCH=1: layer {unit[0]} is not an FSDP2 module, so the forward prefetch stops "
+                f"after {scheduled} unit(s) and the later gathers keep their implicit schedule"
+            )
+            return
+        schedule([layers[following[0]]])
+        scheduled += 1
+    logger.warning(
+        f"HALO_FSDP_FORWARD_PREFETCH=1: {scheduled} of {len(units)} trunk units schedule the next unit's all-gather "
+        f"from their own pre-forward hook"
+    )
+
+
+def _early_head_reduce_enabled() -> bool:
+    return env_flag("HALO_LM_HEAD_OWN_FSDP_UNIT", False)
+
+
+def _output_head(model: nn.Module) -> nn.Module | None:
+    getter = getattr(model, "get_output_embeddings", None)
+    head = getter() if callable(getter) else getattr(model, "lm_head", None)
+    return head if isinstance(head, nn.Module) else None
+
+
+def _install_early_head_reduce(model: nn.Module) -> bool:
+    """HALO_LM_HEAD_OWN_FSDP_UNIT=1: reduce-scatter the ``lm_head`` gradient when it is complete, early in the backward,
+    instead of in the root's final callback at the very end. The root's group holds nothing but the head here, so it is
+    already the head's own unit; what is missing is its trigger. FSDP2 starts a group's post-backward from the autograd
+    graph of the group's forward inputs, and the root's inputs are token ids, which carry no gradient, so the root group
+    waits for the final callback. This arms a post-accumulate hook on the head weight, whose accumulation is complete
+    only after its last use in the backward, that runs the group's own ``post_backward``: the same reduce on the same
+    gradient, started sooner. It is the callback's own call, which then skips the group as already done. It runs only
+    while the group is ``PRE_BACKWARD`` (the root's pre-backward hook ran and queued the final callback) and installs only
+    where the root group is exactly the head's one weight, so no other gradient can be missed. Anything else leaves the
+    schedule as it was and says so. Returns whether the hook is armed."""
+    state = model._get_fsdp_state()
+    group = state._fsdp_param_group
+    head = _output_head(model)
+    if group is None or head is None:
+        reason = "the root holds no parameter group" if group is None else "the model has no output head module"
+    elif len(group.fsdp_params) != 1 or group.fsdp_params[0]._module_info.module is not head:
+        reason = f"the root group holds {len(group.fsdp_params)} parameter(s), not only the head's one weight"
+    elif not group.fsdp_params[0].sharded_param.requires_grad:
+        reason = "the head weight is frozen"
+    else:
+        reason = ""
+    if reason:
+        logger.warning(
+            f"HALO_LM_HEAD_OWN_FSDP_UNIT=1: not armed, {reason}; the head reduces at the end of the backward"
+        )
+        return False
+    fsdp_param = group.fsdp_params[0]
+    armed: list[tuple[nn.Parameter, torch.utils.hooks.RemovableHandle]] = []
+    skipped = False
+
+    def reduce_now(_param: nn.Parameter) -> None:
+        nonlocal skipped
+        if group._training_state is not TrainingState.PRE_BACKWARD:
+            if not skipped:
+                skipped = True
+                logger.warning(
+                    f"HALO_LM_HEAD_OWN_FSDP_UNIT=1: the head group is {group._training_state.name} when its gradient "
+                    f"completed, not PRE_BACKWARD; it reduces at the end of the backward, as without the switch"
+                )
+            return
+        group.post_backward()
+
+    def arm(_module: nn.Module, _args: tuple, _output) -> None:
+        # After the root's pre-forward unshard, the unsharded parameter object exists; it persists across steps.
+        if not hasattr(fsdp_param, "_unsharded_param"):
+            return
+        param = fsdp_param.unsharded_param
+        if armed and armed[0][0] is param:
+            return
+        if armed:
+            armed.pop()[1].remove()
+        armed.append((param, param.register_post_accumulate_grad_hook(reduce_now)))
+
+    model.register_forward_hook(arm)
+    logger.warning(
+        "HALO_LM_HEAD_OWN_FSDP_UNIT=1: the lm_head weight's gradient reduce-scatters as soon as it is complete in the "
+        "backward, not in the root's final callback"
+    )
+    return True
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -376,7 +486,8 @@ def apply_fsdp2_per_layer(
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        units = _layer_units(trunk, splits, left_out, per_unit, calls)
         if head is not None:
             units.append([len(trunk)])
         for unit in units:
@@ -392,6 +503,7 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        _install_forward_prefetch(layers, units if head is None else units[:-1], calls)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -404,6 +516,8 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+        if layers is not None and _early_head_reduce_enabled():
+            _install_early_head_reduce(model)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

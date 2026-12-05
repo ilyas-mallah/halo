@@ -11,7 +11,13 @@ import torch.distributed as dist
 from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.grad_reduce import reduce_grad
+from halo.distributed.grad_reduce import (
+    announce_async_hook_reduce,
+    async_hook_reduce_enabled,
+    finish_async_grad_reduce_in_flight,
+    reduce_grad,
+    reduce_grad_async,
+)
 
 
 def should_sync_gradients() -> bool:
@@ -21,14 +27,30 @@ def should_sync_gradients() -> bool:
 
 def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], None]:
     """Router-param hook: ``all_reduce(SUM)`` over the DP-scope group (under PP this stage's rank block),
-    divided by its size ``stage_world_size``."""
+    divided by its size ``stage_world_size``. With ``HALO_ASYNC_HOOK_REDUCE=1`` the all-reduce launches asynchronously and
+    the divide waits for ``finish_async_grad_reduces``, which the trainer's sweep calls before the grad norm."""
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
+    asynchronous = async_hook_reduce_enabled()
+    if asynchronous:
+        announce_async_hook_reduce()
 
     def router_grad_hook(param):
         if param.grad is not None and should_sync_gradients():
-            reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            reduce = reduce_grad_async if asynchronous else reduce_grad
+            reduce(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
     return router_grad_hook
+
+
+def build_async_accumulate_guard(param: torch.nn.Parameter) -> Callable[[torch.Tensor], None]:
+    """Tensor hook that runs before ``param``'s gradient is accumulated: a second backward into a gradient whose
+    asynchronous reduce is still in flight (a parameter under two reentrant recomputes) finishes it first, so the
+    accumulation reads the reduced and divided values the blocking hook would have left."""
+
+    def finish_before_accumulating(_incoming: torch.Tensor) -> None:
+        finish_async_grad_reduce_in_flight(param.grad)
+
+    return finish_before_accumulating
 
 
 class EPGradSyncMixin:
@@ -62,7 +84,10 @@ class EPGradSyncMixin:
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
+        asynchronous = async_hook_reduce_enabled()
         for param in trainable:
+            if asynchronous:
+                self._grad_sync_hooks.append(param.register_hook(build_async_accumulate_guard(param)))
             self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))
         return len(trainable)
 

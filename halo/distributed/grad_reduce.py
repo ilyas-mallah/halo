@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
 
-from halo.env import env_positive_int
+from halo.env import env_flag, env_positive_int
 from halo.runtime.collectives import collective_device
+
+logger = logging.getLogger(__name__)
 
 # Flat-buffer cap for bucketed reduction: bounds the transient cat allocation while keeping collectives few.
 GRAD_BUCKET_MB = env_positive_int("HALO_GRAD_BUCKET_MB", 256)
@@ -53,6 +56,95 @@ def reduce_grad(
     _scale_and_write_back(buf, t, divisor)
     if t is not grad:
         grad.copy_(t)
+
+
+class _PendingGrad(NamedTuple):
+    """One hook reduce in flight: ``buf`` is ``t`` or its fp32 upcast, ``t`` is ``grad`` or its contiguous copy."""
+
+    grad: torch.Tensor
+    t: torch.Tensor
+    buf: torch.Tensor
+    work: dist.Work
+    divisor: float | None
+
+
+# Reduces :func:`reduce_grad_async` launched and :func:`finish_async_grad_reduces` has not yet finished, in launch order
+# and keyed by the gradient they hold. A step's backward and its sweep run on one thread.
+_pending: dict[int, _PendingGrad] = {}
+_async_failed = False
+_announced = False
+
+
+def async_hook_reduce_enabled() -> bool:
+    """``HALO_ASYNC_HOOK_REDUCE=1``: the in-backward hooks launch their all-reduce asynchronously (default off)."""
+    return env_flag("HALO_ASYNC_HOOK_REDUCE", False)
+
+
+def announce_async_hook_reduce() -> None:
+    """One warning per process, so a log shows which arm ran the lever."""
+    global _announced
+    if _announced:
+        return
+    _announced = True
+    logger.warning(
+        "HALO_ASYNC_HOOK_REDUCE=1: the router and replicated-parameter gradient all-reduces of the in-backward hooks run "
+        "asynchronously and are waited on, then divided, at the start of the post-backward sweep, before the grad norm."
+    )
+
+
+def reduce_grad_async(
+    grad: torch.Tensor,
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+) -> None:
+    """:func:`reduce_grad` split in two: the all-reduce launches now with ``async_op=True`` (same collective, same
+    buffer, same order on every rank) and the divide and write-back run in :func:`finish_async_grad_reduces`, which the
+    sweep calls before anything reads the gradient. A launch that raises logs once, switches every later call to
+    :func:`reduce_grad` and reduces this gradient eagerly, so the collective sequence a peer sees does not change."""
+    global _async_failed
+    if _async_failed:
+        reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+        return
+    if id(grad) in _pending:
+        # A second hook fire on one gradient before the sweep: finish the first, as the eager hook would have.
+        finish_async_grad_reduces()
+    t = grad if grad.is_contiguous() else grad.contiguous()
+    buf = t.float() if fp32 and t.dtype != torch.float32 else t
+    try:
+        work = dist.all_reduce(buf, op=op, group=group, async_op=True)
+    except Exception:
+        _async_failed = True
+        logger.exception(
+            "HALO_ASYNC_HOOK_REDUCE=1: the asynchronous all-reduce failed to launch; this and every later hook "
+            "reduce takes the eager blocking path"
+        )
+        reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+        return
+    _pending[id(grad)] = _PendingGrad(grad, t, buf, work, divisor)
+
+
+def finish_async_grad_reduce_in_flight(grad: torch.Tensor | None) -> None:
+    """Finish what is in flight when ``grad`` is among it: a gradient about to be accumulated into must not be read or
+    written by an unfinished all-reduce. Nothing to do, and no call, for a gradient with none pending."""
+    if grad is not None and id(grad) in _pending:
+        finish_async_grad_reduces()
+
+
+def finish_async_grad_reduces() -> int:
+    """Wait for every reduce :func:`reduce_grad_async` launched, in launch order, then divide and write back as
+    :func:`reduce_grad` does; returns how many. Stream ordered, no host sync. Safe to call with nothing in flight."""
+    finished = 0
+    while _pending:
+        pending = _pending.pop(next(iter(_pending)))
+        pending.work.wait()
+        _scale_and_write_back(pending.buf, pending.t, pending.divisor)
+        if pending.t is not pending.grad:
+            pending.grad.copy_(pending.t)
+        finished += 1
+    return finished
 
 
 class SumAcrossGroup(torch.autograd.Function):
