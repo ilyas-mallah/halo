@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""``HALO_EP_QUACK_GEMM=hybrid`` beside the expert activation recompute and the placement memory gate: the recompute
-takes precedence and the hybrid path says so, every rank alike; an active hybrid layer adds its interleaved weights to the
+"""``HALO_EP_QUACK_GEMM=hybrid`` beside the expert activation recompute and the placement memory gate under the control
+arm ``HALO_EP_QUACK_RECOMPUTE=0``: the recompute takes precedence and the hybrid path says so, every rank alike; an active hybrid layer adds its interleaved weights to the
 gate's head line, a layer that is off adds nothing. quack is replaced by torch, as in ``test_ep_quack_gemm.py``."""
 
 import logging
@@ -34,6 +34,8 @@ QUACK_BYTES = 24 * QUACK_BYTES_PER_LAYER
 
 @pytest.fixture(autouse=True)
 def _no_recompute_env(monkeypatch):
+    # The rule of these tests is the control arm's: the recompute takes the layer and quack stays off.
+    monkeypatch.setenv("HALO_EP_QUACK_RECOMPUTE", "0")
     monkeypatch.delenv(ENV_RECOMPUTE_EXPERT_ACT, raising=False)
     monkeypatch.delenv(ENV_RECOMPUTE_AUTO_MARGIN, raising=False)
     monkeypatch.delenv(placement_module.ENV_GATE_CREDIT, raising=False)

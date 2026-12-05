@@ -9,13 +9,14 @@ import logging
 import torch
 from torch.autograd import Function
 
-from halo.env import env_str
+from halo.env import env_flag, env_str
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, interleaved_glu_backward, interleaved_glu_forward
 from halo.kernels.moe_permute import expert_bias_grad
 
 logger = logging.getLogger(__name__)
 
 QUACK_GEMM_MODES = ("off", "hybrid", "auto")
+ENV_QUACK_RECOMPUTE = "HALO_EP_QUACK_RECOMPUTE"
 # What the microbenchmark measured on H200 (2026-12-05); ``auto`` runs quack only inside it.
 VALIDATED_QUACK_VERSION = "0.6.4"
 VALIDATED_CAPABILITY_MAJOR = 9
@@ -55,6 +56,12 @@ def quack_gemm_mode() -> str:
     if mode not in QUACK_GEMM_MODES:
         raise ValueError(f"HALO_EP_QUACK_GEMM={mode!r} is not one of {QUACK_GEMM_MODES}.")
     return mode
+
+
+def quack_recompute_enabled() -> bool:
+    """``HALO_EP_QUACK_RECOMPUTE`` (default on): where the expert activation recompute is on, the hybrid layer runs with
+    it (:class:`_GateUpGluDownRecompute`). 0 keeps the c2 rule, the recompute takes the layer and quack stays off."""
+    return env_flag(ENV_QUACK_RECOMPUTE, True)
 
 
 def quack_version() -> str | None:
@@ -157,17 +164,26 @@ class _GateUpGlu(Function):
     @staticmethod
     def backward(ctx, grad_y):
         x, h, w_int, cu, expert_ids = ctx.saved_tensors
-        grad_h = interleaved_glu_backward(h, grad_y.contiguous(), ctx.combine)
-        grad_x = grad_w = grad_b = None
-        if ctx.needs_input_grad[0]:
-            grad_x = varlen_m_gemm(grad_h, w_int.transpose(-2, -1), cu, tuned=ctx.tuned)
-        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            grad_w = split_interleaved(varlen_k_gemm(x.transpose(0, 1), grad_h, cu, tuned=ctx.tuned))
-        if ctx.needs_input_grad[3] or ctx.needs_input_grad[4]:
-            grad_b = split_interleaved(expert_bias_grad(grad_h, expert_ids, w_int.shape[0]))
-        grad_wg, grad_wu = grad_w or (None, None)
-        grad_bg, grad_bu = grad_b or (None, None)
+        grad_x, grad_wg, grad_wu, grad_bg, grad_bu = _gate_up_backward(
+            x, h, w_int, cu, expert_ids, grad_y, ctx.combine, ctx.tuned, ctx.needs_input_grad[:5]
+        )
         return grad_x, grad_wg, grad_wu, grad_bg, grad_bu, None, None, None, None, None
+
+
+def _gate_up_backward(x, h, w_int, cu, expert_ids, grad_y, combine, tuned, needs):
+    """The Triton GLU backward over the saved preactivation ``h``, then plain varlen GEMMs and the bias gradient: the
+    gradients of ``x``, ``Wg``, ``Wu``, ``bg``, ``bu`` (None where ``needs`` is false)."""
+    grad_h = interleaved_glu_backward(h, grad_y.contiguous(), combine)
+    grad_x = grad_w = grad_b = None
+    if needs[0]:
+        grad_x = varlen_m_gemm(grad_h, w_int.transpose(-2, -1), cu, tuned=tuned)
+    if needs[1] or needs[2]:
+        grad_w = split_interleaved(varlen_k_gemm(x.transpose(0, 1), grad_h, cu, tuned=tuned))
+    if needs[3] or needs[4]:
+        grad_b = split_interleaved(expert_bias_grad(grad_h, expert_ids, w_int.shape[0]))
+    grad_wg, grad_wu = grad_w or (None, None)
+    grad_bg, grad_bu = grad_b or (None, None)
+    return grad_x, grad_wg, grad_wu, grad_bg, grad_bu
 
 
 class _DownProj(Function):
@@ -192,6 +208,45 @@ class _DownProj(Function):
         return grad_y, grad_wd, None, None
 
 
+class _GateUpGluDownRecompute(Function):
+    """The whole expert FFN ``(GLU(x @ [Wg|Wu] + [bg|bu])) @ Wd`` as one Function that never keeps the GLU output ``y``:
+    the forward is :class:`_GateUpGlu` then the down GEMM, with ``y`` dropped once the down GEMM has read it. It saves
+    ``x``, the preactivation ``h``, the interleaved weight and ``Wd``. The backward runs the Triton GLU forward over
+    ``h`` again (stride 2, in place) for the down weight gradient ``dWd = y^T dY`` and then the same backward calls as
+    the plain hybrid layer. Bit for bit that layer's gradients where ``y`` is the GLU of the saved ``h`` (the fused
+    epilogue rounds ``y`` from the fp32 accumulator, the recompute from the rounded ``h``: the head's own order)."""
+
+    @staticmethod
+    def forward(ctx, x, wg, wu, bg, bu, wd, cu, expert_ids, combine, fused_epilogue, tuned):
+        w_int, b_int = interleave_gate_up(wg, wu), interleave_gate_up(bg, bu)
+        if fused_epilogue:
+            h, y = gate_up_epilogue(x, w_int, cu, b_int, tuned=tuned)
+        else:
+            h = varlen_m_gemm(x, w_int, cu, bias=b_int, tuned=tuned)
+            y = interleaved_glu_forward(h, combine)
+        out = varlen_m_gemm(y, wd, cu, tuned=tuned)
+        del y
+        ctx.save_for_backward(x, h, w_int, wd, cu, expert_ids)
+        ctx.combine, ctx.tuned = combine, tuned
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, h, w_int, wd, cu, expert_ids = ctx.saved_tensors
+        needs = ctx.needs_input_grad
+        grad_out = grad_out.contiguous()
+        grad_wd = None
+        if needs[5]:
+            y = interleaved_glu_forward(h, ctx.combine)
+            grad_wd = varlen_k_gemm(y.transpose(0, 1), grad_out, cu, tuned=ctx.tuned)
+            del y
+        grad_y = varlen_m_gemm(grad_out, wd.transpose(-2, -1), cu, tuned=ctx.tuned)
+        grad_x, grad_wg, grad_wu, grad_bg, grad_bu = _gate_up_backward(
+            x, h, w_int, cu, expert_ids, grad_y, ctx.combine, ctx.tuned, needs[:5]
+        )
+        return grad_x, grad_wg, grad_wu, grad_bg, grad_bu, grad_wd, None, None, None, None, None
+
+
 def quack_expert_ffn(
     tokens: torch.Tensor,
     gate: torch.Tensor,
@@ -205,9 +260,14 @@ def quack_expert_ffn(
     *,
     fused_epilogue: bool = True,
     tuned: bool = False,
+    recompute: bool = False,
 ) -> torch.Tensor:
-    """The expert FFN without the down bias, over ``tokens`` sorted by expert (``offs`` their int32 group ends)."""
+    """The expert FFN without the down bias, over ``tokens`` sorted by expert (``offs`` their int32 group ends).
+    ``recompute`` keeps the GLU output out of the saved set and recomputes it in backward."""
     cu = group_starts(offs)
+    if recompute:
+        args = (tokens, gate, up, gate_bias, up_bias, down, cu, expert_ids, combine, fused_epilogue, tuned)
+        return _GateUpGluDownRecompute.apply(*args)
     y = _GateUpGlu.apply(tokens, gate, up, gate_bias, up_bias, cu, expert_ids, combine, fused_epilogue, tuned)
     return _DownProj.apply(y, down, cu, tuned)
 
@@ -219,10 +279,13 @@ def warm_quack_expert(
     width: int,
     experts: int,
     combine: GluCombine,
+    *,
+    recompute: bool = False,
 ) -> None:
     """Compile and load every kernel variant the layer launches: forward and backward at a one row and a 129 row group
     size, an uneven set with an empty group and a total that is no tile multiple. Zero operands, grad on. The compile
-    key carries no row count (the churn probe of the bench): these cover every dispatch."""
+    key carries no row count (the churn probe of the bench): these cover every dispatch. ``recompute`` runs the
+    recompute Function, which also launches the stride 2 Triton GLU forward in backward."""
     for sizes in ([1] * experts, [129] * experts, [3, 0, 131, 1][:experts] + [1] * max(0, experts - 4)):
         rows = sum(sizes)
         offs = torch.cumsum(torch.tensor(sizes, device=device, dtype=torch.int64), 0).to(torch.int32)
@@ -239,7 +302,7 @@ def warm_quack_expert(
             )
         ]
         x, gate, up, down, gate_bias, up_bias = leaves
-        out = quack_expert_ffn(x, gate, up, down, gate_bias, up_bias, offs, eids, combine)
+        out = quack_expert_ffn(x, gate, up, down, gate_bias, up_bias, offs, eids, combine, recompute=recompute)
         torch.autograd.grad(out.sum(), leaves)
     if device.type == "cuda":
         torch.cuda.synchronize(device)

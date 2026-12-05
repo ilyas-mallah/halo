@@ -125,7 +125,11 @@ _GIB = 1024**3
 
 
 def _recomputes_expert_act(layer: object) -> bool:
-    """Whether ``layer`` runs the expert activation recompute now: the switch is on and the layer can take it."""
+    """Whether ``layer`` really drops the expert GLU output from its saved set now, which is what the gate's credit
+    prices: the switch is on, the layer can take it and an active quack hybrid layer runs it too."""
+    effective = getattr(layer, "expert_act_recompute_effective", None)
+    if effective is not None:
+        return bool(effective())
     return bool(getattr(layer, "_recompute_expert_act", False)) and layer.expert_act_recompute_blocker() is None  # type: ignore[attr-defined]
 
 
@@ -769,11 +773,15 @@ class DistributedTrainerMixin(
             )
             quack_bytes = sum(_quack_saved_bytes(layer) for layer in layers)
             if quack_bytes or any(getattr(layer, "_quack_gemm_mode", "off") != "off" for layer in layers):
+                with_recompute = bool(quack_bytes) and all(_recomputes_expert_act(layer) for layer in layers)
                 logger.warning(
                     "Quack hybrid expert GEMMs: %s, %.2f GiB of interleaved weights held for backward, added to the "
-                    "placement gate's head line",
+                    "placement gate's head line%s",
                     "ACTIVE" if quack_bytes else "off (the recompute took precedence or a rank could not run it)",
                     quack_bytes / _GIB,
+                    ", with the expert activation recompute (the GLU output is not saved, the gate takes its credit)"
+                    if with_recompute
+                    else "",
                 )
         if predicted and torch.cuda.is_available():
             self._ep_placement_peak_plan = predicted, limit

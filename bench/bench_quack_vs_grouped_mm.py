@@ -13,6 +13,10 @@ Compares, for one gpt-oss-20b expert layer on one EP8 rank (4 local experts, hid
       forward gate+up epilogue GEMM, plain quack varlen GEMMs for the down projection and the whole backward around the
       head's Triton GLU backward and one hot bias gradient (none of quack's backward epilogue);
   (d) plain_all: the same Functions with a plain quack GEMM (bias in the epilogue) and the head's Triton GLU forward too.
+  (e) hybrid_recompute: (c) with the expert activation recompute (HALO_EP_QUACK_GEMM=hybrid with
+      HALO_EP_RECOMPUTE_EXPERT_ACT on): the GLU output is dropped after the down GEMM and recomputed from the saved
+      preactivation in backward. Every point also reads the memory held for backward (allocated bytes after the forward
+      and the saved tensor storages) of (a), (a) with the head's recompute, (c) and (e).
 Both (c) and (d) include the per call layout cost (interleave the weights, split the weight gradient back).
 Reports ms and TF/s per GEMM role and per layer, errors against an fp32 reference, bitwise equality against the
 current path, first call cost, and whether a new row count triggers a recompile or an autotune.
@@ -105,7 +109,7 @@ def main() -> None:
     )
     ap.add_argument(
         "--variants",
-        default="quack,hybrid_fwdepi_plaingemm_bwd,plain_all",
+        default="quack,hybrid_fwdepi_plaingemm_bwd,plain_all,hybrid_recompute",
         help="comma list of the quack variants to run next to the current path",
     )
     ap.add_argument("--exposure", action="store_true", help="also run the short input, empty group and churn probes")
@@ -280,10 +284,12 @@ def main() -> None:
     # ---------------------------------------------------------------- (a) current path
     glu = GluCombine.gptoss(ALPHA, LIMIT)
 
-    def current_forward(d, leaves):
+    def current_forward(d, leaves, recompute=False):
         x, Wg, Wu, Wd, bg, bu, bd = leaves
         g = grouped_mm(x, Wg, offs=d["offs"]) + MoEExpertBiasGather.apply(bg, d["eids"])
         u = grouped_mm(x, Wu, offs=d["offs"]) + MoEExpertBiasGather.apply(bu, d["eids"])
+        if recompute:  # the head's expert activation recompute: the halves are saved, the GLU output is not
+            return glu.then_grouped_mm(g, u, Wd, d["offs"]) + MoEExpertBiasGather.apply(bd, d["eids"])
         y = glu(g, u).to(bf16)
         return grouped_mm(y, Wd, offs=d["offs"]) + MoEExpertBiasGather.apply(bd, d["eids"])
 
@@ -376,28 +382,64 @@ def main() -> None:
         return {"fwd_ms": f, "bwd_ms": b, "total_ms": f + b}
 
     # ---------------------------------------------------------------- (c), (d) hybrid and plain_all: the production Functions
-    hybrid_variants = {"hybrid_fwdepi_plaingemm_bwd": True, "plain_all": False}  # name -> fused forward epilogue
+    # name -> (fused forward epilogue, expert activation recompute)
+    hybrid_variants = {
+        "hybrid_fwdepi_plaingemm_bwd": (True, False),
+        "plain_all": (False, False),
+        "hybrid_recompute": (True, True),
+    }
     leaf_names = ("x", "Wg", "Wu", "Wd", "bg", "bu", "bd")
 
-    def hybrid_forward(d, leaves, fused, tuned):
+    def hybrid_forward(d, leaves, mode, tuned):
+        fused, recompute = mode
         x, Wg, Wu, Wd, bg, bu, bd = leaves
-        out = qe.quack_expert_ffn(x, Wg, Wu, Wd, bg, bu, d["offs"], d["eids"], glu, fused_epilogue=fused, tuned=tuned)
+        out = qe.quack_expert_ffn(
+            x, Wg, Wu, Wd, bg, bu, d["offs"], d["eids"], glu, fused_epilogue=fused, tuned=tuned, recompute=recompute
+        )
         return out + MoEExpertBiasGather.apply(bd, d["eids"])
 
-    def run_hybrid(d, fused, tuned):
+    def run_hybrid(d, mode, tuned):
         leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
         with torch.enable_grad():
-            o = hybrid_forward(d, leaves, fused, tuned)
+            o = hybrid_forward(d, leaves, mode, tuned)
         return o, dict(zip(leaf_names, torch.autograd.grad(o, leaves, d["g_out"]), strict=False))
 
-    def time_hybrid(d, fused, tuned):
+    def memory_probe(d, forward):
+        """Bytes one layer holds for backward: allocated bytes after the forward beyond the inputs and the output
+        (``forward(leaves)`` builds the graph), the distinct storages autograd saved, and the backward's extra peak."""
+        leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
+        seen = {}
+
+        def pack(t):
+            st = t.untyped_storage()
+            seen[st.data_ptr()] = st.nbytes()
+            return t
+
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_allocated()
+        with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            o = forward(leaves)
+        torch.cuda.synchronize()
+        held = torch.cuda.memory_allocated() - before - o.numel() * o.element_size()
+        after = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        torch.autograd.grad(o, leaves, d["g_out"])
+        torch.cuda.synchronize()
+        return {
+            "held_after_forward_bytes": held,
+            "saved_storage_bytes": sum(seen.values()),
+            "backward_extra_peak_bytes": torch.cuda.max_memory_allocated() - after,
+        }
+
+    def time_hybrid(d, mode, tuned):
         leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
         fwd_ms, bwd_ms = [], []
         for i in range(args.warmup + args.iters):
             s0, e0, e1 = (torch.cuda.Event(enable_timing=True) for _ in range(3))
             s0.record()
             with torch.enable_grad():
-                o = hybrid_forward(d, leaves, fused, tuned)
+                o = hybrid_forward(d, leaves, mode, tuned)
             e0.record()
             torch.autograd.grad(o, leaves, d["g_out"])
             e1.record()
@@ -408,8 +450,9 @@ def main() -> None:
         f, b = statistics.median(fwd_ms), statistics.median(bwd_ms)
         return {"fwd_ms": f, "bwd_ms": b, "total_ms": f + b}
 
-    def hybrid_breakdown(d, fused, tuned):
+    def hybrid_breakdown(d, mode, tuned):
         """Per kernel ms of one hybrid layer: what the layout, the Triton GLU and each GEMM cost on their own."""
+        fused = mode[0]
         x, Wg, Wu, Wd, bg, bu = (d[k] for k in ("x", "Wg", "Wu", "Wd", "bg", "bu"))
         cu, eids, _rows = d["cu"], d["eids"], d["x"].shape[0]
         w_int, b_int = qe.interleave_gate_up(Wg, Wu), qe.interleave_gate_up(bg, bu)
@@ -439,6 +482,8 @@ def main() -> None:
         }
         if fused:
             pieces.pop("fwd_glu_triton")  # inside the epilogue
+        if mode[1]:  # the recompute reruns the stride 2 GLU forward in backward, right before the down wgrad
+            pieces["bwd_recompute_glu_triton"] = lambda: interleaved_glu_forward(h, glu)
         out = {}
         for name, fn in pieces.items():
             r = safe(f"breakdown.{name}", lambda fn=fn: bench(fn, **quick), out)
@@ -627,9 +672,9 @@ def main() -> None:
             layer_runners = {}
             if "quack" in variants:
                 layer_runners["quack"] = lambda dd, tuned: run_quack(dd, tuned)
-            for vname, fused in hybrid_variants.items():
+            for vname, mode in hybrid_variants.items():
                 if vname in variants:
-                    layer_runners[vname] = lambda dd, tuned, fused=fused: run_hybrid(dd, fused, tuned)
+                    layer_runners[vname] = lambda dd, tuned, mode=mode: run_hybrid(dd, mode, tuned)
             res["layer_row_count_churn"] = {}
             for vname, runner in layer_runners.items():
                 churn = safe(f"layer_churn.{vname}", lambda runner=runner: layer_churn_probe(runner, tuned), res)
@@ -664,6 +709,16 @@ def main() -> None:
                 o_c, g_c = cur
                 run["current_err_vs_fp32"] = {"o": err(o_c, ref["o"]), **{k: err(g_c[k], ref[k]) for k in g_c}}
             run["current"] = safe("current.time", lambda: time_current(d), run)
+            run["memory"] = {}
+            memory_runs = {
+                "current": lambda leaves: current_forward(d, leaves),
+                "current_recompute": lambda leaves: current_forward(d, leaves, recompute=True),
+            }
+            for vname, mode in hybrid_variants.items():
+                if vname in variants and vname != "plain_all":
+                    memory_runs[vname] = lambda leaves, mode=mode: hybrid_forward(d, leaves, mode, tuned_flags[0])
+            for mname, forward in memory_runs.items():
+                run["memory"][mname] = safe(f"memory.{mname}", lambda forward=forward: memory_probe(d, forward), run)
             run["quack"] = {}
             for tuned in tuned_flags if "quack" in variants else ():
                 qt = "tuned" if tuned else "default"
@@ -715,12 +770,12 @@ def main() -> None:
             for tuned in tuned_flags:
                 qt = "tuned" if tuned else "default"
                 run["hybrid"][qt] = {}
-                for vname, fused in hybrid_variants.items():
+                for vname, mode in hybrid_variants.items():
                     if vname not in variants:
                         continue
                     q = {}
                     first_s, hres = timed_once(
-                        lambda: safe(f"{vname}.{qt}.run", lambda: run_hybrid(d, fused, tuned), q)
+                        lambda: safe(f"{vname}.{qt}.run", lambda: run_hybrid(d, mode, tuned), q)
                     )
                     q["first_run_s"] = first_s
                     if hres is not None:
@@ -733,7 +788,7 @@ def main() -> None:
                                 "o": {**bitwise(o_h, o_c), **err(o_h, o_c)},
                                 **{k: {**bitwise(g_h[k], g_c[k]), **err(g_h[k], g_c[k])} for k in g_h},
                             }
-                        q["layer"] = safe(f"{vname}.{qt}.time", lambda: time_hybrid(d, fused, tuned), q)
+                        q["layer"] = safe(f"{vname}.{qt}.time", lambda: time_hybrid(d, mode, tuned), q)
                         if (
                             isinstance(q.get("layer"), dict)
                             and isinstance(run.get("current"), dict)
@@ -741,7 +796,7 @@ def main() -> None:
                         ):
                             q["layer"]["speedup_vs_current"] = run["current"]["total_ms"] / q["layer"]["total_ms"]
                         q["breakdown_ms"] = safe(
-                            f"{vname}.{qt}.breakdown", lambda: hybrid_breakdown(d, fused, tuned), q
+                            f"{vname}.{qt}.breakdown", lambda: hybrid_breakdown(d, mode, tuned), q
                         )
                     run["hybrid"][qt][vname] = q
             result["runs"][tag] = run
@@ -783,6 +838,36 @@ def main() -> None:
             "saves_4096x5_skew13_ms": b_4096,
             "saves_gt_0_ms_at_4096x5": None if b_4096 is None else b_4096 > 0.0,
         }
+    # the recompute variant: at least 40 ms saved at 4096x5 skew 1.3 and the memory it frees within 5 percent of what the
+    # head's own recompute frees (both against their saved-y twin), read off the allocated bytes after the forward
+    if "hybrid_recompute_default" in go:
+        go["hybrid_recompute_default"]["saves_ge_40_ms_at_4096x5"] = (
+            go["hybrid_recompute_default"]["saves_4096x5_skew13_ms"] or 0
+        ) >= 40.0
+        for tag, run in result["runs"].items():
+            mem = run.get("memory") or {}
+
+            def held(name, mem=mem):
+                r = mem.get(name)
+                return r.get("held_after_forward_bytes") if isinstance(r, dict) else None
+
+            freed_hybrid = (
+                None
+                if None in (held("hybrid_fwdepi_plaingemm_bwd"), held("hybrid_recompute"))
+                else (held("hybrid_fwdepi_plaingemm_bwd") - held("hybrid_recompute"))
+            )
+            freed_plain = (
+                None
+                if None in (held("current"), held("current_recompute"))
+                else (held("current") - held("current_recompute"))
+            )
+            go["hybrid_recompute_default"].setdefault("memory_by_point", {})[tag] = {
+                "freed_by_hybrid_recompute_bytes": freed_hybrid,
+                "freed_by_plain_recompute_bytes": freed_plain,
+                "within_5_percent": None
+                if freed_hybrid is None or not freed_plain
+                else abs(freed_hybrid - freed_plain) <= 0.05 * freed_plain,
+            }
     churn = (
         (result.get("exposure") or {}).get("default", {}).get("layer_row_count_churn", {})
         if isinstance(result.get("exposure"), dict)

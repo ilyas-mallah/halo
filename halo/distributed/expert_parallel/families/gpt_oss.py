@@ -14,8 +14,10 @@ from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.quack_expert import (
+    ENV_QUACK_RECOMPUTE,
     quack_expert_ffn,
     quack_gemm_mode,
+    quack_recompute_enabled,
     unsupported_reason,
     validated_environment,
     warm_quack_expert,
@@ -46,11 +48,12 @@ def _announce_once(key: str, message: str) -> None:
 # Quack outcomes already logged: every layer reaches the same one, so one line per run says it.
 _logged_quack_outcomes: set[str] = set()
 
-# The rule between the two memory levers: the hybrid layer saves the GLU output itself (the down GEMM's input, written
-# by the gate and up epilogue), so it has nothing to recompute. Where the recompute is on, it keeps the layer and the
-# hybrid path stays off.
+# The rule between the two memory levers. By default the hybrid layer runs with the recompute: it drops the GLU output
+# after the down GEMM and recomputes it from the saved preactivation in backward (``quack_expert._GateUpGluDownRecompute``).
+# ``HALO_EP_QUACK_RECOMPUTE=0`` keeps the older rule, where the recompute keeps the layer and the hybrid path stays off.
 _QUACK_SUPERSEDED = (
-    "HALO_EP_RECOMPUTE_EXPERT_ACT is on, and the expert activation recompute takes precedence over quack"
+    "HALO_EP_RECOMPUTE_EXPERT_ACT is on and HALO_EP_QUACK_RECOMPUTE=0, so the expert activation recompute takes "
+    "precedence over quack"
 )
 
 
@@ -68,6 +71,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
     _quack_gemm_mode = "off"
     _quack_active = False
     _quack_active_before_recompute = False
+    # ``HALO_EP_QUACK_RECOMPUTE`` read at layer build: the hybrid layer may run with the recompute.
+    _quack_recompute = True
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
@@ -77,6 +82,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         # Only an explicit 1 builds the layer recomputing; under ``auto`` the placement step turns it on when needed.
         self._recompute_expert_act = recompute_expert_act_mode() == "on"
         self._quack_gemm_mode = quack_gemm_mode()
+        self._quack_recompute = quack_recompute_enabled()
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
@@ -198,7 +204,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias, which a
         folded bias (:meth:`_folded_expert_bias`) leaves to the GLU kernel or the weighted unpermute."""
         if self._quack_active:
-            return self._quack_grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            return self._quack_grouped_expert_ffn(
+                sorted_tokens, offs, sorted_expert_ids, output_dtype, recompute=self._quack_recomputes()
+            )
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate_bias = self._folded_expert_bias(gate_attr, output_dtype)
         up_bias = self._folded_expert_bias(up_attr, output_dtype)
@@ -237,12 +245,14 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return None
 
     def enable_expert_act_recompute(self) -> None:
-        """Turn the recompute on for the next forward, which warms the expert kernels again through the new path. It
-        takes precedence over the quack hybrid path: that path is off from here (its re-warm agrees on every rank and
-        logs why), which is also what the placement gate prices when it credits the recompute."""
+        """Turn the recompute on for the next forward, which warms the expert kernels again through the new path. An
+        active hybrid path keeps the layer and runs with the recompute (its re-warm covers the recompute kernel and
+        agrees on every rank, a failure there leaves the default recompute path). Under ``HALO_EP_QUACK_RECOMPUTE=0``
+        the recompute takes precedence instead and the hybrid path is off from here."""
         self._recompute_expert_act = True
         self._quack_active_before_recompute = self._quack_active
-        self._quack_active = False
+        if not self._quack_recompute:
+            self._quack_active = False
         self._expert_kernels_warmed = False
 
     def disable_expert_act_recompute(self) -> None:
@@ -250,6 +260,17 @@ class EPGptOssMoELayer(EPMoELayerBase):
         forward, which agrees on the quack hybrid path again."""
         self._recompute_expert_act = False
         self._quack_active = self._quack_active_before_recompute
+
+    def _quack_recomputes(self) -> bool:
+        """Whether the hybrid path runs with the recompute: it is on, the layer can take it and the switch allows it."""
+        return self._quack_recompute and self._recompute_expert_act and self.expert_act_recompute_blocker() is None
+
+    def expert_act_recompute_effective(self) -> bool:
+        """Whether this layer really drops the GLU output from its saved set: the recompute is on and applies, and an
+        active hybrid layer runs it too. The placement gate takes the recompute's credit only where this is true."""
+        if not self._recompute_expert_act or self.expert_act_recompute_blocker() is not None:
+            return False
+        return not self._quack_active or self._quack_recompute
 
     def _recompute_expert_act_applies(self) -> bool:
         """Whether this layer runs the recompute, with one rank 0 line saying so or why it does not."""
@@ -293,10 +314,17 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return self._add_expert_bias(down, "down_proj", sorted_expert_ids)
 
     def _quack_grouped_expert_ffn(
-        self, sorted_tokens: torch.Tensor, offs: torch.Tensor, sorted_expert_ids: torch.Tensor, dtype: torch.dtype
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        dtype: torch.dtype,
+        *,
+        recompute: bool = False,
     ) -> torch.Tensor:
         """The grouped FFN on quack: gate and up with their biases and the GLU in one GEMM, a plain GEMM for down. The
-        down bias is added as on the default path, or left to the weighted unpermute when folded."""
+        down bias is added as on the default path, or left to the weighted unpermute when folded. ``recompute`` drops
+        the GLU output after the down GEMM and recomputes it in backward."""
         out = quack_expert_ffn(
             sorted_tokens,
             self.gate_proj_gmm.to(dtype),
@@ -307,6 +335,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             offs,
             sorted_expert_ids,
             self._gptoss_glu,
+            recompute=recompute,
         )
         bias = getattr(self, "down_proj_bias", None)
         if bias is None or self._unpermute_bias(dtype) is not None:
@@ -317,7 +346,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Why this layer cannot take the quack path (a fact of its configuration, alike on every rank), or None."""
         if self.expert_tp_size > 1 or not hasattr(self, "gate_proj_gmm"):
             return "it needs the grouped layout at expert_tp_size 1"
-        if self._recompute_expert_act and self.expert_act_recompute_blocker() is None:
+        if not self._quack_recompute and self._recompute_expert_act and self.expert_act_recompute_blocker() is None:
             return _QUACK_SUPERSEDED
         lowp = getattr(self, "_lowp", None)
         if lowp is not None and lowp.enabled:
@@ -366,7 +395,13 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _try_quack_warm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> bool:
         try:
             warm_quack_expert(
-                device, dtype, hidden, self._expert_intermediate_width(), self.experts_per_rank, self._gptoss_glu
+                device,
+                dtype,
+                hidden,
+                self._expert_intermediate_width(),
+                self.experts_per_rank,
+                self._gptoss_glu,
+                recompute=self._quack_recomputes(),
             )
         except Exception:
             logger.exception("HALO_EP_QUACK_GEMM: a quack kernel failed to compile or run on this rank")
@@ -378,11 +413,19 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if active:
             level = logging.WARNING
             outcome = f"{mode}: expert GEMMs run on quack (fused gate+up epilogue, plain varlen backward)"
+            if self._quack_recomputes():
+                outcome += (
+                    f" with the expert activation recompute: the GLU output is dropped after the down GEMM and "
+                    f"recomputed from the saved preactivation in backward ({ENV_QUACK_RECOMPUTE}=0 gives the recompute "
+                    f"the layer instead)"
+                )
         elif reason == _QUACK_SUPERSEDED or (self._quack_gemm_mode == "auto" and reason is not None):
             level, outcome = logging.WARNING, f"{mode} keeps the default expert GEMMs: {reason}"
         else:
             why = reason or "a quack kernel failed on at least one rank, see that rank's log"
             level, outcome = logging.ERROR, f"{mode} FELL BACK to the default expert GEMMs: {why}"
+            if self._quack_recomputes():
+                outcome += " (the expert activation recompute stays on, on the default GEMMs)"
         if is_global_main_process() and outcome not in _logged_quack_outcomes:
             _logged_quack_outcomes.add(outcome)
             logger.log(level, outcome)
