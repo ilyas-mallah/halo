@@ -64,6 +64,51 @@ static size_t mix(uint64_t key) {
     key *= UINT64_C(0x9e3779b97f4a7c15);
     return (size_t)(key ^ key >> 29);
 }
+static uint64_t load64(const uint8_t *at) {
+    uint64_t value;
+    memcpy(&value, at, 8);
+    return value;
+}
+static uint32_t load32(const uint8_t *at) {
+    uint32_t value;
+    memcpy(&value, at, 4);
+    return value;
+}
+
+/* A piece of 1 to 16 bytes as two words, from loads that stay inside it: the first and the last eight bytes, four, or
+   one to three bytes. Two pieces of one length have equal words exactly when they are equal. */
+enum { SHORT_PIECE = 16 };
+static void short_key(const uint8_t *text, size_t n, uint64_t key[2]) {
+    if (n >= 8) {
+        key[0] = load64(text);
+        key[1] = load64(text + n - 8);
+    } else if (n >= 4) {
+        key[0] = load32(text) | (uint64_t)load32(text + n - 4) << 32;
+        key[1] = 0;
+    } else {
+        key[0] = n ? (uint64_t)text[0] | (uint64_t)text[n >> 1] << 8 | (uint64_t)text[n - 1] << 16 : 0;
+        key[1] = 0;
+    }
+}
+static uint64_t key_hash(const uint64_t key[2], size_t n) {
+    return mix(key[0] ^ (key[1] + n) * UINT64_C(0x9e3779b97f4a7c15));
+}
+/* The hash of a spelling over 16 bytes, eight bytes a step. */
+static uint64_t long_hash(const uint8_t *text, size_t n) {
+    uint64_t hash = n * UINT64_C(0xc2b2ae3d27d4eb4f);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        hash = mix(hash ^ load64(text + i));
+    return mix(hash ^ load64(text + n - 8));
+}
+/* The 64 bit hash of a spelling: the low half tags a word, the high half places it. */
+static uint64_t piece_hash(const uint8_t *text, size_t n) {
+    if (n > SHORT_PIECE)
+        return long_hash(text, n);
+    uint64_t key[2];
+    short_key(text, n, key);
+    return key_hash(key, n);
+}
 
 void native_bpe_free(Model *model) {
     free(model->merges);
@@ -118,11 +163,11 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
             goto fail;
         for (int64_t i = 0; i < n[WORD_COUNT]; ++i) {
             uint32_t start = word_offsets[i], length = word_offsets[i + 1] - start;
-            uint32_t hash = hash_bytes(model->spellings + start, length);
-            size_t slot = hash & model->word_mask;
+            uint64_t hash = piece_hash(model->spellings + start, length);
+            size_t slot = (hash >> 32) & model->word_mask;
             while (model->words[slot].length)
                 slot = (slot + 1) & model->word_mask;
-            model->words[slot] = (Word){hash, length, start, word_ids[i]};
+            model->words[slot] = (Word){(uint32_t)hash, length, start, word_ids[i]};
         }
     }
     return model;
@@ -131,14 +176,33 @@ fail:
     return NULL;
 }
 
-static int32_t whole_word(const Model *model, const uint8_t *text, size_t length, uint32_t hash) {
-    for (size_t slot = hash & model->word_mask;; slot = (slot + 1) & model->word_mask) {
+/* The id of the vocabulary entry spelled text, else -1. hash is piece_hash(text, length), key the words of a spelling of
+   up to 16 bytes. */
+static int32_t whole_word(const Model *model, const uint8_t *text, size_t length, uint64_t hash, const uint64_t *key) {
+    for (size_t slot = (hash >> 32) & model->word_mask;; slot = (slot + 1) & model->word_mask) {
         const Word *word = &model->words[slot];
         if (!word->length)
             return -1;
-        if (word->hash == hash && word->length == length && !memcmp(model->spellings + word->offset, text, length))
+        if (word->hash != (uint32_t)hash || word->length != length)
+            continue;
+        const uint8_t *spelling = model->spellings + word->offset;
+        if (key) {
+            uint64_t own[2];
+            short_key(spelling, length, own);
+            if (own[0] == key[0] && own[1] == key[1])
+                return word->id;
+        } else if (!memcmp(spelling, text, length)) {
             return word->id;
+        }
     }
+}
+/* whole_word of a spelling the caller holds no key of. */
+static int32_t whole_word_of(const Model *model, const uint8_t *text, size_t length) {
+    uint64_t key[2];
+    if (length > SHORT_PIECE)
+        return whole_word(model, text, length, long_hash(text, length), NULL);
+    short_key(text, length, key);
+    return whole_word(model, text, length, key_hash(key, length), key);
 }
 
 static void link(const Model *model, Symbol *symbol, const Symbol *symbols) {
@@ -204,7 +268,7 @@ static int sentencepiece_piece(const Model *model, Symbol *symbols, const uint8_
     if (n > MAX_PIECE)
         return -1;
     static const uint8_t marker[3] = {0xe2, 0x96, 0x81};
-    int32_t marker_id = model->words ? whole_word(model, marker, 3, hash_bytes(marker, 3)) : -1;
+    int32_t marker_id = model->words ? whole_word_of(model, marker, 3) : -1;
     size_t count = 0, i = 0;
     while (i < n) {
         if (text[i] == ' ') {
@@ -218,7 +282,7 @@ static int sentencepiece_piece(const Model *model, Symbol *symbols, const uint8_
             symbols[count++].id = model->byte_ids[text[i++]];
             continue;
         }
-        int32_t id = model->words ? whole_word(model, text + i, width, hash_bytes(text + i, width)) : -1;
+        int32_t id = model->words ? whole_word_of(model, text + i, width) : -1;
         if (id >= 0) {
             symbols[count++].id = id;
         } else {
@@ -255,10 +319,11 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
         return 1;
     }
     CacheSlot *set = NULL;
-    uint64_t key[2] = {0, 0};
+    uint64_t key[2] = {0, 0}, hash = 0;
     if (n <= CACHE_BYTES) {
-        memcpy(key, text, n);
-        set = &scratch->cache[2 * (mix(key[0] ^ (key[1] + n) * UINT64_C(0x9e3779b97f4a7c15)) & (CACHE_SETS - 1))];
+        short_key(text, n, key);
+        hash = key_hash(key, n);
+        set = &scratch->cache[2 * (hash & (CACHE_SETS - 1))];
         for (int way = 0; way < 2; ++way) {
             CacheSlot *slot = &set[way];
             if (slot->length == n && slot->text[0] == key[0] && slot->text[1] == key[1]) {
@@ -276,7 +341,8 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
     int count = 1;
     if (model->style == SENTENCEPIECE)
         count = sentencepiece_piece(model, scratch->symbols, text, n, out);
-    else if (!model->words || (out[0] = whole_word(model, text, n, hash_bytes(text, n))) < 0)
+    else if (!model->words ||
+             (out[0] = n <= CACHE_BYTES ? whole_word(model, text, n, hash, key) : whole_word_of(model, text, n)) < 0)
         count = merge_piece(model, scratch->symbols, text, n, out);
     if (set && count > 0 && count <= CACHE_IDS) {
         set[1] = set[0];
