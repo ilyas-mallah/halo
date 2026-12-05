@@ -5,38 +5,61 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-mistral
+- Model: mistralai/Mistral-Small-4-119B-2603
+- Category (optimization tracks): async-rl (offline GRPO, Mistral Small 4 has no online RL in Halo)
+- Reference row (optimization tracks): mistral-small-4-offline-grpo-ep8
+- Best-use tracks: none
+- Team lead: @ilyas-mallah
+- Branch of the public fork that holds the final code: opt-mistral-final-r2
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+The base trims each row of an offline GRPO batch to its real tokens and then scores the eight rows in eight separate
+dense FlashAttention 4 backbone forwards, with one checkpoint recompute per row. This branch packs the real tokens of
+the batch into one variable-length forward and gathers each row's completion prediction positions, so the backbone
+runs once per microbatch (`halo/trainers/grpo/logprob_scoring.py`, gate in `halo/trainers/grpo/offline/offline_rules.py`).
+Attention never crosses a row boundary: per-row positions restart at zero and the scorer passes explicit cumulative
+sequence lengths. On top of that head the branch runs the fp32 AdamW step through a fused CUDA implementation with its
+rounding pinned, and cuts five startup costs of the offline GRPO launch (the chat render and tokenized splits are
+prepared once and read back, the eval split and generation pass a run without an evaluation never fires are dropped,
+the generation prompt is folded into the one render pass, eight map workers, and the generation callback is imported
+where it is built).
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+1.55 samples/s/GPU without the change and 8.23 with it, 5.3031x, on 8x B300, at the reference row's one point (6144
+tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one discarded warm-up a side. Peak allocated
+memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
+`d44716cd`; the head this branch submits adds the fused AdamW and the startup cuts, has not been measured, and its
+numbers replace this block before the cutoff, as `submission.yaml` notes says.
+
+- seq 6k, batch 8: 1.55 to 8.23 samples/s/GPU
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+HALO_DATASET_NUM_PROC=8 python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-grpo-ep8 --point 6144x8
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+8 GPUs, measured on B300, 11 minutes for the slower base side of one execution. The 30 minutes count the test only, per
+repeat; the one time FP8 download and bf16 conversion of the release are outside it (admin statements S0018 and S0019,
+`submission.yaml` notes).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing published by another participant. Halo's own packed scorer and FlashAttention 4 variable-length kernel are
+reused as they are.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+- Measured on B300 only, at the row's single point.
+- The packed path needs FlashAttention 4 on a Mistral4 text tower with batch size above one, dropout off and a
+  supported RoPE; the step stays stock on other families, at batch 1, under context parallelism, pipeline parallelism
+  or an RDMA path.
+- The gain is large at this batch layout and small when a batch holds few rows.
+- The section 3 numbers are the entry commit's, not this head's: the fused optimizer step has CPU parity evidence only
+  and four of the five startup cuts have no GPU seconds recorded until the re-measure.
 
 ## Acknowledgment
 
