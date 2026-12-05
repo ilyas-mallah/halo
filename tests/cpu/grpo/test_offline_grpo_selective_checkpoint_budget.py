@@ -17,7 +17,9 @@ from halo.models.selective_checkpoint import is_selective
 from halo.trainers.grpo.offline import selective_checkpoint_budget as budget_module
 from halo.trainers.grpo.offline.selective_checkpoint_budget import (
     BUDGET_FRACTION,
+    CARD_SHARE_ENV,
     GIB,
+    MARGIN_CAP,
     MAX_TOKENS_ENV,
     SELECTIVE_ENV,
     SelectiveCheckpointBudget,
@@ -77,13 +79,13 @@ def _args(**overrides):
     return SimpleNamespace(**{**values, **overrides})
 
 
-def _no_collective(monkeypatch, peers_unfit=0, peers_tokens=0):
+def _no_collective(monkeypatch, peers_unfit=0, peers_tokens=0, peers_margin=0):
     """``rank_max`` as a world of this rank and a peer whose verdict and token count are given."""
     seen = []
 
     def rank_max(values):
         seen.append(list(values))
-        return [max(values[0], peers_unfit), max(values[1], peers_tokens), values[2]]
+        return [max(values[0], peers_unfit), max(values[1], peers_tokens), values[2], max(values[3], peers_margin)]
 
     monkeypatch.setattr(budget_module, "rank_max", rank_max)
     return seen
@@ -117,7 +119,7 @@ def test_a_forced_low_budget_falls_back_to_the_stock_checkpoint(monkeypatch):
     assert roomy.choose(2584) and roomy.selective
     tight = _budget(total=int(100 * GIB))
     assert not tight.choose(2584) and not tight.selective
-    assert seen == [[0, 2584, 0], [1, 2584, 0]], "one all-reduce a step, of the verdict, the tokens and the fault flag"
+    assert seen == [[0, 2584, 0, 0], [1, 2584, 0, 0]], "one all-reduce a step: verdict, tokens, fault flag, margin"
 
 
 def test_the_first_step_runs_stock_and_a_measured_bound_lets_it_run_selectively(monkeypatch):
@@ -134,7 +136,7 @@ def test_a_missing_stock_reading_cannot_hold_the_gate_on_stock_past_the_second_s
     budget = _budget(stock=None)
     assert not budget.choose(2584) and not budget.choose(2584)
     assert [values[2] for values in seen] == [0, 0]
-    monkeypatch.setattr(budget_module, "rank_max", lambda values: [values[0], values[1], values[2]])
+    monkeypatch.setattr(budget_module, "rank_max", lambda values: list(values))
     with pytest.raises(RuntimeError, match="no stock step has been read by step 3"):
         budget.choose(2584)
     bounded = _budget(stock=None, total=None, max_tokens=4000)
@@ -155,7 +157,7 @@ def test_every_rank_takes_the_choice_of_the_one_that_does_not_fit(monkeypatch):
     assert verdicts == [0, 1]
     chosen = []
     for rank, verdict in zip(ranks, verdicts, strict=True):
-        monkeypatch.setattr(budget_module, "rank_max", lambda values: [max(verdicts), max(values[1], 2900), 0])
+        monkeypatch.setattr(budget_module, "rank_max", lambda values: [max(verdicts), max(values[1], 2900), 0, 0])
         chosen.append(rank.choose(2584))
     assert chosen == [False, False]
     assert ranks[0].selective == ranks[1].selective
@@ -343,3 +345,84 @@ def test_a_cpu_run_with_no_bound_and_a_bound_that_is_no_count_stay_off_and_are_r
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_the_card_share_is_an_env_knob_with_the_default_kept_and_bad_values_refused(monkeypatch):
+    monkeypatch.setenv(MAX_TOKENS_ENV, "4096")
+    cp_off = SimpleNamespace(is_cp_mode=False)
+    monkeypatch.delenv(CARD_SHARE_ENV, raising=False)
+    assert selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True).card_share == BUDGET_FRACTION == 0.93
+    monkeypatch.setenv(CARD_SHARE_ENV, "0.88")
+    assert selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True).card_share == 0.88
+    for bad in ("0.2", "1.0", "2"):
+        monkeypatch.setenv(CARD_SHARE_ENV, bad)
+        with pytest.raises(ValueError, match=CARD_SHARE_ENV):
+            selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True)
+    low, high = _budget(), _budget()
+    low.card_share = 0.88
+    assert low.predicted_peak(5000)[1] < high.predicted_peak(5000)[1]
+    assert high.predicted_peak(5000)[1] - low.predicted_peak(5000)[1] == int(DEVICE * 0.93) - int(DEVICE * 0.88)
+
+
+def test_each_step_logs_its_measured_peak_next_to_the_predicted_one(monkeypatch, caplog):
+    _no_collective(monkeypatch)
+    allocator = _Allocator(allocated=40 * GIB, peak=80 * GIB, non_torch=GIB)
+    budget = _budget(stock=None, allocator=allocator)
+    with caplog.at_level(logging.INFO, logger=budget_module.logger.name):
+        budget.on_step_begin(None, None, None)
+        budget.choose(3000)
+        allocator.values["allocated"] = 55 * GIB
+        budget.on_pre_optimizer_step(None, None, None)
+        budget.on_step_end(None, None, None)
+        allocator.values.update(allocated=40 * GIB, peak=70 * GIB)
+        budget.on_step_begin(None, None, None)
+        budget.choose(3000)
+        budget.on_pre_optimizer_step(None, None, None)
+        budget.on_step_end(None, None, None)
+    first, second = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Checkpoint step")]
+    assert "stock, 3000 tokens, measured peak 80.00 GiB" in first and "no prediction yet" in first
+    # 40 held + 15 gradients + 25 activations + 19.2 retained (3,000 tokens x 52 layers x 132,224 B), against 70 measured.
+    assert "selective, 3000 tokens, measured peak 70.00 GiB" in second and "predicted 99." in second
+    assert "error -29." in second and "margin 0.00 GiB" in second
+    assert budget.error < 0 and budget.margin == 0, "a peak under its prediction takes nothing off the budget"
+
+
+def test_a_measured_peak_over_its_prediction_raises_the_margin_for_the_next_steps_up_to_a_cap(monkeypatch):
+    """The feedback: step k's excess over its own prediction comes off the budget of step k+1, the largest excess is
+    kept, a peer rank's margin is taken through the step's all-reduce, and no excess takes more than the cap."""
+    _no_collective(monkeypatch)
+    allocator = _Allocator(allocated=40 * GIB, peak=int(125 * GIB), non_torch=GIB)
+    budget = _budget(allocator=allocator)
+    budget.on_step_begin(None, None, None)
+    assert budget.choose(5000)
+    predicted, limit_before = budget.predicted_peak(5000)
+    allocator.values["allocated"] = 55 * GIB
+    budget.on_pre_optimizer_step(None, None, None)
+    excess = int(125 * GIB) - predicted
+    assert budget.error == excess and 0 < excess < MARGIN_CAP
+    assert budget.margin == excess
+    allocator.values["allocated"] = 40 * GIB
+    assert budget.predicted_peak(5000)[1] == limit_before - excess, "the next step's budget gives the excess up"
+
+    allocator.values["peak"] = int(125 * GIB) + 50 * GIB
+    budget.on_step_end(None, None, None)
+    budget.on_step_begin(None, None, None)
+    budget.choose(5000)
+    budget.on_pre_optimizer_step(None, None, None)
+    assert budget.margin == MARGIN_CAP, "a 50 GiB miss takes the cap and no more"
+
+    peer = _budget()
+    _no_collective(monkeypatch, peers_margin=3 * GIB)
+    peer.choose(2584)
+    assert peer.margin == 3 * GIB, "a peer rank's margin is the world's"
+    peer.choose(2584)
+    assert peer.predicted_peak(2584)[1] == int(DEVICE * 0.93) - STOCK.non_torch - 3 * GIB
+
+
+def test_the_margin_turns_a_step_that_fitted_into_a_stock_step(monkeypatch):
+    _no_collective(monkeypatch)
+    budget = _budget()
+    assert budget.choose(5500), "5,500 tokens fit with no margin"
+    budget.margin = 6 * GIB
+    assert not budget.choose(5500), "and not with 6 GiB given up"
+    assert budget.history == [] and "memory budget" in budget._kind
