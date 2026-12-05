@@ -323,6 +323,33 @@ def test_the_end_of_the_launch_leaves_no_compiler_of_the_build_ahead_running(tmp
                 os.killpg(pid, signal.SIGKILL)
 
 
+def test_the_end_of_the_launch_leaves_no_linker_and_no_scratch_folder_of_the_build_ahead(tmp_path):
+    fake = tmp_path / "cc"  # compiles at once, then a linker that never finishes
+    fake.write_text(
+        '#!/bin/sh\nfor a in "$@"; do [ "$a" = -c ] && c=1; done\n'
+        'if [ -n "$c" ]; then while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2" && break; shift; done; exit 0; fi\n'
+        f"echo $$ > {tmp_path}/link.$$.pid\nsleep 30\n"
+    )
+    fake.chmod(0o755)
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake), native_bpe.SHIPPED_ENV: "0"}
+    env.pop(native_bpe.LIBRARY_ENV, None)
+    wait = (
+        f"for _ in range(250):\n    if list(Path({str(tmp_path)!r}).glob('link.*.pid')): break\n    time.sleep(0.02)\n"
+    )
+    launch = f"import time\nfrom pathlib import Path\nfrom halo.data.pipeline import native_bpe\nnative_bpe.build_ahead()\n{wait}"
+    subprocess.run([sys.executable, "-c", launch], env=env, cwd=compiled_library._REPO, timeout=60, check=True)
+    started = [int(path.name.split(".")[1]) for path in tmp_path.glob("link.*.pid")]
+    try:
+        assert started, "the build ahead reached its linker"
+        time.sleep(3)
+        assert not any(_running(pid) for pid in started), "a launch that ended left its linker running"
+        assert not list((tmp_path / "halo-compiled").glob("*.work-*")), "a launch that ended left its scratch folder"
+    finally:
+        for pid in started:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
 def test_a_cold_build_gives_the_applications_sigterm_handler_back(tmp_path):
     def mine(signum, frame):
         raise AssertionError("not delivered here")
