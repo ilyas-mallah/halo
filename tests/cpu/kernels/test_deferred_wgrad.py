@@ -254,6 +254,39 @@ def test_the_side_stream_runs_between_the_ready_event_and_the_done_event_around_
     _assert_equal(_grads(layer, leaf), expected)
 
 
+def test_mode_two_records_the_ready_event_before_the_combine_and_launches_after_it(monkeypatch):
+    expected = _fused_grads(monkeypatch)
+    monkeypatch.setenv(ENV, "2")
+    log = _recording(monkeypatch)
+    layer, leaf = _GemmaLayer(), _tokens()
+    out = layer.run(_Dispatch.apply(leaf, log))
+    out.backward(torch.randn(out.shape, generator=torch.Generator().manual_seed(3)).bfloat16())
+    assert log == [
+        ("dgrad",),
+        ("dgrad",),
+        ("record", "main", "event0"),
+        ("combine",),
+        ("wait", "side", "event0", "main"),
+        ("enter", "side"),
+        ("wgrad",),
+        ("wgrad",),
+        ("exit", "side"),
+        ("record", "side", "event1"),
+        ("wait", "main", "event1", "side"),
+    ], log
+    assert not [key for key in dw.STATS if key.startswith("fused")], dw.STATS
+    _assert_equal(_grads(layer, leaf), expected)
+
+
+@pytest.mark.parametrize(
+    ("spelling", "mode"), [(None, 0), ("", 0), ("0", 0), ("off", 0), ("1", 1), ("true", 1), ("on", 1), ("2", 2)]
+)
+def test_the_switch_spellings(monkeypatch, spelling, mode):
+    if spelling is not None:
+        monkeypatch.setenv(ENV, spelling)
+    assert dw.deferred_wgrad_mode() == mode and dw.deferred_wgrad_enabled() is bool(mode)
+
+
 def test_the_input_gradient_is_computed_before_the_weight_gradient_is_queued(monkeypatch):
     monkeypatch.setenv(ENV, "1")
     log = _recording(monkeypatch)

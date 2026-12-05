@@ -12,6 +12,7 @@ extra memory, a non-plain-bf16 weight or a double backward all keep the fused pa
 from __future__ import annotations
 
 import logging
+import os
 import weakref
 from collections import Counter
 from contextlib import AbstractContextManager, nullcontext
@@ -39,9 +40,15 @@ STATS: Counter = Counter()
 _warned_reasons: set[str] = set()
 
 
+def deferred_wgrad_mode() -> int:
+    """0 off, 1 launch the weight gradients before the combine, 2 record the ready event before the combine and launch
+    them after the combine is issued. Read per call, so a test or a launch command decides without a reload."""
+    raw = os.environ.get(DEFERRED_WGRAD_ENV, "").strip()
+    return 2 if raw == "2" else int(env_flag(DEFERRED_WGRAD_ENV))
+
+
 def deferred_wgrad_enabled() -> bool:
-    """Read per call, so a test or a launch command decides without a reload."""
-    return env_flag(DEFERRED_WGRAD_ENV)
+    return deferred_wgrad_mode() > 0
 
 
 def note_fused(reason: str) -> None:
@@ -147,6 +154,7 @@ class WgradQueue:
         self.pending: list[WgradJob] = []
         self.inflight: list[WgradJob] = []
         self.done: Any = None
+        self.ready: Any = None
         self.armed = False
         self._pending_bytes = 0
 
@@ -173,17 +181,27 @@ class WgradQueue:
         STATS["deferred"] += 1
         return True
 
+    def mark(self) -> None:
+        """Record the main stream's ready event now, so a launch after the combine does not wait on the combine."""
+        if self.pending and self.ready is None:
+            self._allocate_destinations()
+            self.ready = self.rt.record(self.main)
+
+    def _allocate_destinations(self) -> None:
+        for job in self.pending:
+            if job.dest is None and job.param.grad is None:
+                # On the main stream's pool, as a fused backward's gradient is: a side pool would keep it reserved.
+                job.dest = torch.empty_like(job.param)
+
     def launch(self) -> None:
-        """Run every pending weight gradient on the side stream, after the main stream's work so far."""
+        """Run every pending weight gradient on the side stream, after the main stream's ready event."""
         if not self.pending:
             return
         rt = self.rt
-        for job in self.pending:
-            if job.param.grad is None:
-                # On the main stream's pool, as a fused backward's gradient is: a side pool would keep it reserved.
-                job.dest = torch.empty_like(job.param)
+        self.mark()
         side = rt.side()
-        rt.wait(side, rt.record(self.main))
+        rt.wait(side, self.ready)
+        self.ready = None
         with rt.on(side), torch.no_grad():
             for job in self.pending:
                 _, grad_b = grouped_mm_grads(job.mat_a, job.param, job.grad_output, job.offs, False, True)
@@ -225,17 +243,23 @@ def _queue(device: torch.device) -> WgradQueue:
     return queue
 
 
-def launch_pending(device: torch.device) -> None:
-    """Called by the dispatch backward before its combine."""
+def before_combine(device: torch.device) -> None:
+    """Called by the dispatch backward before its combine: launch the queue (mode 1) or mark its ready event (mode 2)."""
     queue = _queues.get(device)
-    if queue is not None:
+    if queue is None:
+        return
+    if deferred_wgrad_mode() == 2:
+        queue.mark()
+    else:
         queue.launch()
 
 
-def join_inflight(device: torch.device) -> None:
-    """Called by the dispatch backward after its combine."""
+def after_combine(device: torch.device) -> None:
+    """Called by the dispatch backward after its combine is issued: launch a marked queue (mode 2), then make the main
+    stream wait for the side stream."""
     queue = _queues.get(device)
     if queue is not None:
+        queue.launch()
         queue.join()
 
 
