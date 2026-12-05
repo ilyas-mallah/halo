@@ -2,28 +2,29 @@
 ``residual + post_norm(branch)``, the two branch form
 ``residual + post_norm(post_norm_1(first) + post_norm_2(second))`` that closes the decoder layer, and the router's pair
 of norms over one tensor, which share a mean square.
-
-Each kernel is entered once per row of the plane, a block wide as the next power of two at or above the hidden size,
-so the grid is parallel over rows and each program's whole working set is one row (2,816 bf16 is 5.6 KB). One reduction
-per norm, ``tl.sum`` over a one dimensional fp32 block of elementwise products: no axis of a reduction is a matrix
-product, which keeps the mean square out of a tf32 tensor core dot. ``tests/cpu/kernels/test_gemma4_fused_chains.py``
-compiles every kernel for sm90 and inspects the ``ttgir`` for ``tt.dot`` and ``tf32``, so a lowering that grew one
-fails the CPU tier.
-
-The roundings are the eager chain's: every intermediate that ``modeling_gemma4`` materializes is cast to the plane's
-dtype here, at the same point, so a fused chain equals the modules it replaces. ``round_to`` performs those casts,
-in fp32 bits for bf16 because Triton's interpreter truncates toward zero on ``to(tl.bfloat16)`` where hardware and
-torch round to nearest even, so a cast written as a cast would compare equal to the eager chain only once compiled.
-The mean square takes ``tl.rsqrt`` where ``modeling_gemma4`` takes ``torch.pow(mean_squared, -0.5)``, a last bit of
-fp32 that the tests hold as a residue against an fp64 reference rather than as a bitwise equality.
-
-``scale`` is ``Gemma4TextDecoderLayer.layer_scalar``, folded into the epilogue that writes the layer's output:
-``hidden_states *= self.layer_scalar`` is one full plane pass a layer, and folding it round-trips exactly because the
-sum is cast to the plane's dtype before the multiply, as the eager form has it. It arrives as a one element tensor, so
-no layer call reads a device value on the host.
 """
 
 from __future__ import annotations
+
+# Notes moved from the module docstring (the docstring convention is five lines):
+# Each kernel is entered once per row of the plane, a block wide as the next power of two at or above the hidden size,
+# so the grid is parallel over rows and each program's whole working set is one row (2,816 bf16 is 5.6 KB). One reduction
+# per norm, ``tl.sum`` over a one dimensional fp32 block of elementwise products: no axis of a reduction is a matrix
+# product, which keeps the mean square out of a tf32 tensor core dot. ``tests/cpu/kernels/test_gemma4_fused_chains.py``
+# compiles every kernel for sm90 and inspects the ``ttgir`` for ``tt.dot`` and ``tf32``, so a lowering that grew one
+# fails the CPU tier.
+#
+# The roundings are the eager chain's: every intermediate that ``modeling_gemma4`` materializes is cast to the plane's
+# dtype here, at the same point, so a fused chain equals the modules it replaces. ``round_to`` performs those casts,
+# in fp32 bits for bf16 because Triton's interpreter truncates toward zero on ``to(tl.bfloat16)`` where hardware and
+# torch round to nearest even, so a cast written as a cast would compare equal to the eager chain only once compiled.
+# The mean square takes ``tl.rsqrt`` where ``modeling_gemma4`` takes ``torch.pow(mean_squared, -0.5)``, a last bit of
+# fp32 that the tests hold as a residue against an fp64 reference rather than as a bitwise equality.
+#
+# ``scale`` is ``Gemma4TextDecoderLayer.layer_scalar``, folded into the epilogue that writes the layer's output:
+# ``hidden_states *= self.layer_scalar`` is one full plane pass a layer, and folding it round-trips exactly because the
+# sum is cast to the plane's dtype before the multiply, as the eager form has it. It arrives as a one element tensor, so
+# no layer call reads a device value on the host.
 
 import torch
 import triton
