@@ -1,7 +1,4 @@
-"""Pack a tokenized split and write its artifact in one pass: every pack window serializes its packed rows as one Arrow
-record batch and writes it at its place in the artifact's Arrow stream, so the pack leaves no cache file, the join reads
-nothing back and ``save_to_disk`` copies nothing. The rows, their order and the schema are the stock pack's; any
-refusal leaves the caller to the stock pack and save. The design is in the comment block below the imports."""
+"""Pack a tokenized split and write its artifact in one pass; any refusal leaves the caller to the stock pack and save."""
 
 import contextlib
 import ctypes
@@ -26,17 +23,22 @@ from datasets.fingerprint import Hasher
 from datasets.table import MemoryMappedTable
 from datasets.utils.py_utils import asdict
 
-from halo.data.pipeline import native_pack
+from halo.data.pipeline import native_pack, packed_stream
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, _TRL_PACKERS
 from halo.env import env_flag
 from halo.runtime.ranks import get_global_rank
 
-# One process per CPU packs windows in order of claim. A window's place is the end of the window before it: that end is
-# known once the window before it has serialized, so each window waits for the serialization of one other window and
-# never for a write. The rows, their order and the schema are the stock pack's (TRL packs each 1000-row window alone, as
+# Pack a tokenized split and write its artifact in one pass: every pack window serializes its packed rows as one Arrow
+# record batch and writes it at its place in the artifact's Arrow stream, so the pack leaves no cache file, the join
+# reads nothing back and ``save_to_disk`` copies nothing. One process per CPU packs windows in order of claim. A
+# window's place is the end of the window before it: that end is known once the window before it has serialized, so
+# each window waits for the serialization of one other window and never for a write.
+#
+# The rows, their order and the schema are the stock pack's (TRL packs each 1000-row window alone, as
 # :func:`halo.data.pipeline.coordinated_map.coordinated_pack` does). What differs is the record batch boundary: one batch
-# per window, where ``save_to_disk`` cuts 1000 packed rows. A reader sees the same table. Any refusal removes the partial
-# output first.
+# per window, where ``save_to_disk`` cuts 1000 packed rows. A reader sees the same table.
+#
+# Any refusal leaves the caller to the stock pack and save; the partial output is removed first.
 
 logger = logging.getLogger(__name__)
 
@@ -317,15 +319,23 @@ def pack_into_artifact(
     shared = None
     try:
         os.makedirs(split_dir)
-        fd = os.open(data_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        fd = os.open(data_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
         _write_all(fd, head, 0)
         shared = _Shared(windows)
         shared.ends[0] = len(head) + 1
-        # Idle Arrow arena pages would make each fork copy memory it never touches.
-        pa.default_memory_pool().release_unused()
-        _run_workers(workers, windows, pack_window, schema, fd, shared)
-        end = int(shared.ends[windows]) - 1
+        # One process: the plan and the copy of every window by threads, no fork tree, no record batch per window.
+        end = None
+        if compiled and documents._indices is None and list(schema.types) == list(packed_stream.SCHEMA_TYPES):
+            end = packed_stream.write(
+                documents.data.column("input_ids"), seq_length, strategy, fd, len(head), _PACK_BATCH_ROWS, workers
+            )
+        if end is None:
+            # Idle Arrow arena pages would make each fork copy memory it never touches.
+            pa.default_memory_pool().release_unused()
+            _run_workers(workers, windows, pack_window, schema, fd, shared)
+            end = int(shared.ends[windows]) - 1
         _write_all(fd, _END_OF_STREAM, end)
+        os.ftruncate(fd, end + len(_END_OF_STREAM))
         os.close(fd)
         fd = -1
         table = MemoryMappedTable.from_file(data_path)
