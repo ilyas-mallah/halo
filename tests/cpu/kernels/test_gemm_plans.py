@@ -205,12 +205,6 @@ def test_the_inventory_names_three_products_per_projection_at_each_point():
     assert len(gemm_plans.inventory()) == per_point * len(gemm_plans.QWEN3_4B_TOKENS_PER_STEP)
 
 
-def test_the_head_is_priced_but_never_claimed():
-    head = gemm_plans.priced_only((16384,))
-    assert head == {"NT|16384|151936|2560": 0, "NN|16384|2560|151936": 0, "TN|151936|2560|16384": 0}
-    assert not set(head) & set(gemm_plans.inventory((16384,)))
-
-
 def test_plan_keys_and_leading_dimensions_agree_with_the_memory_orders():
     assert gemm_plans.plan_key("N", "T", 16384, 4096, 2560) == _KEY
     assert gemm_plans.operand_leading_dimensions("N", "T", 16384, 4096, 2560) == (2560, 2560, 4096)

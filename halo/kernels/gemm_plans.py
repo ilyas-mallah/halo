@@ -413,20 +413,6 @@ def fp8_inventory(
     return inventory(tokens_per_step, layers=layers, projections=projections, keys=_fp8_projection_keys)
 
 
-def priced_only(
-    tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
-    *,
-    projections: Sequence[Projection] = (QWEN3_4B_HEAD,),
-) -> dict[str, int]:
-    """Shapes the sweep times but the router cannot claim, so a reader sees the head's numbers without them
-    entering the row's estimate."""
-    keys: dict[str, int] = {}
-    for tokens in tokens_per_step:
-        for projection in projections:
-            keys.update(dict.fromkeys(_projection_keys(projection, tokens), 0))
-    return keys
-
-
 def tokens_per_shape(
     tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
     *,
