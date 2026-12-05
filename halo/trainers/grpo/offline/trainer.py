@@ -350,6 +350,8 @@ class OfflineGRPOTrainer(
         if return_outputs:
             raise ValueError("OfflineGRPOTrainer does not support returning outputs")
 
+        # The recorder queued this micro-batch's digest before compute_loss, so the deal leaves it as sampled.
+        inputs = self._rank_balanced(inputs)
         with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
             return self._compute_loss_inner(model, inputs, num_items_in_batch)
 
@@ -357,8 +359,6 @@ class OfflineGRPOTrainer(
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
-        # The recorder queued this micro-batch's digest before compute_loss, so the deal below leaves it as sampled.
-        inputs = self._rank_balanced(inputs, unpadded_min_share() if self._use_chunked_grpo_logprobs else None)
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)

@@ -212,6 +212,7 @@ def _trainer(model, loss_type: str, rank: int, world: int, rows: int = ROWS_PER_
     trainer._head_transform = lambda _model: IDENTITY_HEAD_TRANSFORM
     # sdpa reads its documents off position_ids, which the model-level refusal (a varlen kernel only) does not allow.
     trainer._unpadded_reason = None
+    trainer._peft_has_been_casted_to_bf16 = False
     return trainer
 
 
@@ -237,7 +238,7 @@ def _world_step(features, rank: int, world: int, dtype, loss_type: str, balance:
     trainer._packed_hidden_state = lambda unwrapped, rows: (
         calls.append(tuple(rows.input_ids.shape)) or original_packed(unwrapped, rows)
     )
-    loss = trainer._compute_loss_inner(model, batch, normalizer=normalizer)
+    loss = trainer.compute_loss(model, batch, num_items_in_batch=normalizer)
     loss.backward()
     flat = torch.cat([p.grad.reshape(-1) for p in model.parameters()])
     dist.all_reduce(flat)
@@ -418,27 +419,28 @@ def _single(monkeypatch, *, rows: int = ROWS_PER_RANK, env: str = "1", world: in
 def test_a_batch_of_one_row_keeps_the_unpadded_refusal_and_the_sampler_batch(monkeypatch):
     trainer, batch = _single(monkeypatch, rows=1)
     del trainer._unpadded_reason
-    assert trainer._rank_balanced(batch, 0.1) is batch
+    assert trainer._rank_balanced(batch) is batch
     assert "no pads" in trainer._rank_balance_state
 
 
 def test_the_off_switch_evaluation_and_the_padded_path_keep_the_samplers_rows(monkeypatch):
     trainer, batch = _single(monkeypatch, env="0")
-    assert trainer._rank_balanced(batch, 0.1) is batch and RANK_BALANCE_ENV in trainer._rank_balance_state
+    assert trainer._rank_balanced(batch) is batch and RANK_BALANCE_ENV in trainer._rank_balance_state
     trainer, batch = _single(monkeypatch)
-    assert trainer._rank_balanced(batch, None) is batch
+    monkeypatch.setenv(UNPADDED_ENV, "0")
+    assert trainer._rank_balanced(batch) is batch
     assert "unpadded step is not in use" in trainer._rank_balance_state
     trainer, batch = _single(monkeypatch)
     trainer.model.eval()
-    assert trainer._rank_balanced(batch, 0.1) is batch and trainer._rank_balance_state is None
+    assert trainer._rank_balanced(batch) is batch and trainer._rank_balance_state is None
     trainer, batch = _single(monkeypatch)
     trainer._use_chunked_grpo_logprobs = False
-    assert trainer._rank_balanced(batch, 0.1) is batch and trainer._rank_balance_state
+    assert trainer._rank_balanced(batch) is batch and trainer._rank_balance_state
 
 
 def test_one_rank_has_nothing_to_deal_and_says_so(monkeypatch):
     trainer, batch = _single(monkeypatch, world=1)
-    assert trainer._rank_balanced(batch, 0.1) is batch and "one rank" in trainer._rank_balance_state
+    assert trainer._rank_balanced(batch) is batch and trainer._rank_balance_state is None
 
 
 def test_the_spread_metrics_are_the_mean_since_the_last_log_and_empty_when_nothing_was_dealt(monkeypatch):

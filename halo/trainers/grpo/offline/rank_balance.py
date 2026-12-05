@@ -1,22 +1,7 @@
-"""Offline GRPO's token-balanced deal of a training micro-batch's rows across the data-parallel ranks.
-
-The sampler cuts the stored rows across ranks and shuffles inside a rank (:class:`MultiGroupSampler`), so a rank's rows
-are a random draw and its attended tokens vary by about 18 percent between ranks. The unpadded step costs time in
-proportion to a rank's real tokens, and FSDP2's per-layer collectives make every rank wait for the heaviest, so the
-step runs at the heaviest rank's pace. After the batch is queued (the kit's batch digests are taken there, per rank,
-on the sampler's own rows) and before the loss reads it, every rank gathers the micro-batch's row lengths, computes one
-deal that gives each rank the same number of rows with close token totals (longest rows first onto the lightest rank,
-then pair swaps), and takes its rows from an all-gather of the row tensors.
-
-Nothing but the summation order of the loss and gradient moves: a row's numerator is row-local, its weight
-``1/group_size`` and its advantage ride the row, and the step's denominator is already the sum over every rank's rows
-(``OfflineGRPOTrainer._get_num_items_in_batch``, taken from the sampler's batches before this move), so the world's
-loss and gradient are the sum of the same per-row terms whichever rank holds a row. A group may straddle ranks, as
-the sampler already lets it.
-
-Re-implemented from the idea of veRL's ``balance_batch`` (``verl/utils/seqlen_balancing.py``, Apache-2.0, Copyright
-Bytedance): equal-size partitions of the rows by sequence length. No veRL code is used here.
-"""
+"""Offline GRPO's token-balanced deal of a training micro-batch's rows across the data-parallel ranks, so FSDP2's
+per-layer waits on the heaviest rank shrink. Run inside ``compute_loss``, after the recorder digested the sampler's
+rows and before the loss reads them; the loss's global denominator and row-local numerator make it a reordering only.
+Re-implemented from the idea of veRL's ``balance_batch`` (``verl/utils/seqlen_balancing.py``, Apache-2.0, Bytedance)."""
 
 import logging
 import os
@@ -30,6 +15,7 @@ from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.consensus import agree_across_ranks
 from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process, is_multi_rank_run
+from halo.trainers.grpo.offline.unpadded_rows import unpadded_min_share
 from halo.trainers.grpo.rounds.microbatch_plan import balanced_partition
 from halo.trainers.grpo.rounds.rank_balance import RankSpread, max_over_mean
 
@@ -208,7 +194,13 @@ def deal_rows_across_ranks(
 
 
 class OfflineRankBalanceMixin:
-    """The host provides ``parallelism_config``, ``_pp_runner``, ``padding_value``, ``model``,
+    """The sampler cuts rows across ranks and shuffles inside a rank, so a rank's attended tokens vary by about 18
+    percent, and the unpadded step costs time in proportion to them. Every rank gathers a micro-batch's row lengths,
+    computes the same :func:`deal_order` and takes its rows from an all-gather. A row's numerator, ``1/group_size``
+    weight and advantage ride the row and the step's denominator is the sum over the sampler's batches
+    (``_get_num_items_in_batch``), so only the summation order moves; groups already straddle ranks.
+
+    The host provides ``parallelism_config``, ``_pp_runner``, ``padding_value``, ``model``,
     ``_use_chunked_grpo_logprobs``, ``_unpadded_refusal`` and a ``log`` whose logs :meth:`_drain_rank_balance_metrics`
     can extend. :meth:`_rank_balanced` runs in each training micro-step on every rank, ahead of the rows' use."""
 
@@ -220,8 +212,6 @@ class OfflineRankBalanceMixin:
         """COLLECTIVE once. ``""`` when the deal runs, else why the run keeps the sampler's rows."""
         if not rank_balance_enabled():
             reason = f"{RANK_BALANCE_ENV}=0"
-        elif get_global_world_size() < 2:
-            reason = "this run has one rank"
         elif min_padded_share is None or not self._use_chunked_grpo_logprobs or self._pp_runner is not None:
             reason = "the unpadded step is not in use, so tokens are not what a rank pays for"
         elif self._unpadded_refusal() is not None:
@@ -250,11 +240,12 @@ class OfflineRankBalanceMixin:
                 )
         return reason
 
-    def _rank_balanced(self, inputs: dict, min_padded_share: float | None) -> dict:
+    def _rank_balanced(self, inputs: dict) -> dict:
         """COLLECTIVE when balancing runs. ``inputs`` in a training micro-step, with its rows dealt across the ranks;
-        evaluation and any run that keeps the sampler's rows get ``inputs`` back."""
-        if not self.model.training:
+        evaluation, one rank and any run that keeps the sampler's rows get ``inputs`` back."""
+        if get_global_world_size() < 2 or not self.model.training:
             return inputs
+        min_padded_share = unpadded_min_share() if self._use_chunked_grpo_logprobs else None
         if self._rank_balance_state is None:
             self._rank_balance_state = self._decide_rank_balance(min_padded_share)
         if self._rank_balance_state:
