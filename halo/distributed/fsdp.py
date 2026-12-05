@@ -606,7 +606,11 @@ def _head_embedding_tables(model: nn.Module) -> list[nn.Module]:
     tables: list[nn.Module] = []
     for accessor in ("get_input_embeddings", "get_per_layer_input_embeddings"):
         getter = getattr(model, accessor, None)
-        table = getter() if callable(getter) else None
+        try:
+            table = getter() if callable(getter) else None
+        except AttributeError:
+            # Gemma 4's accessor reads ``embed_tokens_per_layer``, which a config with no per layer width never builds.
+            table = None
         if isinstance(table, nn.Module) and not any(table is seen for seen in tables):
             tables.append(table)
     return tables

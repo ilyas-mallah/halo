@@ -190,6 +190,20 @@ def test_the_hoist_changes_no_loss_and_no_parameter(runs):
         assert rank["hoisted"]["weights"] == rank["plain"]["weights"]
 
 
+def test_a_gemma_without_per_layer_embeddings_hoists_the_token_table_only():
+    """The 26B-A4B has no per layer embedding (``hidden_size_per_layer_input`` is 0), so its accessor raises
+    ``AttributeError``, which the table search must read as no second table."""
+    from halo.distributed.fsdp import _head_embedding_tables
+
+    model = tiny_family_model(
+        TINY_MOE_FAMILIES["gemma4_text"],
+        overrides={"num_hidden_layers": LAYERS, "vocab_size": VOCAB, "hidden_size_per_layer_input": 0},
+    )
+    with pytest.raises(AttributeError):
+        model.get_per_layer_input_embeddings()
+    assert _head_embedding_tables(model) == [model.get_input_embeddings()]
+
+
 def test_the_hoist_is_off_unset_and_the_install_runs_once(runs):
     for rank in runs:
         assert rank["install"] == {"on": 1, "off": 0, "unset": 0}
