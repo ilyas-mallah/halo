@@ -511,7 +511,22 @@ static int letters_ascii(const uint8_t *p, const uint8_t *end, const uint8_t **l
    (then piece_end reads the piece again with the class table). The same steps as piece_end, on the ASCII classes. */
 static const uint8_t *piece_end_ascii(const Model *model, const uint8_t *start, const uint8_t *end) {
     const uint8_t *classes = model->classes, *after = start + 1;
+    /* The two commonest pieces first: a run of lowercase letters, and a space or a mark before one. Each is what the steps
+       below give, without the work of the cases it is not. */
+    const uint8_t *word = start;
+    if (*start == ' ' && after < end && *after >= 'a' && *after <= 'z')
+        word = after;
+    else if (!(*start >= 'a' && *start <= 'z'))
+        word = NULL;
+    if (word) {
+        const uint8_t *at = skip_range(word, end, 'a', 'z');
+        if (at < end && *at >= 0x80)
+            return NULL;
+        return model->contractions ? apostrophe(at, end) : at;
+    }
     unsigned first = classes[*start];
+    if (!(first & (SPACE | LETTER | NUMBER)) && after < end && *after == ' ')
+        return after; /* one mark before a space: the run of marks ends there and no newline or slash follows */
     int lead = !(first & (LETTER | NUMBER | NEWLINE));
     if (lead || (first & LETTER)) {
         const uint8_t *led_lower = after, *led_upper = after;
