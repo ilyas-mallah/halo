@@ -125,7 +125,9 @@ class NativeBpe:
         # NFC is the one normalizer the tables accept, so a saved encoder checks its rows with no backend.
         self.normalize = (normalizers.NFC() if backend is None else backend.normalizer).normalize_str
         self.nfc_literals = (
-            tuple(token.content for token in backend.get_added_tokens_decoder().values()) if backend is not None else ()
+            tuple(token.content for token in backend.get_added_tokens_decoder().values())
+            if backend is not None
+            else ()
         )
         self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
