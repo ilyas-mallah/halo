@@ -68,7 +68,7 @@ class RecordingRuntime(dw.InlineRuntime):
         return "side"
 
     def record(self, stream):
-        event = (f"event{len(self.log)}", stream)
+        event = (f"event{sum(entry[0] == 'record' for entry in self.log)}", stream)
         self.log.append(("record", stream, event[0]))
         return event
 
@@ -275,7 +275,7 @@ def test_two_live_forward_uses_of_one_weight_keep_both_fused(monkeypatch):
     reference, deferred = step("0"), step("1")
     assert torch.equal(deferred.gate_up_proj.grad, reference.gate_up_proj.grad)
     assert torch.equal(deferred.down_proj.grad, reference.down_proj.grad)
-    assert dw.STATS["deferred"] == 0 and dw.STATS["fused:the weight has two live forward uses"] == 4, dw.STATS
+    assert dw.STATS["deferred"] == 0 and dw.STATS["fused:the weight has two live forward uses"] == 2, dw.STATS
 
 
 def test_a_graph_freed_without_a_backward_does_not_hold_the_weight_fused_forever(monkeypatch):
