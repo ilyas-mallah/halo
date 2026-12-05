@@ -51,7 +51,7 @@ description: >-
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
+base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -201,8 +201,14 @@ notes: >-     # free form: anything else the judges should know
   them back, drop the eval split and the generation pass a run without an evaluation never fires, fold the generation
   prompt into that one render pass, set HALO_DATASET_NUM_PROC=8 on the run command, and import the generation callback
   where it is built instead of at module scope. None of them touches the hashed kit, so this tree hashes all 74 kit
-  entries as db5cca3f2 does, 72 files identical and 2 absent from both, and a rerun of this branch reads kit_modified
-  false where the entry run's own record still says true.
+  entries as 12fac07e1 does, 72 files identical and 2 absent from both, and a rerun of this branch reads kit_modified
+  false where the entry run's own record still says true. The base_commit is the competition commit 12fac07e1, which
+  this branch merged once; its 74 commits over db5cca3f2 change no kit file, so the section 3 pair, measured against
+  db5cca3f2, compares the same kit and the same row config.
+  The rerun clock: the admins said the 30 minutes count the test only, per repeat, and that process startup, the torch
+  launch, the one time FP8 download and the one time bf16 conversion are out of it (statements S0018 and S0019). The
+  row loads the bf16 copy of the release, converted once from the FP8 download, so run.minutes counts one launch of
+  the test and not that conversion.
   Section 3 still reports the entry commit's pair because this head has not been measured. The planned re-measure
   runs the base and this head in one job at 6144x8, three interleaved repeats a side with one discarded warm-up a
   side, and its numbers replace the section 3 block before the cutoff, notes included. That run is also where the
