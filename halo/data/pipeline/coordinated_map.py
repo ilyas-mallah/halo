@@ -28,6 +28,7 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
+from halo.data.pipeline.native_pack import pack_dataset
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -35,7 +36,12 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_local_world_size,
+    is_local_main_process,
+    launcher_global_world_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -503,6 +509,15 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    # One process packs its rows in memory: no ranks to hand a cache file to, and no pool to fork.
+    in_process = (
+        pack_dataset(documents, seq_length, strategy, _PACK_BATCH_ROWS, num_proc)
+        if launcher_global_world_size() == 1
+        else None
+    )
+    if in_process is not None:
+        stamp_cache_key(in_process, cache_file_name)
+        return _restore_source_format(in_process, documents)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
@@ -533,7 +548,11 @@ def coordinated_pack(
             num_proc=num_proc,
             cache_file_name=cache_file_name,
         )
-    # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
+    return _restore_source_format(packed, documents)
+
+
+def _restore_source_format(packed: Dataset, documents: Dataset) -> Dataset:
+    """TRL's own restore: the input's format, its format columns joined by the ones the packer added."""
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
     return packed.with_format(
