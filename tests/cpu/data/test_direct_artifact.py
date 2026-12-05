@@ -286,6 +286,40 @@ def test_documents_at_the_cut_pack_to_the_stock_rows_when_the_encoder_stops_at_m
     assert native.data.table.equals(stock.data.table)
 
 
+def test_a_bake_asks_for_the_cut_and_the_tokenize_stage_alone_does_not(tmp_path, monkeypatch):
+    """The packing bake sets ``stop_at_max_length`` (and packs to the stock rows); ``tokenize_dataset`` called on its own
+    over the same packed config keeps every id, as the tokenization row of the kit calls it."""
+    texts = [f"Doc {i}: " + "word " * (56 + i % 20) for i in range(500)]
+    seen = []
+    real = preparation.tokenize_dataset
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("stop_at_max_length", False))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(preparation, "tokenize_dataset", spy)
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    stock = _bake(tmp_path, "stock", False, monkeypatch, texts)
+    monkeypatch.delenv("HALO_NATIVE_BPE_LIBRARY")
+    native = _bake(tmp_path, "native", True, monkeypatch, texts)
+    assert seen == [True, True]
+    assert native.data.table.equals(stock.data.table)
+
+    config = PreprocessingConfig(
+        model_name_or_path=QWEN3_0_6B, mode="text", max_length=64, pack_sequences=True, packing_strategy="bfd", num_proc=3
+    )
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"text": texts})
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    full = real(dataset, tokenizer, config)
+    monkeypatch.delenv("HALO_NATIVE_BPE_LIBRARY")
+    alone = real(dataset, tokenizer, config)
+    assert alone[:]["input_ids"] == full[:]["input_ids"]
+    assert max(len(row) for row in alone[:]["input_ids"]) > 64
+    cut = real(dataset, tokenizer, config, stop_at_max_length=True)
+    assert max(len(row) for row in cut[:]["input_ids"]) <= 65
+
+
 def test_a_refusal_in_a_bake_packs_the_stock_way(tmp_path, monkeypatch, caplog):
     texts = [f"Document {i}: " + "word " * (i % 17) for i in range(1_234)]
     stock = _bake(tmp_path, "stock", False, monkeypatch, texts)
