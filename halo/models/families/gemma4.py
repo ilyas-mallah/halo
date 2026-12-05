@@ -5,18 +5,6 @@ with both off no patch is installed, so the layer is transformers' own.
 
 from __future__ import annotations
 
-# Notes moved from the module docstring (the docstring convention is five lines):
-# The layer closes on five kernels and twelve plane passes for a chain whose whole working set is one row
-# (``post_feedforward_layernorm_1(mlp)``, ``post_feedforward_layernorm_2(moe)``, their add, the norm of that add and the
-# residual add), and the attention half of the layer is three passes for two. Both run here as one launch each
-# (``halo/kernels/rms_norm_add.py``), with the riders that belong to the same pass: ``hidden_states *= self.layer_scalar``
-# folded into the epilogue that writes the layer's output, the router's ``scale`` and ``scalar_root_size`` multiplies and
-# its weightless norm sharing one mean square with ``pre_feedforward_layernorm_2``.
-#
-# The saved upstream forward is the reference and the fallback where a call cannot run on the kernels (see
-# ``is_fused_chain_fusable``), so the knob off, or any such layer, runs transformers' arithmetic unchanged. The fused
-# forward keeps upstream's order and every module it does not replace.
-
 import functools
 import logging
 
@@ -38,6 +26,18 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
+
+# Notes moved from the module docstring (the docstring convention is five lines):
+# The layer closes on five kernels and twelve plane passes for a chain whose whole working set is one row
+# (``post_feedforward_layernorm_1(mlp)``, ``post_feedforward_layernorm_2(moe)``, their add, the norm of that add and the
+# residual add), and the attention half of the layer is three passes for two. Both run here as one launch each
+# (``halo/kernels/rms_norm_add.py``), with the riders that belong to the same pass: ``hidden_states *= self.layer_scalar``
+# folded into the epilogue that writes the layer's output, the router's ``scale`` and ``scalar_root_size`` multiplies and
+# its weightless norm sharing one mean square with ``pre_feedforward_layernorm_2``.
+#
+# The saved upstream forward is the reference and the fallback where a call cannot run on the kernels (see
+# ``is_fused_chain_fusable``), so the knob off, or any such layer, runs transformers' arithmetic unchanged. The fused
+# forward keeps upstream's order and every module it does not replace.
 
 logger = logging.getLogger(__name__)
 

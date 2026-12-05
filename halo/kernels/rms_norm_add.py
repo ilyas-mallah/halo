@@ -6,6 +6,12 @@ of norms over one tensor, which share a mean square.
 
 from __future__ import annotations
 
+import torch
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+from torch.distributed.tensor import DTensor, distribute_tensor
+
 # Notes moved from the module docstring (the docstring convention is five lines):
 # Each kernel is entered once per row of the plane, a block wide as the next power of two at or above the hidden size,
 # so the grid is parallel over rows and each program's whole working set is one row (2,816 bf16 is 5.6 KB). One reduction
@@ -25,12 +31,6 @@ from __future__ import annotations
 # ``hidden_states *= self.layer_scalar`` is one full plane pass a layer, and folding it round-trips exactly because the
 # sum is cast to the plane's dtype before the multiply, as the eager form has it. It arrives as a one element tensor, so
 # no layer call reads a device value on the host.
-
-import torch
-import triton
-import triton.language as tl
-from torch.autograd.function import once_differentiable
-from torch.distributed.tensor import DTensor, distribute_tensor
 
 # Every dtype a plane the fused chain reads can hold. The kernels upcast to fp32 and cast back once per plane.
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
