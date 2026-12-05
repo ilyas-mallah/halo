@@ -346,3 +346,7 @@ def test_an_ep1_choice_reads_the_checkpoint_through_the_lazy_loader():
                 model_kwargs={},
             )
         assert calls == (["ep"] if routed else ["whole"]), (flag, wraps)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

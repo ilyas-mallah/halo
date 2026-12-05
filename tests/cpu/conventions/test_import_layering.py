@@ -76,6 +76,7 @@ _MEMBER_ORDERS = {
     ),
     "distributed.expert_parallel": (
         ("placement",),
+        ("layout_select",),
         ("config",),
         ("deepep",),
         ("moe_layer",),

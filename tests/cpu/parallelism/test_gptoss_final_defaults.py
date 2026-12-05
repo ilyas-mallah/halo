@@ -330,3 +330,7 @@ def test_finalize_with_the_greedy_control_places_each_layer_alone(monkeypatch):
     monkeypatch.setenv(ENV_FIT, "greedy")
     counts = _counts()
     assert _fit(monkeypatch, counts) == [place_greedily(c, 8) for c in counts]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

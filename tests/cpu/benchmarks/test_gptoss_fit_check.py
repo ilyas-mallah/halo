@@ -98,3 +98,7 @@ def test_a_fit_reads_as_the_repeats_it_held():
         ],
     }
     assert _fit_label(partial, "base") == "partial, 1 of 3"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

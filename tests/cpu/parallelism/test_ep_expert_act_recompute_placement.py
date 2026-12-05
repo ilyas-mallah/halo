@@ -16,13 +16,13 @@ from halo.kernels.grouped_mm import grouped_mm
 from tests.common.glu_down_recompute_reference import loop_grouped_mm
 from tests.cpu.parallelism.test_ep_expert_placement_training import (
     WARMUP,
-    E,
     _block,
     _gather,
     _layer,
     _Trainer,
     _worker,
 )
+from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import E
 
 KNOB = "HALO_EP_RECOMPUTE_EXPERT_ACT"
 

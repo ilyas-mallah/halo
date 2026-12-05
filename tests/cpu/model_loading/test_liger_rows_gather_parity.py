@@ -297,3 +297,7 @@ def test_gather_parity_at_gpt_oss_widths(dtype):
     stock_error = result["stock_vs_reference"]["grad_weight"]["norm_rel"]
     gathered_error = result["gather_vs_reference"]["grad_weight"]["norm_rel"]
     assert gathered_error < 2 * stock_error + rtol
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
