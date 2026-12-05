@@ -180,3 +180,7 @@ def test_a_saved_nfc_encoder_takes_the_rows_nfc_keeps(tmp_path, monkeypatch):
     assert saved.encode([*kept, _DECOMPOSED], None, None, None) is None
     assert saved.encode(kept, None, None, None, special=True) is None
     assert loaded.encode([*kept, _DECOMPOSED], None, None, None) is not None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

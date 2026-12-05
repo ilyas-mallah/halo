@@ -84,3 +84,7 @@ def test_web_rows_bake_on_the_saved_encoder_to_the_stock_rows(folder_of, packed,
     stock = bake(load_dataset("parquet", data_files=path, split="train", cache_dir=str(tmp_path / "hf")))
     assert set(stock) == ({"input_ids", "seq_lengths"} if packed else {"input_ids", "attention_mask"})
     assert first == second == stock
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

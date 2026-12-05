@@ -30,3 +30,7 @@ def test_aligned_labels_use_the_general_packer():
     rows = dataset.with_format("arrow")
     assert gather_bfd_packs(rows[:], 5, "bfd") is None
     assert _pack_batches(pa.table({"batch_start": [0]}), rows, 5, "bfd").equals(_TRL_PACKERS["bfd"](rows[:], 5))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
