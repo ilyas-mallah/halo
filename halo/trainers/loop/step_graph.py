@@ -1,7 +1,9 @@
 """A CUDA graph over one optimizer step, replayed at a fixed batch layout: the forward, backward and clip run with no
 launch gap between them, and an optimizer that declares ``CAPTURES_STEP_GRAPH`` brings its own launches in too,
 while the host keeps the eager step's bookkeeping. A trainer declares it (``SUPPORTS_STEP_GRAPH``); where the step is
-not capturable it runs eager, and the main process logs why."""
+not capturable it runs eager, and the main process logs why. Live dropout (a PEFT adapter's, or under checkpointing) is
+captured only on a verified torch line, after a self test: the proof is one run on torch 2.11 over one tiny model, see
+:data:`VERIFIED_DROPOUT_TORCH`; the real row is measured by its own pair."""
 
 import functools
 import logging
