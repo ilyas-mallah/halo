@@ -77,6 +77,10 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.selective_checkpoint_budget import (
+    SelectiveCheckpointBudget,
+    selective_checkpoint_budget,
+)
 from halo.trainers.grpo.offline.unpadded_rows import (
     packs_unpadded_rows,
     unpadded_batch,
@@ -100,6 +104,8 @@ class OfflineGRPOTrainer(
     adapters disabled; native expert LoRA uses an explicit frozen base model."""
 
     _tag_names = ["trl", "offline-grpo"]
+    # The step's choice between the stock layer checkpoint and the operator-level selective one; None keeps the stock one.
+    _selective_checkpoint: SelectiveCheckpointBudget | None = None
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
     # is scored by the shared reference sweep before training.
@@ -178,7 +184,8 @@ class OfflineGRPOTrainer(
             args, parallelism_config, getattr(model, "config", None)
         )
         # The unpadded step runs inside the chunked scorer, so a run it would pack scores through it.
-        self._use_chunked_grpo_logprobs |= packs_unpadded_rows(args, parallelism_config, model)
+        packs_unpadded = packs_unpadded_rows(args, parallelism_config, model)
+        self._use_chunked_grpo_logprobs |= packs_unpadded
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -214,6 +221,11 @@ class OfflineGRPOTrainer(
         if self.ref_model is not None and args.disable_dropout:
             disable_dropout_in_model(self.ref_model)
         callbacks = self._with_min_log_prob_scheduler(args, model, callbacks)
+        self._selective_checkpoint = selective_checkpoint_budget(
+            args, parallelism_config, model, unpadded=packs_unpadded
+        )
+        if self._selective_checkpoint is not None:
+            callbacks = [*(callbacks or []), self._selective_checkpoint]
 
         super().__init__(
             model,
@@ -320,6 +332,7 @@ class OfflineGRPOTrainer(
         whose runner divides by :meth:`_pp_step_normalizer`."""
         if self._pp_runner is not None or not batch_samples:
             return None
+        self._choose_checkpoint_policy(batch_samples)
         step_normalizer = offline_loss_normalizer(
             torch.cat([self._row_loss_token_counts(batch).to(device) for batch in batch_samples]),
             torch.cat([batch["group_size"].to(device) for batch in batch_samples]),
@@ -333,6 +346,30 @@ class OfflineGRPOTrainer(
         if self.parallelism_config.is_cp_mode:
             return loss_token_counts_per_row(batch["labels"]).float()
         return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
+
+    def _choose_checkpoint_policy(self, batch_samples: list) -> None:
+        """COLLECTIVE when the selective checkpoint is on: the policy of this step, from the most backbone tokens any of
+        its micro-batches hands a layer, which the budget agrees across the ranks."""
+        if self._selective_checkpoint is not None:
+            self._selective_checkpoint.choose(max(self._backbone_tokens(batch) for batch in batch_samples))
+
+    @staticmethod
+    def _backbone_tokens(batch: dict[str, torch.Tensor]) -> int:
+        """The tokens one micro-batch hands the backbone, from the collator's host masks: the real ones when its pads
+        reach the share the unpadded step takes, else the padded rows. A batch the step then cannot pack (a row whose
+        tokens are not one span) runs padded under the stock checkpoint, as :meth:`_policy_token_logps` binds it."""
+        rows, width = batch["prompt_attention_mask"].size(0), batch["prompt_attention_mask"].size(1)
+        width += batch["completion_attention_mask"].size(1)
+        real = int(batch["prompt_attention_mask"].sum() + batch["completion_attention_mask"].sum())
+        min_share = unpadded_min_share()
+        if min_share is not None and 1.0 - real / (rows * width) >= min_share:
+            return real
+        return rows * width
+
+    def _bind_checkpoint_policy(self, model, *, unpadded: bool) -> None:
+        """Install this step's policy before the backbone runs. A micro-batch that runs padded takes the stock one."""
+        if self._selective_checkpoint is not None and self.model.training:
+            self._selective_checkpoint.bind(self.accelerator.unwrap_model(model), unpadded=unpadded)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
@@ -390,9 +427,10 @@ class OfflineGRPOTrainer(
         ``unpadded_batch`` takes runs its backbone on the real tokens alone; every other batch, and any model the packed
         call would change, takes the padded path."""
         min_share = unpadded_min_share() if self.model.training and self._use_chunked_grpo_logprobs else None
-        if min_share is None or self._pp_runner is not None or self._unpadded_refusal() is not None:
-            return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
-        batch = unpadded_batch(attention_mask, logits_to_keep, min_share)
+        batch = None
+        if min_share is not None and self._pp_runner is None and self._unpadded_refusal() is None:
+            batch = unpadded_batch(attention_mask, logits_to_keep, min_share)
+        self._bind_checkpoint_policy(model, unpadded=batch is not None)
         if batch is None:
             return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
         with self._scoring_unpadded(batch.spans):
