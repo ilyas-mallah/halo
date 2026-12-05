@@ -242,3 +242,7 @@ def test_the_gate_credit_env_lowers_the_head_line_and_unset_leaves_it(monkeypatc
     assert placement_module._head_reserved_bytes(8192, total, True) == plain
     monkeypatch.setenv(placement_module.ENV_GATE_CREDIT, "0.5")
     assert plain - placement_module._head_reserved_bytes(8192, total, True) == int(0.5 * 8 * 1024**3)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

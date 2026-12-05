@@ -41,3 +41,7 @@ def test_the_expert_compute_of_a_short_receive_is_finite_in_shape_and_dtype(monk
 def test_the_placement_fit_on_zero_loads_is_a_permutation(num_experts, ep_size):
     """``finalize_expert_placement`` skips an all-zero histogram; the fit itself must not break on one either."""
     assert sorted(place_greedily([0.0] * num_experts, ep_size)) == list(range(num_experts))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

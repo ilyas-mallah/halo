@@ -9,8 +9,6 @@ import torch
 
 from halo.runtime import layer_graphs as lg
 
-pytestmark = pytest.mark.cpu
-
 COMMON = {
     "on_cuda": True,
     "plain_arguments": True,
@@ -91,7 +89,7 @@ class _Tiny(torch.nn.Module):
 
 
 def test_on_cpu_the_graphed_layer_is_the_eager_layer_and_the_reason_is_logged_once(caplog, monkeypatch):
-    monkeypatch.setattr(lg, "_LOGGED", set())
+    monkeypatch.setattr(lg, "_logged", set())
     module = _Tiny()
     x = torch.randn(3, 4)
     expected = module(x, scale=2.0)
@@ -102,3 +100,7 @@ def test_on_cpu_the_graphed_layer_is_the_eager_layer_and_the_reason_is_logged_on
     state = vars(module)["graph_replays"]
     assert state["replays"] == 0 and state["eager"] == 2 and state["reasons"][lg.EAGER_NOT_CUDA] == 2
     assert len([r for r in caplog.records if lg.EAGER_NOT_CUDA in r.getMessage()]) == 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

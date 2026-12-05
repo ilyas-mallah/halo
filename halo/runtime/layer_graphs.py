@@ -1,18 +1,8 @@
 """CUDA graph replay of a layer's forward and backward, for the short rows where launching its kernels from Python costs
-more than running them.
-
-A graph keeps the addresses it was captured at, so the parameters are graph inputs, copied in on every replay. A
-parameter that moves between steps (an FSDP2 unshard, an optimizer that swaps tensors) is then read where it is now. One
-graph is captured on the first call with each tensor shape, outside backward, and at most ``max_shapes`` are kept, none
-for more than ``max_tokens`` tokens (a graph holds its activations for good). Every other call runs the layer eagerly:
-a shape past those limits, a failed capture, a call with no rows, and a layer whose previous graph still waits for its
-backward. Each reason is counted and logged once per layer method; :func:`graph_decision` holds the rules.
-A graph's saved activations and its output are static storage, so a second graphed forward before the first one's
-backward, or while a tensor the caller kept from the last replay is still alive, would corrupt what it holds; both
-turn that forward eager. A dtype in the key keeps a graph captured outside autocast from answering inside it.
-
-The graphed methods hold no collective, so ranks that decide differently (a capture that failed on one card) only
-differ in speed, never in what they send."""
+more than running them. The parameters are graph inputs, one graph is kept per tensor shape up to ``max_shapes`` and
+``max_tokens``, and every other call runs the layer eagerly, each reason counted and logged once per layer method.
+:func:`graph_decision` holds the rules. The graphed methods hold no collective, so ranks that decide differently only
+differ in speed."""
 
 from __future__ import annotations
 
@@ -28,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 _PLAIN = (type(None), bool, int, float, str, torch.dtype)
 # (layer method, reason) pairs already logged: one line per pair for the run, then only the counts.
-_LOGGED: set[tuple[str, str]] = set()
+_logged: set[tuple[str, str]] = set()
 
 REPLAY = "replay"
 CAPTURE = "capture"
@@ -123,8 +113,8 @@ def graph_forward(
 
     def run_eager(reason, x, rest, kwargs):
         state["eager"] += 1
-        if (label, reason) not in _LOGGED:
-            _LOGGED.add((label, reason))
+        if (label, reason) not in _logged:
+            _logged.add((label, reason))
             logger.warning(f"{label}: runs eagerly ({reason}); later calls for the same reason are only counted")
         state["reasons"][reason] += 1
         return original(x, *rest, **kwargs)

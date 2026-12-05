@@ -1,15 +1,7 @@
 """Pack a tokenized split and write its artifact in one pass: every pack window serializes its packed rows as one Arrow
-record batch and writes it at its place in the artifact's Arrow stream, so the pack leaves no cache file, the join
-reads nothing back and ``save_to_disk`` copies nothing. One process per CPU packs windows in order of claim. A
-window's place is the end of the window before it: that end is known once the window before it has serialized, so
-each window waits for the serialization of one other window and never for a write.
-
-The rows, their order and the schema are the stock pack's (TRL packs each 1000-row window alone, as
-:func:`halo.data.pipeline.coordinated_map.coordinated_pack` does). What differs is the record batch boundary: one batch
-per window, where ``save_to_disk`` cuts 1000 packed rows. A reader sees the same table.
-
-Any refusal leaves the caller to the stock pack and save; the partial output is removed first.
-"""
+record batch and writes it at its place in the artifact's Arrow stream, so the pack leaves no cache file. The rows,
+their order and the schema are the stock pack's, only the record batch boundary differs (one per window). Any refusal
+leaves the caller to the stock pack and save; the partial output is removed first."""
 
 import contextlib
 import ctypes

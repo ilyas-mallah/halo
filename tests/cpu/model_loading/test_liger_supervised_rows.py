@@ -207,3 +207,7 @@ def test_a_batch_with_nothing_supervised_keeps_the_stock_call(monkeypatch):
     cross_entropy._fused_causal_lm_loss(model, transform, hidden_states, labels, None, {})
     assert seen["labels"] is labels
     assert seen["hidden_states"].shape[0] == hidden_states.shape[0]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

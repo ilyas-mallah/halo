@@ -5,6 +5,8 @@ FA4, and the entry-point wrappers must decline quietly where it is absent."""
 import sys
 from unittest.mock import patch
 
+import pytest
+
 from halo.models.attention import fa4_entry_points, gpt_oss_sinks
 from halo.models.attention import selection as attention_mod
 
@@ -32,3 +34,7 @@ def test_the_fa4_entry_point_wrappers_decline_where_flash_attn_cute_is_absent():
         patch.dict(sys.modules, {"flash_attn.cute": None}),
     ):
         assert gpt_oss_sinks.install_fa4_trainable_sink_rescale() is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

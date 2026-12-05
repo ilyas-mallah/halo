@@ -80,3 +80,7 @@ def test_the_kernels_and_the_expert_biases_at_zero_rows_run_under_the_interprete
     """The real kernels, not stubs, at 0, 1 and 3 rows against the eager combine, empty comparisons included (the GPU
     probe's own empty-tensor ``max()`` is what first read as a GLU raise)."""
     assert probe_findings(_PROBE.format(marker=_MARKER), _MARKER) == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
