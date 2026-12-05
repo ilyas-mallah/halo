@@ -5,12 +5,19 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.env import env_flag
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+# ``HALO_GROUPED_MM_MIN_SAVE=0`` saves both operands whatever needs a gradient, as before. On, an operand is saved for
+# the backward only where the gradient that reads it is wanted: the activations for a weight gradient, the weights for
+# a data gradient, so a frozen weight leaves the call's input and its GLU output out of the saved set. The gradients
+# are the same ``grouped_mm`` calls on the same values, bit for bit.
+_GROUPED_MM_MIN_SAVE = env_flag("HALO_GROUPED_MM_MIN_SAVE", True)
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
@@ -35,7 +42,11 @@ class _GroupedMMFunction(Function):
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        ctx.save_for_backward(mat_a, mat_b, offs)
+        if _GROUPED_MM_MIN_SAVE:
+            needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+            ctx.save_for_backward(mat_a if needs_b else None, mat_b if needs_a else None, offs)
+        else:
+            ctx.save_for_backward(mat_a, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
