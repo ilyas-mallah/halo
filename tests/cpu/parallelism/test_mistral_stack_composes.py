@@ -5,6 +5,7 @@ finite, and step 1's loss is bit equal to the all off run's. Each rank is a data
 
 from __future__ import annotations
 
+import logging
 import os
 import warnings
 from unittest.mock import patch
@@ -124,6 +125,14 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
         assert marked == 0 and all(p.dtype == torch.float32 for p in experts)
         installed, gate = False, None
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    wrap_lines: list[str] = []
+
+    class _Lines(logging.Handler):
+        def emit(self, record):
+            wrap_lines.append(record.getMessage())
+
+    wrap_logger = logging.getLogger("halo.distributed.fsdp")
+    wrap_logger.addHandler(_Lines(logging.WARNING))
     if fsdp:
         # The row's wrap: the EP layers (experts, router, shared expert) stay out, everything else is sharded.
         left_out = IdentityParamSet(p for layer in model.model.layers for p in layer.mlp.parameters())
@@ -165,6 +174,7 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
         "query_scale_skip": installed,
         "async_reduces": len(reduces),
         "retained_layers": gate.retained_layers if gate is not None else 0,
+        "wrap_lines": wrap_lines,
     }
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
 
@@ -192,6 +202,11 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
         assert on[rank]["async_reduces"] > 0 and off[rank]["async_reduces"] == 0
         assert on[rank]["retained_layers"] == 2 and off[rank]["retained_layers"] == 0
         assert on[rank]["query_scale_skip"] and not off[rank]["query_scale_skip"]
+        if fsdp:
+            # The two FSDP switches each said what they did at the wrap: scheduled or armed, never silent.
+            said = " | ".join(on[rank]["wrap_lines"])
+            assert "HALO_FSDP_FORWARD_PREFETCH=1: " in said and "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said, said
+            assert not off[rank]["wrap_lines"] or "HALO_" not in " ".join(off[rank]["wrap_lines"])
         # Bit equal at step 1: every switch on leaves the forward of the first step unchanged.
         assert on[rank]["losses"][0] == off[rank]["losses"][0], (on[rank]["losses"], off[rank]["losses"])
         # Later steps follow the all off run closely (the remainder master keeps bf16 expert gradients).
