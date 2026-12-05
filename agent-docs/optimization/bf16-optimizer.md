@@ -124,6 +124,10 @@ At the default bucket size of 256 MB with 2 buckets in flight, that is about 1.5
 
 With `HALO_MISTRAL_SPLIT_CHECKPOINT_MIB` set, a Mistral4 layer keeps its attention and gate-up activations for backward instead of replaying them. Retention spends memory, so a gate plans each forward from the shapes: a layer needs `tokens x (qkv width + 3 x hidden) x 2 B` for attention plus the estimated expert rows (`tokens x top_k`, times 1.25 for an unbalanced step) `x` the gate-up width `x 2 B`. The first two steps and any new token count run the full checkpoint and the gate records the allocator's reserved peak after backward (non-destructive: the efficiency callback owns the counter's reset). Later steps retain the last `k` layers where `k x need` fits in the device total, less the memory outside the allocator, less that peak, less `HALO_MISTRAL_RETAIN_MARGIN_MIB`. The last layers retain because their activations are freed first in backward, while the first layers' would stay live until gradients peak at its end. A step that fits no layer takes the full checkpoint, and each change of decision logs one `Mistral4 retention gate` line.
 
+### bf16 moments
+
+`HALO_BF16_MOMENTS=1` (off by default) stores both moments of every fp32 CUDA shard in bf16, 4 B per parameter fewer than fp32 moments, as DeepSeek-V3 section 3.3.3 trained. The weight and gradient stay fp32 and the update reads the moments widened to fp32. Both stores round stochastically, seeded from the parameter name and step as the bf16 path is (`sr_seed_pair`): a second moment's per-step increment `(1 - beta2) * (g^2 - v)` is under half a bf16 step of `v` whenever `g^2` is within about 2 to 4 times `v`, so rounded to nearest `v` would stop moving. A restored state dict is narrowed to bf16 again after `load_state_dict`, which casts floating state to its parameter's dtype.
+
 ## Compatibility
 
 AdamWBF16 auto-enables in every distributed trainer, under FSDP, EP, TP, CP and their combinations, on rank-local experts and per-rank DTensor shards alike.
