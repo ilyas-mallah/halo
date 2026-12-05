@@ -9,11 +9,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Memory keyed checkpoint relief for offline GRPO on one device: before each training forward, the decoder layers whose
-saved activations fit in the free device memory (net of a fixed margin and the bytes the step still has to allocate)
-run unchecked and the rest keep the configured checkpointing. The choice reads only bytes: the free memory, and the
-activation bytes a layer of the input in hand would save, estimated from the model config. It never reads a row
-count, a token count or a time. When the memory or the estimate cannot be read, every layer stays checkpointed."""
+"""Memory keyed checkpoint relief for one training step on one device: before each training forward, the decoder layers
+whose saved activations fit in the free device memory (net of a fixed margin and the bytes the step still has to
+allocate) run unchecked and the rest keep the configured checkpointing. The choice reads only bytes: the free memory,
+and the activation bytes a layer of the input in hand would save, estimated from the model config. It never reads a
+row count, a token count or a time. When the memory or the estimate cannot be read, every layer stays checkpointed."""
 
 import logging
 from collections.abc import Callable
@@ -26,6 +26,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.env import env_flag
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.trainers.loop.step_graph import PEAK_SHARE
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,14 @@ MARGIN_BYTES = 20 * 2**30
 MOMENT_BYTES_PER_PARAM = 8
 # Bytes of one fp32 element, which the norms' casts and the head's tiles hold whatever the model's dtype.
 FP32_BYTES = 4
+# The packages whose wrappers hold a model's weights in a low precision the per layer estimate does not describe.
+LOW_PRECISION_PACKAGES = frozenset({"bitsandbytes", "quanto", "torchao"})
+
+
+def step_graph_margin_bytes(total_bytes: int) -> int:
+    """``MARGIN_BYTES`` plus the share of the device the step graph's capture guard leaves unspent: a kept layer raises
+    the eager peak that guard reads (``PEAK_SHARE`` of the card), so the relief may only spend below it."""
+    return MARGIN_BYTES + int((1 - PEAK_SHARE) * total_bytes)
 
 
 @dataclass(frozen=True)
@@ -136,6 +145,19 @@ def layer_geometry(model: torch.nn.Module, layers: list[GradientCheckpointingLay
         raise ValueError(f"the config lacks a width the estimate needs ({error})") from error
 
 
+def low_precision_weights(model: torch.nn.Module) -> str | None:
+    """What holds ``model``'s weights in a low precision the estimate does not describe, or ``None`` when they are all
+    model dtype: a quantized wrapper changes the set a layer saves, where a dense adapter saves a full run's set."""
+    quantized = getattr(getattr(model, "config", None), "quantization_config", None)
+    if quantized is not None:
+        method = quantized.get("quant_method") if isinstance(quantized, dict) else None
+        return method or getattr(quantized, "quant_method", None) or type(quantized).__name__
+    wrappers = sorted(
+        {type(module).__module__.split(".", 1)[0] for module in model.modules()} & LOW_PRECISION_PACKAGES
+    )
+    return wrappers[0] if wrappers else None
+
+
 def relief_refusal(args, model: torch.nn.Module, *, parallelism_config=None, peft: bool = False) -> str | None:
     """Why this run keeps its configured checkpointing, or ``None`` when the relief may run."""
     kwargs = getattr(args, "gradient_checkpointing_kwargs", None) or {}
@@ -151,8 +173,10 @@ def relief_refusal(args, model: torch.nn.Module, *, parallelism_config=None, pef
         return "gradient_checkpointing_plan owns the policy"
     if getattr(args, "torch_compile", False):
         return "torch_compile: flipping a layer's checkpointing retraces its graph"
-    if peft:
-        return "a PEFT run saves a different set than the estimate counts"
+    if peft and (low_precision := low_precision_weights(model)) is not None:
+        return (
+            f"a PEFT run over low precision weights ({low_precision}) saves a different set than the estimate counts"
+        )
     if parallelism_config is not None and (parallelism_config.is_pp_mode or parallelism_config.is_cp_mode):
         return "pipeline and context parallelism own the layers' execution"
     if get_global_world_size() > 1:
@@ -245,14 +269,20 @@ class CheckpointRelief:
 
 
 def install_checkpoint_relief(
-    args, model: torch.nn.Module, *, parallelism_config=None, peft: bool = False
+    args, model: torch.nn.Module, *, parallelism_config=None, peft: bool = False, step_graph: bool = False
 ) -> CheckpointRelief | None:
-    """The relief for a run that may take it, else ``None`` with the reason logged and the configured checkpointing kept."""
+    """The relief for a run that may take it, else ``None`` with the reason logged and the configured checkpointing kept.
+    ``step_graph`` reserves the share the step graph's capture guard leaves, so a kept layer cannot cost the graph."""
     reason = relief_refusal(args, model, parallelism_config=parallelism_config, peft=peft)
     relief = None
     if reason is None:
+        margin = MARGIN_BYTES
+        if step_graph:
+            margin = step_graph_margin_bytes(
+                torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+            )
         try:
-            relief = CheckpointRelief(model)
+            relief = CheckpointRelief(model, margin_bytes=margin)
         except ValueError as error:
             reason = str(error)
     if relief is None and is_global_main_process():

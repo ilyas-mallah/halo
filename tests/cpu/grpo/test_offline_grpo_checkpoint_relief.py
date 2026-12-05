@@ -265,7 +265,11 @@ def test_a_run_with_its_own_policy_or_no_cuda_keeps_the_configured_checkpointing
     }
     for needle, args in cases.items():
         assert needle in relief_refusal(args, model)
-    assert "PEFT" in relief_refusal(_args(), model, peft=True)
+    # A dense adapter saves what a full run's layer saves, so only a quantized wrapper is refused.
+    assert relief_refusal(_args(), model, peft=True) is None
+    model.config.quantization_config = {"quant_method": "bitsandbytes", "load_in_4bit": True}
+    assert "bitsandbytes" in relief_refusal(_args(), model, peft=True)
+    model.config.quantization_config = None
     pp = SimpleNamespace(is_pp_mode=True, is_cp_mode=False)
     assert "pipeline" in relief_refusal(_args(), model, parallelism_config=pp)
     monkeypatch.setenv(RELIEF_ENV, "0")
