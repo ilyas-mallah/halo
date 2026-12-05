@@ -21,10 +21,11 @@ the batch into one variable-length forward and gathers each row's completion pre
 runs once per microbatch (`halo/trainers/grpo/logprob_scoring.py`, gate in `halo/trainers/grpo/offline/offline_rules.py`).
 Attention never crosses a row boundary: per-row positions restart at zero and the scorer passes explicit cumulative
 sequence lengths. On top of that head the branch runs the fp32 AdamW step through a fused CUDA implementation with its
-rounding pinned, and cuts five startup costs of the offline GRPO launch (the chat render and tokenized splits are
-prepared once and read back, the eval split and generation pass a run without an evaluation never fires are dropped,
-the generation prompt is folded into the one render pass, eight map workers, and the generation callback is imported
-where it is built). The stack then keeps each fp32 expert master as the bf16 weight the grouped GEMM reads plus an
+rounding pinned; five startup costs of the offline GRPO launch that an earlier head cut (the chat render and
+tokenized splits prepared once and read back, the eval split and generation pass a run without an evaluation
+never fires, the generation prompt folded into the one render pass, eight map workers, the generation callback
+imported at its build site) are cut back out, so the launch renders and maps its data exactly as the base does.
+The stack then keeps each fp32 expert master as the bf16 weight the grouped GEMM reads plus an
 int16 remainder the AdamW step owns, retains the last layers' activations when the free memory allows it, schedules the
 next FSDP unit's all-gather and the lm_head gradient reduce earlier, launches the router and shared expert gradient
 all-reduces asynchronously, memoizes the gradient sweep's parameter walk and skips the presence agreement on a text only
@@ -36,7 +37,7 @@ the base reads none of them, and each variable set to 0 restores the stock path.
 1.55 samples/s/GPU without the change and 8.23 with it, 5.3031x, on 8x B300, at the reference row's one point (6144
 tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one discarded warm-up a side. Peak allocated
 memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
-`d44716cd`; the head this branch submits adds the fused AdamW and the startup cuts, has not been measured, and its
+`d44716cd`; the head this branch submits adds the fused AdamW, has not been measured, and its
 numbers replace this block before the cutoff, as `submission.yaml` notes says.
 
 One B300 job measured the stack, not as a kit pair (run `20261205-092735-mistral-b300-job2-b300`, three launches of
@@ -70,7 +71,7 @@ reused as they are.
   or an RDMA path.
 - The gain is large at this batch layout and small when a batch holds few rows.
 - The section 3 numbers are the entry commit's, not this head's: the fused optimizer step has CPU parity evidence only
-  and four of the five startup cuts have no GPU seconds recorded until the re-measure.
+  and no GPU seconds of this head are recorded until the re-measure.
 - The remainder master refuses expert LoRA, gradient accumulation above 1 and any optimizer but AdamWBF16 (the row needs
   none of them; `HALO_BF16_REMAINDER_MASTER=0` restores the fp32 master).
 

@@ -203,11 +203,12 @@ notes: >-     # free form: anything else the judges should know
   AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch, reconstructed from
   that run's judged point and notes rather than text the tool printed.
   The head this branch submits is not that entry commit. Above it sit two groups of commits, each with its own CPU
-  tests. The first is seven commits: fused fp32 AdamW on CUDA, in two commits that run the fp32 master step through
-  torch's fused implementation and pin its rounding, and five startup cuts that prepare the offline GRPO chat render
-  and the tokenized splits once and read them back, drop the eval split and the generation pass a run without an
-  evaluation never fires, fold the generation prompt into that one render pass, set HALO_DATASET_NUM_PROC=8 on the run
-  command, and import the generation callback where it is built instead of at module scope. The second is the stack:
+  tests. The first is two commits: fused fp32 AdamW on CUDA, running the fp32 master step through torch's fused
+  implementation and pinning its rounding. Five startup cuts an earlier head of this branch carried (the chat render
+  and tokenized splits prepared once and read back, the eval split and generation pass a run without an evaluation
+  never fires, the generation prompt folded into the one render pass, HALO_DATASET_NUM_PROC=8 on the run command, the
+  generation callback imported at its build site) are cut back out: the launch renders and maps its data exactly as
+  the base does. The second is the stack:
   the bf16 remainder master for the fp32 expert masters (HALO_BF16_REMAINDER_MASTER), the retention gate
   (HALO_MISTRAL_SPLIT_CHECKPOINT_MIB, 24576 MiB), the async hook reduce (HALO_ASYNC_HOOK_REDUCE), the forward prefetch
   (HALO_FSDP_FORWARD_PREFETCH), the lm_head own FSDP unit (HALO_LM_HEAD_OWN_FSDP_UNIT), the memoized gradient sweep
@@ -243,14 +244,12 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   under context parallelism, pipeline parallelism or an RDMA path. The eight dense forwards it replaces are why the
   win is large at this batch layout and small when a batch holds few rows. The section 3 numbers are the entry
   commit's, not this head's: they hold for the packed forward, the fused optimizer step has CPU parity evidence only,
-  and four of the five startup cuts have no GPU seconds recorded, so the head's own gain is unmeasured until the
+  and no GPU seconds of this head are recorded, so the head's own gain is unmeasured until the
   re-measure. The stack is measured by one launch with the native RMSNorm on, which this head now runs by default
   (HALO_MISTRAL_NATIVE_RMSNORM=0 restores Liger; the norm measured 0.6171 s against 0.7194 s on r4 in run
   20261205-135656-mistral-b300-job2-b300). The remainder master refuses expert LoRA, gradient accumulation
   above 1 and any optimizer but AdamWBF16, and a model only resume from its bf16 half loses the remainder; the row
-  needs none of these, and HALO_BF16_REMAINDER_MASTER=0 restores the fp32 master. The prepared copies key on the dataset and the tokenizer, so a changed dataset or another tokenizer
-  maps again instead of reusing them, and a launch that asks for generated eval examples without an evaluation
-  prepares none. Some of what the run recorded is a range across repeats rather than a median, and load, tokenization
+  needs none of these, and HALO_BF16_REMAINDER_MASTER=0 restores the fp32 master. Some of what the run recorded is a range across repeats rather than a median, and load, tokenization
   and the dataset build sit inside the time to the first step, both as conditions says.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
