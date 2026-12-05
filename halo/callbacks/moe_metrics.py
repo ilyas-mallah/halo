@@ -170,8 +170,8 @@ def read_run_counts(path: str) -> dict:
 
 class MoELoadMetricsBase(TrainerCallback):
     """Base for callbacks deriving ``moe/*`` from per-expert load counters; a summary waits in ``_pending``, on its
-    device, until the next ``on_log`` reads it. ``reduce_group`` (``None`` = world) narrows to the stage under PP, where a world reduce would
-    blend stages holding different routers.
+    device, until the next ``on_log`` reads it. ``reduce_group`` (``None`` = world) narrows to the stage under PP,
+    where a world reduce would blend stages holding different routers.
 
     Every step's counts also add into this rank's running int64 totals before the counters are zeroed, logged step or
     not. Those are reduced only when read (:meth:`run_counts_record`), which the trainer does at each checkpoint."""
