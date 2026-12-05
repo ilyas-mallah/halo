@@ -12,13 +12,11 @@ import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.multimodal_head import LIGER_WRAPPER_HEAD_ATTR
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.optimizers import adamw_bf16
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 SWITCHES = (
-    "HALO_LIGER_FUSED_HEAD",
     "HALO_GEMMA_ADAMW_HOPPER",
     "HALO_GEMMA4_FUSED_QKV",
     "HALO_GEMMA_KH1",
@@ -86,7 +84,6 @@ def _head_request() -> dict:
     assert recorder.calls == [applied]
     return {
         "flags": [[key, repr(value)] for key, value in sorted(applied.items())],
-        "head_attr": repr(getattr(config, LIGER_WRAPPER_HEAD_ATTR, None)),
     }
 
 

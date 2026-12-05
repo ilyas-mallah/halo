@@ -16,7 +16,6 @@ from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.multimodal_head import LIGER_WRAPPER_HEAD_ATTR, wrapper_head_forward
 from halo.model_loading.model_preparation import resolve_auto_model_class
 from halo.model_loading.parallel import loader as model_loading
 from halo.model_loading.parallel.model_source import ModelSource
@@ -127,28 +126,6 @@ def test_the_composite_class_load_keeps_the_fused_loss_off(checkpoint, flash_nex
     assert getattr(model.config, dispatch.LIGER_APPLIED_CONFIG_ATTR)[FLCE] is False
     assert [call[FLCE] for call in flash_next_applier.calls] == [False]
     assert [r for r in caplog.records if WRAPPER_WARNING in r.getMessage()]
-
-
-def test_a_gemma4_composite_takes_the_fused_loss_on_its_own_head(monkeypatch, caplog):
-    """The composite's head sits outside the tower's patch, so the loader installs the fused loss on the built
-    instance and records it where TRL reconciles the flag it would otherwise take the head back with."""
-    applier = _RecordingApplier(dispatch._TOOLKIT_LIGER_APPLIERS["gemma4_text"].spec)
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", applier)
-    torch.manual_seed(0)
-    config = tiny_family_model(TINY_MOE_VLM_FAMILIES["gemma4"], overrides={"final_logit_softcapping": 30.0}).config
-    with patch.object(torch.cuda, "is_available", lambda: True), caplog.at_level(logging.INFO):
-        model = _load(config, _eager_build, text_only=False, liger_kernel_config={FLCE: True})
-
-    assert type(model).__name__ == "Gemma4ForConditionalGeneration", "premise: the load builds the composite"
-    assert getattr(model.config, LIGER_WRAPPER_HEAD_ATTR) == "gemma4"
-    assert [call[FLCE] for call in applier.calls] == [False], "the tower's patch claimed a head it never reaches"
-    applied = getattr(model.config, dispatch.LIGER_APPLIED_CONFIG_ATTR)
-    assert applied[FLCE] is True and applied["cross_entropy"] is False, applied
-    assert model.forward.__func__ is wrapper_head_forward
-
-    training_config = SimpleNamespace(use_liger_kernel=True, liger_kernel_config={FLCE: True})
-    dispatch.finalize_liger_after_direct_load(training_config, True, model)
-    assert training_config.use_liger_kernel is True, "TRL would take the head back and project the logits itself"
 
 
 def _nemotron_flags(config, **overrides) -> dict:

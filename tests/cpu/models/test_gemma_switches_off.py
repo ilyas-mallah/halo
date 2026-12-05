@@ -9,7 +9,6 @@ import pytest
 import torch
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
-from halo.model_loading.liger.flce_head import kernel_serves
 from halo.model_loading.model_preparation import apply_family_patches
 from tests.common.gemma_switch_record import SWITCHES, switch_off_record, tiny_gemma_model
 from tests.common.repo import REPO_ROOT
@@ -31,7 +30,6 @@ GOLDEN = {
             ["rms_norm", "True"],
             ["rope", "False"],
         ],
-        "head_attr": "None",
     },
     "launch_width": {"10.0": 256, "10.3": 256, "12.0": 1, "8.0": 1, "9.0": 1},
     "rotary": "transformers.models.gemma4.modeling_gemma4.apply_rotary_pos_emb",
@@ -84,12 +82,6 @@ def test_a_training_step_with_every_switch_off_equals_the_step_with_upstreams_ro
     assert torch.equal(ours[0], upstream[0])
     assert ours[1].keys() == upstream[1].keys()
     assert all(torch.equal(ours[1][name], upstream[1][name]) for name in ours[1])
-
-
-def test_the_head_kernel_never_serves_rows_off_cuda():
-    hidden = torch.zeros(4, 8, dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.zeros(16, 8, dtype=torch.bfloat16, requires_grad=True)
-    assert kernel_serves(hidden, weight) is False
 
 
 def test_the_judged_command_and_setup_name_no_switch():

@@ -129,31 +129,7 @@ CE kernel that does reach the decoder. The dispatch therefore forces `fused_line
 whenever it resolved through the text config, warning if the config requested it, and keeps `cross_entropy`
 on.
 
-A family that declares a `WrapperHeadRoute` (`halo/model_loading/liger/multimodal_head.py`) is the exception:
-`gemma4` today. The dispatch stamps the wrapper on the config it is about to build, and the loader installs a
-loss-only forward on the built instance over its verified head transform once the build returns. That forward scores
-`lm_head`, the cap and the cross-entropy so that a labelled training forward builds no `[T, V]` plane. CUDA rows go
-through Liger's fused linear cross-entropy (`halo/model_loading/liger/flce_head.py`): the cap runs in fp32 inside the
-kernel, the weight gradient accumulates in fp32 and is cast once, and `chunk_mem_const` is the largest multiplier whose
-logits chunk fits 512 MiB, at every row count. Other rows take a torch row
-chunk loop in the rounded cap chain a BF16 head runs. It serves
-nothing else: generation, eval, `logits_to_keep`, `return_dict=False`, `inputs_embeds`, media inputs, an output
-embedding that is not a plain unbiased `Linear`, PEFT-wrapped embeddings, a run without CUDA, and any TP, PP or CP
-axis all run the stock head, which is why `cross_entropy` stays on for them. The fusion is recorded on the applied
-config only after it lands, and the loader stamps the copy the model carries so TRL's flag reconciliation keeps
-`use_liger_kernel` on; the trainer reads the torch loop's detached entropy sum where the logits path had a plane
-to reduce, and the kernel route reports no entropy. HF re-applies Liger at `train()` and upstream's applier would bind its own multimodal forward over the
-install, so a run whose head the toolkit installed hands that re-application a config claiming no fused loss,
-and upstream's class-level patches still run.
-
-The request comes from `liger_kernel_config: {fused_linear_cross_entropy: true}`. `HALO_LIGER_FUSED_HEAD=1` asks
-for the same thing from the environment, for a run whose config cannot carry the key, and stays off by default: the
-torch loop head it first installed measured 6.7 percent slower a step for 5.4 GiB less peak, and the kernel route has no
-step measurement yet, so no submitted command sets it, and a
-reference row's config, a kit file the fingerprint covers and the kit's `measure` takes no override for, runs
-without it ([Configuration](../reference/configuration-reference.md#environment-variables)).
-
-RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. Elsewhere, for the fused head, train a text-only
+RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. For the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only
 (`text_only_model: true`, as `qwen4_exp` does): `AutoModelForCausalLM` then builds the text tower's `*ForCausalLM`
 on the text sub-config, which is the config Liger is applied to, so the fused loss engages.
@@ -273,7 +249,7 @@ resolved applier's signature does not accept is dropped with a warning naming it
 | `swiglu` | On | Auto-off where the applier's own default is `False` (GptOss, whose upstream applier has no SwiGLU patch block; Qwen3-VL), and where an upstream applier's expert-FFN swap is replaced by an EP layer, which runs Halo's own fused GLU combine instead. A Halo spec patches the dense and shared-expert MLPs, which survive EP ([EP behavior](#ep--cp--tp--pp-behavior)). Forced off, even when requested, wherever upstream's swap would reach [routed experts Halo does not wrap](#routed-experts) |
 | `geglu` | On | Gemma 4. Served by Halo's spec on the always-on dense `Gemma4TextMLP`, which survives the EP layer, so it is not forced off under EP |
 | `cross_entropy` | On | Keeps logits for metrics. Always Halo's scoped patch. Force-off under TP, CP and PP, and defaulted off when the config explicitly requests `fused_linear_cross_entropy` (the two are mutually exclusive; setting both explicitly raises) |
-| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) except one declaring a wrapper-head route (`gemma4`, same section), and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
+| `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
 
 Precedence is generic defaults < per-model defaults < user keys, and user keys win except over the TP/CP
 force-offs ([below](#ep--cp--tp--pp-behavior)), the wrapper and prefix-LM force-offs, the
