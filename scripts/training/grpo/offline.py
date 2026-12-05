@@ -207,6 +207,8 @@ def main():
     barrier()
 
     export_processor = load_export_processor(model_config, args, tokenizer)
+    # Read before the trainer: an EP trainer clears the flag in its constructor, and the plan prices the user's setting.
+    gradient_checkpointing = bool(offline_grpo_config.gradient_checkpointing)
     trainer = OfflineGRPOTrainer(
         model=model,
         args=offline_grpo_config,
@@ -220,7 +222,9 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor
-    add_checkpointing_plan(trainer, args, offline_grpo_config, model, context)
+    add_checkpointing_plan(
+        trainer, args, offline_grpo_config, model, context, gradient_checkpointing=gradient_checkpointing
+    )
     run_trainer(trainer, context, method_name="Offline GRPO")
 
 
