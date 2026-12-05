@@ -297,27 +297,6 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )
-    cuda_graph_layers: bool = field(
-        default=False,
-        metadata={
-            "help": "Replay each Nemotron-H Mamba and attention block, and each MoE layer's router and shared expert, "
-            "as a CUDA graph per row shape, with the parameters as graph inputs so FSDP2 and checkpointing keep "
-            "working. Pays below about 2.5k tokens per row, where launching the kernels costs more than running "
-            "them; costs graph memory per layer and shape, logged when training ends. Other shapes, a failed capture "
-            "and a second forward before a backward run eagerly. See `graph_forward`."
-        },
-    )
-    cuda_graph_max_shapes: int = field(
-        default=4,
-        metadata={"help": "Row shapes captured per layer under cuda_graph_layers; further shapes run eagerly."},
-    )
-    cuda_graph_max_tokens: int = field(
-        default=4096,
-        metadata={
-            "help": "Rows of more tokens than this run eagerly under cuda_graph_layers, since a graph keeps its "
-            "activations for good: about 1.7 GiB per 8 layers at 1,024 to 2,048 tokens, growing with the tokens."
-        },
-    )
     fused_loss_head_chunk_floor: bool = field(
         default=True,
         metadata={"help": "Arm switch for paired launches: False gives the fused loss Liger's own chunk size."},

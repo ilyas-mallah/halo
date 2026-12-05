@@ -149,7 +149,6 @@ def _traced_records(trace: CollectiveTrace) -> Iterator[None]:
 
 def _script_args(mode: str) -> SimpleNamespace:
     return SimpleNamespace(
-        cuda_graph_layers=False,
         moe_balancing=mode,
         enable_efficiency_metrics=True,
         enable_moe_metrics=True,

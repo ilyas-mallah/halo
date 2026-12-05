@@ -17,30 +17,15 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
 
     SUPPORTS_BIAS_BALANCING = True
 
-    # Set by ``graph_forward(layer, "static_half")``: the router and shared expert then replay as one graph.
-    _graphed_half = False
-
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         orig_shape = hidden_states.shape
         flat = hidden_states.view(-1, orig_shape[-1])
-        if self._graphed_half:
-            topk_indices, topk_weights, *shared_output = self.static_half(hidden_states, **kwargs)
-            shared_fn = (lambda: shared_output[0]) if shared_output else None
-        else:
-            topk_indices, topk_weights = self._route_hidden_states(flat, **kwargs)
-            shared = getattr(self, self._shared_expert_attr, None) is not None
-            shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
+        topk_indices, topk_weights = self._route_hidden_states(flat, **kwargs)
+        shared = getattr(self, self._shared_expert_attr, None) is not None
+        shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
         return self._dispatch_compute_combine_shared(
             flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn
         )
-
-    def static_half(self, hidden_states: torch.Tensor, **kwargs) -> tuple[torch.Tensor, ...]:
-        """Everything before the dispatch that sizes nothing from routing counts: ``(indices, weights[, shared
-        output])``, the part of the forward that can be graphed."""
-        indices, weights = self._route_hidden_states(hidden_states.view(-1, hidden_states.shape[-1]), **kwargs)
-        if getattr(self, self._shared_expert_attr, None) is None:
-            return indices, weights
-        return indices, weights, self._shared_expert_output(hidden_states)
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         return self.route_tokens_to_experts(self._router_logits(flat).float())

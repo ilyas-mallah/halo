@@ -569,7 +569,6 @@ def test_the_wired_length_bound_spans_the_training_config_and_the_script_args(cl
     """GRPO's config declares neither max_length nor max_prompt_length and the scripts carry the prompt budget on their
     own args, so the wired bound reads both. An uncounted step falls back to ``batch x accumulation x 150 x fill``."""
     script_args = SimpleNamespace(
-        cuda_graph_layers=False,
         moe_balancing="none",
         enable_efficiency_metrics=True,
         enable_moe_metrics=False,

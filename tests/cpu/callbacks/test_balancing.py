@@ -329,7 +329,6 @@ def test_moe_routing_keeps_last_slot_when_no_router_class_declares_it() -> None:
 
 def _perf_args(moe_balancing: str):
     return SimpleNamespace(
-        cuda_graph_layers=False,
         moe_balancing=moe_balancing,
         enable_efficiency_metrics=False,
         enable_moe_metrics=True,

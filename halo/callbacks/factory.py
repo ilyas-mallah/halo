@@ -8,7 +8,6 @@ from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
-from halo.callbacks.layer_graphs import LayerGraphsCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
@@ -91,9 +90,6 @@ def build_run_callbacks(
                 script_args=args,
             )
         )
-
-    if args.cuda_graph_layers:
-        callbacks.append(LayerGraphsCallback(args.cuda_graph_max_shapes, args.cuda_graph_max_tokens))
 
     if args.enable_torch_profiler:
         callbacks.append(
