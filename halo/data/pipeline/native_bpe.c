@@ -291,21 +291,32 @@ typedef struct {
     int32_t row, slot;
 } RefusedRow;
 
-/* One independent range in an Arrow string chunk. Each worker writes its final contiguous ids and list offsets. */
 typedef struct {
-    const int32_t *offsets;
-    const uint8_t *text, *valid;
-    size_t start, count;
-    int32_t *out, *ends;
-    RefusedRow *refused;
-    size_t kept, n_refused;
+    const uint8_t *offsets, *text, *valid;
+    size_t offsets_size, text_size, valid_size, start, count;
+} ArrowChunk;
+
+typedef struct {
+    size_t chunk, row, count, ids_at, ends_at, refused_at;
+    size_t kept, n_refused, ids_count;
 } ArrowRange;
 
 typedef struct {
-    const Model *model;
+    int32_t *ids, *ends;
+    RefusedRow *refused;
     ArrowRange *ranges;
+    size_t ids_capacity, rows, ranges_capacity;
+} ArrowOutput;
+
+enum { ARROW_SCRATCH = -1, ARROW_INVALID = -2, ARROW_WORKSPACE = -3 };
+
+typedef struct {
+    const Model *model;
+    const ArrowChunk *chunks;
+    ArrowOutput *output;
     size_t count;
     _Atomic size_t next;
+    _Atomic int invalid;
     int64_t cap;
     int32_t eos;
 } ArrowWork;
@@ -315,50 +326,145 @@ typedef struct {
     Scratch *scratch;
 } Worker;
 
+static int32_t arrow_offset(const ArrowChunk *chunk, size_t row) {
+    int32_t value;
+    memcpy(&value, chunk->offsets + row * sizeof(value), sizeof(value));
+    return value;
+}
+
+static int valid_utf8(const uint8_t *at, const uint8_t *end) {
+    while (at < end) {
+        if ((size_t)(end - at) >= sizeof(uint64_t)) {
+            uint64_t word;
+            memcpy(&word, at, sizeof(word));
+            if (!(word & UINT64_C(0x8080808080808080))) {
+                at += sizeof(word);
+                continue;
+            }
+        }
+        unsigned first = *at++;
+        if (first < 0x80)
+            continue;
+        if (first < 0xc2 || first > 0xf4)
+            return 0;
+        size_t tail = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        if ((size_t)(end - at) < tail)
+            return 0;
+        unsigned low = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+        unsigned high = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf;
+        if (*at < low || *at > high)
+            return 0;
+        ++at;
+        for (size_t i = 1; i < tail; ++i)
+            if ((*at++ & 0xc0) != 0x80)
+                return 0;
+    }
+    return 1;
+}
+
+static int encode_range(const ArrowWork *work, Scratch *scratch, ArrowRange *range) {
+    const ArrowChunk *chunk = &work->chunks[range->chunk];
+    size_t first = chunk->start + range->row;
+    int32_t start = arrow_offset(chunk, first), limit = arrow_offset(chunk, first + range->count);
+    int32_t *ids = work->output->ids + range->ids_at, *ends = work->output->ends + range->ends_at;
+    RefusedRow *refused = work->output->refused + range->refused_at;
+    int32_t total = 0;
+    ends[0] = 0;
+    for (size_t i = 0; i < range->count; ++i) {
+        size_t row = first + i;
+        int32_t end = arrow_offset(chunk, row + 1);
+        if (end < start || end > limit)
+            return 0;
+        if (start < end && is_valid(chunk->valid, row)) {
+            const uint8_t *text = chunk->text;
+            if (!valid_utf8(text + start, text + end))
+                return 0;
+            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, ids + total);
+            if (length < 0) {
+                refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
+            } else if (length > 0) {
+                total += length;
+                ends[++range->kept] = total;
+            }
+        }
+        start = end;
+    }
+    range->ids_count = (size_t)total;
+    return 1;
+}
+
 static void *encode_ranges(void *arg) {
     ArrowWork *work = ((Worker *)arg)->work;
     Scratch *scratch = ((Worker *)arg)->scratch;
-    for (;;) {
+    while (!atomic_load_explicit(&work->invalid, memory_order_relaxed)) {
         size_t index = atomic_fetch_add_explicit(&work->next, 1, memory_order_relaxed);
         if (index >= work->count)
-            return NULL;
-        ArrowRange *range = &work->ranges[index];
-        int32_t total = 0;
-        range->ends[0] = 0;
-        for (size_t i = 0; i < range->count; ++i) {
-            size_t row = range->start + i;
-            int32_t start = range->offsets[row], end = range->offsets[row + 1];
-            if (start == end || !is_valid(range->valid, row))
-                continue;
-            const uint8_t *text = range->text;
-            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, range->out + total);
-            if (length < 0) {
-                range->refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
-            } else if (length > 0) {
-                total += length;
-                range->ends[++range->kept] = total;
-            }
-        }
+            break;
+        if (!encode_range(work, scratch, &work->output->ranges[index]))
+            atomic_store_explicit(&work->invalid, 1, memory_order_relaxed);
     }
+    return NULL;
 }
 
-/* Returns 0, or -1 with no range encoded when the workers' scratch cannot be allocated. */
-int native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count, size_t workers,
-                            int64_t cap, int32_t eos) {
+/* Prefix capacities reserve nonoverlapping output spans. Workers write compact ids within each span. */
+static int64_t schedule_ranges(const ArrowChunk *chunks, size_t count, ArrowOutput *output,
+                               size_t grain, size_t workspace) {
+    size_t jobs = 0, ids = 0, rows = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const ArrowChunk *chunk = &chunks[i];
+        if (!chunk->count)
+            continue;
+        size_t limit = chunk->start + chunk->count;
+        if (limit < chunk->start || !chunk->offsets || limit >= chunk->offsets_size / sizeof(int32_t) ||
+            (chunk->valid && (limit - 1) / 8 >= chunk->valid_size) || chunk->count > output->rows - rows)
+            return ARROW_INVALID;
+        int32_t start = arrow_offset(chunk, chunk->start);
+        for (size_t row = 0; row < chunk->count;) {
+            size_t n = chunk->count - row;
+            if (n > grain)
+                n = grain;
+            int32_t end = arrow_offset(chunk, chunk->start + row + n);
+            if (start < 0 || end < start || (size_t)end > chunk->text_size || (end > start && !chunk->text))
+                return ARROW_INVALID;
+            size_t capacity = (size_t)(end - start) + n;
+            if (capacity > workspace)
+                return ARROW_WORKSPACE;
+            if (jobs >= output->ranges_capacity || capacity > output->ids_capacity - ids)
+                return ARROW_INVALID;
+            output->ranges[jobs] = (ArrowRange){i, row, n, ids, rows + jobs, rows, 0, 0, 0};
+            ++jobs;
+            ids += capacity;
+            rows += n;
+            row += n;
+            start = end;
+        }
+    }
+    return (int64_t)jobs;
+}
+
+/* Returns the output range count or a negative status. No outputs may be used on error. */
+int64_t native_bpe_encode_column(const Model *model, const ArrowChunk *chunks, size_t count, ArrowOutput *output,
+                                 size_t grain, size_t workspace, size_t workers, int64_t cap, int32_t eos) {
+    if (!grain || workspace > INT32_MAX)
+        return ARROW_INVALID;
+    int64_t jobs = schedule_ranges(chunks, count, output, grain, workspace);
+    if (jobs <= 0)
+        return jobs;
     enum { MAX_THREADS = 64 };
     pthread_t threads[MAX_THREADS];
     Worker workers_of[MAX_THREADS];
-    ArrowWork work = {.model = model, .ranges = ranges, .count = count, .cap = cap, .eos = eos};
+    ArrowWork work = {.model = model, .chunks = chunks, .output = output, .count = (size_t)jobs, .cap = cap, .eos = eos};
     atomic_init(&work.next, 0);
+    atomic_init(&work.invalid, 0);
     if (workers > MAX_THREADS)
         workers = MAX_THREADS;
-    if (workers > count)
-        workers = count;
+    if (workers > (size_t)jobs)
+        workers = (size_t)jobs;
     if (workers < 1)
         workers = 1;
     Scratch *scratch = calloc(workers, sizeof(Scratch));
     if (!scratch)
-        return -1;
+        return ARROW_SCRATCH;
     size_t started = 0;
     for (size_t i = 0; i < workers; ++i)
         workers_of[i] = (Worker){&work, &scratch[i]};
@@ -371,5 +477,5 @@ int native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count
     for (size_t i = 0; i < started; ++i)
         pthread_join(threads[i], NULL);
     free(scratch);
-    return 0;
+    return atomic_load_explicit(&work.invalid, memory_order_relaxed) ? ARROW_INVALID : jobs;
 }
