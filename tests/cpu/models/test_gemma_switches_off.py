@@ -38,9 +38,9 @@ def test_every_switch_off_leaves_gemma_short_inputs_graph_and_dispatch():
     assert switch_off_record() == GOLDEN
 
 
-# The exports the head freeze admitted into the entry's own command: the judged command turns these
-# on itself; every other switch stays unset there and is set by the arms alone.
-ADMITTED_IN_COMMAND = ("HALO_GEMMA_ADAMW_HOPPER", "CUDA_DEVICE_MAX_CONNECTIONS")
+# The export the head freeze admitted into the entry's own command: the judged command turns it on itself;
+# every other switch stays unset there and is set by the arms alone.
+ADMITTED_IN_COMMAND = ("HALO_GEMMA_ADAMW_HOPPER",)
 
 
 def test_the_judged_command_and_setup_name_no_switch():
