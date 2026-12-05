@@ -92,9 +92,9 @@ def _rel_fro(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
 
 
-def test_the_mode_reads_off_hybrid_or_auto_and_a_misspelling_raises(monkeypatch):
+def test_the_mode_reads_auto_by_default_and_off_hybrid_or_auto_when_set_and_a_misspelling_raises(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
-    assert qe.quack_gemm_mode() == "off"
+    assert qe.quack_gemm_mode() == "auto"
     for mode in ("off", "hybrid", "auto", "HYBRID"):
         monkeypatch.setenv(ENV, mode)
         assert qe.quack_gemm_mode() == mode.lower()
@@ -267,12 +267,15 @@ def test_only_the_first_rank_of_a_node_compiles_before_the_others_load(monkeypat
     assert seen == ([0, 3, 3] if local_main else [0, 0, 3])
 
 
-def test_auto_keeps_the_default_path_off_the_validated_machine_and_says_why(monkeypatch, caplog, quack):
+def test_auto_on_a_cpu_device_keeps_the_default_path_without_a_warning_or_a_collective(monkeypatch, caplog, quack):
+    """The CPU tier runs the default GEMMs under the default mode: nothing to say, nothing to agree on."""
     layer = _layer(monkeypatch, "auto")
-    with caplog.at_level(logging.WARNING):
+    monkeypatch.setattr(gpt_oss_layer, "rank_consensus", lambda *a, **k: pytest.fail("no collective off CUDA"))
+    with caplog.at_level(logging.INFO):
         _warm(layer)
     assert not layer._quack_active and quack.calls == []
-    assert any("auto keeps the default expert GEMMs" in r.message and "not CUDA" in r.message for r in caplog.records)
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+    assert any("not CUDA" in r.message and r.levelno == logging.INFO for r in caplog.records)
 
 
 @pytest.mark.parametrize(

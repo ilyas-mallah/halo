@@ -14,19 +14,21 @@ from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.quack_expert import (
+    ENV_QUACK_GEMM,
     ENV_QUACK_RECOMPUTE,
+    hopper_reason,
+    installation_reason,
     quack_expert_ffn,
     quack_gemm_mode,
     quack_recompute_enabled,
     unsupported_reason,
-    validated_environment,
     warm_quack_expert,
 )
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
-from halo.runtime.consensus import rank_consensus
-from halo.runtime.ranks import is_global_main_process, is_local_main_process
+from halo.runtime.consensus import rank_consensus, reject_divergent_settings
+from halo.runtime.ranks import get_global_rank, is_global_main_process, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
     _quack_gemm_mode = "off"
     _quack_active = False
     _quack_warm_error: str | None = None
+    # Set by the first quack launch that raised in training: the layer then runs the default GEMMs on this rank.
+    _quack_runtime_error: str | None = None
     _quack_active_before_recompute = False
     # ``HALO_EP_QUACK_RECOMPUTE`` read at layer build: the hybrid layer may run with the recompute.
     _quack_recompute = True
@@ -205,9 +209,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias, which a
         folded bias (:meth:`_folded_expert_bias`) leaves to the GLU kernel or the weighted unpermute."""
         if self._quack_active:
-            return self._quack_grouped_expert_ffn(
-                sorted_tokens, offs, sorted_expert_ids, output_dtype, recompute=self._quack_recomputes()
-            )
+            try:
+                return self._quack_grouped_expert_ffn(
+                    sorted_tokens, offs, sorted_expert_ids, output_dtype, recompute=self._quack_recomputes()
+                )
+            except Exception as exc:  # a launch the warm-up never saw must cost a slower call, not the run
+                self._decline_quack(exc)
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate_bias = self._folded_expert_bias(gate_attr, output_dtype)
         up_bias = self._folded_expert_bias(up_attr, output_dtype)
@@ -343,19 +350,37 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return out
         return out + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
 
-    def _quack_unsupported(self, device: torch.device, dtype: torch.dtype, hidden: int) -> str | None:
-        """Why this layer cannot take the quack path (a fact of its configuration, alike on every rank), or None."""
+    def _quack_unsupported(self, device: torch.device, dtype: torch.dtype, hidden: int) -> tuple[str | None, bool]:
+        """``(why, fault)``: why this layer cannot take the quack path (a fact of its configuration, alike on every
+        rank), or None. ``fault`` is true where ``auto`` expected it to run and it cannot: quack missing or not the
+        validated version on a Hopper device, a launch that raised in training, or this check itself raising (a rank
+        local raise would strand the peers in the consensus that follows)."""
+        try:
+            return self._quack_unsupported_reason(device, dtype, hidden)
+        except Exception as exc:
+            return f"checking the quack path raised {type(exc).__name__}: {str(exc)[:300]}", True
+
+    def _quack_unsupported_reason(
+        self, device: torch.device, dtype: torch.dtype, hidden: int
+    ) -> tuple[str | None, bool]:
+        auto = self._quack_gemm_mode == "auto"
+        if auto and (reason := hopper_reason(device)) is not None:
+            return reason, False
+        if self._quack_runtime_error is not None:
+            return f"a quack launch raised in training: {self._quack_runtime_error}", True
         if self.expert_tp_size > 1 or not hasattr(self, "gate_proj_gmm"):
-            return "it needs the grouped layout at expert_tp_size 1"
+            return "it needs the grouped layout at expert_tp_size 1", False
         if not self._quack_recompute and self._recompute_expert_act and self.expert_act_recompute_blocker() is None:
-            return _QUACK_SUPERSEDED
+            return _QUACK_SUPERSEDED, False
         lowp = getattr(self, "_lowp", None)
         if lowp is not None and lowp.enabled:
-            return "expert low precision is on"
+            return "expert low precision is on", False
         if getattr(self, "_expert_lora_attrs", None):
-            return "expert adapters are on"
+            return "expert adapters are on", False
         if getattr(self, "gate_proj_gmm_bias", None) is None or getattr(self, "up_proj_gmm_bias", None) is None:
-            return "the gate and up biases are absent"
+            return "the gate and up biases are absent", False
+        if auto and (reason := installation_reason()) is not None:
+            return reason, True
         reason = unsupported_reason(
             hidden=hidden,
             width=self._expert_intermediate_width(),
@@ -363,9 +388,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             param_dtype=self.gate_proj_gmm.dtype,
             combine=self._gptoss_glu,
         )
-        if reason is None and self._quack_gemm_mode == "auto":
-            reason = validated_environment(device)
-        return reason
+        return reason, False
 
     def expert_quack_saved_bytes(self) -> int:
         """What the active hybrid path holds for backward on top of the default path: this layer's interleaved weight
@@ -377,21 +400,47 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return 2 * gate.numel() * gate.element_size()
 
     def _prepare_expert_backend(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
-        """COLLECTIVE (a few all-reduces, once per layer) when ``HALO_EP_QUACK_GEMM`` is not ``off``. The first rank of
-        each node compiles every quack kernel the layer launches, the others then load the compile cache: eight ranks
-        compiling alike would queue on quack's 60 s cache lock. A rank that cannot makes every rank keep the default
-        path, so the ranks never mix GEMM backends."""
+        """COLLECTIVE (a settings check, then a few all-reduces, once per layer) when ``HALO_EP_QUACK_GEMM`` is not
+        ``off``. The first rank of each node compiles every quack kernel the layer launches, the others then load the
+        compile cache: eight ranks compiling alike would queue on quack's 60 s cache lock. A rank that cannot makes every
+        rank keep the default path, so the ranks never mix GEMM backends. ``auto`` off a CUDA device returns before any
+        collective: the device kind is the same on every rank."""
+        # Ranks that read different values would reach different collectives below, which is a hang, not a slow step.
+        reject_divergent_settings(
+            {ENV_QUACK_GEMM: self._quack_gemm_mode, ENV_QUACK_RECOMPUTE: self._quack_recompute},
+            "The quack expert GEMM settings",
+            f"{ENV_QUACK_GEMM} and {ENV_QUACK_RECOMPUTE} pick the collectives the first forward runs.",
+        )
         if self._quack_gemm_mode == "off":
             return
+        if self._quack_gemm_mode == "auto" and device.type != "cuda" and (why := hopper_reason(device)) is not None:
+            logger.info("%s=auto: %s, so the layer runs the default expert GEMMs", ENV_QUACK_GEMM, why)
+            return
         group = self.ep_config.dispatch_ep_group if self.ep_size > 1 else None
-        reason = self._quack_unsupported(device, dtype, hidden)
+        reason, fault = self._quack_unsupported(device, dtype, hidden)
         ok = rank_consensus(reason is None, group).all_ok
         if ok:
             first = is_local_main_process()
             ok = rank_consensus(not first or self._try_quack_warm(device, dtype, hidden), group).all_ok
             ok = rank_consensus(ok and (first or self._try_quack_warm(device, dtype, hidden)), group).all_ok
         self._quack_active = ok
-        self._log_quack_outcome(ok, reason)
+        self._log_quack_outcome(ok, reason, fault)
+
+    def _decline_quack(self, exc: Exception) -> None:
+        """A quack launch raised in training, which the warm-up did not see: this call and every later one on this rank
+        run the default GEMMs (the expert GEMMs hold no collective, so peers still on quack do not wait on this rank). The
+        next agreed warm-up, if one runs, then keeps every rank on the default path."""
+        self._quack_runtime_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        self._quack_active = False
+        logger.error(
+            "RANK %d: %s=%s FELL BACK to the default expert GEMMs: a quack launch raised in training (%s); this rank "
+            "runs the default GEMMs from this call on",
+            get_global_rank(),
+            ENV_QUACK_GEMM,
+            self._quack_gemm_mode,
+            self._quack_runtime_error,
+            exc_info=exc,
+        )
 
     def _try_quack_warm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> bool:
         try:
@@ -407,13 +456,13 @@ class EPGptOssMoELayer(EPMoELayerBase):
         except Exception as exc:
             self._quack_warm_error = f"{type(exc).__name__}: {str(exc)[:300]}"
             logger.exception(
-                "HALO_EP_QUACK_GEMM: a quack kernel failed to compile or run on this rank: %s", self._quack_warm_error
+                "%s: a quack kernel failed to compile or run on this rank: %s", ENV_QUACK_GEMM, self._quack_warm_error
             )
             return False
         return True
 
-    def _log_quack_outcome(self, active: bool, reason: str | None) -> None:
-        mode = f"HALO_EP_QUACK_GEMM={self._quack_gemm_mode}"
+    def _log_quack_outcome(self, active: bool, reason: str | None, fault: bool = False) -> None:
+        mode = f"{ENV_QUACK_GEMM}={self._quack_gemm_mode}"
         if active:
             level = logging.WARNING
             outcome = f"{mode}: expert GEMMs run on quack (fused gate+up epilogue, plain varlen backward)"
@@ -423,7 +472,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                     f"recomputed from the saved preactivation in backward ({ENV_QUACK_RECOMPUTE}=0 gives the recompute "
                     f"the layer instead)"
                 )
-        elif reason == _QUACK_SUPERSEDED or (self._quack_gemm_mode == "auto" and reason is not None):
+        elif reason == _QUACK_SUPERSEDED or (self._quack_gemm_mode == "auto" and reason is not None and not fault):
             level, outcome = logging.WARNING, f"{mode} keeps the default expert GEMMs: {reason}"
         else:
             why = reason or (

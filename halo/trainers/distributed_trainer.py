@@ -777,7 +777,9 @@ class DistributedTrainerMixin(
                 logger.warning(
                     "Quack hybrid expert GEMMs: %s, %.2f GiB of interleaved weights held for backward, added to the "
                     "placement gate's head line%s",
-                    "ACTIVE" if quack_bytes else "off (the recompute took precedence or a rank could not run it)",
+                    "ACTIVE"
+                    if quack_bytes
+                    else "NOT ACTIVE, the default expert GEMMs run (the layer's own quack line says why)",
                     quack_bytes / _GIB,
                     ", with the expert activation recompute (the GLU output is not saved, the gate takes its credit)"
                     if with_recompute

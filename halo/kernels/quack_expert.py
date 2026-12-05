@@ -1,9 +1,11 @@
 """The gpt-oss expert FFN on quack varlen GEMMs (Apache-2.0, Dao-AILab/quack 0.6.4, in the Hopper image): the forward
 runs gate and up as one GEMM on the interleaved weight with the bias, clamp and GLU fused into its epilogue, the
-backward plain varlen GEMMs around the Triton GLU backward. ``HALO_EP_QUACK_GEMM`` selects it per run."""
+backward plain varlen GEMMs around the Triton GLU backward. ``HALO_EP_QUACK_GEMM`` selects it per run: ``auto`` (the
+default) runs it on Hopper where quack 0.6.4 imports and the staged warm-up passes on every rank, ``off`` never."""
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 
 import torch
@@ -11,11 +13,14 @@ from torch.autograd import Function
 
 from halo.env import env_flag, env_str
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, interleaved_glu_backward, interleaved_glu_forward
+from halo.kernels.jit_cache import anchor_jit_cache_dir
 from halo.kernels.moe_permute import expert_bias_grad
 
 logger = logging.getLogger(__name__)
 
 QUACK_GEMM_MODES = ("off", "hybrid", "auto")
+DEFAULT_QUACK_GEMM = "auto"
+ENV_QUACK_GEMM = "HALO_EP_QUACK_GEMM"
 ENV_QUACK_RECOMPUTE = "HALO_EP_QUACK_RECOMPUTE"
 # What the microbenchmark measured on H200 (2026-12-05); ``auto`` runs quack only inside it.
 VALIDATED_QUACK_VERSION = "0.6.4"
@@ -24,6 +29,17 @@ VALIDATED_CAPABILITY_MAJOR = 9
 _ALIGN_ELEMENTS = 8
 # The constants ``swiglu_oai`` of the fused epilogue carries; any other combine is not this kernel.
 _ALPHA, _LIMIT = 1.702, 7.0
+
+
+def anchor_quack_cache_dir() -> None:
+    """quack reads ``QUACK_CACHE_DIR`` once, as it is imported: point it at ``$HF_HOME/quack_cache`` (else the temp dir)
+    unless the run exports it, so the kernels the first step compiles land in a writable node local directory outside
+    the repo that every rank of the node shares under quack's file lock."""
+    if importlib.util.find_spec("quack") is not None:
+        anchor_jit_cache_dir("QUACK_CACHE_DIR", "quack_cache")
+
+
+anchor_quack_cache_dir()
 
 try:  # optional dependency: the CPU tier and non-Hopper images run without it
     from quack.activation import swiglu_oai
@@ -50,11 +66,12 @@ def swiglu_oai_limit_bias_mod(acc, bias):
 
 
 def quack_gemm_mode() -> str:
-    """``HALO_EP_QUACK_GEMM``: ``off`` (default), ``hybrid`` or ``auto``. A misspelling raises: it would otherwise run
-    the other path while the run believed it ran this one."""
-    mode = env_str("HALO_EP_QUACK_GEMM", "off").strip().lower()
+    """``HALO_EP_QUACK_GEMM``: ``auto`` (default: quack on Hopper where it imports at the validated version and every rank
+    warms it, else the default GEMMs), ``hybrid`` (quack wherever it imports, a failure is an ERROR) or ``off``. A
+    misspelling raises: it would otherwise run the other path while the run believed it ran this one."""
+    mode = env_str(ENV_QUACK_GEMM, DEFAULT_QUACK_GEMM).strip().lower()
     if mode not in QUACK_GEMM_MODES:
-        raise ValueError(f"HALO_EP_QUACK_GEMM={mode!r} is not one of {QUACK_GEMM_MODES}.")
+        raise ValueError(f"{ENV_QUACK_GEMM}={mode!r} is not one of {QUACK_GEMM_MODES}.")
     return mode
 
 
@@ -73,16 +90,30 @@ def quack_version() -> str | None:
         return None
 
 
-def validated_environment(device: torch.device) -> str | None:
-    """None where this run matches what was measured, else why not (``auto`` then keeps the current path)."""
+def hopper_reason(device: torch.device) -> str | None:
+    """None on a Hopper CUDA device, else why ``auto`` does not apply: the kernels were measured on H200 only, so any
+    other device keeps the default GEMMs and is no fault."""
     if device.type != "cuda":
         return f"device {device} is not CUDA"
     major, minor = torch.cuda.get_device_capability(device)
     if major != VALIDATED_CAPABILITY_MAJOR:
         return f"compute capability {major}.{minor} is not Hopper (validated: {VALIDATED_CAPABILITY_MAJOR}.x)"
+    return None
+
+
+def installation_reason() -> str | None:
+    """None where quack imports at the validated version, else why not. On a Hopper device that is a fault of the
+    image, which ``auto`` reports as an ERROR."""
+    if QUACK_IMPORT_ERROR is not None:
+        return f"quack is not importable ({QUACK_IMPORT_ERROR})"
     if (version := quack_version()) != VALIDATED_QUACK_VERSION:
         return f"quack {version} is not the validated {VALIDATED_QUACK_VERSION}"
     return None
+
+
+def validated_environment(device: torch.device) -> str | None:
+    """None where this run matches what was measured, else why not (``auto`` then keeps the current path)."""
+    return hopper_reason(device) or installation_reason()
 
 
 def unsupported_reason(
