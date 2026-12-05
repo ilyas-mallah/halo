@@ -342,9 +342,9 @@ def _install_early_head_reduce(model: nn.Module) -> bool:
     only after its last use in the backward, that runs the group's own ``post_backward``: the same reduce on the same
     gradient, started sooner. It is the callback's own call, which then skips the group as already done. It runs only
     while the group is ``PRE_BACKWARD`` (the root's pre-backward hook ran and queued the final callback) and installs only
-    where the root group is exactly the head's one weight, so no other gradient can be missed, and on no model with an
-    MTP head. Anything else leaves the
-    schedule as it was and says so. Returns whether the hook is armed."""
+    where the root group is exactly the head's one weight, so no other gradient can be missed, on no model with an
+    MTP head, and only on a run marked text-only (:func:`mark_text_only_run`), where every rank's backward is alike.
+    Anything else leaves the schedule as it was and says so. Returns whether the hook is armed."""
     get_state = getattr(model, "_get_fsdp_state", None)
     group = get_state()._fsdp_param_group if get_state is not None else None
     head = _output_head(model)
@@ -352,6 +352,8 @@ def _install_early_head_reduce(model: nn.Module) -> bool:
         reason = "the root is not an FSDP2 module"
     elif group is None or head is None:
         reason = "the root holds no parameter group" if group is None else "the model has no output head module"
+    elif not _marked_text_only(model):
+        reason = "the run is not marked text-only, so ranks may reach the head's reduce at different times"
     elif find_mtp_head(model) is not None:
         reason = "the model has an MTP head, which reads the output head again after the trunk's backward"
     elif len(group.fsdp_params) != 1 or group.fsdp_params[0]._module_info.module is not head:
@@ -495,14 +497,18 @@ def _media_parameter_ids(model: nn.Module) -> frozenset[int]:
     )
 
 
+def _marked_text_only(model: nn.Module) -> bool:
+    return bool(getattr(model, TEXT_ONLY_RUN_ATTR, False)) or bool(
+        getattr(base_transformers_model(model), TEXT_ONLY_RUN_ATTR, False)
+    )
+
+
 def _presence_skip_media(model: nn.Module) -> frozenset[int] | None:
     """The media parameters' ids when ``HALO_SKIP_PRESENCE_AGREEMENT`` is on and the run is marked text-only (see
     :func:`_agree_unsharded_grad_presence`), else None, which keeps the agreement. Logs which it is, once, on rank 0."""
     if not env_flag(SKIP_PRESENCE_AGREEMENT_ENV, True):
         return None
-    marked = any(
-        getattr(candidate, TEXT_ONLY_RUN_ATTR, False) for candidate in (model, base_transformers_model(model))
-    )
+    marked = _marked_text_only(model)
     if is_global_main_process():
         if marked:
             logger.warning(

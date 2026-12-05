@@ -27,7 +27,7 @@ from torch.distributed.tensor import DTensor
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.distributed import fsdp
-from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
+from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mark_text_only_run, mixed_precision_policy
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.gloo import run_gloo_ranks
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -88,6 +88,7 @@ def _train(case: dict, switch: str, mesh) -> dict:
     overrides = {"num_hidden_layers": LAYERS, "vocab_size": VOCAB, "tie_word_embeddings": case.get("tie", False)}
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], overrides=overrides)
     model.train()
+    mark_text_only_run(model)
     if case["gc"] != "off":
         kwargs = {"use_reentrant": case["gc"] == "reentrant", "every_n_layers": 1}
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs=kwargs)
@@ -240,10 +241,20 @@ def test_the_group_internals_the_hook_drives_exist(single_rank_mesh):
     assert callable(_fsdp_param_group.foreach_reduce)
 
 
-def test_a_model_with_an_mtp_head_is_not_armed_and_says_so(monkeypatch, caplog):
-    model = SimpleNamespace(
-        _get_fsdp_state=lambda: SimpleNamespace(_fsdp_param_group=object()), lm_head=nn.Linear(2, 2)
+def _fsdp_stub(**attrs):
+    return SimpleNamespace(
+        _get_fsdp_state=lambda: SimpleNamespace(_fsdp_param_group=object()), lm_head=nn.Linear(2, 2), **attrs
     )
+
+
+def test_a_run_not_marked_text_only_is_not_armed_and_says_so(caplog):
+    with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
+        assert fsdp._install_early_head_reduce(_fsdp_stub()) is False
+    assert [m for m in caplog.messages if "not armed" in m and "not marked text-only" in m]
+
+
+def test_a_model_with_an_mtp_head_is_not_armed_and_says_so(monkeypatch, caplog):
+    model = _fsdp_stub(**{fsdp.TEXT_ONLY_RUN_ATTR: True})
     monkeypatch.setattr(fsdp, "find_mtp_head", lambda wrapped: object())
     with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
         assert fsdp._install_early_head_reduce(model) is False
