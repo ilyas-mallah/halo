@@ -97,3 +97,7 @@ def test_an_evaluation_never_inherits_the_last_training_steps_warm_up():
         assert not fp8_linear.fp8_warmup()
     finally:
         fp8_linear.set_fp8_warmup(False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
