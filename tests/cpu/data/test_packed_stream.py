@@ -107,6 +107,17 @@ def test_the_file_is_the_stream_of_the_stock_batches(tmp_path, monkeypatch, stra
     assert ours == expected, f"the one call write is not pyarrow's stream of the same batches: first byte {first}"
 
 
+def test_a_file_that_cannot_be_mapped_is_written_with_pwrite_to_the_same_bytes(tmp_path, monkeypatch):
+    """The mapping is an optimisation: where it cannot be made the threads write their runs with pwrite, and the file is the same."""
+    documents = _documents(4_000, seed=8, empty_every=9)
+    pack_into_artifact(documents, str(tmp_path / "mapped"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4)
+    monkeypatch.setattr(packed_stream, "_map", lambda fd, size: None)
+    pack_into_artifact(documents, str(tmp_path / "written"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4)
+    mapped = (tmp_path / "mapped" / "train" / DATA_FILE).read_bytes()
+    written = (tmp_path / "written" / "train" / DATA_FILE).read_bytes()
+    assert mapped == written
+
+
 def test_a_failure_to_write_leaves_the_fork_tree_to_write(tmp_path, monkeypatch):
     """A refusal of the one call write packs with the fork tree to the same artifact."""
     documents = _documents(2_100, seed=3)
