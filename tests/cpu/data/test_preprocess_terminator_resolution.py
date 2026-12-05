@@ -17,7 +17,7 @@ from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import apply_tokenizer_overrides
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.model_loading.tokenizer_setup import sync_special_token_id
-from tests.common.models import GEMMA4_26B_A4B, GLM4_FLASH, GPT_OSS_20B_OPENAI, QWEN3_0_6B
+from tests.common.models import GEMMA4_26B_A4B, GLM4_FLASH, GPT_OSS_20B_OPENAI, NEMOTRON_3_5_LIGHTNING, QWEN3_0_6B
 from tests.common.open_turn_templates import GLM_ANSWER_CLOSER, GLM_CALL_CLOSER, load_open_turn_tokenizer
 from tests.common.tokenizers import (
     load_cached_config,
@@ -99,8 +99,8 @@ def test_a_raw_text_bake_reads_no_model_config(monkeypatch):
 
 
 def test_plain_text_rows_bake_through_the_direct_encode_without_the_model_config(monkeypatch):
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-    config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=128, mode="text", num_proc=1)
+    tokenizer = load_cached_tokenizer(NEMOTRON_3_5_LIGHTNING)
+    config = PreprocessingConfig(model_name_or_path=NEMOTRON_3_5_LIGHTNING, max_length=128, mode="text", num_proc=1)
     _make_the_model_config_unreadable(monkeypatch)
     _make_a_tokenization_pass_raise(monkeypatch)
     result = preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
