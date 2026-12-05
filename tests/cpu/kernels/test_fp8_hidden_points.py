@@ -16,6 +16,7 @@ from tests.cpu.kernels.test_fp8_linear import _scaled_mm
 
 ROWS = [1, 2, 3, 7, 15, 16, 17, 127, 128, 129, 1000, 1023, 2049, 4097]
 FP8_ERROR = 0.1
+DELAYED_FEW_ROWS_ERROR = 0.25
 LOGGER = "halo.kernels.lowp.fp8_linear"
 # The share the SFT row selects, and Qwen3-4B's k projection (the narrowest the stack converts).
 SHARE = 0.0016
@@ -73,10 +74,13 @@ def test_every_row_count_ends_finite_and_inside_the_fp8_error(card, monkeypatch,
     linear = _projection(64, 96, share=0.0 if mode == "plain" else SHARE, delayed=mode == "delayed")
     for call in range(2):
         got, expected = _step(linear, rows, seed=rows + call)
+        # A delayed split's second call takes its channels and scales from the first call's independent data, which one
+        # or two rows leave far from this call's column abs-maxes: 0.17 and 0.15 measured at 1 and 2 rows.
+        bound = DELAYED_FEW_ROWS_ERROR if mode == "delayed" and call and rows <= 2 else FP8_ERROR
         for actual, reference in zip(got, expected, strict=True):
             assert actual.shape == reference.shape
             assert torch.isfinite(actual.float()).all(), (mode, rows, call)
-            assert _error(actual, reference) < FP8_ERROR, (mode, rows, call)
+            assert _error(actual, reference) < bound, (mode, rows, call)
     assert len(card) >= 3, "the FP8 path ran"
     # every GEMM runs at an aligned row count where it has a row dimension
     padded = -(-rows // 16) * 16
@@ -165,13 +169,13 @@ def test_rows_the_real_cost_model_arms_run_fp8_and_stay_inside_the_fp8_error(car
 @pytest.mark.parametrize("where", ["forward", "backward"])
 def test_a_cublas_refusal_falls_back_with_one_warning_however_many_calls(card, monkeypatch, caplog, where):
     monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
-    accepted = {"calls": 0}
 
-    def refuse(*args, **kwargs):
-        accepted["calls"] += 1
-        if where == "forward" or accepted["calls"] % 3 != 1:
+    def refuse(a, b, *args, **kwargs):
+        # The forward multiplies (rows, 64) by (64, 96); either backward GEMM has another shape.
+        is_forward = a.shape[1] == 64 and b.shape[1] == 96
+        if where == "forward" or not is_forward:
             raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED when calling cublasLtMatmul")
-        return _scaled_mm(*args, **kwargs)
+        return _scaled_mm(a, b, *args, **kwargs)
 
     monkeypatch.setattr(torch, "_scaled_mm", refuse)
     linear = _projection(64, 96)
