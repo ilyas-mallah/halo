@@ -31,28 +31,6 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
-# Opt-in: record the shared expert after the routed branch, so autograd runs its backward first (see
-# ``_dispatch_compute_combine_shared``). Only the recording order changes; the flag below gates its one log line.
-_SHARED_AFTER_ROUTED = env_flag("HALO_SHARED_EXPERT_AFTER_ROUTED")
-_shared_after_routed_announced = False
-
-
-def _announce_shared_after_routed(side_stream: bool) -> None:
-    """One warning per process: whether the switch changes the order here or is a no-op."""
-    global _shared_after_routed_announced
-    if _shared_after_routed_announced:
-        return
-    _shared_after_routed_announced = True
-    if side_stream:
-        logger.warning(
-            "HALO_SHARED_EXPERT_AFTER_ROUTED=1: the shared expert is recorded after the routed branch on its side "
-            "stream, so its backward is launched first and overlaps the routed backward"
-        )
-    else:
-        logger.warning(
-            "HALO_SHARED_EXPERT_AFTER_ROUTED=1 changes nothing here: the shared expert does not run on a side stream "
-            "(HALO_EP_SHARED_OVERLAP off or no CUDA input) and already follows the routed branch"
-        )
 
 
 class EPMoELayerBase(
@@ -312,29 +290,16 @@ class EPMoELayerBase(
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
         side_stream = _SHARED_OVERLAP_ENABLED and flat.is_cuda
-        if _SHARED_AFTER_ROUTED:
-            _announce_shared_after_routed(side_stream)
         if side_stream:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
             current = torch.cuda.current_stream()
-            if _SHARED_AFTER_ROUTED:
-                # The shared expert is recorded after the routed branch, so its nodes run first in the backward and
-                # overlap the routed backward. It still starts at the point the layer input was ready, not after the
-                # combine: the event, not ``wait_stream``, is what the side stream waits on.
-                ready = torch.cuda.Event()
-                ready.record(current)
-                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-                side.wait_event(ready)
-                with torch.cuda.stream(side):
-                    shared = shared_fn()
-            else:
-                side.wait_stream(current)
-                with torch.cuda.stream(side):
-                    shared = shared_fn()
-                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            side.wait_stream(current)
+            with torch.cuda.stream(side):
+                shared = shared_fn()
+            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
             return routed + shared
