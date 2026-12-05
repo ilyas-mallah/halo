@@ -9,7 +9,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 from transformers import Mistral3Config, Mistral4Config, MistralConfig, modeling_flash_attention_utils
-from transformers.models.mistral4.modeling_mistral4 import Mistral4TopkRouter
+from transformers.models.mistral4 import modeling_mistral4
+from transformers.models.mistral4.modeling_mistral4 import Mistral4Attention, Mistral4TopkRouter
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -106,6 +107,23 @@ def test_chunked_scoring_off_is_logged(gate_log):
     assert "use_chunked_grpo_logprobs is off" in gate_log.text
 
 
+@pytest.fixture(autouse=True)
+def restore_attention_forward(monkeypatch):
+    """The trainer installs the query-scale skip on the class, for the whole process: put the stock forward back."""
+    monkeypatch.setattr(Mistral4Attention, "forward", Mistral4Attention.forward)
+
+
+@pytest.fixture
+def scale_calls(monkeypatch):
+    """The position ids each layer built the llama-4 query scale for."""
+    calls = []
+    build = modeling_mistral4.get_llama_4_attn_scale
+    monkeypatch.setattr(
+        modeling_mistral4, "get_llama_4_attn_scale", lambda *args: calls.append(args[0].max().item()) or build(*args)
+    )
+    return calls
+
+
 @pytest.fixture
 def flash_calls(monkeypatch):
     """Keep Transformers' dense/varlen dispatch and substitute only the final CUDA calls."""
@@ -143,10 +161,10 @@ def flash_calls(monkeypatch):
     return calls
 
 
-def _batch(tokenizer):
+def _batch(tokenizer, rows=ROWS):
     generator = torch.Generator().manual_seed(7)
     features = []
-    for row, (prompt, completion) in enumerate(ROWS):
+    for row, (prompt, completion) in enumerate(rows):
         tokens = torch.randint(3, len(tokenizer), (prompt + completion,), generator=generator).tolist()
         features.append(
             {
@@ -161,7 +179,7 @@ def _batch(tokenizer):
 
 
 @pytest.mark.parametrize(("family_name", "dtype"), [("mistral3", torch.float32), ("mistral4", torch.float64)])
-def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, record_property, family_name, dtype):
+def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, scale_calls, record_property, family_name, dtype):
     torch.manual_seed(0)
     tokenizer = make_offline_tokenizer()
     family, overrides, _, _ = ROW_POSITION_FAMILIES[family_name]
@@ -228,7 +246,13 @@ def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, record_prop
         )
 
     dense_loss, dense_routing, dense_grads = run(False)
+    assert scale_calls, "the dense rows build the query scale"
+    scale_calls.clear()
     packed_loss, packed_routing, packed_grads = run(True)
+    if family_name == "mistral4":
+        # The longest row (48 tokens) crosses the tiny rope's original maximum (32): the scale stays, and its positions
+        # are the packed rows' own, which restart.
+        assert scale_calls and max(scale_calls) == max(row_lengths) - 1
     torch.testing.assert_close(packed_loss, dense_loss, rtol=0, atol=2e-6)
     assert packed_grads.keys() == dense_grads.keys()
     assert any("experts.gate_up_proj" in name for name in packed_grads)
@@ -243,6 +267,18 @@ def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, record_prop
     record_property(
         "max_grad_delta", max((grad - packed_grads[name]).abs().max().item() for name, grad in dense_grads.items())
     )
+
+    # Rows all under the original maximum: the packed forward builds no scale, and scores what the dense rows do.
+    short_batch = _batch(tokenizer, tuple(row for row in ROWS if sum(row) <= 32))
+    short_losses, short_scale_calls = {}, {}
+    for pack in (False, True):
+        scale_calls.clear()
+        trainer._pack_mistral_rows = pack
+        model.zero_grad(set_to_none=True)
+        short_losses[pack] = trainer.compute_loss(model, short_batch).detach()
+        short_scale_calls[pack] = len(scale_calls)
+    assert short_scale_calls[False] > 0 and short_scale_calls[True] == 0, short_scale_calls
+    torch.testing.assert_close(short_losses[True], short_losses[False], rtol=0, atol=2e-6)
 
     model.eval()
     flash_calls.clear()
