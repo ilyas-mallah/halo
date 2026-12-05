@@ -64,14 +64,19 @@ description: >-
 
   On Hopper, AdamWBF16 steps up to 256 tensors a launch instead of one (HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0
   turns it off), equal to the per tensor launches on the CPU tests and on two H200 cases; a launch that fails logs a warning and steps single from
-  then on. The expert bias fold (HALO_EP_FOLD_EXPERT_BIAS), the expert layout selector (HALO_EP_LAYOUT) and a
-  quack varlen GEMM hybrid for the expert FFN (HALO_EP_QUACK_GEMM) are in the code and off by default; the quack
-  hybrid is not used. The data path carries the compiled raw text encoder carved to the o200k grammar
-  with its in process packer, which the SFT row does not reach.
+  then on. On Hopper the expert FFN runs on quack 0.6.4 varlen GEMMs (HALO_EP_QUACK_GEMM=auto, the default): the
+  gate and up GEMM carries the expert bias, the clamp and the GLU in its epilogue, down and the whole backward are
+  plain varlen GEMMs around the Triton GLU backward, and the layer runs with the expert activation recompute where
+  that is on. Every rank warms the kernels before the first step (the first rank of a node compiles, the others load
+  the cache); quack missing, another version, or a kernel that fails on any rank logs one ERROR and every rank keeps
+  the stock grouped GEMMs, and HALO_EP_QUACK_GEMM=off turns it off. The expert bias fold (HALO_EP_FOLD_EXPERT_BIAS)
+  and the expert layout selector (HALO_EP_LAYOUT) are in the code and off by default. The data path carries the
+  compiled raw text encoder carved to the o200k grammar with its in process packer, which the SFT row does not reach.
 
   The command below sets HALO_EP_PLACEMENT_WARMUP, because the code reads 0 (placement off) when it is unset, and
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, a launch setting of the allocator that lowers reserved memory
-  at 4096x5 (see the notes). Every other lever above is on by default and has its own env to switch it off.
+  at 4096x5 (see the notes). The quack GEMMs need no variable in the command: HALO_EP_QUACK_GEMM defaults to auto.
+  Every other lever above is on by default and has its own env to switch it off.
 
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
@@ -194,6 +199,7 @@ trajectories: []
 builds_on:         # anyone else's published work you reused. You only get credit for what you add on top.
   - "Liger Kernel 0.8.4 (LinkedIn, BSD 2 Clause, https://github.com/linkedin/Liger-Kernel): the fused linear cross entropy kernel the row's loss runs through; this entry makes it the gpt-oss default and adds the supervised row gather in front of it"
   - "DeepEP (DeepSeek, MIT, https://github.com/deepseek-ai/DeepEP): the expert parallel dispatch and combine of the base image; this entry changes which slot an expert sits in and not the exchange"
+  - "quack-kernels 0.6.4 (Tri Dao and the Dao-AILab authors, Apache-2.0, https://github.com/Dao-AILab/quack): the varlen grouped GEMM and the epilogue frontend the expert FFN runs on; it is in the judged Halo image, which the Dockerfile pins (ARG QUACK_VERSION=0.6.4 at line 125) and force reinstalls twice (lines 141 and 307), so nothing is installed at rerun; this entry adds the gpt-oss epilogue (bias, clamp, GLU), the plain varlen backward, the row count guards, the warm-up agreed across ranks and the recompute"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -215,10 +221,20 @@ notes: >-          # free form: anything else the judges should know
 
   Defaults of this head, each with an env that switches it off: HALO_EP_PLACEMENT_FIT=lpt, the gate credits (LPT 0.51
   and recompute 0.405 GiB per 1,024 tokens a rank, 80 percent of the measured savings), HALO_EP_RECOMPUTE_EXPERT_ACT=auto,
-  the Hopper AdamW many tensor launch, the fused linear cross entropy and the supervised row gather. Off by default and
-  in the code: the expert layout selector HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383), the
-  expert bias fold HALO_EP_FOLD_EXPERT_BIAS, the quack hybrid HALO_EP_QUACK_GEMM (it fell back to the stock kernels on
-  the Modal image), the ZeRO-2 shard group HALO_FSDP2_LAYERS_PER_UNIT and the slot table cache.
+  the Hopper AdamW many tensor launch, the fused linear cross entropy, the supervised row gather and the quack GEMMs
+  (HALO_EP_QUACK_GEMM=auto, HALO_EP_QUACK_RECOMPUTE=1). Off by default and in the code: the expert layout selector
+  HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383), the expert bias fold HALO_EP_FOLD_EXPERT_BIAS,
+  the ZeRO-2 shard group HALO_FSDP2_LAYERS_PER_UNIT and the slot table cache.
+
+  Quack GEMMs, single launch diagnostics, not a result: HF Jobs h200x8 job  on gptoss-final-c6
+  8adf0ca0 with HALO_EP_QUACK_GEMM=hybrid beside the twin with it off (the code path auto takes on Hopper), one launch a
+  side, tokens/s/GPU and peak allocated GiB: 8192x2 13,455 (83.16) without and 14,637 (85.33) with, a gain of 8.79
+  percent and +2.17 GiB; 4096x5 13,914 (98.11) without and 15,207 (101.36) with, 9.29 percent and +3.25 GiB. Step 1
+  loss moved by +0.052 and -0.031 percent and the mean loss of steps 2 on by +0.069 and -0.062 percent. The placement
+  gate adds the 2.97 GiB of interleaved weights to its line only while the layers run quack, and admits and refuses
+  the same points with them as without. The cold compile of the quack kernels (about 9 to 10 s, cached in
+  QUACK_CACHE_DIR, which halo points at HF_HOME or the temp dir when it is unset) happens in the first forward of the
+  first step, which is outside the kit's window (it starts at step 6). The run line needs no quack variable.
   Placement stays off until HALO_EP_PLACEMENT_WARMUP names a window, which the command sets to 4.
 
   Allocator setting in the run line: the command sets PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. The compare
@@ -233,8 +249,11 @@ notes: >-          # free form: anything else the judges should know
   the CPU tests: the expert activation recompute and the Hopper AdamW launch; the GPU equality of the recompute is not
   tested, and two GPU launches of one tree differ in the 4th digit of the printed loss. The expert bias fold (off by
   default) passed its GPU parity test, 6 of 6 equal checks on one H200. The full list of differences is in
-  competition/SUBMISSION.md. The quack kernels are present in the code, off by default (HALO_EP_QUACK_GEMM=off) and not
-  used; quack-kernels is Apache-2.0 if it is ever turned on.
+  competition/SUBMISSION.md. The quack GEMMs are not bitwise equal to the grouped GEMM they replace: the bias and the
+  GLU round once on the accumulator and the tile order differs. Their error against an fp32 reference is 0.66 to 1.0
+  times the stock path's on the micro benchmark (job ) and at most 0.0029 on the output and
+  0.0052 on a gradient on the production layer probe (job ). quack-kernels 0.6.4 is Apache-2.0
+  and part of the judged image.
 
   Provenance: the diff against base_commit also carries the entry's compiled encoder carved to the o200k grammar, its
   in process packer and one pass artifact write, and the data source changes behind them. The SFT row bakes its data
@@ -248,7 +267,11 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   new table. The four warm-up steps it counts cost launch time that sits outside the measured window. The recompute
   costs one extra GLU pass a layer, 0.62 percent of a step at 8192x2 on one launch each (13,300.01 against 13,383.18
   tokens/s/GPU), inside the spread of two launches of one arm. The credits come from one
-  launch at 8192x2, and 4096x5 was measured only with LPT and the recompute together. The bias fold is off by default
+  launch at 8192x2, and 4096x5 was measured only with LPT and the recompute together. The quack GEMMs hold an interleaved
+  copy of the gate and up weights for backward (132.7 MB a layer, 2.97 GiB over 24) and read +2.17 GiB (8192x2) and
+  +3.25 GiB (4096x5) of peak allocated over their twin in one launch a side on HF h200x8; they were measured on H200
+  only, with quack 0.6.4 only, and elsewhere or without quack the stock grouped GEMMs run. A quack launch that raises
+  in a backward pass is not caught. The bias fold is off by default
   and has no step rate on a device; its GPU parity test passed 6 of 6 on one H200. The data path changes are measured on the CPU rows only. The allocator
   setting was measured with the head only, never with the base side. Measured on H200 at 8 GPUs only.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
