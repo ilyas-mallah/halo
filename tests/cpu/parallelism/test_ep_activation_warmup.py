@@ -3,6 +3,7 @@
 combine while peers spin in DeepEP's barrier, whose budget bounds rank skew."""
 
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -54,6 +55,8 @@ class _RecordingLayer(StubEPLayerBase):
     def __init__(self, ep_size: int = 2):
         super().__init__()
         self.ep_size = ep_size
+        # The dispatch reads the placement warm-up window; 0 keeps the contiguous layout.
+        self.ep_config = SimpleNamespace(warmup_placement_steps=0)
         self.experts_per_rank = LOCAL_EXPERTS
         self.expert_tp_size = 1
         self._capture_routing = False
@@ -382,7 +385,7 @@ def test_every_backward_of_the_grouped_compute_runs_in_the_warm_up(monkeypatch, 
 @pytest.mark.parametrize("layout", ("ep1", "etp2"))
 def test_the_backward_check_fails_without_the_permute_warm_up(monkeypatch, layout):
     """A layer with no dispatch group warms only its GEMM, whose FFN runs no permute."""
-    monkeypatch.setattr(compute, "warm_permute_kernels", lambda *args: None)
+    monkeypatch.setattr(compute, "warm_permute_kernels", lambda *args, **kwargs: None)
     cold = _cold_backwards(monkeypatch, gemm_layer("qwen3_5_moe", layout, "defaults"))
     assert cold == {"MoEGatherPermute", "MoEWeightedUnpermute"}, cold
 
