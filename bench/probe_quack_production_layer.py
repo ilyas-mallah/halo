@@ -6,7 +6,7 @@ Per case it prints which path ran (fused epilogue, plain GEMM with bias, varlen 
 and the six gradients with an fp32 per group reference. Rows 1, E, 2M (5,760), 129 a group, 8192x2 (16,384 tokens, 65,536
 rows) and 4096x5 (20,480 tokens, 81,920 rows) at E=4 local experts and top_k 4, each with and without the recompute
 Function. Then the layer's own warm-up at the production width, the pinned ``RowVecLoad`` epilogue beside the guard, and
-the layer class's warm-up path with ``HALO_EP_QUACK_GEMM=hybrid``. Run: python bench/probe_quack_production_layer.py --out probe.json"""
+the layer class's warm-up path with ``HALO_EP_QUACK_GEMM=auto`` (the default). Run: python bench/probe_quack_production_layer.py --out probe.json"""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ import logging
 import os
 import time
 
-os.environ.setdefault("HALO_EP_QUACK_GEMM", "hybrid")
+os.environ.setdefault("HALO_EP_QUACK_GEMM", "auto")
 import torch
 
 from halo.kernels import quack_expert as qe
