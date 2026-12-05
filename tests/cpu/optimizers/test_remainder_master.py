@@ -432,6 +432,8 @@ def test_cuda_step_launches_the_remainder_kernel_with_five_tensors(monkeypatch):
     monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
     optimizer = AdamWBF16([("expert", expert), ("plain", plain)], **ROW_HYPERPARAMETERS)
     expert.grad, plain.grad = torch.zeros(2048).bfloat16(), torch.zeros(2048)
+    # The first fp32 launch is checked on copies (mistral-robust); that check is not under test here.
+    optimizer._fp32_verified = True
     optimizer.step()
 
     assert len(launches) == 2
