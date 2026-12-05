@@ -177,6 +177,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
+        if self._micro_batch_loss_weight is not None:
+            loss = loss * self._micro_batch_loss_weight
         return (loss, outputs) if return_outputs else loss
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:

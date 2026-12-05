@@ -105,10 +105,15 @@ def _count(batch: dict[str, torch.Tensor]) -> torch.Tensor:
     return (batch["labels"][:, 1:] != LABEL_IGNORE_INDEX).sum()
 
 
-def _trainer(tmp_path, family: str = LOOP, *, batch_rows: int = ROWS, plan: dict | None = None, **config):
+def _trainer(
+    tmp_path, family: str = LOOP, *, batch_rows: int = ROWS, plan: dict | None = None, mean_loss=None, **config
+):
     """A trainer on the tiny ``family``; the looped one carries the call plan callback, built from ``plan``'s keywords
-    over a roomy device."""
+    over a roomy device. ``mean_loss`` (a monkeypatch) makes the model's loss a token mean."""
     model = _model(family)
+    if mean_loss is not None:
+        # As the release's composite class: its forward takes no ``num_items_in_batch``, so its loss is a token mean.
+        mean_loss.setattr(type(model), "accepts_loss_kwargs", False, raising=False)
     args = SFTConfig(
         output_dir=str(tmp_path),
         use_cpu=True,
@@ -156,9 +161,10 @@ def inner_calls(monkeypatch):
     return seen
 
 
-def _step(trainer, batch) -> tuple[float, dict[str, torch.Tensor]]:
+def _step(trainer, batch, *, counted: bool = True) -> tuple[float, dict[str, torch.Tensor]]:
     trainer.model.zero_grad(set_to_none=True)
-    loss = trainer.training_step(trainer.model, dict(batch), _count(batch))
+    trainer.current_gradient_accumulation_steps = 1
+    loss = trainer.training_step(trainer.model, dict(batch), _count(batch) if counted else None)
     grads = {name: p.grad.clone() for name, p in trainer.model.named_parameters() if p.grad is not None}
     assert grads
     return float(loss), grads
@@ -173,44 +179,58 @@ def _worst_relative_gap(grads: dict, reference: dict) -> float:
 
 @pytest.mark.parametrize("family", ["qwen3", LOOP])
 @pytest.mark.parametrize("micro_rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("loss_kind", ["token sum", "token mean"])
 def test_split_step_is_the_unsplit_step_with_unequal_documents_padding_and_an_all_padding_row(
-    tmp_path, monkeypatch, inner_calls, family, micro_rows
+    tmp_path, monkeypatch, inner_calls, family, micro_rows, loss_kind
 ):
-    """Five rows over 1, 2, 3 and 4 rows a micro-batch: five slices, [2, 2, 1], [3, 2] and [4, 1]. The looped family
-    takes its rows from the call plan's context; the dense one, which has no call plan, is handed them."""
+    """Five rows over 1, 2, 3 and 4 rows a micro-batch: [1x5], [2,2,1], [3,2] and [4,1]. The looped family takes its
+    rows from the call plan's context; the dense one, which has no call plan, is handed them. Under a token mean the
+    model takes no count, so each slice's mean is weighed by its share of the supervised tokens and the all padding
+    row's slice does not run."""
+    mean = loss_kind == "token mean"
     _split_env(monkeypatch, 0)
-    whole = _trainer(tmp_path / "whole", family)
+    whole = _trainer(tmp_path / "whole", family, mean_loss=monkeypatch if mean else None)
     batch = _batch(whole)
-    loss, grads = _step(whole, batch)
+    loss, grads = _step(whole, batch, counted=not mean)
     assert len(inner_calls) == 1
 
     _split_env(monkeypatch, micro_rows)
-    split = _trainer(tmp_path / "split", family)
+    split = _trainer(tmp_path / "split", family, mean_loss=monkeypatch if mean else None)
+    assert split.model_accepts_loss_kwargs != mean
     if family == LOOP:
         assert split._micro_batch_rows == micro_rows
     else:
         split._micro_batch_rows = micro_rows
     inner_calls.clear()
-    split_loss, split_grads = _step(split, batch)
+    split_loss, split_grads = _step(split, batch, counted=not mean)
 
-    assert [part["input_ids"].shape[0] for part in inner_calls] == [
-        min(micro_rows, ROWS - start) for start in range(0, ROWS, micro_rows)
-    ]
+    starts = range(0, ROWS, micro_rows)
+    expected = [min(micro_rows, ROWS - start) for start in starts]
+    if mean:
+        supervised = (batch["labels"][:, 1:] != LABEL_IGNORE_INDEX).sum(dim=1).tolist()
+        expected = [
+            size for start, size in zip(starts, expected, strict=True) if sum(supervised[start : start + size])
+        ]
+    assert [part["input_ids"].shape[0] for part in inner_calls] == expected
     assert split_loss == pytest.approx(loss, rel=1e-5)
     assert _worst_relative_gap(split_grads, grads) < GRAD_TOLERANCE
 
 
 @pytest.mark.parametrize("family", ["qwen3", LOOP])
-def test_a_mean_of_micro_batch_means_would_move_the_loss_far_past_the_tolerance(tmp_path, monkeypatch, family):
-    """The token-weighted split holds only because every slice divides by the step's count: dividing each by its own
-    count moves the loss by far more than the tolerance above."""
+@pytest.mark.parametrize("loss_kind", ["token sum", "token mean"])
+def test_an_unweighted_sum_of_micro_batch_losses_would_move_the_loss_far_past_the_tolerance(
+    tmp_path, monkeypatch, family, loss_kind
+):
+    """The split holds only because every slice is weighed by the step's token count: a slice's own mean, or its sum
+    over its own count, moves the loss by far more than the tolerance above."""
+    mean = loss_kind == "token mean"
     _split_env(monkeypatch, 0)
-    trainer = _trainer(tmp_path, family)
+    trainer = _trainer(tmp_path, family, mean_loss=monkeypatch if mean else None)
     batch = _batch(trainer)
-    loss, _ = _step(trainer, batch)
+    loss, _ = _step(trainer, batch, counted=not mean)
     parts = [{name: value[start:stop] for name, value in batch.items()} for start, stop in ((0, 2), (2, ROWS))]
-    own_means = [float(trainer.training_step(trainer.model, dict(part), _count(part))) for part in parts]
-    assert abs(sum(own_means) / len(own_means) - loss) > 1e-3 * abs(loss)
+    own = [float(trainer.training_step(trainer.model, dict(part), _count(part))) for part in parts]
+    assert abs((sum(own) if mean else sum(own) / len(own)) - loss) > 1e-3 * abs(loss)
 
 
 @pytest.mark.parametrize(
@@ -323,14 +343,29 @@ def test_a_step_that_cannot_split_runs_whole_and_turns_the_split_off_for_the_run
     assert caplog.text.count("Micro-batch split off for the run") == 1 and "other_rows" in caplog.text
 
 
-def test_a_step_without_a_token_count_runs_whole_and_says_so(tmp_path, monkeypatch, inner_calls, caplog):
+def test_a_step_with_no_supervised_token_runs_whole_and_says_so(tmp_path, monkeypatch, inner_calls, caplog):
     _split_env(monkeypatch, 1)
-    trainer = _trainer(tmp_path)
+    trainer = _trainer(tmp_path, mean_loss=monkeypatch)
     batch = _batch(trainer)
+    batch["labels"] = torch.full_like(batch["labels"], LABEL_IGNORE_INDEX)
     trainer.current_gradient_accumulation_steps = 1
     with caplog.at_level(logging.WARNING, logger="halo.trainers.distributed_trainer"):
         trainer.training_step(trainer.model, batch, None)
-    assert len(inner_calls) == 1 and "num_items_in_batch" in caplog.text
+    assert len(inner_calls) == 1 and "no supervised token" in caplog.text
+
+
+def test_a_step_without_a_token_count_splits_under_the_mean_the_model_takes(tmp_path, monkeypatch, inner_calls):
+    """A model that takes the count and is handed none computes a token mean too, which the slices weigh the same."""
+    _split_env(monkeypatch, 0)
+    whole = _trainer(tmp_path / "whole")
+    batch = _batch(whole)
+    loss, grads = _step(whole, batch, counted=False)
+    _split_env(monkeypatch, 2)
+    split = _trainer(tmp_path / "split")
+    inner_calls.clear()
+    split_loss, split_grads = _step(split, batch, counted=False)
+    assert len(inner_calls) == 2  # the all padding row's slice does not run
+    assert split_loss == pytest.approx(loss, rel=1e-5) and _worst_relative_gap(split_grads, grads) < GRAD_TOLERANCE
 
 
 @pytest.mark.parametrize(

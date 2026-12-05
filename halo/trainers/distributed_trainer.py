@@ -89,7 +89,7 @@ from halo.trainers.construction.training_args_overrides import (
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
-from halo.trainers.loop.micro_batches import UnsplittableBatchError, split_batch_rows
+from halo.trainers.loop.micro_batches import UnsplittableBatchError, slice_token_weights, split_batch_rows
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
@@ -230,6 +230,8 @@ class DistributedTrainerMixin(
     # Rows of a micro-batch when the step splits (0: whole), and why a run that asked for the split keeps it whole.
     _micro_batch_rows: int = 0
     _micro_batch_off: str | None = None
+    # The share a micro-batch's token mean carries in the step's, read by a trainer's loss.
+    _micro_batch_loss_weight: float | None = None
     # A trainer's way around holding a frozen reference, named by every reference warning and refusal.
     REFERENCE_ALTERNATIVES: ClassVar[ReferenceAlternatives] = PREFERENCE_REFERENCE_ALTERNATIVES
 
@@ -678,8 +680,6 @@ class DistributedTrainerMixin(
             reasons.append("a router aux loss is added per forward")
         if self.label_smoother is not None or self.compute_loss_func is not None:
             reasons.append("the loss is not the model's token sum")
-        if not self.model_accepts_loss_kwargs:
-            reasons.append("the model's forward takes no num_items_in_batch")
         if reasons:
             self._turn_micro_batches_off("; ".join(reasons))
             return
@@ -707,16 +707,17 @@ class DistributedTrainerMixin(
             or input_ids.shape[0] <= self._micro_batch_rows
         ):
             return None
-        if num_items_in_batch is None:
-            self._turn_micro_batches_off("the step carries no token count (num_items_in_batch)")
-            return None
         return self._micro_batch_rows
 
     def _training_step_in_micro_batches(self, model, inputs, num_items_in_batch, rows: int):
-        """One optimizer step as consecutive slices of ``rows`` rows, each backward under the step's whole token count:
-        the summed loss and gradient are the whole step's up to float summation order."""
+        """One optimizer step as consecutive slices of ``rows`` rows; the summed loss and gradient are the whole step's up
+        to float summation order. A loss that divides a token sum by ``num_items_in_batch`` is given the step's count for
+        every slice; a model that takes none computes a token mean per slice, which each slice's share of the step's
+        supervised tokens weighs (a slice with none contributes nothing and does not run)."""
         try:
             slices = split_batch_rows(inputs, rows)
+            takes_count = self.model_accepts_loss_kwargs and num_items_in_batch is not None
+            shares = [None] * len(slices) if takes_count else slice_token_weights(inputs, rows)
         except UnsplittableBatchError as error:
             self._turn_micro_batches_off(str(error))
             return super().training_step(model, inputs, num_items_in_batch)
@@ -725,10 +726,14 @@ class DistributedTrainerMixin(
         warned, self._warned_empty_labels = self._warned_empty_labels, True
         losses = []
         try:
-            for part in slices:
+            for part, share in zip(slices, shares, strict=True):
+                if share == 0:
+                    continue
+                self._micro_batch_loss_weight = share
                 losses.append(super().training_step(model, part, num_items_in_batch))
         finally:
             self._warned_empty_labels = warned
+            self._micro_batch_loss_weight = None
         return sum(losses[1:], losses[0])
 
     def _warn_once_on_thin_memory_margin(self):
