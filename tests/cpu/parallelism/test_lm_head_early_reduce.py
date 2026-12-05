@@ -169,13 +169,18 @@ def test_the_switch_trains_bit_for_bit_like_the_stock_wrap(runs, case):
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
-def test_the_head_reduces_first_with_the_switch_and_last_without(runs, case):
+def test_the_head_reduces_first_with_the_switch_and_after_every_layer_unit_without(runs, case):
     for rank_runs in runs:
         stock, fast = _pair(rank_runs, case["name"])
         head = stock["head_numel"]
         for step in range(STEPS):
-            assert stock["orders"][step][-1] == head and stock["orders"][step].count(head) == 1, stock["orders"][step]
-            assert fast["orders"][step][0] == head and fast["orders"][step].count(head) == 1, fast["orders"][step]
+            before, after = stock["orders"][step], fast["orders"][step]
+            units = [size for size in before if size != head and size > head * 4]
+            assert before.count(head) == 1 and after.count(head) == 1, (before, after)
+            # Stock: the head's reduce comes with the root's final callback, behind every layer unit.
+            assert before.index(head) > max(i for i, size in enumerate(before) if size in units), before
+            # On: it starts before the first layer unit's.
+            assert after.index(head) < min(i for i, size in enumerate(after) if size in units), after
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
