@@ -10,6 +10,9 @@ import torch.distributed as dist
 
 # Number of warm-up steps whose routing loads are gathered to fit a per layer table; 0 keeps the contiguous layout.
 ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
+# Which fit lays the table: "lpt" (default, ``place_lpt`` with the rank load carried through the layers) or "greedy"
+# (the earlier per layer ``place_greedily``, kept for an A/B on one tree).
+ENV_FIT = "HALO_EP_PLACEMENT_FIT"
 _GIB = 1024**3
 
 
@@ -31,6 +34,12 @@ _FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS = 1.0
 # showed beside its own allocated peak is 22.3 GiB at 2,048x8 (132.6 reserved over 110.25 allocated), 16 percent of
 # the 140.4 GiB H200. A share of the card, not of the point, so nothing here is keyed on a shape.
 _RESERVE_SHARE_PERCENT = 16
+# What the line above gives back per 1,024 tokens once the table carries the rank load through the layers. The line was
+# fit on tables from ``place_greedily``, which hand rank 0 the hottest expert of every layer and held it 11.2 GiB
+# (0.70 a 1,024 tokens) over the contiguous layout at 16,384 tokens. ``place_lpt`` flattens the rank totals, so the
+# line should drop by about that much. Kept at 0.0, the gate unchanged, until a launch of this table at 8192x2 reads
+# the placed peak per rank: set it to (greedy peak - LPT peak) / 16 GiB, and not above it.
+_LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS = 0.0
 
 
 def _head_reserved_bytes(tokens: int, total: int, fused_head: bool) -> int:
@@ -39,6 +48,7 @@ def _head_reserved_bytes(tokens: int, total: int, fused_head: bool) -> int:
     ``total`` above it. Every shape at the same tokens per rank gets the same number, which is what makes the fit a
     function of the point rather than a lookup of the judged one."""
     per_1k = _HEAD_GIB_PER_1K_TOKENS - (_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS if fused_head else 0.0)
+    per_1k -= _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
     allocated = (_HEAD_FIXED_GIB + per_1k * tokens / 1024) * _GIB
     return int(allocated) + total * _RESERVE_SHARE_PERCENT // 100
 
@@ -65,6 +75,21 @@ def placement_warmup_steps() -> int:
     return max(0, int(os.environ.get(ENV_WARMUP, "0")))
 
 
+def placement_fit() -> str:
+    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``lpt`` unless it says ``greedy``."""
+    fit = os.environ.get(ENV_FIT, "lpt").strip().lower()
+    if fit not in ("lpt", "greedy"):
+        raise ValueError(f"{ENV_FIT} must be 'lpt' or 'greedy', got {fit!r}")
+    return fit
+
+
+def rank_loads(row: Sequence[int], loads: Sequence[float], ep_size: int) -> list[float]:
+    """Each rank's summed load under ``row`` (``slot -> expert``): the pairs it computes in a layer, and what its
+    saved activations of that layer scale with."""
+    per = len(row) // ep_size
+    return [sum(loads[expert] for expert in row[rank * per : (rank + 1) * per]) for rank in range(ep_size)]
+
+
 def place_greedily(loads: Sequence[float], ep_size: int) -> tuple[int, ...]:
     """``slot -> original expert id``: the busiest expert goes to the lightest rank, one expert a rank each round so
     every rank stays within one of the others, and a rank's experts keep their original id order inside its block of
@@ -82,6 +107,51 @@ def place_greedily(loads: Sequence[float], ep_size: int) -> tuple[int, ...]:
                 expert = todo.pop(0)
                 held[rank].append(expert)
                 carried[rank] += loads[expert]
+    return tuple(expert for rank in held for expert in sorted(rank))
+
+
+def place_lpt(loads: Sequence[float], ep_size: int, carried: Sequence[float] | None = None) -> tuple[int, ...]:
+    """``slot -> original expert id``, in two steps that fix the two costs separately. The layer's step time is its
+    busiest rank, so the experts are first cut into ``ep_size`` groups of equal count with the least busiest group
+    (longest processing time first, then pair swaps out of the busiest group). The activations a rank saves are the sum
+    of its layers, and a group may sit on any rank, so the groups are then matched to the ranks heaviest group to the
+    rank with the least ``carried`` load (the sum of the layers placed before), which keeps the rank totals flat. Every
+    tie breaks on the lower index, so ranks that all-reduced the same ``loads`` compute the same table."""
+    num_experts = len(loads)
+    if num_experts % ep_size != 0:
+        raise ValueError(f"expert count ({num_experts}) must divide by ep_size ({ep_size})")
+    per = num_experts // ep_size
+    carried = [0.0] * ep_size if carried is None else list(carried)
+    if len(carried) != ep_size:
+        raise ValueError(f"carried load must hold one value per rank ({ep_size}), got {len(carried)}")
+    groups, weight = [[] for _ in range(ep_size)], [0.0] * ep_size
+    for expert in sorted(range(num_experts), key=lambda e: (-loads[e], e)):
+        group = min((g for g in range(ep_size) if len(groups[g]) < per), key=lambda g: (weight[g], g))
+        groups[group].append(expert)
+        weight[group] += loads[expert]
+    # Each swap lowers the sum of squared group weights, so the pass ends; the cap only bounds the work.
+    for _ in range(4 * num_experts):
+        busiest = max(range(ep_size), key=lambda g: (weight[g], -g))
+        best = None
+        for other in range(ep_size):
+            for i, hot in enumerate(groups[busiest]):
+                for j, cold in enumerate(groups[other]):
+                    shift = loads[hot] - loads[cold]
+                    if other != busiest and shift > 0 and weight[other] + shift < weight[busiest]:
+                        peak = max(weight[busiest] - shift, weight[other] + shift)
+                        if best is None or peak < best[0]:
+                            best = (peak, other, i, j, shift)
+        if best is None:
+            break
+        _, other, i, j, shift = best
+        groups[busiest][i], groups[other][j] = groups[other][j], groups[busiest][i]
+        weight[busiest] -= shift
+        weight[other] += shift
+    ranks = sorted(range(ep_size), key=lambda r: (carried[r], r))
+    heaviest = sorted(range(ep_size), key=lambda g: (-weight[g], g))
+    held = [None] * ep_size
+    for rank, group in zip(ranks, heaviest, strict=True):
+        held[rank] = groups[group]
     return tuple(expert for rank in held for expert in sorted(rank))
 
 

@@ -22,6 +22,11 @@ fits under 95% of its device capacity. A refusal clears the warmup routing count
 optimizer rows. The gate logs the decision and compares the predicted device peak with the first gated step's
 allocated and reserved peaks through backward.
 
+The fit is longest-processing-time first per layer: it cuts the 32 experts into 8 equal groups with the least busy
+busiest group, then gives the heaviest group to the rank that carries the least load from the layers before it, so
+every rank holds about the same saved activations over the 24 layers. `HALO_EP_PLACEMENT_FIT=greedy` restores the
+earlier per layer fit that handed the hottest expert of every layer to rank 0.
+
 ## Packing needs a flash backend
 
 `select_data_collator` refuses `packing: true` on eager, SDPA and flex attention for this family.
