@@ -199,11 +199,13 @@ def main() -> None:
     parser.add_argument("--json")
     args = parser.parse_args()
     dtypes = {"bf16": torch.bfloat16, "fp32": torch.float32}
-    results = [
-        parity(rows, dtypes[name], chunk_mem_const=args.chunk_mem_const) for name in args.dtype for rows in args.rows
-    ]
+    results = []
+    for name in args.dtype:
+        for rows in args.rows:
+            results.append(parity(rows, dtypes[name], chunk_mem_const=args.chunk_mem_const))
+            print(f"done {name} {rows} rows", flush=True)
     text = json.dumps(results, indent=1)
-    print(text)
+    print(text, flush=True)
     if args.json:
         with open(args.json, "w") as handle:
             handle.write(text)
