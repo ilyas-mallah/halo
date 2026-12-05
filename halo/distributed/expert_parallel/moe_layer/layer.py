@@ -7,9 +7,11 @@ import contextlib
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -20,9 +22,17 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
+from halo.distributed.expert_parallel.placement import (
+    ExpertPlacement,
+    block_totals,
+    match_blocks_to_ranks,
+    place_greedily,
+)
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.histogram import accumulate_bincount
+from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -138,6 +148,8 @@ class EPMoELayerBase(
         self.expert_start = ep_config.expert_start_idx
         self.expert_end = ep_config.expert_end_idx
         self.hidden_dim = hidden_dim
+        # Warm-up routing accumulators: the per expert load this rank dispatched, filled while the fit is still open.
+        self._placement_loads: torch.Tensor | None = None
 
         self.expert_tp_size = ep_config.expert_tp_size
         self.expert_tp_rank = ep_config.expert_tp_rank
@@ -185,6 +197,15 @@ class EPMoELayerBase(
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+
+    def apply_placement(self, placement: ExpertPlacement, optimizer) -> None:
+        """Move this layer's expert rows and their optimizer rows to ``placement``, then route by its slots. The rows
+        move first and the table arms after, so no forward sees one without the other."""
+        if self._placement is not None:
+            return
+        self.redistribute_expert_rows(placement, optimizer)
+        self._placement = placement
+        self._placement_loads = None
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -317,9 +338,17 @@ class EPMoELayerBase(
 
         self._record_expert_load(experts)
 
+        if self._placement is None and self.ep_config.warmup_placement_steps > 0 and counts_toward_expert_load():
+            # The fit counts the router's own ids, before the remap below moves them.
+            self._placement_loads = accumulate_bincount(self._placement_loads, experts, self.num_experts)
+
         if self._capture_routing:
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+        if self._placement is not None:
+            # After the load record and the capture, which keep the router's id space; from here an id is a slot.
+            experts = self._placement.slot_ids(experts)
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything
@@ -367,3 +396,55 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+@dataclass(frozen=True)
+class LayerFit:
+    """One layer's fitted row and the stage wide loads it came from."""
+
+    layer: EPMoELayerBase
+    counts: tuple[float, ...]
+    row: tuple[int, ...]
+
+
+def fit_expert_placement(layers: list[EPMoELayerBase]) -> list[LayerFit]:
+    """COLLECTIVE over every rank, at an optimizer boundary: each layer's loads are summed over the stage (replicas of
+    an expert share one table), fitted by :func:`place_greedily`, and the rank blocks of layers taken in order are
+    matched to ranks by the load carried so far. A layer that recorded no routing is left unplaced. Moves nothing."""
+    fits: list[LayerFit] = []
+    carried: dict[int, list[float]] = {}
+    for layer in layers:
+        if layer._placement is not None or layer.ep_size <= 1 or layer.ep_config.dispatch_ep_group is None:
+            continue
+        loads = layer._placement_loads
+        if loads is None:
+            loads = torch.zeros(layer.num_experts, device=next(layer.parameters()).device)
+        dist.all_reduce(loads, group=layer.ep_config.dp_scope_group)
+        counts = tuple(loads.cpu().tolist())
+        if any(counts):
+            row = place_greedily(counts, layer.ep_size)
+            row = match_blocks_to_ranks(row, counts, carried.setdefault(layer.ep_size, [0.0] * layer.ep_size))
+            fits.append(LayerFit(layer, counts, row))
+    return fits
+
+
+def rank_loads(fits: list[LayerFit]) -> tuple[float, float]:
+    """This rank's load summed over the fitted layers, as ``(contiguous, placed)``: what its activations follow."""
+    stock = placed = 0.0
+    for fit in fits:
+        layer = fit.layer
+        stock += block_totals(range(layer.num_experts), fit.counts, layer.ep_size)[layer.ep_rank]
+        placed += block_totals(fit.row, fit.counts, layer.ep_size)[layer.ep_rank]
+    return stock, placed
+
+
+def apply_expert_placement(fits: list[LayerFit], optimizer) -> None:
+    """COLLECTIVE: move every fitted layer's rows. Meant to follow an admitted plan, so nothing here may refuse."""
+    for fit in fits:
+        fit.layer.apply_placement(ExpertPlacement(fit.row, fit.layer.ep_size), optimizer)
+
+
+def drop_expert_placement_fit(layers: list[EPMoELayerBase]) -> None:
+    """Free the recorded loads of layers that stay contiguous."""
+    for layer in layers:
+        layer._placement_loads = None
