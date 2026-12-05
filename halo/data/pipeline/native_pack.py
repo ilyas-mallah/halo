@@ -32,6 +32,9 @@ def _load(path: str) -> ctypes.CDLL:
     lib = load_library(Path(path))
     p, i32, i64 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64
     lib.native_pack_bfd.restype, lib.native_pack_bfd.argtypes = i64, [p, p, i64, i32, p, p, p]
+    lib.native_pack_plan.restype, lib.native_pack_plan.argtypes = i64, [p, i64, i32, p, p]
+    lib.native_pack_write.restype = i64
+    lib.native_pack_write.argtypes = [ctypes.c_int, p, p, p, p, i64, p, i64]
     return lib
 
 
