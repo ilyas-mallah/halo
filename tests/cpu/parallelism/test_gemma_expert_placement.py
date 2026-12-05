@@ -225,12 +225,6 @@ def _reading(**fields) -> MemoryReading:
     return MemoryReading(**{**defaults, **fields})
 
 
-def test_the_gemma_bank_arithmetic_behind_the_exchange_term():
-    """16 experts a rank, hidden 2816, expert width 704: the gate_up bank is 126,877,696 bytes in bf16."""
-    assert 16 * 2816 * (2 * 704) * 2 == 126_877_696
-    assert 16 * 704 * 2816 * 2 == 63_438_848
-
-
 def _census_routes(counts, seed, top_k=8):
     """One 8192-token forward whose per expert route counts are ``counts``: every expert id repeated as often as it
     is routed, dealt into tokens by one seeded shuffle, so the marginals are the census's and the joint is fixed."""

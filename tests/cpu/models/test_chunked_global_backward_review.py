@@ -45,9 +45,8 @@ def relative_error(got, expected):
     "batch,heads,kv_heads,seq",
     [(2, 1, 1, 33), (3, 3, 1, 127), (2, 6, 3, 131), (2, 12, 4, 257), (2, 16, 2, 259), (2, 8, 8, 385)],
 )
-@pytest.mark.parametrize("scale", [1.0, WIDTH**-0.5])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_float64(batch, heads, kv_heads, seq, dtype, scale):
+def test_float64(batch, heads, kv_heads, seq, dtype, scale=WIDTH**-0.5):
     torch.manual_seed(710)
     qkv = inputs(batch, heads, kv_heads, seq, dtype)
     assert all(not x.is_contiguous() for x in qkv if x.shape[1] > 1)

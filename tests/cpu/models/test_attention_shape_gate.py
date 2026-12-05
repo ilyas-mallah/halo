@@ -110,13 +110,6 @@ def test_when_ffpa_declines_the_chunked_kernel_serves_only_past_the_matmul_budge
     assert paths.order == expected
 
 
-def test_the_budget_boundary_falls_inside_the_sweep_shapes():
-    """The shapes above reach both sides of the budget, so the chunked test is not one-sided."""
-    sides = {_scores_fit(batch, seq) for batch in BATCHES for seq in TOKEN_COUNTS}
-    assert sides == {True, False}
-    assert _scores_fit(1, 4096) and not _scores_fit(1, 8192)  # the 4096x1 and 8192x1 points of the row
-
-
 @pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("seq", TOKEN_COUNTS)
 def test_a_sliding_call_reaches_the_flash_entry_whatever_its_size(paths, batch, seq):

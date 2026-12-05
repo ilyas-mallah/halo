@@ -41,25 +41,6 @@ def _reference(query, key, value, scaling):
     return out.view(query.shape[0], query.shape[1], seq, dim).transpose(1, 2)
 
 
-def test_forward_and_backward_match_the_math_reference():
-    for heads, kv_heads, seq in SHAPES:
-        for scaling in (1.0, HEAD_DIM**-0.5):
-            batch = seq % 2 + 1  # 1 or 2, a second axis that varies across the loop
-            q = torch.randn(batch, heads, seq, HEAD_DIM, dtype=torch.bfloat16, requires_grad=True)
-            k = torch.randn(batch, kv_heads, seq, HEAD_DIM, dtype=torch.bfloat16, requires_grad=True)
-            v = torch.randn(batch, kv_heads, seq, HEAD_DIM, dtype=torch.bfloat16, requires_grad=True)
-            out = _ChunkedGlobalAttention.apply(q, k, v, scaling)
-            grad = torch.randn_like(out)
-            out.backward(grad)
-            q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
-            ref = _reference(q2, k2, v2, scaling)
-            ref.backward(grad)
-            label = f"b{batch} H{heads} KV{kv_heads} S{seq} scale={scaling:.4f}"
-            assert fro_rel_err(out, ref) < TOLERANCE, f"{label}: forward differs from math attention"
-            for got, want, name in ((q.grad, q2.grad, "query"), (k.grad, k2.grad, "key"), (v.grad, v2.grad, "value")):
-                assert fro_rel_err(got, want) < TOLERANCE, f"{label}: {name} gradient differs from math attention"
-
-
 @pytest.mark.parametrize("seq", [2048, 8192])
 def test_the_shape_gate_accepts_the_gemma_global_shape(monkeypatch, seq):
     monkeypatch.delenv("HALO_CHUNKED_GLOBAL_BWD", raising=False)

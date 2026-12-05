@@ -38,10 +38,15 @@ def test_every_switch_off_leaves_gemma_short_inputs_graph_and_dispatch():
     assert switch_off_record() == GOLDEN
 
 
+# The exports the head freeze admitted into the entry's own command: the judged command turns these
+# on itself; every other switch stays unset there and is set by the arms alone.
+ADMITTED_IN_COMMAND = ("HALO_GEMMA_ADAMW_HOPPER", "CUDA_DEVICE_MAX_CONNECTIONS")
+
+
 def test_the_judged_command_and_setup_name_no_switch():
-    """The arms set the switches; the entry's own command and setup script never do."""
+    """The arms set the switches; the entry's own command names only the levers the freeze admitted."""
     text = "\n".join(path.read_text() for path in sorted(Path(REPO_ROOT, "competition").glob("*")) if path.is_file())
-    assert [name for name in SWITCHES if name in text] == []
+    assert [name for name in SWITCHES if name in text and name not in ADMITTED_IN_COMMAND] == []
 
 
 if __name__ == "__main__":

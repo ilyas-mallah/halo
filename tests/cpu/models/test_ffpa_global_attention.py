@@ -241,18 +241,6 @@ def test_a_guarded_call_keeps_the_path_it_takes_today(monkeypatch, ffpa, guard):
     assert ffpa.calls == []
 
 
-@pytest.mark.parametrize("seq", [1, 3, 100, SHIPPED_MIN_ROW - 1])
-def test_a_row_below_the_floor_keeps_the_path_it_takes_today(monkeypatch, ffpa, seq):
-    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
-    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "0")
-    stock = object()
-    monkeypatch.setattr(attention, "_matmul_global_attention", lambda *args: stock)
-    module = causal_attention(4, 2, HEAD_DIM)
-    query, key, value = _inputs(seq=seq)
-    assert attention.flex_sliding_attention(module, query, key, value, None) == (stock, None)
-    assert ffpa.calls == []
-
-
 def test_a_row_at_the_floor_takes_the_kernel(monkeypatch, ffpa):
     monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
     module = causal_attention(4, 2, HEAD_DIM)

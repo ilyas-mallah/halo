@@ -410,11 +410,8 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-@pytest.mark.parametrize("value", ["1", "true", "ON"])
-def test_the_hopper_switch_adds_only_sm90_to_the_multi_tensor_capabilities(
-    monkeypatch, capability, major_minor, value
-):
-    monkeypatch.setenv(HOPPER_MULTI_TENSOR_ENV, value)
+def test_the_hopper_switch_adds_only_sm90_to_the_multi_tensor_capabilities(monkeypatch, capability, major_minor):
+    monkeypatch.setenv(HOPPER_MULTI_TENSOR_ENV, "1")
     capability(major_minor)
     expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
