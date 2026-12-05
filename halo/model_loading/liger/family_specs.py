@@ -5,6 +5,7 @@ model."""
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -124,6 +125,15 @@ class LigerFamilySpec:
 
 MISTRAL4_NATIVE_RMSNORM_ENV = "HALO_MISTRAL_NATIVE_RMSNORM"
 
+_SFT_ENTRY_SCRIPT = "scripts/training/sft.py"
+
+
+def _sft_entry_in_argv() -> bool:
+    """Whether this process was started for the SFT trainer: the benchmark's ``recording.py`` imports this module
+    before the entry's own code runs, so the entry's path rides ``sys.argv`` — argument 1 under that wrapper,
+    ``argv[0]`` on a direct launch."""
+    return any(arg.endswith(_SFT_ENTRY_SCRIPT) for arg in sys.argv)
+
 
 def mistral4_rms_norm_kernel() -> _RmsNormKernel:
     """The norm kernel of the Mistral 4 spec: torch's fused ``F.rms_norm`` (``native``) under the same llama casting
@@ -134,9 +144,12 @@ def mistral4_rms_norm_kernel() -> _RmsNormKernel:
     activations one ulp apart reroute top 4 of 128 experts) and with it the step 1 loss, +0.0008 there with the grad
     norm 2.2778 against 2.8662, so a run on it needs its own loss band check. The two agree to bf16 rounding, not to
     the bit: Liger and torch reduce the fp32 sum of squares and take the reciprocal root in their own order, so a few
-    activations land one bf16 ulp apart. Read once, when this module imports; torch without ``F.rms_norm`` keeps
+    activations land one bf16 ulp apart. Off by default on the SFT trainer and on for the offline GRPO path: the
+    benchmark's ``recording.py`` imports this module before the entry's first line, so the SFT entry's path riding
+    ``sys.argv`` marks the process, and that row's loss checks are the base's, so its forward must stay Liger and bit
+    identical; an explicit value still wins. Read once, when this module imports; torch without ``F.rms_norm`` keeps
     Liger and says so."""
-    if not env_flag(MISTRAL4_NATIVE_RMSNORM_ENV, default=True):
+    if not env_flag(MISTRAL4_NATIVE_RMSNORM_ENV, default=not _sft_entry_in_argv()):
         return "liger"
     if not hasattr(functional, "rms_norm"):
         logger.warning(

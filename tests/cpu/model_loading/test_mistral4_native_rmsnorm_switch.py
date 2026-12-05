@@ -22,12 +22,15 @@ from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 
-def _spec_kernel_in_a_fresh_process(value: str | None) -> str:
-    """The Mistral 4 spec's ``rms_norm_kernel`` as a process importing the module with the switch at ``value``."""
+def _spec_kernel_in_a_fresh_process(value: str | None, argv: list[str] | None = None) -> str:
+    """The Mistral 4 spec's ``rms_norm_kernel`` as a process importing the module with the switch at ``value``, its
+    ``sys.argv`` set to ``argv`` when given (the shape the entry's launch leaves in the process)."""
     env = {key: item for key, item in os.environ.items() if key != MISTRAL4_NATIVE_RMSNORM_ENV}
     if value is not None:
         env[MISTRAL4_NATIVE_RMSNORM_ENV] = value
+    prologue = "" if argv is None else f"import sys; sys.argv = {argv!r};"
     code = (
+        f"{prologue}"
         "from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS as S;"
         "print(next(s for s in S if 'mistral4' in s.model_types).rms_norm_kernel)"
     )
@@ -44,6 +47,21 @@ def _spec_kernel_in_a_fresh_process(value: str | None) -> str:
 )
 def test_the_spec_takes_the_native_norm_unless_the_switch_is_off(value, kernel):
     assert _spec_kernel_in_a_fresh_process(value) == kernel
+
+
+def test_the_sft_entry_resolves_liger_and_the_offline_entry_native():
+    """The judged rows run their entries in process through ``scripts/benchmarks/reference/recording.py``, which
+    imports this module before the entry's first line, so the entry's path rides ``sys.argv``: the SFT row — judged
+    on the base's loss bands with no kit pair — builds the bit-equal Liger norm on both launch shapes, the offline
+    GRPO row keeps the native one, and an explicit ``1`` still wins on the SFT path."""
+    recording = str(REPO_ROOT / "scripts/benchmarks/reference/recording.py")
+    wrapped = [recording, "scripts/training/sft.py", "row.yaml"]
+    direct = [str(REPO_ROOT / "scripts/training/sft.py"), "row.yaml"]
+    offline = [recording, "scripts/training/grpo/offline.py", "row.yaml"]
+    assert _spec_kernel_in_a_fresh_process(None, argv=wrapped) == "liger"
+    assert _spec_kernel_in_a_fresh_process(None, argv=direct) == "liger"
+    assert _spec_kernel_in_a_fresh_process(None, argv=offline) == "native"
+    assert _spec_kernel_in_a_fresh_process("1", argv=wrapped) == "native"
 
 
 def test_the_default_spec_is_the_native_one():
