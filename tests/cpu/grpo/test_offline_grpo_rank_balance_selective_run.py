@@ -11,6 +11,7 @@ groups, lengths cut to an eighth and the budget's bytes a token multiplied by te
 once off. Each step's choice counts what the backbone is then given, the deal lowers the widest rank every step, and
 the dealt run takes the selective checkpoint on more steps."""
 
+import functools
 import json
 import os
 from unittest import mock
@@ -20,6 +21,8 @@ import torch
 import torch.distributed as dist
 from datasets import Dataset
 
+import halo.distributed.fsdp as fsdp
+from halo.distributed.mesh import build_dp_mesh
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.trainers.grpo.offline import selective_checkpoint_budget as budget_module
@@ -169,9 +172,10 @@ BYTES_MULTIPLE = 10
 GLOO_TIMEOUT_S = 300
 
 
-def _fits_series(widest: tuple[int, ...] | list[int]) -> list[bool]:
+def _fits_series(widest: tuple[int, ...] | list[int], card_share: float = BUDGET_FRACTION) -> list[bool]:
     """The policy of each step by the budget's arithmetic through the real ``choose``, a stock step the reference."""
     budget = _planner_budget()
+    budget.card_share = card_share
     chosen = []
     for step, tokens in enumerate(widest, start=1):
         chosen.append(budget.choose(tokens))
@@ -180,24 +184,28 @@ def _fits_series(widest: tuple[int, ...] | list[int]) -> list[bool]:
     return chosen
 
 
-def test_the_dealt_widest_rank_of_the_recorded_run_fits_more_steps(monkeypatch):
+# Steps 6 to 100 that take the selective checkpoint at the card share, of the 95 measured: (sampler's widest rank, dealt).
+RECORDED_WINDOW_COUNTS = {0.93: (92, 95), 0.90: (84, 95), 0.88: (47, 94)}
+
+
+@pytest.mark.parametrize("card_share", sorted(RECORDED_WINDOW_COUNTS, reverse=True))
+def test_the_dealt_widest_rank_of_the_recorded_run_fits_more_steps(monkeypatch, card_share):
     monkeypatch.setattr(budget_module, "rank_max", lambda values: list(values))
     assert len(RECORDED_DEALT_WIDEST_RANK) == len(RECORDED_WIDEST_RANK) == 100
     assert max(RECORDED_WIDEST_RANK) == 6543 and max(RECORDED_DEALT_WIDEST_RANK) == 4645, "the census's two numbers"
     assert all(a <= b for a, b in zip(RECORDED_DEALT_WIDEST_RANK, RECORDED_WIDEST_RANK, strict=True))
-    sampled, dealt = _fits_series(RECORDED_WIDEST_RANK), _fits_series(RECORDED_DEALT_WIDEST_RANK)
+    sampled = _fits_series(RECORDED_WIDEST_RANK, card_share)
+    dealt = _fits_series(RECORDED_DEALT_WIDEST_RANK, card_share)
     window = slice(MEASURED_FROM_STEP - 1, None)
-    counts = {
-        "sampler": (sum(sampled), sum(sampled[window])),
-        "dealt": (sum(dealt), sum(dealt[window])),
-        "sampler refused": [step for step, ok in enumerate(sampled, start=1) if not ok],
-        "dealt refused": [step for step, ok in enumerate(dealt, start=1) if not ok],
-    }
-    print("recorded series, steps selective (all 100, steps 6 to 100):", json.dumps(counts))
-    assert counts["sampler"] == (95, 92) and counts["dealt"] == (99, 95)
-    assert counts["dealt refused"] == [1], "only the first step, which has no stock reading, runs stock"
-    assert all(ok for ok in dealt[window]), "every measured step takes the selective checkpoint"
-    assert set(counts["sampler refused"]) >= {56, 60, 87}, "the sampler's widest steps (over 6,200 tokens) are refused"
+    counts = (sum(sampled[window]), sum(dealt[window]))
+    print(
+        f"recorded series, card share {card_share}: steps 6 to 100 selective, sampler {counts[0]}, dealt {counts[1]} of 95"
+    )
+    assert counts == RECORDED_WINDOW_COUNTS[card_share]
+    if card_share >= 0.90:
+        assert counts[1] == 95, "every measured step takes the selective checkpoint on the dealt rows"
+    assert not dealt[0], "step 1 has no stock reading"
+    assert [step for step, ok in enumerate(sampled, start=1) if not ok][:2] == [1, 2]
 
 
 def _recorded_dataset() -> Dataset:
@@ -231,6 +239,7 @@ def _train_arm(output_dir: str, balance: bool) -> dict:
     allocator = _RunAllocator()
     tokenizer = make_offline_tokenizer()
     with (
+        mock.patch.object(fsdp, "build_dp_mesh", functools.partial(build_dp_mesh, device_type="cpu")),
         mock.patch.object(unpadded_rows, "reject_unpackable_model", lambda model, attn_impl: None),
         mock.patch.object(budget_module, "CUDA_MEMORY", allocator.reader()),
         mock.patch.object(budget_module, "_device_total_bytes", lambda: CARD),
