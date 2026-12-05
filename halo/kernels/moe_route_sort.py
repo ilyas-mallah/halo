@@ -10,7 +10,6 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
-from halo.kernels.triton_launch import install_cached_launch
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -38,7 +37,6 @@ def _block_slots(experts_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.co
 
 
 # The row, block and slot counts change every dispatch; see ``fused_glu._glu_fwd_kernel``.
-@install_cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _histogram_kernel(
     experts_ptr,
@@ -56,7 +54,6 @@ def _histogram_kernel(
     tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
 
-@install_cached_launch
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
     hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
@@ -85,7 +82,6 @@ def _scan_kernel(
     tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
 
 
-@install_cached_launch
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
 def _place_kernel(
     experts_ptr,

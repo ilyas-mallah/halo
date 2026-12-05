@@ -9,10 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.triton_launch import install_cached_launch
 
-
-@install_cached_launch
 @triton.jit(do_not_specialize=["rows", "scale", "epsilon"])
 def _gate_weights_kernel(
     scores_ptr,

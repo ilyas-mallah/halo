@@ -8,7 +8,6 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
-from halo.kernels.triton_launch import install_cached_launch
 
 _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
@@ -16,7 +15,6 @@ _SMALL_INDEX_ROWS = 16
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
-@install_cached_launch
 @triton.jit(do_not_specialize=["n_src"])
 def _gather_reduce_kernel(
     src_ptr,
@@ -46,7 +44,6 @@ def _gather_reduce_kernel(
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
-@install_cached_launch
 @triton.jit(do_not_specialize=["grad_out_stride", "weight_grad"])
 def _weighted_unpermute_bwd_kernel(
     grad_out_ptr,
