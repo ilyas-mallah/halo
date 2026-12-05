@@ -175,7 +175,6 @@ _EXPECTED = {
         "sft_fp8_outlier_share": "0.0016",
         "sft_fp8_retain_weight_transpose": "False",
         "sft_fp8_share_activation_cast": "False",
-        "sft_fp8_tied_head": "'off'",
         "sft_fp8_warmup_steps": "1",
         "system_prompt": "None",
         "train_on_completions_only": "True",

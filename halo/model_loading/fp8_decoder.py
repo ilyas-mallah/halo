@@ -14,9 +14,8 @@ import torch.nn as nn
 from transformers import PreTrainedModel
 
 from halo.kernels.lowp.fp8_cast import MIN_CAPABILITY, supported_capability
-from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear, SharedActivationCast
+from halo.kernels.lowp.fp8_linear import FP8Linear, SharedActivationCast
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS, OUTLIER_SPLIT_PROJECTIONS
-from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.models.introspection.module_tree import decoder_layers
 
 GROUPS = ("off", "auto", "attention", "mlp", "all")
@@ -126,18 +125,6 @@ def install_fp8_linears(
             outlier_share=outlier_share if linear in split else 0.0,
         )
     return len(projections)
-
-
-def install_fp8_tied_head(model: PreTrainedModel, *, fp8_backward: bool, weight_grad_only: bool = False) -> None:
-    """Retype the output module and keep its weight shared with the input embedding."""
-    if fused_loss_applied(model.config):
-        raise ValueError("SFT FP8 on the tied head requires fused_linear_cross_entropy to be off.")
-    head = model.get_output_embeddings()
-    embedding = model.get_input_embeddings()
-    if not isinstance(head, nn.Linear) or embedding is None or head.weight is not getattr(embedding, "weight", None):
-        raise TypeError("SFT FP8 on the tied head requires a linear sharing the input embedding weight.")
-    linear_type = FP8WeightGradLinear if weight_grad_only else FP8Linear
-    linear_type.convert_(head, fp8_backward=fp8_backward)
 
 
 def fp8_capability_reason(capability: tuple[int, int] | None) -> str | None:

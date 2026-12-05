@@ -26,7 +26,6 @@ from halo.kernels.lowp.fp8_cast import (
     scalar,
 )
 from halo.kernels.lowp.fp8_gemm_plans import planned_scaled_mm
-from halo.kernels.lowp.quantization import E4M3_MAX
 
 logger = logging.getLogger(__name__)
 
@@ -1045,78 +1044,3 @@ class FP8Linear(nn.Linear):
         linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]
         linear.shared_activation = shared_activation  # type: ignore[union-attr]
         linear.outlier_share = outlier_share  # type: ignore[union-attr]
-
-
-def _weight_grad_cost_wins(rows: int, contraction: int, cols: int) -> bool:
-    flops = 2 * rows * contraction * cols
-    width_efficiency = min(contraction, cols, _FULL_RATE_WIDTH) / _FULL_RATE_WIDTH
-    # For each of the two operands, a BF16 max pass and a BF16 read plus FP8 write.
-    cast_bytes = 5 * rows * (contraction + cols)
-    fp8_time = flops / (_FP8_FLOPS * width_efficiency) + cast_bytes / _CAST_BANDWIDTH + 10 * _LAUNCH_SECONDS
-    return fp8_time <= (1 - _COST_MARGIN) * flops / _BF16_FLOPS
-
-
-def _current_transpose(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    amax = torch.empty((), dtype=torch.float32, device=x.device)
-    abs_max(x, amax)
-    return cast_transposed(x, amax), amax.clamp_min(1e-30) / E4M3_MAX
-
-
-class _FP8WeightGradFunction(torch.autograd.Function):
-    """Use FP8 only for the weight gradient of a BF16 linear."""
-
-    @staticmethod
-    def forward(ctx, x, weight):
-        ctx.save_for_backward(x, weight)
-        return F.linear(x, weight)
-
-    @staticmethod
-    def backward(ctx, grad):
-        x, weight = ctx.saved_tensors
-        cols, contraction = weight.shape
-        flat = x.reshape(-1, contraction)
-        grad = grad.reshape(-1, cols)
-        grad_x = (grad @ weight).reshape_as(x) if ctx.needs_input_grad[0] else None
-        if not ctx.needs_input_grad[1]:
-            return grad_x, None
-        copy_grad = not grad.is_contiguous()
-        if grad.is_cuda and not _workspace_fits(
-            grad, _backward_bytes(grad.shape[0], contraction, cols, dgrad=False, wgrad=True, copy_grad=copy_grad)
-        ):
-            logger.debug("FP8 weight gradient workspace exceeds available memory. Using BF16 for this projection.")
-            return grad_x, grad.t() @ flat
-        g8t, sg = _current_transpose(grad.contiguous())
-        x8t, sx = _current_transpose(flat)
-        try:
-            grad_weight = _scaled(g8t, x8t.t(), sg, sx)
-        except RuntimeError as error:
-            if not _unsupported(error):
-                raise
-            _log_decline("cuBLAS rejected the weight gradient's scaled matmul", tuple(flat.shape))
-            del g8t, x8t
-            grad_weight = grad.t() @ flat
-        return grad_x, grad_weight
-
-
-class FP8WeightGradLinear(FP8Linear):
-    """Keep logits and the input gradient in BF16 while quantizing the weight-gradient operands."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        weight = self.weight
-        if (
-            fp8_warmup()
-            or self.bias is not None
-            or not weight.requires_grad
-            or weight.dtype != torch.bfloat16
-            or not x.is_cuda
-        ):
-            return F.linear(x, weight, self.bias)
-        cols, contraction = weight.shape
-        flat = x.reshape(-1, contraction)
-        rows = flat.shape[0]
-        if _supports_scaled_mm(rows, contraction, cols, flat, backward=True) and _weight_grad_cost_wins(
-            rows, contraction, cols
-        ):
-            return _FP8WeightGradFunction.apply(x, weight)  # type: ignore[return-value]
-        _declined("the tied head's weight gradient: ", rows, contraction, cols, flat, weight, True, pad_rows=False)
-        return F.linear(x, weight, self.bias)

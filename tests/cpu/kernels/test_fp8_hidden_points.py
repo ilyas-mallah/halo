@@ -225,36 +225,5 @@ def test_an_emitted_operand_at_an_unaligned_count_dequantizes_and_says_so_once(c
     assert len(lines) == 1 and "multiple of 16" in lines[0].message and lines[0].levelno == logging.WARNING
 
 
-@pytest.mark.parametrize("rows", [1, 3, 17, 127, 129])
-def test_the_tied_head_weight_gradient_at_an_unaligned_count_is_bf16_and_says_so_once(card, monkeypatch, caplog, rows):
-    monkeypatch.setattr(fp8_linear, "_weight_grad_cost_wins", lambda *args: True)
-    torch.manual_seed(1)
-    head = torch.nn.Linear(64, 96, bias=False).to(torch.bfloat16)
-    fp8_linear.FP8WeightGradLinear.convert_(head, fp8_backward=True)
-    with caplog.at_level(logging.INFO, logger=LOGGER):
-        for call in range(3):
-            x = torch.randn(rows, 64, generator=torch.Generator().manual_seed(call)).bfloat16()
-            on_card = x.clone().as_subclass(CudaLike).requires_grad_(True)
-            out = head(on_card).as_subclass(torch.Tensor)
-            (dx, dw) = torch.autograd.grad(out, (on_card, head.weight), torch.ones_like(out))
-            reference = F.linear(x.clone().requires_grad_(True), head.weight)
-            torch.testing.assert_close(out, reference, rtol=0, atol=0)
-            assert torch.isfinite(dw.float()).all() and torch.isfinite(dx.float()).all()
-    assert card == []
-    lines = [r for r in caplog.records if "tied head" in r.message]
-    assert len(lines) == 1 and lines[0].levelno == logging.WARNING
-
-
-def test_the_tied_head_weight_gradient_at_an_aligned_count_runs_fp8(card, monkeypatch):
-    monkeypatch.setattr(fp8_linear, "_weight_grad_cost_wins", lambda *args: True)
-    torch.manual_seed(1)
-    head = torch.nn.Linear(64, 96, bias=False).to(torch.bfloat16)
-    fp8_linear.FP8WeightGradLinear.convert_(head, fp8_backward=True)
-    x = torch.randn(32, 64).bfloat16().as_subclass(CudaLike).requires_grad_(True)
-    out = head(x).as_subclass(torch.Tensor)
-    torch.autograd.grad(out, (x, head.weight), torch.ones_like(out))
-    assert len(card) == 1
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
