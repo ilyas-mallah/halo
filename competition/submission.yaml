@@ -31,10 +31,26 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused Mamba-2 and MoE kernels and a runtime layer keep plan speed up Nemotron 3.5 Lightning SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Nemotron 3.5 Lightning (23 Mamba-2, 23 MoE and 6 attention layers, EP8 on one node) spends its step in the
+  Mamba-2 chunk scan, the MoE route and expert chain, and the recompute of a fully checkpointed backward. The
+  head moves the Mamba-2 scan, mixer, conv and epilogue to Triton kernels for the SSD algorithm
+  (halo/kernels/mamba2_*.py), shortens and fuses the MoE route, gate weights, expert activation and permute
+  (gateless_expert_ffn.py, relu_squared.py, moe_permute.py, moe_route_sort.py, nemotron_gate_weights.py), and
+  plans activation checkpointing from a probe of the running step: it keeps the layers whose predicted peak
+  fits in memory and recomputes the rest (halo/callbacks/gradient_checkpointing_plan.py,
+  halo/models/gradient_checkpointing_plan.py). Smaller changes cut host launches and walks: an AdamW step that
+  launches in multi-tensor groups on Hopper, a fused loss head chunked near 1,024 rows on short batches, fewer
+  per-step walks over the module tree, and an allocator default that turns on expandable segments. The kit's
+  seven checks (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passed on every
+  repeat of the reference row.
+  TODO: the final branch also carries the bundle rows still to merge into this head (compiled tokenizer
+  encoder with the Tekken grammar, data-processing path, unpadded offline GRPO step, startup levers). Add one
+  sentence for each once its code is in the head, naming the reference row it is measured on, and name only
+  one main row.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +70,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1"  # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"  # path of the configuration it uses, if any
+  gpus: 8           # the row's EP8 layout: one node, one GPU per rank
+  hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: null     # TODO: time one cold run of the command from an empty scratch root and HF cache, download and data build included
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +84,83 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "tokens per second per GPU, geometric mean over the reference row's points"  # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "tokens/s/GPU"
+  baseline: 6647.0    # headline number WITHOUT your change (base commit, or the base model)
+  value: 12928.5       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: 'reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.9450 (+94.50%):
+    the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 36.0/35.9; seq 1k, largest batch that fits (32) 71.9/96.8; seq 2k, batch 1 36.0/38.6; seq
+    2k, largest batch that fits (20) 82.6/95.2; seq 4k, batch 1 36.4/48.3; seq 4k, largest batch that fits (11) 88.0/97.2; seq
+    8k, batch 1 39.6/67.8; seq 8k, largest batch that fits (6) 93.4/96.7; seq 16k, batch 1 50.3/96.7; seq 16k, largest batch
+    that fits (3) 93.5/98.5; seq 32k, batch 1 72.0/101.5; seq 32k, largest batch that fits (1) 72.0/101.5. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 37.4/37.3; seq 1k, largest batch that fits (32) 41.1/40.3; seq 2k,
+    batch 1 37.2/37.2; seq 2k, largest batch that fits (20) 41.8/40.4; seq 4k, batch 1 38.0/37.6; seq 4k, largest batch that
+    fits (11) 42.9/40.8; seq 8k, batch 1 37.9/38.2; seq 8k, largest batch that fits (6) 43.1/41.0; seq 16k, batch 1 39.0/38.2;
+    seq 16k, largest batch that fits (3) 43.7/41.7; seq 32k, batch 1 41.5/40.2; seq 32k, largest batch that fits (1) 41.5/40.2.
+    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 38.9/38.4; seq 1k, largest batch
+    that fits (32) 57.2/50.3; seq 2k, batch 1 38.9/38.4; seq 2k, largest batch that fits (20) 61.8/52.4; seq 4k, batch 1 40.6/39.4;
+    seq 4k, largest batch that fits (11) 65.1/53.8; seq 8k, batch 1 42.5/41.6; seq 8k, largest batch that fits (6) 67.9/55.4;
+    seq 16k, batch 1 47.8/44.6; seq 16k, largest batch that fits (3) 69.4/56.7; seq 32k, batch 1 59.5/51.6; seq 32k, largest
+    batch that fits (1) 59.5/51.6. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not
+    judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.7; seq 1k, largest batch that fits (32) 10.4 (10.4 to 10.4)/10.4; seq 2k, batch
+    1 10.0 (10.0 to 10.0)/9.9; seq 2k, largest batch that fits (20) 9.8 (9.8 to 9.8)/9.8; seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6;
+    seq 4k, largest batch that fits (11) 9.4 (9.4 to 9.4)/9.4; seq 8k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 8k, largest batch that
+    fits (6) 9.4 (9.4 to 9.4)/9.4; seq 16k, batch 1 9.4 (9.4 to 9.4)/9.3; seq 16k, largest batch that fits (3) 9.2 (9.2 to 9.2)/9.3;
+    seq 32k, batch 1 9.2 (9.2 to 9.2)/9.1; seq 32k, largest batch that fits (1) 9.2 (9.2 to 9.2)/9.1. The update record, printed
+    and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every
+    repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 378/378, as the first base repeat; seq 1k, largest
+    batch that fits (32) 378/378, as the first base repeat; seq 2k, batch 1 378/378, as the first base repeat; seq 2k, largest
+    batch that fits (20) 378/378, as the first base repeat; seq 4k, batch 1 378/378, as the first base repeat; seq 4k, largest
+    batch that fits (11) 378/378, as the first base repeat; seq 8k, batch 1 378/378, as the first base repeat; seq 8k, largest
+    batch that fits (6) 378/378, as the first base repeat; seq 16k, batch 1 378/378, as the first base repeat; seq 16k, largest
+    batch that fits (3) 378/378, as the first base repeat; seq 32k, batch 1 378/378, as the first base repeat; seq 32k, largest
+    batch that fits (1) 378/378, as the first base repeat.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+  - label: seq 1k, batch 1
+    baseline: 2706.5
+    value: 5544.4
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 8155.4
+    value: 15809.9
+  - label: seq 2k, batch 1
+    baseline: 4897.1
+    value: 9326.1
+  - label: seq 2k, largest batch that fits (20)
+    baseline: 8194.4
+    value: 15457.1
+  - label: seq 4k, batch 1
+    baseline: 6424.1
+    value: 12805.8
+  - label: seq 4k, largest batch that fits (11)
+    baseline: 8136.0
+    value: 15214.0
+  - label: seq 8k, batch 1
+    baseline: 7263.2
+    value: 14917.6
+  - label: seq 8k, largest batch that fits (6)
+    baseline: 7959.3
+    value: 14853.8
+  - label: seq 16k, batch 1
+    baseline: 7474.0
+    value: 15706.6
+  - label: seq 16k, largest batch that fits (3)
+    baseline: 7682.7
+    value: 14361.1
+  - label: seq 32k, batch 1
+    baseline: 7282.0
+    value: 13707.1
+  - label: seq 32k, largest batch that fits (1)
+    baseline: 7282.0
+    value: 13707.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +170,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row trains on the data of its recipe (UltraChat 200k, revision 8049631c405ae6576f93f445c6b8166f76f5505a), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -148,18 +229,29 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+trajectories: ["TODO: https://huggingface.co/ address of the trajectories archive"]
+builds_on:   # anyone else's published work you reused. You only get credit for what you add on top.
+  - "Hugging Face Transformers 5.24.1, modeling_nemotron_h.py (Apache 2.0): halo/kernels/mamba2_einsum.py moves the base's grouped chunk scan, which adapts it, as the CPU path, test oracle and fallback"
+  - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward without its host synchronizing guard"
+  - "TODO: Ilyas confirms this list against the reuse register (optimization/nemotron/entry/writeup-notes.md) before final_review"
+writeup: "TODO: https address of the public writeup"  # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents:      # coding agents used
+  - {name: "Claude Code", model: "claude-sonnet-5-5"}
+  - {name: "Claude Code", model: "claude-opus-5-5"}
+  - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
+notes: "The result block is the kit's reference row run (compare.py run, 3 repeats a side, seed 42, base db5cca3f2f529557a50dc9c76d116469dfbbdb32), run on Hugging Face Jobs on 8x H200, on head 1cd47b8a65b0 whose tree, 72c69c0a3f4102c0bc3407e6c6d55a350be0b2db, is the tree of this branch outside competition/. run.command is one measure line at one point, as the README asks, so the rerun does not repeat the other ten points. Read the second launch of that command: the first launch in a fresh container compiles kernels inside its measured steps (compare.py prints this)."           # free form: anything else the judges should know
+limitations: >-    # free form: where it does not help, what it costs, what you did not test
+  The reference row is measured on H200 only: no H100, B200 or B300 run of it, and no fallback is built for B200 or H100. Peak allocated memory
+  is higher than the base at the larger shapes (101.5 GiB against 72.0 at 32k tokens, batch 1; 96.8 against 71.9 at
+  1k tokens, batch 32). A cold first launch reads about 5 percent low at the shortest point. The kit judges 25
+  steps, so loss and loss band are checked over 25 steps only. The rerun command verifies one point of eleven.
+  TODO: add where the bundle rows do not help once they are in the head.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-sft-ep8"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
