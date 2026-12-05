@@ -32,29 +32,34 @@ logger = logging.getLogger(__name__)
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
 _SOURCE = Path(__file__).with_suffix(".c")
+_UNITS = (_SOURCE, _SOURCE.with_name("native_bpe_model.c"), _SOURCE.with_name("native_bpe_json.c"))
+_HEADERS = (_SOURCE.with_suffix(".h"),)
+_READER = _UNITS[2]  # the tokenizer.json reader, linked alone as soon as it is compiled
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
 # The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
-_FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-pthread", "-Wl,-z,defs")
+_FLAGS = (("-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra", "-pthread"), ("-shared", "-pthread", "-Wl,-z,defs"))
 _ARROW_WINDOW_IDS = 1 << 28
 _ahead: list = []  # the build this process started ahead of its loads
 _read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and where it leaves the tables
 
 
 def build_native_bpe_library(
-    scratch: Path | None = None, on_built: Callable[[Path], None] | None = None
+    scratch: Path | None = None, on_reader: Callable[[Path], None] | None = None
 ) -> Path | None:
-    """The encoder built into the shared scratch with its class table (``compiled_library.build_library``). The class
-    table builds in a process of its own beside the compiler, so ``on_built`` has the library while it builds."""
-    return build_library(_SOURCE, _FLAGS, scratch, save_classes, on_built)
+    """The encoder built into the shared scratch with its class table (``compiled_library.build_library``). The units
+    compile at once and the class table builds in a process of its own beside them, and ``on_reader`` gets the
+    tokenizer.json reader alone, linked the moment its unit is compiled."""
+    early = None if on_reader is None else (_READER, on_reader)
+    return build_library(_UNITS, _FLAGS, scratch, save_classes, early, _HEADERS)
 
 
-def _library(named: str | None = None, on_built: Callable[[Path], None] | None = None) -> Path | None:
+def _library(named: str | None = None, on_reader: Callable[[Path], None] | None = None) -> Path | None:
     """The library ``named``, else the one ``HALO_NATIVE_BPE_LIBRARY`` names, else the shared build; None when off."""
     configured = named or env_str(LIBRARY_ENV)
     if not named and configured == "0":
         return None
-    return Path(configured) if configured else build_native_bpe_library(on_built=on_built)
+    return Path(configured) if configured else build_native_bpe_library(on_reader=on_reader)
 
 
 def _tokenizer_file(source: str | None) -> str | None:
@@ -103,23 +108,24 @@ def build_ahead(source: str | None = None) -> None:
 
 
 def _build_and_read(file: str | None, tables: Path) -> None:
-    """Builds the library and reads ``file`` into ``tables``. The read starts on the library the compiler has just
-    written, beside the class table that still builds, and starts here when the library was not built in this call."""
+    """Builds the library and reads ``file`` into ``tables``. The read starts on the reader the compiler has just
+    finished, beside the units and the class table that still build, and starts here when the library was not built
+    in this call."""
     read = None if file is None else functools.partial(_read_into, file, tables)
     started = []
 
-    def on_built(library: Path) -> None:
-        started.append(library)
+    def on_reader(reader: Path) -> None:
+        started.append(reader)
         with contextlib.suppress(Exception):  # a read that fails leaves the encoder to read the tables itself
-            read(library)
+            read(reader)
 
-    library = _library(on_built=on_built if read else None)
+    library = _library(on_reader=on_reader if read else None)
     if library is not None and read is not None and not started:
         read(library)
 
 
 def _read_into(file: str, tables: Path, library: Path) -> None:
-    read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load(str(library))))
+    read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load_reader(str(library))))
     if read is not None:
         save_tables(read, tables)
 
@@ -412,6 +418,14 @@ def _same_tables(left: dict, right: dict) -> bool:
 
 def _addresses(*buffers) -> list:
     return [None if buffer is None else buffer.address for buffer in buffers]
+
+
+@functools.lru_cache(maxsize=2)
+def _load_reader(path: str) -> ctypes.CDLL:
+    """A library with the tokenizer.json reader in it, the encoder's own or the reader linked alone."""
+    lib = load_library(Path(path))
+    configure_reader(lib)
+    return lib
 
 
 @functools.lru_cache(maxsize=2)
