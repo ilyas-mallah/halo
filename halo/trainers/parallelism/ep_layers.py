@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from halo.distributed.expert_parallel.families.mistral4 import install_mistral4_split_checkpoint
 from halo.distributed.expert_parallel.families.mistral4_retention import DEFAULT_MARGIN_BYTES, RetentionGate
@@ -67,7 +68,7 @@ def require_ep_config(ep_config):
 class EPLayersMixin:
     # ``id(param)`` sets by name. FSDP2 replaces the Parameter objects it manages, so a set taken before
     # the wrap names dead objects: the wrap clears them all.
-    _param_id_caches: dict[str, set[int]]
+    _param_id_caches: dict[str, Any]
     # The Mistral4 retention gate, once the split checkpoint is installed; the trainer feeds it each step's peak.
     _retention_gate: RetentionGate | None = None
 
