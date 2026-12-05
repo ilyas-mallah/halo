@@ -43,6 +43,9 @@ _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line p
 # The encoder's sources, so a change in any of them keys the text map anew, on the compiled and stock path alike.
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
 _FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-pthread", "-Wl,-z,defs")
+# The tokenizer.json reader and the encoder are two units of the one source, compiled side by side: the reader brings
+# its own copies of the hash helpers, and nothing else crosses between them.
+_UNITS = (("-DHALO_READER_UNIT",), ("-DHALO_ENCODER_UNIT",))
 _ARROW_WINDOW_IDS = 1 << 28
 _ahead: list = []  # the build this process started ahead of its loads
 _read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and where it leaves the tables
@@ -50,7 +53,7 @@ _read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and wher
 
 def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
     """The encoder built into the shared scratch with its class table (``compiled_library.build_library``)."""
-    return build_library(_SOURCE, _FLAGS, scratch, save_classes)
+    return build_library(_SOURCE, _FLAGS, scratch, save_classes, _UNITS)
 
 
 def _library(named: str | None = None) -> Path | None:

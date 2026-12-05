@@ -58,6 +58,7 @@ static size_t mix(uint64_t key) {
     return (size_t)(key ^ key >> 29);
 }
 
+#ifndef HALO_READER_UNIT /* the reader and the encoder compile as two units when the build asks, see native_bpe.py */
 void native_bpe_free(Model *model) {
     free(model->merges);
     free(model->words);
@@ -496,6 +497,9 @@ int native_bpe_encode_arrow(const Model *model, ArrowRange *ranges, size_t count
     return 0;
 }
 
+#endif /* HALO_READER_UNIT */
+
+#ifndef HALO_ENCODER_UNIT
 /* A tokenizer.json read for its model's vocab and merges without building Python objects. Anything it does not read
    the same way json.loads does (a duplicate key, a lone surrogate, a mixed merge format, a missing id) fails, and the
    caller parses the text in Python instead. */
@@ -886,3 +890,4 @@ Parsed *native_bpe_parse(const uint8_t *text, size_t size) {
     }
     return parsed;
 }
+#endif /* HALO_ENCODER_UNIT */

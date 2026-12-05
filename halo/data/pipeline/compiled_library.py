@@ -23,11 +23,16 @@ _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sh
 
 
 def build_library(
-    source: Path, flags: tuple, scratch: Path | None = None, extras: Callable[[Path], list[Path]] | None = None
+    source: Path,
+    flags: tuple,
+    scratch: Path | None = None,
+    extras: Callable[[Path], list[Path]] | None = None,
+    units: tuple[tuple[str, ...], ...] = (),
 ) -> Path | None:
     """``source`` built once per source and flags into ``scratch``, else an absolute ``HALO_SCRATCH``, else the temp dir,
-    load tested and published with the files ``extras`` writes. None, announced, means the stock path."""
-    key, named = source.stem, source.read_bytes() + " ".join(flags).encode()
+    load tested and published with the files ``extras`` writes. None, announced, means the stock path. With ``units``,
+    each a tuple of flags that select one part of the source, the parts compile side by side and are linked."""
+    key, named = source.stem, source.read_bytes() + " ".join(flags).encode() + repr(units).encode()
     configured = Path(env_str("HALO_SCRATCH") or "")
     chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
     root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
@@ -42,18 +47,20 @@ def build_library(
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        command = [cc or "cc", *flags, "-o", work / library.name, source]
-        # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
-        with Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as built:
-            try:
-                written = extras(work / library.name) if extras else []  # made while the compiler runs
-                errors = built.communicate(timeout=_BUILD_S)[1]
-            except BaseException:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(built.pid, signal.SIGKILL)
-                raise
-        if built.returncode:
-            raise OSError(f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(errors.split())[-300:]}")
+        cc = cc or "cc"
+        if units:
+            link = [flag for flag in flags if flag.startswith("-Wl,") or flag in ("-shared", "-pthread")]
+            compile_flags = [flag for flag in flags if flag not in link or flag == "-pthread"]
+            objects = [work / f"{key}-{n}.o" for n in range(len(units))]
+            commands = [
+                [cc, *compile_flags, *unit, "-c", "-o", obj, source] for unit, obj in zip(units, objects, strict=True)
+            ]
+            then = [cc, *link, "-o", work / library.name, *objects]
+        else:
+            commands, then, objects = [[cc, *flags, "-o", work / library.name, source]], None, []
+        written = _compile(commands, extras, work / library.name, then)
+        for obj in objects:  # only the library is published
+            obj.unlink()
         load_library(work / library.name)
         _publish(work, root, [work / library.name, *written])
     except Exception as error:  # anything at all ends in the stock path
@@ -63,6 +70,40 @@ def build_library(
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
+
+
+def _compile(
+    commands: list[list], extras: Callable[[Path], list[Path]] | None, library: Path, then: list | None
+) -> list[Path]:
+    """Runs ``commands`` side by side, each in its own process group so that a timeout also stops its children (cc1, as,
+    ld), then ``then`` once they have all succeeded. ``extras`` is made while the compilers run."""
+    started: list[Popen] = []
+    try:
+        for command in commands:
+            started.append(Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True))
+        written = extras(library) if extras else []
+        for process in started:
+            _finished(process, process.communicate(timeout=_BUILD_S)[1])
+        if then:
+            with Popen(then, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as linker:
+                started.append(linker)
+                _finished(linker, linker.communicate(timeout=_BUILD_S)[1])
+        return written
+    except BaseException:
+        for process in started:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        raise
+    finally:
+        for process in started:
+            process.wait()
+            if process.stderr:
+                process.stderr.close()
+
+
+def _finished(process: Popen, errors: str) -> None:
+    if process.returncode:
+        raise OSError(f"{Path(process.args[0]).name} exited {process.returncode}: {' '.join(errors.split())[-300:]}")
 
 
 def _publish(work: Path, root: Path, files: list[Path]) -> None:
