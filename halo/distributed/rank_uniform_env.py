@@ -16,7 +16,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.distributed.expert_parallel.placement import placement_warmup_steps
+from halo.distributed.expert_parallel.placement import placement_probe_enabled, placement_warmup_steps
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
@@ -37,6 +37,7 @@ def rank_uniform_settings() -> dict[str, object]:
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_EP_PLACEMENT_WARMUP": placement_warmup_steps(),
+        "HALO_EP_PLACEMENT_PROBE": placement_probe_enabled(),
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,

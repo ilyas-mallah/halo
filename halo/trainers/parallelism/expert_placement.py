@@ -16,7 +16,12 @@ from halo.distributed.expert_parallel.moe_layer.layer import (
     fit_expert_placement,
     rank_loads,
 )
-from halo.distributed.expert_parallel.placement import MemoryReading, block_totals, placement_memory_plan
+from halo.distributed.expert_parallel.placement import (
+    MemoryReading,
+    block_totals,
+    placement_memory_plan,
+    placement_probe_enabled,
+)
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import get_global_rank, is_global_main_process
 
@@ -45,12 +50,15 @@ class ExpertPlacementMixin:
     _ep_placement_finalized = False
     _ep_placement_fit_at: int | None = None
     _ep_placement_tokens_seen = 0
-    _ep_placement_plan: tuple[int, int, int, int] | None = None
+    _ep_placement_plan: tuple[int, int, int] | None = None
 
     if TYPE_CHECKING:
         # Supplied by the trainer.
         args: Any
         model: torch.nn.Module
+
+        def compute_loss(self, model: torch.nn.Module, inputs: Any) -> torch.Tensor: ...
+
         optimizer: Any
         state: Any
         FORWARD_ROWS_PER_EXAMPLE: int
@@ -68,7 +76,7 @@ class ExpertPlacementMixin:
             self._ep_placement_fit_at = step + ep_config.warmup_placement_steps
         if step >= self._ep_placement_fit_at:
             self._ep_placement_finalized = True
-            self._finish_expert_placement(ep_config)
+            self._finish_expert_placement(ep_config, inputs)
             return
         tokens = inputs.get("input_ids") if hasattr(inputs, "get") else None
         if isinstance(tokens, torch.Tensor):
@@ -105,7 +113,6 @@ class ExpertPlacementMixin:
         ]
         return MemoryReading(
             total=total,
-            peak_allocated=torch.cuda.max_memory_allocated(device),
             peak_reserved=torch.cuda.max_memory_reserved(device),
             external=max(0, total - free - torch.cuda.memory_reserved(device)),
             static=static,
@@ -136,12 +143,21 @@ class ExpertPlacementMixin:
             stock, placed = rank_loads(fits)
             ok, predicted, limit, why = placement_memory_plan(reading, stock, placed)
             if ok:
-                self._ep_placement_plan = (predicted, limit, reading.peak_allocated, reading.peak_reserved)
+                self._ep_placement_plan = (predicted, limit, reading.peak_reserved)
             return ok, why, predicted, limit, _digest(schema), _digest([fit.row for fit in fits])
         except Exception as error:  # a rank local failure must still join the exchange of verdicts
             return False, f"{type(error).__name__}: {error}", 0, 0, "", ""
 
-    def _finish_expert_placement(self, ep_config: EPConfig) -> None:
+    def _probe_loss(self, inputs: Any) -> float:
+        """COLLECTIVE: the mean over ranks of the loss of ``inputs`` through the model as it stands, no gradient."""
+        with torch.no_grad():
+            loss = self.compute_loss(self.model, inputs).detach().float().reshape(())
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(loss)
+            loss = loss / dist.get_world_size()
+        return loss.item()
+
+    def _finish_expert_placement(self, ep_config: EPConfig, inputs: Any = None) -> None:
         """COLLECTIVE over every rank, before any expert row moves: fit, plan, agree, then move or stay contiguous."""
         layers = self._ep_layers()
         fits = fit_expert_placement(layers)
@@ -168,8 +184,16 @@ class ExpertPlacementMixin:
                     f"{predicted / _GIB:.2f} GiB against a limit of {limit / _GIB:.2f} GiB)."
                 )
             return
+        probing = placement_probe_enabled() and inputs is not None
+        before = self._probe_loss(inputs) if probing else None
         apply_expert_placement(fits, self.optimizer)
         drop_expert_placement_fit(layers)
+        after = self._probe_loss(inputs) if probing else None
+        if probing and is_global_main_process():
+            logger.info(
+                f"Expert placement probe on step {self.state.global_step}'s batch: loss {before:.6f} before the move, "
+                f"{after:.6f} after, relative difference {abs(after - before) / abs(before):.2e}."
+            )
         if is_global_main_process():
             stock, placed = self._placement_imbalance(fits)
             logger.info(
@@ -196,15 +220,14 @@ class ExpertPlacementMixin:
         calibration reads both off one line per rank."""
         if self._ep_placement_plan is None or not torch.cuda.is_available():
             return
-        predicted, limit, warm_allocated, warm_reserved = self._ep_placement_plan
+        predicted, limit, warm_reserved = self._ep_placement_plan
         self._ep_placement_plan = None
         logger.info(
-            "RANK %d: expert placement (bytes): predicted device peak=%d, limit=%d, warm-up peak allocated=%d, "
-            "reserved=%d, after the first placed step allocated=%d, reserved=%d",
+            "RANK %d: expert placement (bytes): predicted device peak=%d, limit=%d, "
+            "warm-up reserved=%d, after the first placed step allocated=%d, reserved=%d",
             get_global_rank(),
             predicted,
             limit,
-            warm_allocated,
             warm_reserved,
             torch.cuda.max_memory_allocated(),
             torch.cuda.max_memory_reserved(),
