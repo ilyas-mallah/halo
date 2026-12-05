@@ -150,6 +150,53 @@ def _compiled_asm(
     return asm
 
 
+def _fused_asm(target, scale_ptr, grad_dtype, has_scale, has_skip, has_divide, divisible) -> dict:
+    """The multi tensor kernel compiled for ``target`` with every constexpr the launch passes."""
+    specialization = _specialization([divisible])
+    roles = [name for name, flag in zip(("p", "grad", "ea", "easq"), divisible[1:], strict=True) if flag]
+    signature = {
+        "p_base": "*bf16",
+        "grad_base": f"*{grad_dtype}",
+        **dict.fromkeys(("ea_base", "easq_base"), "*bf16"),
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": scale_ptr,
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_GRAD_DIVIDE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
+            "constexpr",
+        ),
+    }
+    # The launcher marks each base by the launch's first tensor of that role, which shares the role's flag.
+    return _compiled_asm(
+        _adam_bf16_sr_kernel,
+        target,
+        signature,
+        {
+            "HAS_GRAD_SCALE": has_scale,
+            "HAS_GRAD_DIVIDE": has_divide,
+            "HAS_SKIP": has_skip,
+            "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
+            if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
+            else 1,
+            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+            "BLOCK_SIZE": SR_BLOCK_SIZE,
+            **specialization,
+        },
+        (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
+        maxnreg=_ADAM_MAX_REGISTERS,
+    )
+
+
 def _store_dataflow(ttgir: str, interned: dict) -> list[int]:
     """Each store as a graph of tensor ops with layouts resolved, since FMA association can differ between
     registers. Hash-consed: same ids compute every element alike."""
@@ -520,39 +567,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         {"HAS_GRAD_SCALE": has_scale, "BLOCK_SIZE": SR_BLOCK_SIZE},
         (*(f"{role}_ptr" for role in roles), "grad_scale_ptr", *(("n_elements",) if divisible[0] else ())),
     )
-    specialization = _specialization([divisible])
-    fused_signature = {
-        "p_base": "*bf16",
-        "grad_base": f"*{grad_dtype}",
-        **dict.fromkeys(("ea_base", "easq_base"), "*bf16"),
-        "index_table": "*i64",
-        "hparam_table": "*fp32",
-        "num_tensors": "i32",
-        "grad_scale_ptr": scale_ptr,
-        "skip_ptr": "*i1",
-        **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
-            "constexpr",
-        ),
-    }
-    # The launcher marks each base by the launch's first tensor of that role, which shares the role's flag.
-    fused = _compiled_asm(
-        _adam_bf16_sr_kernel,
-        target,
-        fused_signature,
-        {
-            "HAS_GRAD_SCALE": has_scale,
-            "HAS_SKIP": has_skip,
-            "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
-            if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
-            else 1,
-            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
-            "BLOCK_SIZE": SR_BLOCK_SIZE,
-            **specialization,
-        },
-        (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
-        maxnreg=_ADAM_MAX_REGISTERS,
-    )
+    fused = _fused_asm(target, scale_ptr, grad_dtype, has_scale, has_skip, False, divisible)
 
     def data_accesses(ptx: str) -> collections.Counter:
         return collections.Counter(
@@ -570,6 +585,13 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm{t.arch}")
+def test_divide_variant_compiles_for_each_target(target):
+    """The deferred gradient divide adds one table row and one multiply; no lone launch exists to compare it with."""
+    asm = _fused_asm(target, "*fp32", "bf16", True, False, True, (True, True, True, True, True))
+    assert asm["ptx"]
 
 
 def test_lookup_matches_the_block_scan_interpreted():
