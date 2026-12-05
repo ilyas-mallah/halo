@@ -3,6 +3,9 @@
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.runtime.ranks import is_local_main_process
@@ -11,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 # The dropped share of a corpus past which the drop is a likely config bug, reported as a WARNING.
 _HIGH_REJECTION_WARN_FRACTION = 0.5
+_VALIDITY_BATCH_ROWS = 10_000  # rows per Arrow batch of :func:`has_only_valid_rows`
 
 
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
@@ -61,6 +65,32 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _lists_with_content(array: pa.Array, *, any_nonzero: bool) -> bool:
+    """Whether every row of an integer-list column is non-empty and, with ``any_nonzero``, holds a nonzero value."""
+    kind = array.type
+    if not (pa.types.is_list(kind) or pa.types.is_large_list(kind)) or not pa.types.is_integer(kind.value_type):
+        return False
+    values = array.flatten()
+    if array.null_count or values.null_count or int(pc.min(pc.list_value_length(array)).as_py()) == 0:  # type: ignore[attr-defined]
+        return False
+    if not any_nonzero:
+        return True
+    starts = array.offsets.to_numpy()[:-1] - array.offsets[0].as_py()
+    return bool(np.logical_or.reduceat(values.to_numpy() != 0, starts).all())
+
+
+def has_only_valid_rows(dataset: Dataset, filter_field: str = "input_ids") -> bool:
+    """True when :func:`is_valid_example` keeps every row, decided from the Arrow columns with no per row Python call.
+    False means a row may fail or a column has a shape this check does not read: the filter then decides."""
+    columns = [filter_field, *(["attention_mask"] if "attention_mask" in dataset.column_names else [])]
+    if len(dataset) == 0 or not set(columns) <= set(dataset.column_names):
+        return False
+    tables: Any = dataset.select_columns(columns).with_format("arrow").iter(batch_size=_VALIDITY_BATCH_ROWS)
+    return all(
+        _lists_with_content(t[c].combine_chunks(), any_nonzero=c == "attention_mask") for t in tables for c in columns
+    )
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:
