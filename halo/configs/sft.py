@@ -373,15 +373,6 @@ class SFTScriptArguments(
             "none. Applies only with a non zero sft_fp8_outlier_share."
         },
     )
-    sft_fp8_outlier_delayed: bool = field(
-        default=False,
-        metadata={
-            "help": "A split FP8 call after a projection's first takes its channels and both scales from the previous "
-            "call's column abs-maxes, which the casts measure, instead of reading the operands again: no column "
-            "reduction or gather, one compact copy in the cast. The first call stays exact. Off until a GPU run has "
-            "captured it inside the step graph."
-        },
-    )
     sft_fp8_warmup_steps: int = field(
         default=1,
         metadata={

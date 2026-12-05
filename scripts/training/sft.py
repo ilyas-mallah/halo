@@ -514,7 +514,6 @@ def main():
             share_activation_cast=args.sft_fp8_share_activation_cast,
             outlier_share=args.sft_fp8_outlier_share,
             outlier_roles=args.sft_fp8_outlier_roles,
-            outlier_delayed=args.sft_fp8_outlier_delayed,
             exact_projections=args.sft_fp8_exact_projections,
         )
         if converted:

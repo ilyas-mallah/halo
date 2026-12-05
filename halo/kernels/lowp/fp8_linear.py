@@ -1,8 +1,8 @@
 """Tensor scaled E4M3FN GEMMs for the bias free BF16 decoder projections of one step, ``x @ W.T``, ``g @ W`` and
 ``g.T @ x``, with fused Triton casts and optional retention of the transposed FP8 weight for backward.
 
-An activation scales by its previous call's abs-max, a weight by its own. A delayed split (``outlier_delayed``) takes
-both from the previous call's column abs-maxes. ``eligible`` is the gate and ``_workspace_fits`` the scratch guard.
+An activation scales by its previous call's abs-max, a weight by its own. ``eligible`` is the gate and
+``_workspace_fits`` the scratch guard.
 """
 
 from __future__ import annotations
@@ -19,13 +19,11 @@ from halo.kernels.lowp.fp8_cast import (
     FP8_DTYPE,
     abs_max,
     cast,
-    cast_split,
     cast_transposed,
     column_amax,
     dequantization_scale,
     fused_casts,
     scalar,
-    take_outliers,
 )
 from halo.kernels.lowp.fp8_gemm_plans import planned_scaled_mm
 from halo.kernels.lowp.quantization import E4M3_MAX
@@ -65,8 +63,6 @@ _OUTLIER_GRANULE = 8
 # The device launches a split call adds: two column reductions, the score, the choice, the mask, two scales and the
 # exact product's gathers and accumulate.
 _SPLIT_LAUNCHES = 9
-# A delayed split's launches beyond the casts: the choice, the exact product's accumulate and the whole abs-maxes.
-_DELAYED_SPLIT_LAUNCHES = 3
 # What one gathered element costs in memory traffic: it reads a 32 byte sector and writes two bytes.
 _GATHER_BYTES = 34
 
@@ -171,7 +167,6 @@ def _cost_wins(
     reuse_input_cast: bool = False,
     launches_paid: bool = True,
     outlier_share: float = 0.0,
-    outlier_delayed: bool = False,
 ) -> bool:
     """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
@@ -213,16 +208,11 @@ def _cost_wins(
         cast_bytes += 4 * ((0 if reuse_input_cast else inputs) + inputs + gradients)
     if outlier_share:
         # The exact channels: their BF16 product and the accumulate that reads and writes the output once more. A call
-        # that chooses its own channels also reads the input's columns and gathers both operands; a delayed one has
-        # the casts write the compact operands, two bytes an element.
+        # that chooses its own channels also reads the input's columns and gathers both operands.
         outliers = outlier_channels(contraction, outlier_share)
         fp8_time += 2 * rows * outliers * cols / _BF16_FLOPS
-        if outlier_delayed:
-            cast_bytes += 4 * gradients + 2 * outliers * (rows + cols)
-            launches += _DELAYED_SPLIT_LAUNCHES
-        else:
-            cast_bytes += 2 * inputs + 4 * gradients + _GATHER_BYTES * outliers * (rows + cols)
-            launches += _SPLIT_LAUNCHES
+        cast_bytes += 2 * inputs + 4 * gradients + _GATHER_BYTES * outliers * (rows + cols)
+        launches += _SPLIT_LAUNCHES
     # A replayed step pays a cast's GPU time and none of its CPU launches: the graph dispatched them at capture.
     fp8_time += cast_bytes / _CAST_BANDWIDTH + (launches * _LAUNCH_SECONDS if launches_paid else 0.0)
     return fp8_time <= bf16_time * (1 - _COST_MARGIN)
@@ -332,7 +322,6 @@ def eligible(
     reuse_input_cast: bool = False,
     pad_rows: bool = False,
     outlier_share: float = 0.0,
-    outlier_delayed: bool = False,
 ) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
     own requirements, and the cost model's verdict, a model over the sweep's measured rates.
@@ -350,7 +339,6 @@ def eligible(
         reuse_input_cast=reuse_input_cast,
         launches_paid=not _LAUNCH_FREE,
         outlier_share=outlier_share,
-        outlier_delayed=outlier_delayed,
     )
 
 
@@ -389,21 +377,17 @@ def _channel_score(input_columns: torch.Tensor, weight_columns: torch.Tensor) ->
 
 
 def _split_matmul(
-    flat: torch.Tensor, weight: torch.Tensor, share: float, record: torch.Tensor | None = None
+    flat: torch.Tensor, weight: torch.Tensor, share: float
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``flat @ weight.T`` with the few channels that carry the most output multiplied in BF16 and the rest in FP8.
 
     The channels are the top ``share`` of the contraction by :func:`_channel_score`, chosen from the two operands as
     this call finds them. They are zeroed in both FP8 operands, which divide by the abs-max of what is left, so the
     grid is not stretched by the outliers, and their exact product is accumulated into the output. Returns the output
-    and the whole operands' abs-maxes, which the backward's own casts divide by. ``record``, FP32 ``[2, width]``, takes
-    the two column abs-maxes it measured, which is what a delayed split's next call chooses from.
+    and the whole operands' abs-maxes, which the backward's own casts divide by.
     """
     input_columns = column_amax(flat)
     weight_columns = column_amax(weight)
-    if record is not None:
-        record[0].copy_(input_columns)
-        record[1].copy_(weight_columns)
     index = _channel_score(input_columns, weight_columns).topk(outlier_channels(flat.shape[1], share)).indices
     keep = torch.ones_like(input_columns).index_fill_(0, index, 0.0)
     x8, _, sx = cast(flat, (input_columns * keep).amax(), extended=False, keep=keep)
@@ -412,27 +396,6 @@ def _split_matmul(
     del x8, w8
     out.addmm_(flat.index_select(1, index), weight.index_select(1, index).t())
     return out, input_columns.amax(), weight_columns.amax()
-
-
-def _delayed_split_matmul(
-    flat: torch.Tensor, weight: torch.Tensor, share: float, columns: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """:func:`_split_matmul` with the channels and both scales taken from the previous call's column abs-maxes.
-
-    ``columns`` holds them, FP32 ``[2, width]`` at a fixed address; one launch chooses the channels, clears it and
-    reports the abs-max of the rest, each cast measures this call's columns back into it and copies the chosen channels
-    into a compact operand, and the exact product runs on the two compact operands. No column reduction, gather or host
-    read. The whole abs-maxes returned are this call's, read from what the casts measured.
-    """
-    count = outlier_channels(flat.shape[1], share)
-    slots, index, rest = take_outliers(columns, count, fused=fused_casts(flat))
-    x8, sx, x_compact = cast_split(flat, rest[0], slots, index, columns[0])
-    w8, sw, w_compact = cast_split(weight, rest[1], slots, index, columns[1])
-    out = _scaled(x8, w8.t(), sx, sw)
-    del x8, w8
-    out.addmm_(x_compact, w_compact.t())
-    whole = columns.amax(dim=1)
-    return out, whole[0], whole[1]
 
 
 @dataclass
@@ -600,9 +563,6 @@ class FP8State:
     activation: _DelayedScale
     gradient: _DelayedScale
     shared_activation: SharedActivationCast | None = None
-    # A delayed split's column abs-maxes, ``[2, width]`` at a fixed address, and whether a call has measured them.
-    split_columns: torch.Tensor | None = None
-    split_primed: bool = False
     # Set once a scaled matmul of an emitted operand was refused, so the producer's group gate stops offering
     # operands to this projection and it dequantizes nothing further.
     emit_failed: bool = False
@@ -736,13 +696,7 @@ class _FP8LinearFunction(torch.autograd.Function):
                 x8, sx, input_amax = activation
         try:
             if outlier_share:
-                columns = state.split_columns
-                if columns is not None and state.split_primed:
-                    out, input_amax, weight_amax = _delayed_split_matmul(operand, weight, outlier_share, columns)
-                else:
-                    # The first call of a delayed split is the exact one, and measures what the second chooses from.
-                    out, input_amax, weight_amax = _split_matmul(operand, weight, outlier_share, record=columns)
-                    state.split_primed = columns is not None and not _capturing()
+                out, input_amax, weight_amax = _split_matmul(operand, weight, outlier_share)
                 sx, sw = dequantization_scale(input_amax), dequantization_scale(weight_amax)
             else:
                 out = _scaled(x8, w8.t(), sx, sw)
@@ -967,8 +921,6 @@ class FP8Linear(nn.Linear):
     # The share of the contraction a call multiplies in BF16 instead of FP8, the channels that carry the most output;
     # zero keeps every channel in FP8.
     outlier_share: float = 0.0
-    # Whether a split call after the first takes its channels and scales from the previous call's column abs-maxes.
-    outlier_delayed: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
@@ -1000,7 +952,6 @@ class FP8Linear(nn.Linear):
             use_kv_cost=self.use_kv_cost,
             reuse_input_cast=reuse_input_cast,
             outlier_share=self.outlier_share,
-            outlier_delayed=self.outlier_delayed,
             pad_rows=True,
         ):
             _declined("", rows, contraction, cols, flat, weight, self.fp8_backward, pad_rows=True)
@@ -1073,11 +1024,6 @@ class FP8Linear(nn.Linear):
                 activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like), shared_activation=shared
             )
             self.__dict__["_fp8_state"] = state
-        if self.outlier_share and self.outlier_delayed and state.split_columns is None:
-            # Allocated outside a capture, at the address every replay reads and writes.
-            if _capturing():
-                return None
-            state.split_columns = torch.zeros((2, self.weight.shape[1]), dtype=torch.float32, device=like.device)
         return state
 
     @classmethod
@@ -1090,7 +1036,6 @@ class FP8Linear(nn.Linear):
         use_kv_cost: bool = False,
         shared_activation: SharedActivationCast | None = None,
         outlier_share: float = 0.0,
-        outlier_delayed: bool = False,
     ) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
@@ -1100,7 +1045,6 @@ class FP8Linear(nn.Linear):
         linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]
         linear.shared_activation = shared_activation  # type: ignore[union-attr]
         linear.outlier_share = outlier_share  # type: ignore[union-attr]
-        linear.outlier_delayed = outlier_delayed  # type: ignore[union-attr]
 
 
 def _weight_grad_cost_wins(rows: int, contraction: int, cols: int) -> bool:

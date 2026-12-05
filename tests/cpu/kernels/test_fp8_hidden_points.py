@@ -1,7 +1,7 @@
 """The FP8 projections at the token counts a hidden point may take, through the real dispatch on a stand-in card (the
 shape matrix's ``card``: ``torch._scaled_mm`` replaced by the repo's CPU emulation, casts through torch): every row
 count from 1 to 4097 ends with finite output and gradients inside the FP8 error of the BF16 linear, with the plain
-call, the outlier split and the delayed split; a projection too narrow for the scaled matmul, a batch too small for the
+call and the outlier split; a projection too narrow for the scaled matmul, a batch too small for the
 cost gate and a cuBLAS refusal all fall back to BF16 and say so once per cause."""
 
 import logging
@@ -16,7 +16,6 @@ from tests.cpu.kernels.test_fp8_linear import _scaled_mm
 
 ROWS = [1, 2, 3, 7, 15, 16, 17, 127, 128, 129, 1000, 1023, 2049, 4097]
 FP8_ERROR = 0.1
-DELAYED_FEW_ROWS_ERROR = 0.25
 LOGGER = "halo.kernels.lowp.fp8_linear"
 # The share the SFT row selects, and Qwen3-4B's k projection (the narrowest the stack converts).
 SHARE = 0.0016
@@ -29,10 +28,6 @@ def card(monkeypatch):
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda like: True)
     monkeypatch.setattr(fp8_linear, "_workspace_fits", lambda like, needed: True)
     monkeypatch.setattr(fp8_cast, "fused_casts", lambda x: False)
-    real = fp8_linear.take_outliers
-    monkeypatch.setattr(
-        fp8_linear, "take_outliers", lambda columns, count, *, fused: real(columns, count, fused=False)
-    )
     fp8_linear._logged_declines.clear()
     fp8_linear._declined_shapes.clear()
     _scaled_mm.calls = []
@@ -41,10 +36,10 @@ def card(monkeypatch):
     fp8_linear._declined_shapes.clear()
 
 
-def _projection(contraction, cols, *, fp8_backward=True, share=0.0, delayed=False):
+def _projection(contraction, cols, *, fp8_backward=True, share=0.0):
     torch.manual_seed(1)
     linear = torch.nn.Linear(contraction, cols, bias=False).to(torch.bfloat16)
-    fp8_linear.FP8Linear.convert_(linear, fp8_backward=fp8_backward, outlier_share=share, outlier_delayed=delayed)
+    fp8_linear.FP8Linear.convert_(linear, fp8_backward=fp8_backward, outlier_share=share)
     return linear
 
 
@@ -66,23 +61,19 @@ def _error(actual, expected):
     return ((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-12)).item()
 
 
-@pytest.mark.parametrize("mode", ["plain", "split", "delayed"])
+@pytest.mark.parametrize("mode", ["plain", "split"])
 @pytest.mark.parametrize("rows", ROWS)
 def test_every_row_count_ends_finite_and_inside_the_fp8_error(card, monkeypatch, rows, mode):
     """The cost gate forced open, so the alignment and the padding alone decide: an unaligned count pads its GEMMs to 16
-    and drops the tail, a count of 1 pads fifteen zero rows, and none of them raises or yields a NaN. The delayed split's
-    second call takes its channels from the first call's measurements."""
+    and drops the tail, a count of 1 pads fifteen zero rows, and none of them raises or yields a NaN."""
     monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
-    linear = _projection(64, 96, share=0.0 if mode == "plain" else SHARE, delayed=mode == "delayed")
+    linear = _projection(64, 96, share=0.0 if mode == "plain" else SHARE)
     for call in range(2):
         got, expected = _step(linear, rows, seed=rows + call)
-        # A delayed split's second call takes its channels and scales from the first call's independent data, which one
-        # or two rows leave far from this call's column abs-maxes: 0.17 and 0.15 measured at 1 and 2 rows.
-        bound = DELAYED_FEW_ROWS_ERROR if mode == "delayed" and call and rows <= 2 else FP8_ERROR
         for actual, reference in zip(got, expected, strict=True):
             assert actual.shape == reference.shape
             assert torch.isfinite(actual.float()).all(), (mode, rows, call)
-            assert _error(actual, reference) < bound, (mode, rows, call)
+            assert _error(actual, reference) < FP8_ERROR, (mode, rows, call)
     assert len(card) >= 3, "the FP8 path ran"
     # every GEMM runs at an aligned row count where it has a row dimension
     padded = -(-rows // 16) * 16
@@ -132,7 +123,7 @@ def test_a_width_the_scaled_matmul_cannot_take_declines_once_and_equals_bf16(
 def test_the_narrowest_widths_that_split_keep_one_channel_for_fp8_and_stay_finite(card, monkeypatch, contraction):
     monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
     assert fp8_linear.outlier_channels(contraction, SHARE) < contraction
-    linear = _projection(contraction, 16, share=SHARE, delayed=True)
+    linear = _projection(contraction, 16, share=SHARE)
     for call in range(3):
         got, expected = _step(linear, 20, seed=call)
         for actual, reference in zip(got, expected, strict=True):
@@ -194,9 +185,9 @@ def test_a_cublas_refusal_falls_back_with_one_warning_however_many_calls(card, m
 
 
 def test_a_decline_does_not_poison_the_next_armed_call_of_the_same_module(card, monkeypatch):
-    """Armed, declined and armed row counts in turn on one module, split and delayed."""
+    """Armed, declined and armed row counts in turn on one module, split."""
     monkeypatch.setattr(fp8_linear, "_cost_wins", lambda rows, *args, **kwargs: rows >= 16)
-    linear = _projection(64, 96, share=SHARE, delayed=True)
+    linear = _projection(64, 96, share=SHARE)
     for step, rows in enumerate([1024, 3, 129, 1, 17, 2049, 7, 128]):
         got, expected = _step(linear, rows, seed=step)
         for actual, reference in zip(got, expected, strict=True):

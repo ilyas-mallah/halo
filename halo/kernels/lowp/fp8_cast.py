@@ -47,31 +47,6 @@ def _column_amax_kernel(x_ptr, out_ptr, rows, cols, BR: tl.constexpr, BC: tl.con
 
 
 @triton.jit
-def _choose_kernel(cols_ptr, slot_ptr, index_ptr, rest_ptr, width, count, BLOCK: tl.constexpr):
-    """One program: read the two column abs-max vectors a split call measured, pick the ``count`` channels with the
-    largest product (the first of equal ones), write each channel's slot (or -1), the chosen channels in slot order,
-    the abs-max of the channels left, and clear the vectors for the call that measures the next ones."""
-    offs = tl.arange(0, BLOCK)
-    inside = offs < width
-    x = tl.load(cols_ptr + offs, mask=inside, other=0.0)
-    w = tl.load(cols_ptr + width + offs, mask=inside, other=0.0)
-    score = tl.where(inside, x * w, -1.0)
-    slot = tl.full((BLOCK,), -1, tl.int32)
-    for j in range(0, count):
-        top = tl.argmax(score, axis=0)
-        slot = tl.where(offs == top, j, slot)
-        score = tl.where(offs == top, -2.0, score)
-        tl.store(index_ptr + j, top.to(tl.int64))
-    left = slot < 0
-    tl.store(slot_ptr + offs, slot, mask=inside)
-    tl.store(rest_ptr, tl.max(tl.where(left, x, 0.0), axis=0))
-    tl.store(rest_ptr + 1, tl.max(tl.where(left, w, 0.0), axis=0))
-    zero = tl.zeros((BLOCK,), tl.float32)
-    tl.store(cols_ptr + offs, zero, mask=inside)
-    tl.store(cols_ptr + width + offs, zero, mask=inside)
-
-
-@triton.jit
 def _cast_kernel(
     x_ptr,
     row_ptr,
@@ -81,18 +56,13 @@ def _cast_kernel(
     deq_ptr,
     used_amax_ptr,
     keep_ptr,
-    slot_ptr,
-    colmax_ptr,
-    compact_ptr,
     rows,
     cols,
-    kslots,
     TRACK: tl.constexpr,
     WRITE_ROW: tl.constexpr,
     WRITE_T: tl.constexpr,
     SAVE_AMAX: tl.constexpr,
     MASKED: tl.constexpr,
-    SLOTS: tl.constexpr,
     BR: tl.constexpr,
     BC: tl.constexpr,
 ):
@@ -108,16 +78,6 @@ def _cast_kernel(
     offs_c = pid_c.to(tl.int64) * BC + tl.arange(0, BC)
     mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
     x = tl.load(x_ptr + offs_r[:, None] * cols + offs_c[None, :], mask=mask, other=0.0).to(tl.float32)
-    if SLOTS:
-        # A delayed split: this call's column abs-maxes for the next choice, the chosen columns copied exactly into
-        # their slot of the compact operand, then zeroed in the FP8 operand.
-        tl.atomic_max(colmax_ptr + offs_c, tl.max(tl.abs(x), axis=0), mask=offs_c < cols)
-        slot = tl.load(slot_ptr + offs_c, mask=offs_c < cols, other=-1)
-        chosen = slot >= 0
-        tl.store(
-            compact_ptr + offs_r[:, None] * kslots + slot[None, :], x.to(tl.bfloat16), mask=mask & chosen[None, :]
-        )
-        x = tl.where(chosen[None, :], 0.0, x)
     if MASKED:
         x = tl.where(tl.load(keep_ptr + offs_c, mask=offs_c < cols, other=0.0)[None, :] > 0.0, x, 0.0)
     if TRACK:
@@ -209,18 +169,13 @@ def _fused_cast(
     carried: torch.Tensor | None = None,
     used_amax: torch.Tensor | None = None,
     keep: torch.Tensor | None = None,
-    slots: torch.Tensor | None = None,
-    colmax: torch.Tensor | None = None,
-    compact: torch.Tensor | None = None,
 ) -> None:
     """One launch over ``x``, writing only the operands and the scalars the caller passes.
 
     A pointer the caller leaves out is a destination the launch does not write, so a cast that needs one orientation
     allocates one FP8 tensor and not both. ``carried`` takes the abs-max this call measures, ``used_amax`` the abs-max
     it divides by, which is what lets a backward replay the forward's exact quantization. ``keep`` is one FP32 entry a
-    column, and a column it marks zero is written as zeros. ``slots`` is one INT32 entry a column, the slot of a chosen
-    column in ``compact`` or -1: the chosen columns are zeroed in the operand, copied exactly into ``compact`` and the
-    abs-max of every column is maxed into ``colmax``.
+    column, and a column it marks zero is written as zeros.
     """
     if carried is not None:
         carried.zero_()
@@ -234,18 +189,13 @@ def _fused_cast(
         deq if deq is not None else amax,
         used_amax if used_amax is not None else amax,
         keep if keep is not None else amax,
-        slots if slots is not None else amax,
-        colmax if colmax is not None else amax,
-        compact if compact is not None else x,
         rows,
         cols,
-        compact.shape[1] if compact is not None else 0,
         TRACK=carried is not None,
         WRITE_ROW=row is not None,
         WRITE_T=transposed is not None,
         SAVE_AMAX=used_amax is not None,
         MASKED=keep is not None,
-        SLOTS=slots is not None,
         BR=BLOCK_ROWS,
         BC=BLOCK_COLS,
         num_warps=8,
@@ -302,53 +252,3 @@ def cast_transposed(x: torch.Tensor, amax: torch.Tensor) -> torch.Tensor:
     transposed = torch.empty((cols, rows), dtype=FP8_DTYPE, device=x.device)
     _fused_cast(x, amax, transposed=transposed)
     return transposed
-
-
-def take_outliers(
-    columns: torch.Tensor, count: int, *, fused: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The ``count`` channels a delayed split call multiplies exactly, chosen from the column abs-maxes the previous call
-    measured, as ``(slots, index, rest)``.
-
-    ``columns`` is FP32 ``[2, width]``, the input's row then the weight's. A channel's score is the product of its two
-    abs-maxes, the first of equal scores wins, and the choice is the same on a device and off it. ``slots`` is INT32
-    ``[width]`` (a chosen channel's position in ``index``, else -1), ``index`` INT64 ``[count]`` in slot order, ``rest``
-    FP32 ``[2]``, the abs-max of the input's and of the weight's channels left to FP8. ``columns`` is cleared for the
-    call that measures the next ones. One launch where ``fused``, no host read and no shape that depends on a value.
-    """
-    width = columns.shape[1]
-    slots = torch.empty(width, dtype=torch.int32, device=columns.device)
-    index = torch.empty(count, dtype=torch.int64, device=columns.device)
-    rest = torch.empty(2, dtype=torch.float32, device=columns.device)
-    if fused:
-        _choose_kernel[(1,)](
-            columns, slots, index, rest, width, count, BLOCK=max(triton.next_power_of_2(width), 16), num_warps=16
-        )
-        return slots, index, rest
-    order = torch.sort(columns[0] * columns[1], descending=True, stable=True).indices[:count]
-    index.copy_(order)
-    slots.fill_(-1).index_copy_(0, index, torch.arange(count, dtype=torch.int32, device=columns.device))
-    rest.copy_(columns.index_fill(1, index, 0.0).amax(dim=1))
-    columns.zero_()
-    return slots, index, rest
-
-
-def cast_split(
-    x: torch.Tensor, amax: torch.Tensor, slots: torch.Tensor, index: torch.Tensor, colmax: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Cast 2D ``x`` to E4M3 by ``amax`` with the channels ``slots`` names zeroed, in one launch on a fused device.
-
-    The abs-max of every column is maxed into FP32 ``colmax`` (zeroed by :func:`take_outliers`), and the chosen columns
-    are copied exactly into a BF16 ``[rows, len(index)]`` operand in slot order. Returns ``(row major, dequantization
-    scale, compact operand)``.
-    """
-    if not fused_casts(x):
-        deq = (amax.float() / E4M3_MAX).clamp_min(_TINY)
-        colmax.copy_(torch.maximum(colmax, x.abs().amax(dim=0).float()))
-        return _eager_cast(x.index_fill(1, index, 0.0), deq), deq, x.index_select(1, index)
-    rows, cols = x.shape
-    quantized = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
-    compact = torch.empty((rows, index.shape[0]), dtype=torch.bfloat16, device=x.device)
-    deq = torch.empty((), dtype=torch.float32, device=x.device)
-    _fused_cast(x, amax, row=quantized, deq=deq, slots=slots, colmax=colmax, compact=compact)
-    return quantized, deq, compact
