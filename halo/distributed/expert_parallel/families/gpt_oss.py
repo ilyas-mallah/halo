@@ -13,10 +13,18 @@ from halo.distributed.expert_parallel.placement import ENV_RECOMPUTE_EXPERT_ACT,
 from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
+from halo.kernels.quack_expert import (
+    quack_expert_ffn,
+    quack_gemm_mode,
+    unsupported_reason,
+    validated_environment,
+    warm_quack_expert,
+)
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.consensus import rank_consensus
+from halo.runtime.ranks import is_global_main_process, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +43,10 @@ def _announce_once(key: str, message: str) -> None:
             logger.warning(message)
 
 
+# Quack outcomes already logged: every layer reaches the same one, so one line per run says it.
+_logged_quack_outcomes: set[str] = set()
+
+
 class EPGptOssMoELayer(EPMoELayerBase):
     HF_MODULE_NAMES = ("GptOssMLP",)
     FAMILY = GPT_OSS
@@ -45,6 +57,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     _ROUTER_ATTR = "router"
 
+    # ``HALO_EP_QUACK_GEMM`` read when the layer is built; active once the first warm-up agreed on every rank.
+    _quack_gemm_mode = "off"
+    _quack_active = False
+
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
         are attributes, since a substituted default corrupts every expert's clamp."""
@@ -52,6 +68,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         self._fold_expert_bias = env_flag("HALO_EP_FOLD_EXPERT_BIAS", False)
         # Only an explicit 1 builds the layer recomputing; under ``auto`` the placement step turns it on when needed.
         self._recompute_expert_act = recompute_expert_act_mode() == "on"
+        self._quack_gemm_mode = quack_gemm_mode()
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
@@ -172,6 +189,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
     ) -> torch.Tensor:
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias, which a
         folded bias (:meth:`_folded_expert_bias`) leaves to the GLU kernel or the weighted unpermute."""
+        if self._quack_active:
+            return self._quack_grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate_bias = self._folded_expert_bias(gate_attr, output_dtype)
         up_bias = self._folded_expert_bias(up_attr, output_dtype)
@@ -258,6 +277,90 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if self._unpermute_bias(output_dtype) is not None:
             return down
         return self._add_expert_bias(down, "down_proj", sorted_expert_ids)
+
+    def _quack_grouped_expert_ffn(
+        self, sorted_tokens: torch.Tensor, offs: torch.Tensor, sorted_expert_ids: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """The grouped FFN on quack: gate and up with their biases and the GLU in one GEMM, a plain GEMM for down. The
+        down bias is added as on the default path, or left to the weighted unpermute when folded."""
+        out = quack_expert_ffn(
+            sorted_tokens,
+            self.gate_proj_gmm.to(dtype),
+            self.up_proj_gmm.to(dtype),
+            self.down_proj.to(dtype),
+            self.gate_proj_gmm_bias.to(dtype),
+            self.up_proj_gmm_bias.to(dtype),
+            offs,
+            sorted_expert_ids,
+            self._gptoss_glu,
+        )
+        bias = getattr(self, "down_proj_bias", None)
+        if bias is None or self._unpermute_bias(dtype) is not None:
+            return out
+        return out + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
+
+    def _quack_unsupported(self, device: torch.device, dtype: torch.dtype, hidden: int) -> str | None:
+        """Why this layer cannot take the quack path (a fact of its configuration, alike on every rank), or None."""
+        if self.expert_tp_size > 1 or not hasattr(self, "gate_proj_gmm"):
+            return "it needs the grouped layout at expert_tp_size 1"
+        lowp = getattr(self, "_lowp", None)
+        if lowp is not None and lowp.enabled:
+            return "expert low precision is on"
+        if getattr(self, "_expert_lora_attrs", None):
+            return "expert adapters are on"
+        if getattr(self, "gate_proj_gmm_bias", None) is None or getattr(self, "up_proj_gmm_bias", None) is None:
+            return "the gate and up biases are absent"
+        reason = unsupported_reason(
+            hidden=hidden,
+            width=self._expert_intermediate_width(),
+            dtype=dtype,
+            param_dtype=self.gate_proj_gmm.dtype,
+            combine=self._gptoss_glu,
+        )
+        if reason is None and self._quack_gemm_mode == "auto":
+            reason = validated_environment(device)
+        return reason
+
+    def _prepare_expert_backend(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        """COLLECTIVE (a few all-reduces, once per layer) when ``HALO_EP_QUACK_GEMM`` is not ``off``. The first rank of
+        each node compiles every quack kernel the layer launches, the others then load the compile cache: eight ranks
+        compiling alike would queue on quack's 60 s cache lock. A rank that cannot makes every rank keep the default
+        path, so the ranks never mix GEMM backends."""
+        if self._quack_gemm_mode == "off":
+            return
+        group = self.ep_config.dispatch_ep_group if self.ep_size > 1 else None
+        reason = self._quack_unsupported(device, dtype, hidden)
+        ok = rank_consensus(reason is None, group).all_ok
+        if ok:
+            first = is_local_main_process()
+            ok = rank_consensus(not first or self._try_quack_warm(device, dtype, hidden), group).all_ok
+            ok = rank_consensus(ok and (first or self._try_quack_warm(device, dtype, hidden)), group).all_ok
+        self._quack_active = ok
+        self._log_quack_outcome(ok, reason)
+
+    def _try_quack_warm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> bool:
+        try:
+            warm_quack_expert(
+                device, dtype, hidden, self._expert_intermediate_width(), self.experts_per_rank, self._gptoss_glu
+            )
+        except Exception:
+            logger.exception("HALO_EP_QUACK_GEMM: a quack kernel failed to compile or run on this rank")
+            return False
+        return True
+
+    def _log_quack_outcome(self, active: bool, reason: str | None) -> None:
+        mode = f"HALO_EP_QUACK_GEMM={self._quack_gemm_mode}"
+        if active:
+            level = logging.WARNING
+            outcome = f"{mode}: expert GEMMs run on quack (fused gate+up epilogue, plain varlen backward)"
+        elif self._quack_gemm_mode == "auto" and reason is not None:
+            level, outcome = logging.WARNING, f"{mode} keeps the default expert GEMMs: {reason}"
+        else:
+            why = reason or "a quack kernel failed on at least one rank, see that rank's log"
+            level, outcome = logging.ERROR, f"{mode} FELL BACK to the default expert GEMMs: {why}"
+        if is_global_main_process() and outcome not in _logged_quack_outcomes:
+            _logged_quack_outcomes.add(outcome)
+            logger.log(level, outcome)
 
     def _folded_expert_bias(self, weight_attr: str, dtype: torch.dtype) -> torch.Tensor | None:
         """The bias of ``weight_attr`` under ``HALO_EP_FOLD_EXPERT_BIAS`` when it has the projection's ``dtype``, the
