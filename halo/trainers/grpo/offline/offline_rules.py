@@ -1,10 +1,12 @@
 """Offline GRPO's construction refusals, run before the trainer loads its model or tokenizes its data."""
 
+import logging
 from collections.abc import Mapping
 
 from datasets import Dataset
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
+from halo.log import warn_once
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.config_access import text_config
@@ -15,18 +17,63 @@ from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
+logger = logging.getLogger(__name__)
+
+_PACK_GATE_LOGGED: set[str] = set()
+
+
+def _rope_type(text) -> str | None:
+    """The text tower's rope type from ``rope_parameters``, else from the legacy ``rope_scaling`` field."""
+    for field in ("rope_parameters", "rope_scaling"):
+        value = getattr(text, field, None)
+        if value:
+            return value.get("rope_type") or value.get("type")
+    return None
+
+
+def pack_gate_reason(args, parallelism_config, config) -> str | None:
+    """Why training cannot merge the per-row forwards of a Mistral4 text tower into one FA4 varlen call, else ``None``."""
+    text = text_config(config)
+    if getattr(text, "model_type", None) != "mistral4":
+        return f"the text tower is {getattr(text, 'model_type', None)!r}, not 'mistral4'"
+    attention = effective_attn_implementation(config)
+    if attention != "flash_attention_4":
+        return f"attention is {attention!r}, not 'flash_attention_4'"
+    if args.per_device_train_batch_size <= 1:
+        return "per_device_train_batch_size is 1, so there is nothing to pack"
+    if not args.disable_dropout:
+        return "disable_dropout is false"
+    if _rope_type(text) not in (None, "default", "yarn"):
+        return (
+            f"rope type {_rope_type(text)!r} reads positions beyond the row (only none, default and yarn are packed)"
+        )
+    if parallelism_config.is_cp_mode or parallelism_config.is_pp_mode or parallelism_config.requires_rdma:
+        return "context or pipeline parallelism or RDMA is on"
+    return None
+
 
 def packs_mistral_fa4_rows(args, parallelism_config, config) -> bool:
     """Whether training can merge the per-row forwards of a Mistral4 text tower into one FA4 varlen call."""
-    text = text_config(config)
-    return (
-        getattr(text, "model_type", None) == "mistral4"
-        and effective_attn_implementation(config) == "flash_attention_4"
-        and args.per_device_train_batch_size > 1
-        and args.disable_dropout
-        and (getattr(text, "rope_parameters", None) or {}).get("rope_type") in (None, "default", "yarn")
-        and not (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode or parallelism_config.requires_rdma)
-    )
+    return pack_gate_reason(args, parallelism_config, config) is None
+
+
+def decide_mistral_fa4_packing(args, parallelism_config, config, *, chunked_scoring: bool = True) -> bool:
+    """:func:`packs_mistral_fa4_rows`, and for a Mistral4 tower that is refused, one log line per process saying why
+    the dense per-row forward runs instead."""
+    reason = pack_gate_reason(args, parallelism_config, config)
+    if reason is None and not chunked_scoring:
+        reason = "use_chunked_grpo_logprobs is off"
+    if reason is None:
+        return True
+    if getattr(text_config(config), "model_type", None) == "mistral4":
+        warn_once(
+            logger,
+            _PACK_GATE_LOGGED,
+            reason,
+            "Mistral4 FA4 row packing is off, each row runs its own forward: %s.",
+            reason,
+        )
+    return False
 
 
 def require_tokenizer(processing_class):

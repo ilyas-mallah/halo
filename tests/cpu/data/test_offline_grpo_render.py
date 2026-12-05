@@ -90,8 +90,8 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
     splits = DatasetDict(train=Dataset.from_list([row]), test=Dataset.from_list([row]))
     tokenizer = EffortTemplateTokenizer()
 
-    def reach(_dataset, transform, *_args, **_kwargs):
-        raise _RenderMapReached(transform)
+    def reach(_dataset, transform, *_args, **kwargs):
+        raise _RenderMapReached(transform, kwargs.get("functions"))
 
     stubs = {
         "parse_script_args": lambda *_: (args, config, ModelArguments(model_name_or_path="local"), SimpleNamespace()),
@@ -110,6 +110,12 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
     with pytest.raises(_RenderMapReached) as reached:
         offline_script.main()
 
+    # The prepared copy's name holds the source of the code that renders it.
+    assert {fn.__name__ for fn in reached.value.args[1]} == {
+        "_render_offline_splits",
+        "render_offline_grpo_row",
+        "render_offline_grpo_row_with_generation",
+    }
     prepared = reached.value.args[0]()
     assert prepared["train"][0]["prompt"] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
     assert prepared["test"][0]["completions"] == ["<|assistant|>4<|end|>", "<|assistant|>five<|end|>"]

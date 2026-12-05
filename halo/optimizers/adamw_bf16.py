@@ -7,7 +7,7 @@ import functools
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Hashable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import torch
@@ -16,6 +16,7 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.env import env_flag
+from halo.log import warn_once
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -475,9 +476,89 @@ def _eager_adam_bf16_step(
     torch.autograd.graph.increment_version(p)
 
 
+def _eager_adam_fp32_step(
+    p_data: Tensor,
+    grad: Tensor,
+    exp_avg: Tensor,
+    exp_avg_sq: Tensor,
+    group: dict,
+    step: int,
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    flagged_operands: dict[torch.dtype, tuple[Tensor, ...]],
+) -> None:
+    """The eager update of one parameter's local shards in place. ``flagged_operands`` caches the skip flag's 0-dim
+    operands per dtype for the group."""
+    beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
+    grad_fp32 = _scaled_grad(grad, grad_scale).float()
+    ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
+    if skip is not None:
+        if p_data.dtype not in flagged_operands:
+            flagged_operands[p_data.dtype] = _flagged_fp32_operands(skip, p_data.dtype, beta1, beta2, wd_factor, eps)
+        skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
+        # A select, as a non-finite gradient survives multiplication by zero.
+        grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
+    exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
+    exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
+    if group["weight_decay"] != 0.0:
+        p_data.mul_(p_decay)
+    denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
+    p_data.addcdiv_(exp_avg, denom, value=-step_size)
+
+
+_FP32_EAGER_LOGGED: set[Hashable] = set()
+
+
+class _FusedFp32Mismatch(RuntimeError):
+    """The fused fp32 kernel's result on copies of one shard differs from the eager update's."""
+
+
+def _close(actual: Tensor, reference: Tensor, atol: float) -> bool:
+    """Equal within 1e-4 relative and ``atol``; a NaN never is."""
+    return torch.allclose(actual, reference, rtol=1e-4, atol=atol)
+
+
+def _verify_fused_fp32(
+    updates: Sequence[_FusedUpdate], group: dict, step: int, grad_scale: Tensor | None, skip: Tensor | None
+) -> None:
+    """Run the fused kernel and the eager update on copies of the smallest shard of the first launch, and raise
+    :class:`_FusedFp32Mismatch` when they differ. The one synchronization is paid once, on the first step."""
+    smallest = min(updates, key=lambda update: update.tensors[0].numel())
+    fused = tuple(tensor.detach().clone() for tensor in smallest.tensors)
+    eager = tuple(tensor.detach().clone() for tensor in smallest.tensors)
+    weight_before = fused[0].clone()
+    _fused_adam_bf16_step([smallest._replace(tensors=fused, divisible=_divisibility(fused))], grad_scale, skip)
+    _eager_adam_fp32_step(eager[0], eager[1], eager[2], eager[3], group, step, grad_scale, skip, {})
+    # The weight moves by about lr, far below its own rounding band, so its step is compared, not its value.
+    moved_fused, moved_eager = fused[0] - weight_before, eager[0] - weight_before
+    checks = {
+        "weight step": _close(
+            moved_fused, moved_eager, 1e-3 * moved_eager.abs().max().item() + 2e-7 * weight_before.abs().max().item()
+        ),
+        "exp_avg": _close(fused[2], eager[2], 1e-6 * eager[2].abs().max().item()),
+        "exp_avg_sq": _close(fused[3], eager[3], 1e-6 * eager[3].abs().max().item()),
+    }
+    if not all(checks.values()):
+        raise _FusedFp32Mismatch(
+            "differs from the eager update on " + ", ".join(k for k, ok in checks.items() if not ok)
+        )
+
+
+def _fp32_eager_reason(p: Tensor, fused_enabled: bool, shards: Sequence[Tensor] | None) -> str:
+    """Why an fp32 parameter takes the eager update, for the one summary line."""
+    if not fused_enabled:
+        return "the fused fp32 step is off (HALO_FUSED_FP32_ADAMW=0, use_triton=False, or disabled after a failure)"
+    if not p.is_cuda:
+        return "the parameter is not on CUDA"
+    return "a local shard is not fp32 on the weight's device with the weight's shape and contiguous: " + ", ".join(
+        f"{t.dtype}/{t.device.type}/contiguous={t.is_contiguous()}" for t in shards or ()
+    )
+
+
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """AdamW with stochastic rounding for bf16 and a fused step for contiguous CUDA shards. ``HALO_FUSED_FP32_ADAMW=0``
-    keeps fp32 shards on the eager update."""
+    keeps fp32 shards on the eager update, as does a failure of the fused fp32 kernel (its first launch is checked
+    against the eager update on a copy of one shard): the optimizer logs it and goes on eagerly."""
 
     def __init__(
         self,
@@ -501,6 +582,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._fused_fp32 = use_triton and env_flag("HALO_FUSED_FP32_ADAMW", default=True)
+        self._fp32_verified = False
+        self._fp32_reported = False
         self._grad_scale: Tensor | None = None
 
     def defer_grad_scale(self, scale: Tensor) -> None:
@@ -514,6 +597,71 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale = None
         super().zero_grad(set_to_none=set_to_none)
 
+    def _group_of(self, p: Tensor) -> dict:
+        return next(group for group in self.param_groups if any(q is p for q in group["params"]))
+
+    def _launch(self, launch: list[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+        """One fused launch. An fp32 launch that fails, in the first-launch check, its compile or its launch, takes the
+        eager update instead and switches the fused fp32 step off."""
+        if launch[0].tensors[0].dtype != torch.float32:
+            _fused_adam_bf16_step(launch, grad_scale, skip)
+            return
+        if self._fused_fp32:
+            try:
+                if not self._fp32_verified:
+                    group = self._group_of(launch[0].param)
+                    _verify_fused_fp32(launch, group, self.state[launch[0].param]["step"], grad_scale, skip)
+                    self._fp32_verified = True
+                _fused_adam_bf16_step(launch, grad_scale, skip)
+                return
+            except Exception as error:
+                # The failure is the loud line; the summary of eager parameters would repeat it.
+                self._fused_fp32 = False
+                self._fp32_reported = True
+                logger.warning(
+                    "AdamWBF16: the fused fp32 step failed (%s: %s); this and every later fp32 update runs eagerly.",
+                    type(error).__name__,
+                    str(error)[:500],
+                )
+        flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+        for update in launch:
+            p, grad, exp_avg, exp_avg_sq = update.tensors
+            state = self.state[update.param]
+            _eager_adam_fp32_step(
+                p.detach(),
+                grad,
+                exp_avg,
+                exp_avg_sq,
+                self._group_of(update.param),
+                state["step"],
+                grad_scale,
+                skip,
+                flagged_operands,
+            )
+
+    def _report_fp32(self, fused: list[int], eager: dict[str, list[tuple[str, int]]]) -> None:
+        """One line, the first step an fp32 parameter takes the eager update, saying how many did and why."""
+        if not eager:
+            return
+        self._fp32_reported = True
+        took = sum(len(items) for items in eager.values())
+        elements = sum(n for items in eager.values() for _, n in items)
+        reasons = "; ".join(
+            f"{len(items)} ({', '.join(name for name, _ in items[:3])}{', ...' if len(items) > 3 else ''}): {reason}"
+            for reason, items in eager.items()
+        )
+        warn_once(
+            logger,
+            _FP32_EAGER_LOGGED,
+            frozenset(eager),
+            "AdamWBF16: %d fp32 params (%.1fM elements) took the eager update and %d (%.1fM) the fused step. %s",
+            took,
+            elements / 1e6,
+            len(fused),
+            sum(fused) / 1e6,
+            reasons,
+        )
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -526,6 +674,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        fp32_fused: list[int] = []
+        fp32_eager: dict[str, list[tuple[str, int]]] = {}
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -541,6 +691,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
 
                 tensors = None
+                unfused = None
                 if p.is_cuda and (
                     (p.dtype == torch.bfloat16 and self._use_triton) or (p.dtype == torch.float32 and self._fused_fp32)
                 ):
@@ -550,16 +701,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         t.dtype == p.dtype and t.device == p.device and t.shape == local_shape and t.is_contiguous()
                         for t in tensors
                     ):
-                        tensors = None
+                        unfused, tensors = tensors, None
                 if tensors is not None:
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group, tensors)
+                    if p.dtype == torch.float32 and not self._fp32_reported:
+                        fp32_fused.append(p.numel())
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        self._launch(launch, grad_scale, skip)
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -583,29 +736,25 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding,
                 # so the pointwise update on local shards writes through.
-                p_data = to_local(p).detach()
-                exp_avg = to_local(state["exp_avg"])
-                exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
-                ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
-                if skip is not None:
-                    if p_data.dtype not in flagged_operands:
-                        flagged_operands[p_data.dtype] = _flagged_fp32_operands(
-                            skip, p_data.dtype, beta1, beta2, wd_factor, eps
-                        )
-                    skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
-                    # A select, as a non-finite gradient survives multiplication by zero.
-                    grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
-                exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
-                exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
-                if group["weight_decay"] != 0.0:
-                    p_data.mul_(p_decay)
-                denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
-                p_data.addcdiv_(exp_avg, denom, value=-step_size)
+                if p.dtype == torch.float32 and not self._fp32_reported:
+                    reason = _fp32_eager_reason(p, self._fused_fp32, unfused)
+                    fp32_eager.setdefault(reason, []).append((name, p.numel()))
+                _eager_adam_fp32_step(
+                    to_local(p).detach(),
+                    to_local(p.grad),
+                    to_local(state["exp_avg"]),
+                    to_local(state["exp_avg_sq"]),
+                    group,
+                    state["step"],
+                    grad_scale,
+                    skip,
+                    flagged_operands,
+                )
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                self._launch(launch, grad_scale, skip)
+        self._report_fp32(fp32_fused, fp32_eager)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

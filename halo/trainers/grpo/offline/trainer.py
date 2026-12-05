@@ -48,6 +48,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.mistral4_query_scale import install_query_scale_skip
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -67,8 +68,8 @@ from halo.trainers.grpo.objective.offline_loss import (
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
+    decide_mistral_fa4_packing,
     forwards_rows_alone,
-    packs_mistral_fa4_rows,
     reject_encoder_decoder,
     reject_offline_cp_options,
     reject_offline_pp_options,
@@ -188,9 +189,11 @@ class OfflineGRPOTrainer(
             model=model,
         )
         model = dist_kwargs.pop("model")
-        self._pack_mistral_rows = self._use_chunked_grpo_logprobs and packs_mistral_fa4_rows(
-            args, self.parallelism_config, model.config
+        self._pack_mistral_rows = decide_mistral_fa4_packing(
+            args, self.parallelism_config, model.config, chunked_scoring=self._use_chunked_grpo_logprobs
         )
+        if self._pack_mistral_rows:
+            install_query_scale_skip()
         data_collator = (
             OfflineGRPOCPDataCollatorWithPadding(pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size)
             if parallelism_config.is_cp_mode

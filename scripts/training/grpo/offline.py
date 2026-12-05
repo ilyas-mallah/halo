@@ -10,7 +10,7 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_dataset_transform, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import coordinated_dataset_transform, resolve_map_num_proc, staged_map
 from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.render_columns import render_column_checks_across_ranks
@@ -99,7 +99,7 @@ def _render_offline_splits(
             if generation
             else partial(render_offline_grpo_row, tokenizer=tokenizer, **template_knobs)
         )
-        rendered = split.map(map_fn, num_proc=workers, desc="Applying chat templates")
+        rendered = staged_map(split, map_fn, num_proc=workers, desc="Applying chat templates")
         if generation:
             prepared["generation"] = rendered.select_columns(
                 ["generation_input_ids", "generation_attention_mask"]
@@ -232,6 +232,7 @@ def main():
             "generation_max_length": generation_max_length,
             **template_column_kwargs(args),
         },
+        functions=(_render_offline_splits, render_offline_grpo_row, render_offline_grpo_row_with_generation),
     )
     if not isinstance(ds_processed, DatasetDict):
         raise TypeError(f"offline GRPO chat render published {type(ds_processed).__name__}, not a DatasetDict.")

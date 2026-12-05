@@ -10,7 +10,7 @@ import inspect
 import json
 import logging
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from datasets import Dataset, DatasetDict, Features
@@ -365,21 +365,29 @@ def map_cache_file_name(
 
 
 def names_content(dataset: Dataset | DatasetDict) -> bool:
-    """Whether every split's rows are named by their content: the toolkit's stamp, or the cache file paths HF wrote
-    them to. A DatasetDict counts when all its splits do, so a prepared copy of it is reusable across runs."""
+    """Whether every split's rows are named by their content: the toolkit's stamp. A cache file path names neither a
+    shuffle nor a selection of its file, so it does not count. A DatasetDict counts when all its splits do, so a
+    prepared copy of it is reusable across runs."""
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
-    return all(getattr(split, CACHE_KEY_ATTR, None) or getattr(split, "cache_files", None) for split in splits)
+    return all(getattr(split, CACHE_KEY_ATTR, None) for split in splits)
 
 
 def transform_cache_name(
-    operation_name: str, dataset: Dataset | DatasetDict, cache_key_extras: dict, run_token: str
+    operation_name: str,
+    dataset: Dataset | DatasetDict,
+    cache_key_extras: dict,
+    run_token: str,
+    functions: Sequence[Callable] = (),
 ) -> str:
-    """Keyed like :func:`map_cache_file_name`. An input without the toolkit's stamp keys on ``run_token`` too: its file
-    paths name neither content nor an in-memory selection, so no later run may trust a match."""
+    """Keyed like :func:`map_cache_file_name`, with the source of ``functions`` (and the first-party helpers they call)
+    in the name, so a prepared copy is never read after the code that built it changed. An input without the toolkit's
+    stamp keys on ``run_token`` too: its file paths name neither content nor an in-memory selection, so no later run
+    may trust a match."""
     scope = "" if names_content(dataset) else f"_run{run_token}"
+    code = "|".join(function_cache_id(function) for function in functions)
     key = (
         f"{operation_name}_{dataset_identity_key(dataset)}_{kwargs_fingerprint(cache_key_extras)}"
-        f"_{_RENDER_LIBRARY_VERSIONS}{scope}"
+        f"_{code}_{_RENDER_LIBRARY_VERSIONS}{scope}"
     )
     return f"transform-{hashlib.md5(key.encode()).hexdigest()}"
 

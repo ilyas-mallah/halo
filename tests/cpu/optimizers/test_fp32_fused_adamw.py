@@ -1,5 +1,6 @@
 """The fp32 update arithmetic and launch selection."""
 
+import logging
 import re
 
 import pytest
@@ -40,6 +41,8 @@ def _record_fp32_launches(monkeypatch) -> list:
     monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
     monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
     monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
+    # The mocked launch writes nothing, which the first-launch check would reject; it has tests of its own below.
+    monkeypatch.setattr(adamw_bf16, "_verify_fused_fp32", lambda *args: None)
     return launches
 
 
@@ -207,6 +210,194 @@ for skipped in (True, False):
 print("FP32_ADAMW_ERRORS:" + "|".join(errors))
 """
     assert probe_findings(script, "FP32_ADAMW_ERRORS:") == []
+
+
+@pytest.fixture
+def fp32_log(caplog, monkeypatch):
+    adamw_bf16._FP32_EAGER_LOGGED.clear()
+    caplog.set_level(logging.WARNING, logger=adamw_bf16.logger.name)
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
+    monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
+    yield caplog
+    adamw_bf16._FP32_EAGER_LOGGED.clear()
+
+
+def _mock_kernel(monkeypatch, launch):
+    """An ``_adam_fp32_kernel`` whose launch is ``launch(p, grad, ea, easq, index, hparams, n, **kwargs)``."""
+    calls = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                calls.append(args[4].tolist()[adamw_bf16._ROW_NUMEL.value])
+                launch(*args, **kwargs)
+
+            return run
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
+    return calls
+
+
+def _eager_weights(n, steps=1):
+    p = nn.Parameter(torch.ones(n))
+    for _ in range(steps):
+        p.grad = torch.ones_like(p)
+        AdamWBF16([("w", p)], lr=0.125).step()
+    return p
+
+
+def _step_once(n=1025, *, steps=1):
+    p = _CudaParameter(torch.ones(n))
+    optimizer = AdamWBF16([("w", p)], lr=0.125)
+    for _ in range(steps):
+        p.grad = torch.ones_like(p)
+        optimizer.step()
+    return p, optimizer
+
+
+def test_a_kernel_that_raises_falls_back_to_the_eager_update_loudly(monkeypatch, fp32_log):
+    def refuse(*args, **kwargs):
+        raise RuntimeError("ptxas fatal: Value 'sm_103' is not defined")
+
+    expected = _eager_weights(1025, steps=2)
+    fp32_log.clear()
+    calls = _mock_kernel(monkeypatch, refuse)
+    p, optimizer = _step_once(steps=2)
+
+    assert torch.equal(p.detach(), expected.detach())
+    assert calls == [[1025]]  # the first-launch check raised; nothing launched again
+    assert not optimizer._fused_fp32
+    (line,) = [r.getMessage() for r in fp32_log.records]
+    assert "fused fp32 step failed (RuntimeError: ptxas fatal" in line and "runs eagerly" in line
+
+
+def test_a_launch_that_raises_after_a_good_check_falls_back_for_that_launch(monkeypatch, fp32_log):
+    good = []
+
+    def launch(p, grad, ea, easq, index, hparams, n, *args, **kwargs):
+        if good:
+            raise RuntimeError("too many resources requested for launch")
+        good.append(True)
+        count = index.tolist()[adamw_bf16._ROW_NUMEL.value][0]
+        expected = _fp32_reference(
+            p[:count], grad[:count], ea[:count], easq[:count], tuple(hparams[:, 0].tolist()), None
+        )
+        for tensor, value in zip((p, ea, easq), expected, strict=True):
+            tensor[:count].copy_(value)
+
+    expected = _eager_weights(1025)
+    fp32_log.clear()
+    calls = _mock_kernel(monkeypatch, launch)
+    p, optimizer = _step_once()
+
+    assert calls == [[1025], [1025]]
+    assert torch.equal(p.detach(), expected.detach())
+    assert not optimizer._fused_fp32
+    assert "too many resources" in fp32_log.text
+
+
+def test_the_first_launch_check_passes_a_correct_kernel(monkeypatch, fp32_log):
+    def launch(p, grad, ea, easq, index, hparams, n, *args, **kwargs):
+        count = index.tolist()[adamw_bf16._ROW_NUMEL.value][0]
+        expected = _fp32_reference(
+            p[:count], grad[:count], ea[:count], easq[:count], tuple(hparams[:, 0].tolist()), None
+        )
+        for tensor, value in zip((p, ea, easq), expected, strict=True):
+            tensor[:count].copy_(value)
+
+    expected = _eager_weights(1025, steps=2)
+    fp32_log.clear()
+    calls = _mock_kernel(monkeypatch, launch)
+    p, optimizer = _step_once(steps=2)
+
+    assert len(calls) == 3  # the check on a copy, then one launch a step
+    assert optimizer._fused_fp32 and optimizer._fp32_verified
+    assert not fp32_log.records
+    torch.testing.assert_close(p.detach(), expected.detach(), rtol=3e-7, atol=2e-8)
+
+
+@pytest.mark.parametrize("fault", ["writes nothing", "writes nan", "wrong exp_avg_sq"])
+def test_the_first_launch_check_rejects_a_wrong_kernel(monkeypatch, fp32_log, fault):
+    def launch(p, grad, ea, easq, index, hparams, n, *args, **kwargs):
+        count = index.tolist()[adamw_bf16._ROW_NUMEL.value][0]
+        expected = _fp32_reference(
+            p[:count], grad[:count], ea[:count], easq[:count], tuple(hparams[:, 0].tolist()), None
+        )
+        if fault == "writes nan":
+            p[:count].fill_(float("nan"))
+        elif fault == "wrong exp_avg_sq":
+            p[:count].copy_(expected[0])
+            ea[:count].copy_(expected[1])
+            easq[:count].copy_(expected[2] * 1.5)
+
+    expected = _eager_weights(1025)
+    fp32_log.clear()
+    calls = _mock_kernel(monkeypatch, launch)
+    p, optimizer = _step_once()
+
+    assert calls == [[1025]]  # the copy only: the real launch never ran
+    assert torch.equal(p.detach(), expected.detach())
+    assert not optimizer._fused_fp32
+    assert "differs from the eager update on" in fp32_log.text
+
+
+def test_the_eager_update_is_logged_once_with_the_parameters_and_why(monkeypatch, fp32_log):
+    _record_fp32_launches(monkeypatch)
+    fused = _CudaParameter(torch.ones(1025))
+    bf16_grad = _CudaParameter(torch.ones(1027))
+    strided = _CudaParameter(torch.ones(3, 5).t())
+    on_cpu = nn.Parameter(torch.ones(7))
+    params = [fused, bf16_grad, strided, on_cpu]
+    optimizer = AdamWBF16(
+        [(name, p) for name, p in zip(("fused", "bf16_grad", "strided", "on_cpu"), params, strict=False)]
+    )
+    bf16_grad.grad_dtype = torch.bfloat16
+    bf16_grad.grad = torch.ones(1027, dtype=torch.bfloat16)
+    for p in (fused, strided, on_cpu):
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    optimizer.step()
+
+    (line,) = [r.getMessage() for r in fp32_log.records]
+    assert "3 fp32 params" in line and "1 (0.0M) the fused step" in line
+    assert "bf16_grad" in line and "strided" in line and "on_cpu" in line
+    assert "contiguous=False" in line and "torch.bfloat16" in line
+    assert "the parameter is not on CUDA" in line
+
+
+def test_the_switch_off_is_logged_once(monkeypatch, fp32_log):
+    monkeypatch.setenv("HALO_FUSED_FP32_ADAMW", "0")
+    _record_fp32_launches(monkeypatch)
+    _step_once(steps=3)
+    (line,) = [r.getMessage() for r in fp32_log.records]
+    assert "HALO_FUSED_FP32_ADAMW=0" in line and "1 fp32 params" in line
+
+
+def test_more_tensors_than_a_table_holds_flush_in_launches_of_the_table_width(monkeypatch):
+    """600 tensors of one key on a capability with the multi-tensor launch go out as 256, 256 and 88."""
+    sizes = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(_, __, ___, ____, index, *args, **kwargs):
+                sizes.append(len(index.tolist()[adamw_bf16._ROW_NUMEL.value]))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
+    monkeypatch.setattr(adamw_bf16, "_verify_fused_fp32", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
+    adamw_bf16._tensors_per_launch.cache_clear()
+    try:
+        params = [_CudaParameter(torch.ones(1025)) for _ in range(600)]
+        for p in params:
+            p.grad = torch.ones_like(p)
+        AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)]).step()
+    finally:
+        adamw_bf16._tensors_per_launch.cache_clear()
+
+    assert sizes == [256, 256, 88]
 
 
 if __name__ == "__main__":
