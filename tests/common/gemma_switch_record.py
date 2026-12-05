@@ -17,7 +17,17 @@ from halo.model_loading.model_preparation import apply_family_patches
 from halo.optimizers import adamw_bf16
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
-SWITCHES = ("HALO_LIGER_FUSED_HEAD", "HALO_GEMMA_ADAMW_HOPPER", "HALO_GEMMA4_FUSED_QKV")
+SWITCHES = (
+    "HALO_LIGER_FUSED_HEAD",
+    "HALO_GEMMA_ADAMW_HOPPER",
+    "HALO_GEMMA4_FUSED_QKV",
+    "HALO_GEMMA_KH1",
+    "HALO_EMBED_GATHER_HOIST",
+    "HALO_GEMMA4_FUSED_CHAINS",
+    "HALO_EP_SHARED_OVERLAP",
+    "HALO_SFT_SKIP_PLANE_METRICS",
+    "HALO_ROUTE_SORT_NARROW_KEYS",
+)
 CAPABILITIES = ((8, 0), (9, 0), (10, 0), (10, 3), (12, 0))
 
 
