@@ -57,14 +57,6 @@ def test_a_collector_that_was_off_stays_off(collector):
     assert collector == [False]
 
 
-def test_a_single_load_over_a_disabled_collector_leaves_it_disabled(collector):
-    gc.disable()
-    with _collector_paused():
-        assert not gc.isenabled()
-    assert not gc.isenabled()
-    assert collector == [False]
-
-
 def test_nested_loads_restore_the_collector_when_the_outer_one_exits(collector):
     with _collector_paused():
         with _collector_paused():
