@@ -28,7 +28,6 @@ from halo.checkpoint.writing import (
     save_dtype_caster,
     write_merged_index,
 )
-from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.lora_fold import lora_folded_data
@@ -273,6 +272,8 @@ def reject_unmergeable_ep_sharded_save(
             "an ordinary gathered checkpoint, not the sharded format this flag names. Remove "
             "save_sharded_ep, or run an EP mode."
         )
+    from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention  # noqa: PLC0415
+
     if any(isinstance(m, UlyssesAttention) for m in model.modules()):
         raise ValueError(
             "Sharded EP save (save_sharded_ep=True) is not supported with Context Parallelism: "

@@ -8,7 +8,6 @@ from types import MethodType, ModuleType
 
 import torch
 import torch.nn as nn
-from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
@@ -143,6 +142,8 @@ def _bridge_gated_norm(module: nn.Module) -> None:
 
 def fused_gated_rms_norm_forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
     """``fla``'s fused gated RMSNorm under the family's parameter names, for a keyword caller."""
+    from fla.modules import FusedRMSNormGated  # noqa: PLC0415
+
     return FusedRMSNormGated.forward(self, hidden_states, gate)
 
 

@@ -204,9 +204,12 @@ def spy(**kwargs):
     seen.append(kwargs.get("cross_entropy"))
     return upstream(**kwargs)
 
-MODEL_TYPE_TO_APPLY_LIGER_FN["qwen3_5"] = spy
 from halo.model_loading.liger import dispatch
+
+# The toolkit's appliers are built on the first read of the table, so read it before Liger's registry holds the spy:
+# a table built after would find one upstream applier per model type and refuse the spec that spans two.
 dispatch._TOOLKIT_LIGER_APPLIERS["qwen3_5"].upstream = spy
+MODEL_TYPE_TO_APPLY_LIGER_FN["qwen3_5"] = spy
 
 applied = apply_liger_kernel(CONFIG_MAPPING["qwen3_5"]())
 failures = []

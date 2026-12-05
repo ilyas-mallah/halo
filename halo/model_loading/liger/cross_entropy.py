@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -12,8 +13,6 @@ import torch.nn.functional as F
 from liger_kernel.backends.dispatch import resolve_impl
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
-from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
-from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
 from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
@@ -23,6 +22,12 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+
+if (
+    TYPE_CHECKING
+):  # Liger's fused-model package loads every family's modeling module: only annotations and lint read it.
+    from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
+    from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
@@ -297,6 +302,25 @@ def supervised_rows(
     return rows[keep], row_targets[keep]
 
 
+def _liger_fused_loss():
+    """Liger's fused causal-LM loss, resolved by the first fused step: importing it loads Liger's fused-model package,
+    and every family's modeling module with it. A name of its own here so a test replaces the contraction, which is
+    how a CPU run takes it; the forward below calls whatever this module binds."""
+    if "LigerForCausalLMLoss" in globals():
+        return LigerForCausalLMLoss
+    from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss as loss  # noqa: PLC0415
+
+    return loss
+
+
+def __getattr__(name: str):
+    """The fused loss under the name this module held before the import moved, so a test that patches it — a torch copy
+    of the contraction on a CPU run — is what the forward below calls."""
+    if name == "LigerForCausalLMLoss":
+        return _liger_fused_loss()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _fused_causal_lm_loss(
     model: nn.Module,
     transform,
@@ -319,6 +343,11 @@ def _fused_causal_lm_loss(
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
+    from liger_kernel.transformers.model.loss_utils import (  # noqa: PLC0415 — loads the family modeling modules
+        unpack_cross_entropy_result,
+    )
+
+    fused_loss = _liger_fused_loss()
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
@@ -329,7 +358,7 @@ def _fused_causal_lm_loss(
             and targets.numel() < fused_hidden_states.reshape(-1, fused_hidden_states.shape[-1]).shape[0]
         ):
             fused_hidden_states, labels, shift_labels = rows, None, targets
-    result = LigerForCausalLMLoss(
+    result = fused_loss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
         labels=labels,
@@ -403,6 +432,10 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
+        from liger_kernel.transformers.model.output_classes import (  # noqa: PLC0415 — loads the family modules
+            LigerMoeCausalLMOutputWithPast,
+        )
+
         return LigerMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import gc
 import logging
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.ep import load_ep_model
@@ -16,7 +16,29 @@ from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.whole_model import load_whole_model
 from halo.runtime.ranks import get_global_rank
 
+if TYPE_CHECKING:
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel
+
 logger = logging.getLogger(__name__)
+
+
+def _ulysses_model() -> type[UlyssesModel]:
+    """The Ulysses wrapper class, imported by the first CP load: reaching it loads the whole CP tree, the family
+    modeling modules and fla with it, and nothing before a load needs it. A test that patches this module's
+    ``UlyssesModel`` is the class a load then wraps with."""
+    if "UlyssesModel" in globals():
+        return UlyssesModel
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel as wrapper  # noqa: PLC0415
+
+    return wrapper
+
+
+def __getattr__(name: str):
+    """The wrapper class under the name this module held before the import moved, so a test that patches
+    ``cp.UlyssesModel`` is what a load wraps with."""
+    if name == "UlyssesModel":
+        return _ulysses_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def load_cp_model(
@@ -49,7 +71,7 @@ def load_cp_model(
     if wraps_experts:
         model = apply_ep_layers(model, ep_config)
 
-    model = UlyssesModel(model, cp_config)
+    model = _ulysses_model()(model, cp_config)
     logger.info(f"[Rank {rank}] ✓ Model loaded with CP")
     return model
 
@@ -73,7 +95,7 @@ def load_ep_cp_model(
     model = load_ep_model(
         source, pc, model_class, from_pretrained_kwargs, preserve_checkpoint_precision=preserve_checkpoint_precision
     )
-    model = UlyssesModel(model, cp_config)
+    model = _ulysses_model()(model, cp_config)
 
     gc.collect()
     if torch.cuda.is_available():

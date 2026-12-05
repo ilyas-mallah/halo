@@ -3,15 +3,31 @@ scores every query against every pool in one call: at the release's sizes three 
 96 bytes a squared token outside autocast (an SFT step runs none), 48 under bf16 autocast, and past one row a 128-byte
 broadcast copy of the pool keys, which pass the rest of the step's memory near 32k tokens."""
 
+import functools
+
 import torch
 import torch.nn.functional as F
-from transformers.models.glm5_next import modeling_glm5_next
 
 from halo.models.attention import tree_sparse
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
-_stock_forward = modeling_glm5_next.Glm5NextTextIndexer.forward
+
+@functools.cache
+def _stock_indexer_forward():
+    """GLM-5 Next's own indexer forward. Resolving it imports glm5_next's modeling module, which imports fla's kernel
+    tree, so only a run that patches the indexer pays for it. Cached: read after this module patched the class, the
+    attribute is the patch, and the guard would compare it against itself."""
+    from transformers.models.glm5_next import modeling_glm5_next  # noqa: PLC0415
+
+    return modeling_glm5_next.Glm5NextTextIndexer.forward
+
+
+def _stock_forward(self, hidden_states, q_resid, attention_mask, cache):
+    """Upstream's indexer forward, resolved through the import above on the first call that needs it. A function
+    rather than the bound class attribute, so ``_forward`` and the guard still read this module's name: a test that
+    replaces it here is the forward they run."""
+    return _stock_indexer_forward()(self, hidden_states, q_resid, attention_mask, cache)
 
 
 @torch.no_grad()
@@ -72,6 +88,10 @@ def _forward(indexer, hidden_states, q_resid, attention_mask, cache):
 
 def patch_glm5_next_indexer() -> None:
     """Idempotent."""
+    from transformers.models.glm5_next import modeling_glm5_next  # noqa: PLC0415 — imports fla's kernel tree
+
+    # Resolved before the class is patched, so the cached forward is upstream's and never this module's own.
+    _stock_indexer_forward()
     verify_upstream_parameters(
         _stock_forward, ("self", "hidden_states", "q_resid", "attention_mask", "cache"), "_forward"
     )

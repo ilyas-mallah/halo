@@ -65,6 +65,7 @@ from halo.entrypoints.script import (
 )
 from halo.kernels.gemm_plans import apply_workspace_env
 from halo.kernels.lowp.fp8_gemm_plans import install_fp8_gemm_plans
+from halo.model_loading.checkpoint_readahead import start_checkpoint_readahead
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.fp8_decoder import (
     fp8_capability_reason,
@@ -88,6 +89,7 @@ from halo.models.attention.tree import (
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.runtime.startup_phases import mark_startup_phase
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -302,6 +304,8 @@ def _prepare_vlm_data(
 
 
 def main():
+    # The ladder's first rung: everything the module scope imported is what a launch pays before its own work starts.
+    mark_startup_phase("imports")
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
@@ -309,6 +313,13 @@ def main():
     planned_bytes = apply_workspace_env()
     if planned_bytes:
         logger.info("GEMM plans: cuBLASLt workspace %d bytes, as the shipped table was tuned.", planned_bytes)
+
+    # The weight files are read into the page cache from here on, under the probe, the process group and the dataset open.
+    readahead = (
+        None
+        if dist_args.init_from_scratch
+        else start_checkpoint_readahead(model_config.model_name_or_path, model_config.model_revision)
+    )
 
     reject_unsupported_sft_data_options(sft_config, dist_args)
     token_run = args.token_sources is not None
@@ -436,6 +447,7 @@ def main():
         (ds, is_preprocessed), dataset_presharded = load_script_datasets(
             args, parallelism_config, loader=load_datasets_auto, conversation_field=args.conversation_field
         )
+    mark_startup_phase("dataset")
     if is_preprocessed:
         # Both splits are used as baked, so eval_packing has nothing to decide.
         reject_non_default_args("Halo SFT on a pre-processed dataset", sft_config, "eval_packing")
@@ -473,16 +485,22 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
-    policy = load_policy_model(
-        context,
-        sft_config,
-        model_config,
-        args,
-        vlm_run=is_vlm,
-        attn_default=attn_default,
-        init_from_scratch=dist_args.init_from_scratch,
-        mtp_head=args.mtp_head_request,
-    )
+    try:
+        policy = load_policy_model(
+            context,
+            sft_config,
+            model_config,
+            args,
+            vlm_run=is_vlm,
+            attn_default=attn_default,
+            init_from_scratch=dist_args.init_from_scratch,
+            mtp_head=args.mtp_head_request,
+        )
+    finally:
+        # Ends the sweep before the first step, whatever the load did.
+        if readahead is not None:
+            readahead.stop()
+    mark_startup_phase("weights")
     model = policy.model
     if fp8_group != "off" or fp8_kv:
         converted = install_fp8_linears(

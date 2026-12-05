@@ -1,16 +1,17 @@
 """Wrapping the trainer's model for its parallel mode: the mode ladder, the FSDP2 wraps and what they leave out."""
 
+import functools
 import logging
 import os
 import time
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
@@ -26,6 +27,9 @@ from halo.trainers.construction.trainer_rules import (
     reject_fsdp_knobs_under_qlora,
 )
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+if TYPE_CHECKING:
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +50,22 @@ def require_tp_mesh(mesh, tp_size: int):
     )
 
 
-def require_ulysses_model(model: nn.Module) -> UlyssesModel:
+@functools.cache
+def _upstream_ulysses_finder():
+    """Upstream's tree search, resolved by the first caller: its module is the whole CP tree, family modeling modules
+    and fla with it, and only a run in CP mode asks."""
+    from halo.distributed.context_parallel.ulysses_model import find_ulysses_model as finder  # noqa: PLC0415
+
+    return finder
+
+
+def find_ulysses_model(model: nn.Module) -> "UlyssesModel | None":
+    """The Ulysses wrapper in ``model``'s tree, or None. A name of its own here so a test replaces the search: the
+    callers below read this module's binding."""
+    return _upstream_ulysses_finder()(model)
+
+
+def require_ulysses_model(model: nn.Module) -> "UlyssesModel":
     wrapper = find_ulysses_model(model)
     if wrapper is None:
         raise ValueError(
@@ -189,7 +208,7 @@ class ModeSetupMixin:
         if is_global_main_process():
             logger.info("✓ CP configured (NVLink-domain-local)")
 
-    def _find_cp_wrapper(self) -> UlyssesModel | None:
+    def _find_cp_wrapper(self) -> "UlyssesModel | None":
         return find_ulysses_model(self._top_level_model())
 
     def _apply_tp_fsdp2(self) -> None:

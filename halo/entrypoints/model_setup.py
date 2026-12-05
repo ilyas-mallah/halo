@@ -57,7 +57,6 @@ from halo.models.attention.selection import (
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
 from halo.models.mtp.spec import MtpHeadRequest
-from halo.models.upstream.seq_cls_heads import multimodal_sequence_classification_model_types
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
@@ -287,6 +286,11 @@ def reject_multimodal_model_without_seq_cls_head(model_config: ModelArguments) -
     """Refuse a multimodal checkpoint with no sequence-classification head before the load:
     ``AutoModelForSequenceClassification`` names neither the modality nor an alternative, and only after the
     distributed init on every rank."""
+    # Registers the toolkit's score heads, which the containment test below reads out of the Auto* mapping.
+    from halo.models.upstream.seq_cls_heads import (  # noqa: PLC0415
+        multimodal_sequence_classification_model_types,
+    )
+
     config = fetch_checkpoint_config(model_config, tag="seq_cls_head_probe")
     # Exactly the containment test ``from_config`` resolves through, so this cannot disagree with it.
     if not is_vlm_model(model_config.model_name_or_path, config=config) or (

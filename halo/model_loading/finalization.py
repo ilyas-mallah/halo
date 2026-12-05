@@ -5,7 +5,6 @@ from collections.abc import Callable
 
 import torch.nn as nn
 import triton
-from fla import backends as fla_backends
 
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
 from halo.kernels.gated_delta_backward import uses_torch_gated_backward
@@ -79,7 +78,11 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
     a model whose linear-attention layers call it trains that kernel in torch: slower, and worth naming once per run.
     With fla's dispatch disabled at its import the torch kernel cannot run, and the warning says the backward will
     raise."""
-    if not uses_torch_gated_backward() or not _has_gated_chunk_backward_layers(model):
+    if not _has_gated_chunk_backward_layers(model):
+        return
+    from fla import backends as fla_backends  # noqa: PLC0415 — fla's backend registry, which only such a model reads
+
+    if not uses_torch_gated_backward():
         return
     if is_global_main_process():
         outcome = (
@@ -125,15 +128,18 @@ def finalize_loaded_model(
 ) -> None:
     """Post-load repair every load path must run. transformers 5 re-materializes non-persistent buffers as
     ``torch.empty_like``, and a remote-code ``_init_weights`` without ``super()`` never repairs them: a zero inv_freq
-    degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
-    0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
-    gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
-    ``quantization_config``."""
+    degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options for a model with gated chunk backward
+    layers (naming a torch gated backward on rank 0), attaches external tables and warms the kernels the model's
+    family registered and the q/k norm of its gated-delta-rule layers (rank-local, unfenced). A config claiming experts
+    the load dequantized loses its ``quantization_config``."""
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
     _warn_on_idle_mtp_tail(model)
-    apply_fla_launch_options()
+    # fla's registration and NB patch reach the layers whose backward runs its gated chunk kernel only, so a model
+    # without them never loads fla.
+    if _has_gated_chunk_backward_layers(model):
+        apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
     warm_registered_kernels(model)

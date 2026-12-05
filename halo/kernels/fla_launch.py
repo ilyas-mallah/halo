@@ -6,7 +6,6 @@ import ast
 
 import torch
 import torch.nn as nn
-from fla.modules import l2norm as fla_l2norm
 from triton.runtime.autotuner import Autotuner
 
 from halo.env import env_flag
@@ -42,6 +41,14 @@ class _ConstantNB:
         return getattr(self.fn, name)
 
 
+def _fla_l2norm():
+    """fla's ``l2norm`` module, imported on first use: its kernels are compiled per launch and a run that never patches
+    or warms them pays only the import of fla's op tree."""
+    from fla.modules import l2norm as fla_l2norm  # noqa: PLC0415
+
+    return fla_l2norm
+
+
 def uses_fla_l2norm_fixed_nb() -> bool:
     return env_flag("HALO_FLA_L2NORM_FIXED_NB", False)
 
@@ -65,6 +72,7 @@ def patch_fla_l2norm_nb() -> None:
     ``l2norm_bwd_kernel`` and their launches get a constant one: no kernel line reads NB, yet each new value compiles and
     tunes again mid-run. A pick can change the reduction order, not the value beyond fp32 rounding. Raises where a
     kernel is not an autotuned function keyed on NB, or reads NB."""
+    fla_l2norm = _fla_l2norm()
     for name in _L2NORM_KERNELS:
         tuner = triton_autotuner(getattr(fla_l2norm, name, None))
         if tuner is not None and isinstance(tuner.fn, _ConstantNB):
@@ -85,6 +93,7 @@ def patch_fla_l2norm_nb() -> None:
 
 
 def _warm_l2norm_width(dim: int, device: torch.device) -> None:
+    fla_l2norm = _fla_l2norm()
     for dtype in _L2NORM_WARM_DTYPES:
         x = torch.randn(_L2NORM_WARM_ROWS, dim, device=device, dtype=dtype)
         y, rstd = fla_l2norm.l2norm_fwd(x)

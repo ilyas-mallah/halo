@@ -7,7 +7,6 @@ import copy
 
 import torch
 
-from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import (
     ep_dispatch_capacity,
     reject_oversized_dispatch,
@@ -333,6 +332,9 @@ def reject_unsupported_structure(
             f"cannot run under {mode}."
         ) from e
     if pc.is_cp_mode:
+        # The CP model rules pull every family's modeling module; only a CP load needs them.
+        from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model  # noqa: PLC0415
+
         reject_unsupported_ulysses_model(shell, pc.cp_size)
     if attention_only_tp:
         reject_unshardable_tp_model(shell, pc.tp_size)

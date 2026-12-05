@@ -3,14 +3,12 @@
 import logging
 import random
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import pandas as pd
 import torch
 import torch.distributed as dist
-import wandb
-from clearml import Task
 from datasets import Dataset
-from tabulate import tabulate
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 from transformers import (
@@ -20,13 +18,15 @@ from transformers import (
     TrainerState,
 )
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.mesh import has_tp_dim
 from halo.distributed.pipeline_parallel.stage import PipelineStageModule
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process
+
+if TYPE_CHECKING:
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +37,32 @@ _MAX_PRINTED_PROMPT_CHARS = 200
 
 
 def _pretty_print_dataframe(df):
+    from tabulate import tabulate  # noqa: PLC0415 — only a run that logs generations pays for it
+
     formatted_df = df.copy()
     formatted_df["Prompt"] = formatted_df["Prompt"].apply(
         lambda x: ("..." + x[-_MAX_PRINTED_PROMPT_CHARS:]) if len(x) > _MAX_PRINTED_PROMPT_CHARS else x
     )
     logger.info("\n" + tabulate(formatted_df, headers="keys", tablefmt="simple", showindex=False))
+
+
+def _cp_wrapper_class() -> "type[UlyssesModel]":
+    """The Ulysses wrapper class, imported by the first skip check: its module reaches the family modeling modules and
+    fla, and a run that generates never needs CP. A test that patches this module's ``UlyssesModel`` is what the tree
+    search below matches."""
+    if "UlyssesModel" in globals():
+        return UlyssesModel
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel as wrapper  # noqa: PLC0415
+
+    return wrapper
+
+
+def __getattr__(name: str):
+    """The wrapper class under the name this module held before the import moved, so a test that patches
+    ``generate_examples.UlyssesModel`` is what the tree search below matches."""
+    if name == "UlyssesModel":
+        return _cp_wrapper_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _generation_skip_reason(model) -> str | None:
@@ -52,7 +73,8 @@ def _generation_skip_reason(model) -> str | None:
             "a pipeline-parallel stage holds only part of the model and cannot generate. "
             "Generate from a saved checkpoint instead."
         )
-    if any(isinstance(module, UlyssesModel) for module in model.modules()):
+    cp_wrapper = _cp_wrapper_class()
+    if any(isinstance(module, cp_wrapper) for module in model.modules()):
         return "Context Parallelism is incompatible with autoregressive generation."
     if any(isinstance(param.data, DTensor) and has_tp_dim(param.data.device_mesh) for param in model.parameters()):
         return "Tensor Parallelism (DTensor) is incompatible with autoregressive generation."
@@ -220,7 +242,10 @@ class GenerateExamplesCallback(TrainerCallback):
         return record
 
     def _log_results(self, df: pd.DataFrame, state: TrainerState):
+        # The trackers import where their table is logged: a run that samples no generations never loads them.
         if self.logger_backend == "clearml":
+            from clearml import Task  # noqa: PLC0415
+
             task = Task.current_task()
             if task:
                 task_logger = task.get_logger()
@@ -231,4 +256,6 @@ class GenerateExamplesCallback(TrainerCallback):
                     table_plot=df,
                 )
         elif self.logger_backend == "wandb":
+            import wandb  # noqa: PLC0415
+
             wandb.log({f"eval/generated_text_{state.global_step}": wandb.Table(dataframe=df)})

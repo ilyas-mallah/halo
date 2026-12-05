@@ -41,6 +41,7 @@ from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
 from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process
+from halo.runtime.startup_phases import mark_startup_phase
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,8 @@ def run_trainer(
             logger.info(f"  {line}")
 
     trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    # The ladder's last rung: training and its own end-of-run callbacks are done, teardown is not.
+    mark_startup_phase("train-end")
 
     trainer.cleanup_ep()
 
