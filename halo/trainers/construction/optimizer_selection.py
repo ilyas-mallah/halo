@@ -5,7 +5,11 @@ import logging
 
 from halo.optimizers.adamw_bf16 import adamw_bf16_optimizer_from_args
 from halo.optimizers.param_groups import build_tensor_type_grouped_optimizer
-from halo.optimizers.remainder_master import reject_unsupported_run
+from halo.optimizers.remainder_master import (
+    mark_ep_expert_masters,
+    reject_unsupported_run,
+    remainder_master_enabled,
+)
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     STOCK_ADAMW_OPTIMIZERS,
@@ -57,6 +61,8 @@ def build_optimizer(
 ):
     """The toolkit's optimizer for this run, or ``None`` where the base Trainer's stock build applies."""
     optim = optim_name(args.optim)
+    if has_ep_layers and remainder_master_enabled():
+        mark_ep_expert_masters(model)
     reject_unsupported_run(model, args, bf16_optimizer=bf16_optimizer)
     if bf16_optimizer:
         return adamw_bf16_optimizer_from_args(model, args, decay_parameters)

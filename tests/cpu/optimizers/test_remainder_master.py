@@ -15,6 +15,8 @@ from halo.optimizers.remainder_master import (
     REMAINDER_KEY,
     canonical_fp32,
     join_fp32,
+    is_remainder_master,
+    mark_ep_expert_masters,
     mark_remainder_master,
     master_fp32,
     reject_unsupported_run,
@@ -23,7 +25,7 @@ from halo.optimizers.remainder_master import (
 )
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
 from tests.common.repo import probe_findings
-from tests.cpu.optimizers.test_adamw_bf16_fused_launch import _compiled_asm
+from tests.cpu.optimizers.test_adamw_bf16_fused_launch import _compiled_asm, _CudaParameter
 
 # The Mistral offline GRPO row's optimizer: lr and the toolkit's betas and eps, no weight decay, clip at 1.0.
 ROW_HYPERPARAMETERS = {"lr": 5.0e-6, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0}
@@ -408,6 +410,68 @@ def test_launch_tables_carry_the_fifth_role():
     index, _, programs = adamw_bf16._launch_tables([update])
     assert index.shape[0] == adamw_bf16._ROW_REM.value + 1 and programs == 1
     assert set(adamw_bf16._specialization([update.divisible])) == set(adamw_bf16._REMAINDER_DIVISIBILITY_FLAGS)
+
+
+def test_cuda_step_launches_the_remainder_kernel_with_five_tensors(monkeypatch):
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((grid, args, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_remainder_kernel", Kernel())
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    expert = _CudaParameter(torch.zeros(2048).bfloat16())
+    mark_remainder_master(expert)
+    plain = _CudaParameter(torch.zeros(2048))  # an fp32 master beside it takes its own kernel
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
+    optimizer = AdamWBF16([("expert", expert), ("plain", plain)], **ROW_HYPERPARAMETERS)
+    expert.grad, plain.grad = torch.zeros(2048).bfloat16(), torch.zeros(2048)
+    optimizer.step()
+
+    assert len(launches) == 2
+    remainder_launch = next(args for _, args, _ in launches if len(args) == 10)
+    assert [t.dtype for t in remainder_launch[:5]] == [torch.bfloat16, torch.bfloat16, torch.float32, torch.float32, torch.int16]
+    ((_, _, options),) = [launch for launch in launches if len(launch[1]) == 10]
+    assert options["enable_fp_fusion"] is False and "REM_ALIGNED" in options and options["HAS_GRAD_SCALE"] is False
+
+
+def test_unmarked_optimizer_state_keeps_its_old_dtype_for_fp32_and_bf16_params():
+    bf16 = nn.Parameter(torch.zeros(8).bfloat16())
+    optimizer = AdamWBF16([("w", bf16)], **ROW_HYPERPARAMETERS)
+    bf16.grad = torch.zeros(8).bfloat16()
+    optimizer.step()
+    assert optimizer.state[bf16]["exp_avg"].dtype == torch.bfloat16 and REMAINDER_KEY not in optimizer.state[bf16]
+
+
+def test_the_optimizer_build_marks_the_experts_of_remainder_layers_and_refuses_a_wrong_dtype(monkeypatch):
+    from halo.distributed.expert_parallel.moe_layer import layer as layer_module
+
+    def fake_layer(weight_dtype, remainder=True):
+        weight = nn.Parameter(torch.zeros(4, dtype=weight_dtype))
+        frozen = nn.Parameter(torch.zeros(4, dtype=weight_dtype), requires_grad=False)
+        return types.SimpleNamespace(
+            ep_config=types.SimpleNamespace(remainder_master_experts=remainder),
+            _base_expert_named_params=lambda: [("gate_up_proj", weight), ("down_proj", frozen)],
+        ), weight, frozen
+
+    layer, weight, frozen = fake_layer(torch.bfloat16)
+    monkeypatch.setattr(layer_module, "named_ep_layers", lambda model: [("model.layers.0.mlp", layer)])
+    assert mark_ep_expert_masters(nn.Module()) == 4
+    assert is_remainder_master(weight) and not is_remainder_master(frozen)
+
+    off, off_weight, _ = fake_layer(torch.bfloat16, remainder=False)
+    monkeypatch.setattr(layer_module, "named_ep_layers", lambda model: [("model.layers.0.mlp", off)])
+    assert mark_ep_expert_masters(nn.Module()) == 0 and not is_remainder_master(off_weight)
+
+    wrong, _, _ = fake_layer(torch.float32)
+    monkeypatch.setattr(layer_module, "named_ep_layers", lambda model: [("model.layers.0.mlp", wrong)])
+    with pytest.raises(RuntimeError, match="not the bf16"):
+        mark_ep_expert_masters(nn.Module())
 
 
 if __name__ == "__main__":

@@ -101,6 +101,30 @@ def announce() -> None:
     )
 
 
+def mark_ep_expert_masters(model: torch.nn.Module) -> int:
+    """Mark the base expert parameters of every EP layer whose config meets ``fp32_experts`` with remainder masters, and
+    return how many. Run where the optimizer is built, since the loaders may have replaced the Parameter objects the
+    layers marked at construction. A trainable expert parameter that is not bf16 there raises: it would step as a bf16
+    parameter with stochastic rounding, which is neither master."""
+    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+
+    marked = 0
+    for path, layer in named_ep_layers(model):
+        if not layer.ep_config.remainder_master_experts:
+            continue
+        for name, param in layer._base_expert_named_params():
+            if not param.requires_grad:
+                continue
+            if param.dtype != torch.bfloat16:
+                raise RuntimeError(
+                    f"{REMAINDER_MASTER_ENV}=1: {path}.{name} is {param.dtype}, not the bf16 a remainder master "
+                    f"stores. Unset {REMAINDER_MASTER_ENV}."
+                )
+            mark_remainder_master(param)
+            marked += param.numel()
+    return marked
+
+
 def reject_unsupported_run(model: torch.nn.Module, args, *, bf16_optimizer: bool) -> None:
     """Raise where remainder masters exist and the run cannot step them: another optimizer would treat the bf16 weights
     as the whole master, and gradient accumulation would sum the expert gradients in bf16."""
