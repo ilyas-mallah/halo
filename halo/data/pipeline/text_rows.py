@@ -223,17 +223,13 @@ def tokenize_text_arrow(
     append_eos: bool,
     pack_sequences: bool,
     workers: int,
-    packing_strategy: str | None = None,
 ) -> tuple[pa.Table, str] | None:
     """The token columns of ``column`` and the backend serialization the encoder's tables were checked against, or
-    None, announced, for the stock path. A document that ``bfd`` packs is cut at ``max_length`` ids, the stock cut of its
-    ids and EOS, so the encoder stops there and its EOS (past the cut for a longer document) is cut with the rest; the other
-    packing strategies keep the whole document."""
+    None, announced, for the stock path."""
     native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, None)
     if native is None:
         return None
-    limit = (max_length if packing_strategy == "bfd" else None) if pack_sequences else cap
-    table = native.encode_arrow(column, limit, eos, workers, with_mask=not pack_sequences)
+    table = native.encode_arrow(column, None if pack_sequences else cap, eos, workers, with_mask=not pack_sequences)
     return None if table is None or native.serialized is None else (table, native.serialized)
 
 

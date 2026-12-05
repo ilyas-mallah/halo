@@ -243,11 +243,7 @@ def _bake_labels(
 
 
 def _tokenize_arrow_dataset(
-    dataset: Dataset,
-    tokenizer: PreTrainedTokenizer,
-    config: PreprocessingConfig,
-    workers: int,
-    stop_at_max_length: bool = False,
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, workers: int
 ) -> Dataset | None:
     # Indexed or formatted rows and distributed cache transport go through the coordinated map.
     if (
@@ -267,7 +263,6 @@ def _tokenize_arrow_dataset(
         config.append_eos,
         config.pack_sequences,
         workers,
-        config.packing_strategy if stop_at_max_length else None,
     )
     if encoded is None:
         return None
@@ -281,8 +276,6 @@ def _tokenize_arrow_dataset(
             config.max_length,
             config.append_eos,
             config.pack_sequences,
-            config.packing_strategy if config.pack_sequences else None,
-            stop_at_max_length and config.pack_sequences and config.packing_strategy == "bfd",
             SEMANTICS,
         )
     )
@@ -296,12 +289,9 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
-    stop_at_max_length: bool = False,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
-    ``stop_at_max_length`` is set by a bake that packs with ``bfd`` straight after, whose pack cuts every document at
-    ``max_length`` ids: the encoder then stops there too. Without it (the tokenize stage alone) a document keeps all its
-    ids. Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
+    Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
@@ -310,7 +300,7 @@ def tokenize_dataset(
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     workers = resolve_map_num_proc(config.num_proc)
-    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, workers, stop_at_max_length)
+    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, workers)
     cause = (
         "a wrong field name (check conversation_field / text_field) or an "
         "assistant_message_template that does not match the rendered assistant turn"

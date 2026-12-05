@@ -147,10 +147,7 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        # A text bake that packs with bfd cuts each document at max_length ids, so its encoder may stop there; the tokenize
-        # stage on its own (tokenize_dataset called directly) keeps every id.
-        options = {} if config.is_vlm else {"stop_at_max_length": config.pack_sequences}
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids, **options)
+        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             if direct_output_dir is not None:
                 try:
