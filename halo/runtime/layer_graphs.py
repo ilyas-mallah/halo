@@ -59,8 +59,6 @@ def graph_forward(
                 grads = torch.autograd.grad(outs, [named[n] for n in trainable], ones, allow_unused=True)
                 unread = {n for n, g in zip(trainable, grads, strict=True) if g is None}
                 names.extend(n for n in named if n not in unread)
-                # The probe's graph holds the samples' accumulate nodes on this stream: the capture must not meet them.
-                del out, outs, grads
             params = [p.detach().clone().requires_grad_(p.requires_grad) for p in read()]
             return torch.cuda.make_graphed_callables(run, (*samples, *params))
 
