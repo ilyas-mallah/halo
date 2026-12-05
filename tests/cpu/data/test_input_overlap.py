@@ -322,7 +322,7 @@ def test_the_native_child_leaves_its_table_and_no_cache_the_other_child_leaves_t
     assert os.path.isdir(tmp_path / "datasets-cache") != native
 
 
-def test_a_file_the_native_decoder_refuses_is_decoded_into_the_stream_cache(tmp_path, monkeypatch):
+def test_a_file_the_native_decoder_refuses_is_decoded_into_the_stream_cache(tmp_path, monkeypatch, capfd):
     """Native, then the page group way: a null stops the native decode, the child then writes the cache."""
     path = tmp_path / "nulls.parquet"
     rows = [None if index % 5 == 0 else text for index, text in enumerate(ROWS)]
@@ -336,6 +336,8 @@ def test_a_file_the_native_decoder_refuses_is_decoded_into_the_stream_cache(tmp_
 
     assert dataset["text"] == rows
     assert dataset.cache_files, "the page group way writes the cache"
+    if native_parquet.enabled():
+        assert "native_parquet fell back to the STOCK path" in capfd.readouterr().err, "the fallback is said"
     assert len(decodes()) == (2 if native_parquet.enabled() else 1)
 
 

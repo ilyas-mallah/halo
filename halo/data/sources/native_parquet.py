@@ -1,11 +1,6 @@
-"""The native page decoder of a local Parquet file of string columns, and the shared arena it fills.
-
-``native_parquet.c`` (built like the encoder, from source with the system C compiler) decodes the file's pages on a pool
-of threads into one memory mapping that the process shares with the process that forked it, as one Arrow string chunk per
-page. The forked child of ``halo.data.preprocessed.input_overlap`` runs it beside the tokenizer's parse; the parent maps
-the arena back as a zero copy ``pa.Table`` and :func:`take` hands it to ``load_parquet_file`` as an in memory Dataset. A
-file the decoder does not read (a column that is not a flat string one, a codec other than Snappy, a null, a data page v2,
-an arena too small) raises :class:`Uncovered` and the caller reads it the page group way, then with pyarrow.
+"""The native page decoder of a local Parquet file of string columns, and the shared arena the input overlap's child fills.
+Its C source is native_parquet.c, built like the encoder; a file it does not read raises :class:`Uncovered` and is decoded the
+page group way (see agent-docs/data/dataset-preparation.md).
 """
 
 import ctypes

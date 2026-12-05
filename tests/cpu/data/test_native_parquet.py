@@ -95,6 +95,23 @@ def test_the_snappy_decoder_refuses_what_is_not_the_block_it_was_told(library):
     assert _decode_block(library, b"\x05\x01\x01", 5) is None, "a copy before any output"
 
 
+def _crafted(library, block: bytes, size: int) -> tuple[int, bytes]:
+    """The decoder's answer to ``block`` and the guard bytes after its buffer and slack, which must stay as they were."""
+    guard = ctypes.create_string_buffer(size + 64 + 256)
+    ctypes.memset(guard, 0xAB, size + 64 + 256)
+    status = library.npq_snappy_decode(block, len(block), guard, size)
+    return status, guard.raw[size + 64 :]
+
+
+def test_a_copy_reaching_before_the_output_or_a_literal_past_it_or_a_short_block_is_refused(library):
+    reaches_back = b"\x05\x00a" + b"\x0e\x02\x00"  # one literal byte, then a copy of four from two bytes back
+    assert _crafted(library, reaches_back, 5) == (-1, b"\xab" * 256)
+    long_literal = b"\x03\xf0\x63" + b"x" * 100  # 3 bytes declared, a literal of 100
+    assert _crafted(library, long_literal, 3) == (-1, b"\xab" * 256)
+    short = b"\x0a\x08abc"  # 10 bytes declared, 3 given
+    assert _crafted(library, short, 10) == (-1, b"\xab" * 256)
+
+
 def test_a_mutated_snappy_block_never_writes_past_its_buffer(library):
     """A byte flipped anywhere either fails or decodes to the right length; the guard bytes after the buffer stay as they were."""
     rng = np.random.default_rng(4)
@@ -206,27 +223,103 @@ def test_a_file_cut_short_is_not_decoded(tmp_path):
         decode_into(SharedArena(os.path.getsize(path)), str(path), 2)
 
 
-def test_a_page_whose_body_lies_beyond_the_file_is_corrupt(tmp_path, library):
-    """The page table is the caller's, the file is not: a body past the end of the file stops the decode."""
-    path = tmp_path / "rows.parquet"
-    pq.write_table(_strings(text=_texts(300)), path)
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes([*out, value])
+
+
+def _status(library, path, edit=None, capacity=None) -> int:
+    """The decoder's status for ``path`` with its page table edited by ``edit``, called without the Python checks."""
     arena = SharedArena(os.path.getsize(path))
     plan = native_parquet.PageGroupReader(str(path)).native_plan()[0]
-    plan[-1]["body"] = os.path.getsize(path) + 10
+    if edit:
+        edit(plan)
     pages = (native_parquet._Page * len(plan))(*(native_parquet._Page(**{**p, "pad": 0}) for p in plan))
     out = (native_parquet._Out * len(plan))()
     used = ctypes.c_size_t()
-    status = library.npq_decode(
+    return library.npq_decode(
         os.fsencode(str(path)),
         pages,
         len(plan),
         arena.address + native_parquet._ARENA_AT,
-        arena.capacity,
+        capacity or arena.capacity,
         out,
-        2,
+        3,
         ctypes.byref(used),
     )
-    assert status != 0
+
+
+def _dictionary_file(tmp_path, nullable=False, **options):
+    schema = pa.schema([pa.field("text", pa.string(), nullable=nullable)])
+    path = tmp_path / "rows.parquet"
+    pq.write_table(
+        pa.table({"text": [f"value-{i % 20}" for i in range(2000)]}, schema=schema),
+        path,
+        compression="none",
+        data_page_size=600,
+        **options,
+    )
+    plan = native_parquet.PageGroupReader(str(path)).native_plan()[0]
+    assert any(page["dictionary"] for page in plan) and any(page["encoding"] in (2, 8) for page in plan)
+    return path, next(page for page in plan if not page["dictionary"])
+
+
+def _patch(path, offset: int, raw: bytes) -> None:
+    data = bytearray(path.read_bytes())
+    data[offset : offset + len(raw)] = raw
+    path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        pytest.param(lambda n: bytes([8]) + _varint(n << 1) + bytes([255]), id="an index past the dictionary"),
+        pytest.param(lambda n: bytes([40]) + _varint(n << 1) + bytes([0] * 5), id="a bit width over 32"),
+        pytest.param(lambda n: bytes([2]) + _varint(n << 1) + bytes([200]), id="a run value over its bit width"),
+    ],
+)
+def test_a_dictionary_page_with_indices_it_cannot_resolve_is_refused(tmp_path, indices):
+    path, page = _dictionary_file(tmp_path)
+    _patch(path, page["body"], indices(page["values"]))
+    with pytest.raises(Uncovered):
+        decode_into(SharedArena(os.path.getsize(path)), str(path), 2)
+
+
+def test_a_definition_level_section_longer_than_its_page_is_refused(tmp_path):
+    path, page = _dictionary_file(tmp_path, nullable=True)
+    _patch(path, page["body"], (0x7FFFFFFF).to_bytes(4, "little"))
+    with pytest.raises(Uncovered):
+        decode_into(SharedArena(os.path.getsize(path)), str(path), 2)
+
+
+def test_a_page_table_the_file_does_not_bear_out_stops_the_decode(tmp_path, library):
+    path, _ = _dictionary_file(tmp_path)
+    assert _status(library, path) == 0, "the unedited table decodes"
+    dictionary = next(
+        i for i, page in enumerate(native_parquet.PageGroupReader(str(path)).native_plan()[0]) if page["dictionary"]
+    )
+    assert _status(library, path, lambda plan: plan[dictionary].update(values=plan[dictionary]["values"] - 1)) != 0, (
+        "dictionary entries"
+    )
+    assert _status(library, path, lambda plan: plan[-1].update(body=os.path.getsize(path) + (1 << 20))) != 0, (
+        "a body past the file"
+    )
+    assert _status(library, path, lambda plan: [page.update(codec=2) for page in plan]) != 0, (
+        "a codec it does not read"
+    )
+    assert _status(library, path, lambda plan: plan[-1].update(compressed=os.path.getsize(path) * 2)) != 0, (
+        "a body longer than the file"
+    )
+
+
+def test_an_arena_that_holds_some_pages_but_not_all_stops_the_decode(tmp_path, library):
+    path = tmp_path / "rows.parquet"
+    pq.write_table(_strings(text=_texts()), path, use_dictionary=False, data_page_size=20_000)
+    assert _status(library, path) == 0
+    assert _status(library, path, capacity=200_000) != 0
 
 
 def test_the_input_overlap_off_switch_leaves_the_native_decoder_unused(tmp_path, monkeypatch):
