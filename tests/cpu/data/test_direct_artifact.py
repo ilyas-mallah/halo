@@ -144,6 +144,19 @@ def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path)
     assert [b.num_rows for b in pa.ipc.open_stream(pa.BufferReader(written))] == [w.num_rows for w in windows]
 
 
+def test_a_worker_two_forks_down_waits_out_a_slow_window_before_it(tmp_path):
+    """A worker that is not the root's child (the workers are a tree of forks) waits past a thousand spins for the window
+    before it without taking the root's absence for the root's death."""
+    import threading
+
+    shared = direct_artifact._Shared(3)
+    threading.Timer(0.5, lambda: shared.ends.__setitem__(2, 77)).start()
+    try:
+        assert direct_artifact._await_end(shared, 2, os.getpid()) == 76  # a live process that is not this one's parent
+    finally:
+        shared.close()
+
+
 def test_a_window_that_packs_to_no_row_leaves_no_message(tmp_path, monkeypatch):
     monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")  # the injected packer is TRL's, so the windows use it
     documents = _documents(2_600, seed=4)
