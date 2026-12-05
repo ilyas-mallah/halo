@@ -114,3 +114,6 @@ keys/
 
 # Halo Competition: raw agent sessions stay out of git; the manifest says where the redacted archive goes
 /trajectories/
+
+# the encoder library committed beside its sources (python -m halo.data.pipeline.native_bpe_ship)
+!halo/data/pipeline/prebuilt/*.so

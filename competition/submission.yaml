@@ -234,8 +234,9 @@ notes: >-     # free form: anything else the judges should know
   measured it on the r4 head, one launch a side, at a median step of 0.6171 s against 0.7194 s (1.166x),
   HALO_MISTRAL_NATIVE_RMSNORM=0 restoring Liger. This head's own step time is TODO: the block. The 3
   repeat block of this head against the base, which gives the result block: TODO, not run yet.
-  This head also carries the shared compiled encoder core (the Tekken grammar only), the compiled packer and the native
-  Parquet decode, as this entry's own claims for the tokenization and data processing rows.
+  This head also carries the shared compiled encoder core (the ins1d kernel stack and the single-call native Arrow
+  encode, not only the Tekken grammar), the compiled packer and the native Parquet decode, as this entry's own claims
+  for the tokenization and data processing rows.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
