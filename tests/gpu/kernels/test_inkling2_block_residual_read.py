@@ -24,6 +24,8 @@ _FP32 = 1e-6
 # rounding boundary in a few columns.
 _BF16_GRAD = 2e-2
 _HIDDEN = 2304
+# A reference this small is zero up to fp64 rounding.
+_ZERO_REFERENCE = 1e-12
 _MEMORY_POINT = (4096, 8, _HIDDEN, 1)
 # (positions, finished blocks, hidden, queries): the partial-only softmax, a lone block, odd widths over one and two
 # tiles, the 16-slot tile, Mini's width with one query at the microbench's lengths and odd positions, three queries and
@@ -72,6 +74,14 @@ def _leaves(tensors):
     return [tensor.detach().clone().requires_grad_(True) for tensor in tensors]
 
 
+def _error(actual: torch.Tensor, reference: torch.Tensor) -> float:
+    """Relative Frobenius error, or the largest absolute error where the reference is exactly zero: with no finished
+    block the softmax runs over one slot, so the query's gradient is zero and a relative error is undefined."""
+    if reference.double().norm().item() <= _ZERO_REFERENCE:
+        return (actual.double() - reference.double()).abs().max().item()
+    return fro_rel_err(actual, reference)
+
+
 def _matches_fp64(device, block_dtype, partial_dtype, positions, blocks, hidden, queries) -> None:
     block_states, partial, query, grad = _inputs(
         positions, blocks, hidden, queries, block_dtype, partial_dtype, device
@@ -83,17 +93,16 @@ def _matches_fp64(device, block_dtype, partial_dtype, positions, blocks, hidden,
     reference = _reference(*ref_leaves)
     ref_grads = torch.autograd.grad(reference, ref_leaves, grad.double())
     state_tol = _BF16_GRAD if torch.bfloat16 in (block_dtype, partial_dtype) else _FP32
-    assert fro_rel_err(got, reference) <= _FP32, f"forward {fro_rel_err(got, reference):.2e}"
+    partial_tol = _BF16_GRAD if partial_dtype == torch.bfloat16 else _FP32
+    errors = {
+        "forward": (_error(got, reference), _FP32),
+        "partial gradient": (_error(got_grads[1], ref_grads[1]), partial_tol),
+    }
+    errors["query gradient"] = (_error(got_grads[2], ref_grads[2]), _FP32)
     if blocks:
-        assert fro_rel_err(got_grads[0], ref_grads[0]) <= state_tol, (
-            f"block gradient {fro_rel_err(got_grads[0], ref_grads[0]):.2e}"
-        )
-    assert fro_rel_err(got_grads[1], ref_grads[1]) <= (_BF16_GRAD if partial_dtype == torch.bfloat16 else _FP32), (
-        f"partial gradient {fro_rel_err(got_grads[1], ref_grads[1]):.2e}"
-    )
-    assert fro_rel_err(got_grads[2], ref_grads[2]) <= _FP32, (
-        f"query gradient {fro_rel_err(got_grads[2], ref_grads[2]):.2e}"
-    )
+        errors["block gradient"] = (_error(got_grads[0], ref_grads[0]), state_tol)
+    failed = [f"{name} {error:.2e} over {bound:.0e}" for name, (error, bound) in errors.items() if error > bound]
+    assert not failed, "; ".join(failed)
 
 
 def _repeats_bitwise(device) -> None:
