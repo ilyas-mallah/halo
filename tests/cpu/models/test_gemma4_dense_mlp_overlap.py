@@ -141,7 +141,10 @@ def test_the_side_stream_protocol_orders_the_legs(monkeypatch):
 def test_with_the_switch_off_the_legs_run_in_upstreams_order_on_one_stream(monkeypatch):
     monkeypatch.delenv(gemma4.DENSE_MLP_OVERLAP_ENV, raising=False)
     calls = []
-    assert gemma4.run_legs(_Tensor(), lambda: calls.append("dense") or 1, lambda: calls.append("routed") or 2) == (1, 2)
+    assert gemma4.run_legs(_Tensor(), lambda: calls.append("dense") or 1, lambda: calls.append("routed") or 2) == (
+        1,
+        2,
+    )
     assert calls == ["dense", "routed"]
     assert not gemma4.uses_dense_mlp_overlap()
 

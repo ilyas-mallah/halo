@@ -15,8 +15,8 @@ import yaml
 
 from halo.env import (
     ALLOCATOR_CONF_NAME,
-    ALLOCATOR_GUARD_ENV,
     ALLOCATOR_CONF_NAMES,
+    ALLOCATOR_GUARD_ENV,
     EXPANDABLE_SEGMENTS_CONF,
     apply_expandable_segments,
 )
@@ -108,7 +108,9 @@ def test_the_call_precedes_the_torch_import():
     """A conf written after the first allocation reaches nothing, and the import is what allocates."""
     tree = ast.parse((REPO_ROOT / "halo/__init__.py").read_text(encoding="utf-8"))
     torch_line = next(
-        node.lineno for node in tree.body if isinstance(node, ast.Import) and any(a.name == "torch" for a in node.names)
+        node.lineno
+        for node in tree.body
+        if isinstance(node, ast.Import) and any(a.name == "torch" for a in node.names)
     )
     calls = [
         node.lineno
@@ -191,9 +193,9 @@ def test_the_driver_never_imports_halo(subtests):
     for name in sorted(closure):
         with subtests.test(name):
             tree = ast.parse((REPO_ROOT / f"{name.replace('.', '/')}.py").read_text(encoding="utf-8"))
-            imported = [
-                node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module
-            ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+            imported = [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module] + [
+                alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names
+            ]
             assert not [module for module in imported if module.split(".")[0] == "halo"], (
                 f"{name} is in the driver's import closure and imports halo, so the guard would reach the base side"
             )

@@ -21,6 +21,7 @@ from halo.distributed import fsdp
 from halo.distributed.fsdp import (
     EMBEDDING_GATHER_HOIST,
     IdentityParamSet,
+    _head_embedding_tables,
     apply_fsdp2_per_layer,
     head_embedding_param_groups,
     hoist_embedding_gathers,
@@ -193,8 +194,6 @@ def test_the_hoist_changes_no_loss_and_no_parameter(runs):
 def test_a_gemma_without_per_layer_embeddings_hoists_the_token_table_only():
     """The 26B-A4B has no per layer embedding (``hidden_size_per_layer_input`` is 0), so its accessor raises
     ``AttributeError``, which the table search must read as no second table."""
-    from halo.distributed.fsdp import _head_embedding_tables
-
     model = tiny_family_model(
         TINY_MOE_FAMILIES["gemma4_text"],
         overrides={"num_hidden_layers": LAYERS, "vocab_size": VOCAB, "hidden_size_per_layer_input": 0},
