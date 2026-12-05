@@ -200,6 +200,7 @@ def _real_trainer(tmp_path, monkeypatch, allocator: _RunAllocator, widest):
     ``test_muse_glimmer_support``), the pad share is zero and the step's token count is the recorded one."""
     monkeypatch.setattr(unpadded_rows, "reject_unpackable_model", lambda model, attn_impl: None)
     monkeypatch.setenv("HALO_UNPADDED_MIN_SHARE", "0")
+    monkeypatch.setenv("HALO_UNPADDED_MIN_ROWS", "1")  # the toy run steps on 2 rows, below the row gate's 5
     monkeypatch.setattr(budget_module, "CUDA_MEMORY", allocator.reader())
     monkeypatch.setattr(budget_module, "_device_total_bytes", lambda: CARD)
     counts = iter(widest)

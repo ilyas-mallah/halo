@@ -294,3 +294,7 @@ def test_rows_the_encoder_refuses_pack_to_the_same_artifact_on_every_path(tmp_pa
     uncompiled = _bake(tmp_path, "uncompiled", True, monkeypatch, texts)
     assert direct.data.table.equals(stock.data.table)
     assert uncompiled.data.table.equals(stock.data.table)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

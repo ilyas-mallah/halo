@@ -1,15 +1,7 @@
 """Pack a tokenized split and write its artifact in one pass: every pack window serializes its packed rows as one Arrow
-record batch and writes it at its place in the artifact's Arrow stream, so the pack leaves no cache file, the join
-reads nothing back and ``save_to_disk`` copies nothing. One process per CPU packs windows in order of claim. A
-window's place is the end of the window before it: that end is known once the window before it has serialized, so
-each window waits for the serialization of one other window and never for a write.
-
-The rows, their order and the schema are the stock pack's (TRL packs each 1000-row window alone, as
-:func:`halo.data.pipeline.coordinated_map.coordinated_pack` does). What differs is the record batch boundary: one batch
-per window, where ``save_to_disk`` cuts 1000 packed rows. A reader sees the same table.
-
-Any refusal leaves the caller to the stock pack and save; the partial output is removed first.
-"""
+record batch and writes it at its place in the artifact's Arrow stream, so the pack leaves no cache file, the join reads
+nothing back and ``save_to_disk`` copies nothing. The rows, their order and the schema are the stock pack's; any
+refusal leaves the caller to the stock pack and save. The design is in the comment block below the imports."""
 
 import contextlib
 import ctypes
@@ -38,6 +30,13 @@ from halo.data.pipeline import native_pack
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, _TRL_PACKERS
 from halo.env import env_flag
 from halo.runtime.ranks import get_global_rank
+
+# One process per CPU packs windows in order of claim. A window's place is the end of the window before it: that end is
+# known once the window before it has serialized, so each window waits for the serialization of one other window and
+# never for a write. The rows, their order and the schema are the stock pack's (TRL packs each 1000-row window alone, as
+# :func:`halo.data.pipeline.coordinated_map.coordinated_pack` does). What differs is the record batch boundary: one batch
+# per window, where ``save_to_disk`` cuts 1000 packed rows. A reader sees the same table. Any refusal removes the partial
+# output first.
 
 logger = logging.getLogger(__name__)
 
