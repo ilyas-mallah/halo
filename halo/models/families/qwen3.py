@@ -1,12 +1,7 @@
-"""qwen3 dense family patches: the post-attention residual add and the post-attention RMSNorm run as one fused
-kernel pair (see ``halo.kernels.fused_add_rms_norm``), 36 instances per step on the dense row, instead of a
-separate add, a separate norm forward and a separate backward grad sum. Weight layout, parameter identities and
-the other norms (q/k norms, ``model.norm``, the input layernorm) are untouched.
-
-S12: when the FP8 decoder is installed and the producer's gate arms it, each norm's output is also emitted as the
-E4M3 operand its projections consume in flight (``halo.kernels.lowp.fp8_linear.FP8Operand``), and the SwiGLU
-emits the down projection's operand the same way, so the three bf16 activations of a block never land in memory.
-``HALO_S12_EMIT8=0`` runs every norm and the SwiGLU stock."""
+"""qwen3 dense family patches: the post-attention residual add and RMSNorm run as one fused kernel pair
+(``halo.kernels.fused_add_rms_norm``), and with the FP8 decoder installed each norm and the SwiGLU emit the next
+projections' E4M3 operand in flight (``halo.kernels.lowp.fp8_linear.FP8Operand``). ``HALO_S12_EMIT8=0`` runs every
+norm and the SwiGLU stock. The decoder layer's forward below says what each patch changes."""
 
 from __future__ import annotations
 
@@ -82,6 +77,15 @@ def _fused_decoder_layer_forward(
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     **kwargs,
 ) -> torch.Tensor:
+    """The post-attention residual add and the post-attention RMSNorm run as one fused kernel pair, 36 instances per
+    step on the dense row, instead of a separate add, a separate norm forward and a separate backward grad sum. Weight
+    layout, parameter identities and the other norms (q/k norms, ``model.norm``, the input layernorm) are untouched.
+
+    S12: when the FP8 decoder is installed and the producer's gate arms it, each norm's output is also emitted as the
+    E4M3 operand its projections consume in flight, and the SwiGLU emits the down projection's operand the same way, so
+    the three bf16 activations of a block never land in memory. ``HALO_S12_EMIT8=0`` runs every norm and the SwiGLU
+    stock.
+    """
     residual = hidden_states
     # S12: the input layernorm, or its output as the E4M3 operand the q/k/v projections consume in flight.
     attn_input = _emit8_attn_input(self, hidden_states)

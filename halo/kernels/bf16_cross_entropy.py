@@ -1,35 +1,7 @@
 """The cross-entropy the plain head path runs on the head's own bf16 logits: no fp32 copy of the plane, the batch's
-scale folded into the gradient store, and no device read in either direction.
-
-``transformers.loss.loss_utils``' ``ForCausalLMLoss`` upcasts the logits to fp32 before its cross-entropy, so the row
-holds two planes of the same values (bf16 out of ``lm_head``, the fp32 copy) and streams the fp32 one twice in the
-kernel, a third time for the scale and a fourth time for the downcast. The upcast adds no information: this kernel
-loads the bf16 plane and casts each block in registers, which is the same fp32 value the upcast holds.
-
-Forked from ``liger_kernel`` ``ops/cross_entropy.py`` at :data:`LIGER_FORKED_FROM`: ``liger_cross_entropy_kernel``
-with the branches the plain path never takes removed (class weights, label smoothing, softcap, z-loss, predicted
-tokens, mean reduction, and the 3-D soft target). What differs from the fork's source, by construction:
-
-1. ``N_COLS`` is a ``tl.constexpr``, so every row loop has a compile-time bound. The vocabulary is fixed for a run,
-   and the Triton interpreter cannot run a runtime loop bound.
-2. ``loss_1d`` is fp32 whatever the plane's dtype, so an fp32 plane and a bf16 one sum the same per-row values in the
-   same order.
-3. The scale is multiplied into both gradient stores, in fp32, before the store rounds them. That is the single
-   multiply ``liger_kernel.ops.utils.element_mul_kernel`` then ``.float()``'s backward apply to an fp32 plane, so a
-   bf16 plane's stored bits are the fp32 path's bits rounded once.
-4. The ignored-target branch writes zeros and returns; the two target asserts, ``n_non_ignore``'s ``.item()`` and the
-   backward's ``torch.equal`` are gone. The targets reach this op through the kit's own collator and validation.
-5. Token accuracy, when asked for, is counted in the pass that already holds the row: the fork's source keeps the
-   argmax in the same reduction (its ``is_max_mask``/``tl.min`` rule, so ties resolve to the lowest index as
-   ``torch.argmax`` does) but writes an int64 index per row that its caller turns back into a comparison. Here the
-   comparison happens before the store and the slot holds 1.0 or 0.0, which removes the int64 plane and the second
-   pass over the vocabulary that the stock metric spends on the logits.
-6. The gradient is written through its own pointer, so ``keep_logits`` can leave the logits' plane alone for a step
-   whose metrics read it, and the caller's own upstream scalar is applied in the backward unless the caller declared
-   the step hands this op ``1.0``.
-
-:data:`LIGER_FORKED_FROM` is checked by ``tests/cpu/kernels/test_bf16_cross_entropy.py``, so a Liger bump forces a
-re-read of this file instead of a silent drift.
+scale folded into the gradient store, and no device read in either direction. Forked from ``liger_kernel``
+``ops/cross_entropy.py`` at :data:`LIGER_FORKED_FROM`, which ``tests/cpu/kernels/test_bf16_cross_entropy.py``
+checks, so a Liger bump forces a re-read. The kernel's docstring says what differs from the fork.
 """
 
 from __future__ import annotations
@@ -75,6 +47,34 @@ def bf16_cross_entropy_kernel(
 
     ``G_ptr`` is the logits plane when the caller has no reader for it and a fresh plane when it has one, so the
     kernel never overwrites values another part of the step still reads.
+
+    ``transformers.loss.loss_utils``' ``ForCausalLMLoss`` upcasts the logits to fp32 before its cross-entropy, so the
+    row holds two planes of the same values (bf16 out of ``lm_head``, the fp32 copy) and streams the fp32 one twice in
+    the kernel, a third time for the scale and a fourth time for the downcast. The upcast adds no information: this
+    kernel loads the bf16 plane and casts each block in registers, which is the same fp32 value the upcast holds.
+
+    The kernel is forked from ``liger_kernel`` ``ops/cross_entropy.py`` at :data:`LIGER_FORKED_FROM`:
+    ``liger_cross_entropy_kernel`` with the branches the plain path never takes removed (class weights, label smoothing,
+    softcap, z-loss, predicted tokens, mean reduction, and the 3-D soft target). What differs from the fork's source, by
+    construction:
+
+    1. ``N_COLS`` is a ``tl.constexpr``, so every row loop has a compile-time bound. The vocabulary is fixed for a run,
+       and the Triton interpreter cannot run a runtime loop bound.
+    2. ``loss_1d`` is fp32 whatever the plane's dtype, so an fp32 plane and a bf16 one sum the same per-row values in
+       the same order.
+    3. The scale is multiplied into both gradient stores, in fp32, before the store rounds them. That is the single
+       multiply ``liger_kernel.ops.utils.element_mul_kernel`` then ``.float()``'s backward apply to an fp32 plane, so a
+       bf16 plane's stored bits are the fp32 path's bits rounded once.
+    4. The ignored-target branch writes zeros and returns; the two target asserts, ``n_non_ignore``'s ``.item()`` and
+       the backward's ``torch.equal`` are gone. The targets reach this op through the kit's own collator and validation.
+    5. Token accuracy, when asked for, is counted in the pass that already holds the row: the fork's source keeps the
+       argmax in the same reduction (its ``is_max_mask``/``tl.min`` rule, so ties resolve to the lowest index as
+       ``torch.argmax`` does) but writes an int64 index per row that its caller turns back into a comparison. Here the
+       comparison happens before the store and the slot holds 1.0 or 0.0, which removes the int64 plane and the second
+       pass over the vocabulary that the stock metric spends on the logits.
+    6. The gradient is written through its own pointer, so ``keep_logits`` can leave the logits' plane alone for a step
+       whose metrics read it, and the caller's own upstream scalar is applied in the backward unless the caller declared
+       the step hands this op ``1.0``.
     """
     # https://github.com/triton-lang/triton/issues/1058: B*T*V overflows int32, so the row id is int64.
     program_id = tl.program_id(0).to(tl.int64)

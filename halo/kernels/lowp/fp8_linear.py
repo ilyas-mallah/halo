@@ -2,8 +2,7 @@
 ``g.T @ x``, with fused Triton casts and optional retention of the transposed FP8 weight for backward.
 
 An activation scales by its previous call's abs-max, a weight by its own. A delayed split (``outlier_delayed``) takes
-both from the previous call's column abs-maxes. The gate is a cost model over the sweep's
-measured rates, and the workspace guards price a projection's scratch against free memory before it is allocated.
+both from the previous call's column abs-maxes. ``eligible`` is the gate and ``_workspace_fits`` the scratch guard.
 """
 
 from __future__ import annotations
@@ -190,6 +189,7 @@ def _capturing() -> bool:
 
 def _workspace_fits(like: torch.Tensor, needed: int) -> bool:
     """Whether ``needed`` bytes of scratch fit free device memory plus what the allocator already holds and can reuse.
+    Each projection prices its scratch against free memory with it before the scratch is allocated.
 
     Answered off the eager path only: a capture takes the eager steps' answer for its own, since a replay repeats the
     allocations the capture made and asks the allocator for nothing it has not already handed out.
@@ -253,7 +253,7 @@ def eligible(
     outlier_delayed: bool = False,
 ) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
-    own requirements, and the cost model's verdict.
+    own requirements, and the cost model's verdict, a model over the sweep's measured rates.
 
     ``pad_rows`` is the caller's promise to carry an unaligned token count through a zero tail, as the projection's own
     function does. A caller that holds operands at the rows they have (an emitted operand) leaves it off and the
