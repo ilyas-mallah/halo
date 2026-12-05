@@ -200,10 +200,7 @@ def test_the_warmup_layouts_follow_the_switch(monkeypatch):
 def test_the_patch_still_reaches_both_residual_modules():
     apply_inkling2_patches()
     assert inkling2_modeling.Inkling2BlockAttentionResidual.forward is family._block_attention_residual_forward
-    assert (
-        inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
-        is family._message_read_forward
-    )
+    assert inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward is family._message_read_forward
 
 
 if __name__ == "__main__":
