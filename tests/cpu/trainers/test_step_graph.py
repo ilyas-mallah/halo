@@ -110,6 +110,8 @@ class _Trainer(StepGraphMixin, _Eager):
 def cuda(monkeypatch):
     """A device of 8 GiB whose eager step peaked at 1 GiB, a capture that records, and the optimizer's own type."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # The dropout self test captures on a device; these tests stand in for it, and its own tests follow below.
+    monkeypatch.setattr(step_graph, "dropout_self_test", lambda: None)
     peak = {"bytes": 2**30}
     monkeypatch.setattr(step_graph.torch.cuda, "max_memory_allocated", lambda: peak["bytes"])
     monkeypatch.setattr(step_graph.torch.cuda, "current_device", lambda: 0)
@@ -532,13 +534,168 @@ def _with_model(trainer, model, checkpointing):
     return trainer
 
 
+VERIFIED = "2.11.0+cu130"
+
+
+@pytest.fixture
+def verified_torch(monkeypatch):
+    """The torch line the proof ran on, whatever the test image carries."""
+    monkeypatch.setattr(torch, "__version__", VERIFIED)
+
+
+def _checkpointed(model, **kwargs):
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
+    return model
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
 @pytest.mark.parametrize("checkpointing", [True, False], ids=["checkpointed", "plain"])
-def test_a_peft_model_with_lora_dropout_is_not_captured(cuda, checkpointing):
-    """The row's adapters drop at 0.05: the capture is declined, naming the cause, with or without checkpointing."""
+def test_a_peft_model_with_lora_dropout_is_captured_on_the_verified_torch(
+    cuda, verified_torch, checkpointing, use_reentrant
+):
+    """The row's adapters drop at 0.05 over the real ``get_peft_model`` wrapper: the proof's torch line arms the graph."""
     trainer, _ = cuda
-    _with_model(trainer, _peft_qwen3(0.05), checkpointing)
+    model = _peft_qwen3(0.05)
+    assert any(m.p == 0.05 for m in model.modules() if isinstance(m, nn.Dropout))
+    if checkpointing:
+        _checkpointed(model, use_reentrant=use_reentrant)
+        assert any(getattr(m, "gradient_checkpointing", False) for m in model.modules())
+    _with_model(trainer, model, checkpointing)
+    assert unreplayable_reason(trainer) is None
+
+
+@pytest.mark.parametrize("version", ["2.10.1", "2.12.0a0+git1234", "2.1.1", "3.0.0"])
+def test_an_unverified_torch_declines_loudly(cuda, monkeypatch, version):
+    trainer, _ = cuda
+    monkeypatch.setattr(torch, "__version__", version)
+    _with_model(trainer, _checkpointed(_peft_qwen3(0.05), use_reentrant=False), True)
     reason = unreplayable_reason(trainer)
     assert reason is not None and "PEFT model with lora_dropout above 0" in reason, reason
+    assert f"this is torch {version}" in reason and "2.11." in reason, reason
+    _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), True)
+    assert f"this is torch {version}" in unreplayable_reason(trainer)
+
+
+def test_a_version_decline_is_one_log_line_and_an_eager_run(cuda, monkeypatch, caplog):
+    trainer, calls = cuda
+    monkeypatch.setattr(torch, "__version__", "2.10.1")
+    _with_model(trainer, _checkpointed(_peft_qwen3(0.05), use_reentrant=False), True)
+    with caplog.at_level(logging.INFO, logger=step_graph.__name__):
+        trainer._install_step_graph()
+    lines = [r.getMessage() for r in caplog.records if "Step graph" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith("Step graph off: a PEFT model with lora_dropout"), lines
+    trainer.state.global_step = EAGER_STEPS
+    trainer.training_step(nn.Linear(2, 1), _batch(), torch.tensor(3.0))
+    assert trainer._step_graph is None and ("capture", "thread_local") not in calls and "settle" not in calls
+
+
+@pytest.mark.parametrize("on", ["args", "function"])
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+def test_preserve_rng_state_off_declines(cuda, verified_torch, on, use_reentrant):
+    """With the RNG not preserved a recompute draws other masks (the proof's negative control)."""
+    trainer, _ = cuda
+    model = _peft_qwen3(0.05)
+    if on == "function":
+        _checkpointed(model, use_reentrant=use_reentrant, preserve_rng_state=False)
+    else:
+        _checkpointed(model, use_reentrant=use_reentrant)
+    _with_model(trainer, model, True)
+    if on == "args":
+        trainer.args.gradient_checkpointing_kwargs = {"use_reentrant": use_reentrant, "preserve_rng_state": False}
+    reason = unreplayable_reason(trainer)
+    assert reason is not None and "preserve_rng_state off" in reason, reason
+
+
+@pytest.mark.parametrize("on", ["args", "function"])
+def test_a_custom_rng_declines(cuda, verified_torch, on):
+    trainer, _ = cuda
+    model = _peft_qwen3(0.05)
+    generator = {"generator": object()}
+    _checkpointed(model, use_reentrant=False, **(generator if on == "function" else {}))
+    _with_model(trainer, model, True)
+    if on == "args":
+        trainer.args.gradient_checkpointing_kwargs = {"use_reentrant": False, **generator}
+    reason = unreplayable_reason(trainer)
+    assert reason is not None and "generator" in reason, reason
+
+
+def test_a_checkpoint_function_that_is_not_torchs_declines(cuda, verified_torch):
+    trainer, _ = cuda
+    model = _checkpointed(_peft_qwen3(0.05), use_reentrant=False)
+    for module in model.modules():
+        if getattr(module, "gradient_checkpointing", False):
+            module._gradient_checkpointing_func = lambda function, *args, **kwargs: function(*args, **kwargs)
+    _with_model(trainer, model, True)
+    reason = unreplayable_reason(trainer)
+    assert reason is not None and "is not torch.utils.checkpoint.checkpoint" in reason, reason
+
+
+def test_a_failed_self_test_declines_with_its_own_line_and_an_eager_run(cuda, verified_torch, monkeypatch, caplog):
+    trainer, calls = cuda
+    monkeypatch.setattr(step_graph, "dropout_self_test", lambda: "the recompute drew other masks than the forward")
+    _with_model(trainer, _checkpointed(_peft_qwen3(0.05), use_reentrant=False), True)
+    with caplog.at_level(logging.INFO, logger=step_graph.__name__):
+        trainer._install_step_graph()
+    lines = [r.getMessage() for r in caplog.records if "Step graph" in r.getMessage()]
+    assert lines == ["Step graph off: dropout self test failed: the recompute drew other masks than the forward"], (
+        lines
+    )
+    trainer.state.global_step = EAGER_STEPS
+    trainer.training_step(nn.Linear(2, 1), _batch(), torch.tensor(3.0))
+    assert trainer._step_graph is None and ("capture", "thread_local") not in calls and "settle" not in calls
+
+
+def test_the_self_test_runs_once_per_process_and_after_the_version_check(cuda, verified_torch, monkeypatch):
+    trainer, _ = cuda
+    runs = []
+    monkeypatch.setattr(step_graph, "dropout_self_test", lambda: runs.append(1))
+    monkeypatch.setattr(torch, "__version__", "2.10.1")
+    _with_model(trainer, _peft_qwen3(0.05), False)
+    assert unreplayable_reason(trainer) is not None and runs == [], "an unverified torch never reaches the test"
+    monkeypatch.setattr(torch, "__version__", VERIFIED)
+    assert unreplayable_reason(trainer) is None and runs == [1]
+    _with_model(trainer, _tiny_qwen3(), True)
+    assert unreplayable_reason(trainer) is None and runs == [1], "a model that drops nothing needs no test"
+
+
+def test_the_self_test_without_a_device_declines_with_a_no_cuda_cause_and_never_raises(
+    cuda, verified_torch, monkeypatch
+):
+    trainer, _ = cuda
+    monkeypatch.setattr(step_graph, "dropout_self_test", step_graph.dropout_self_test.__wrapped__)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert step_graph.dropout_self_test() == "no CUDA device to run it on"
+    _with_model(trainer, _peft_qwen3(0.05), False)
+    assert step_graph._dropout_reason(trainer) == "dropout self test failed: no CUDA device to run it on"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: (_ for _ in ()).throw(RuntimeError("no driver")))
+    assert step_graph.dropout_self_test() == "it could not run: RuntimeError: no driver"
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+def test_the_self_test_checks_pass_on_an_eager_checkpointed_dropout_and_fail_a_wrong_one(use_reentrant):
+    """The self test's pair check on CPU, eager: the recompute's mask is the forward's, at the rate p."""
+    torch.manual_seed(0)
+    w = torch.ones(step_graph.SELF_TEST_NUMEL, dtype=torch.bfloat16, requires_grad=True)
+    y = step_graph._dropout_pair(w, use_reentrant)
+    assert step_graph._mask_problem(y.detach(), w.grad, use_reentrant) is None
+    other = y.detach().flip(0)
+    assert "recompute drew other masks" in step_graph._mask_problem(y.detach(), other, use_reentrant)
+    kept = torch.ones_like(y.detach())
+    assert "of a mask is zero" in step_graph._mask_problem(kept, kept, use_reentrant)
+
+
+def test_the_real_peft_wrapper_drops_at_its_rate():
+    """The fraction of zeros in the adapter's own dropout mask is its p, within the self test's tolerance."""
+    torch.manual_seed(0)
+    model = _peft_qwen3(0.05).train()
+    dropouts = [m for name, m in model.named_modules() if "lora_dropout" in name and isinstance(m, nn.Dropout)]
+    assert dropouts and all(m.p == 0.05 for m in dropouts)
+    ones = torch.ones(step_graph.SELF_TEST_NUMEL)
+    for module in dropouts[:4]:
+        zeros = float((module(ones) == 0).float().mean())
+        assert abs(zeros - module.p) <= step_graph.SELF_TEST_RATE_TOLERANCE, zeros
+    assert dropouts[0].p == step_graph.SELF_TEST_P, "the self test draws at the row's rate"
 
 
 @pytest.mark.parametrize("checkpointing", [True, False], ids=["checkpointed", "plain"])
@@ -558,29 +715,30 @@ def test_the_full_parameter_row_drops_nothing_and_keeps_its_capture(cuda):
     assert unreplayable_reason(trainer) is None
 
 
-def test_checkpointing_over_live_dropout_is_not_captured(cuda):
+def test_checkpointing_over_live_dropout_is_captured_on_the_verified_torch(cuda, verified_torch):
     trainer, _ = cuda
     _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), True)
-    reason = unreplayable_reason(trainer)
-    assert reason is not None and "gradient checkpointing recomputes" in reason, reason
+    assert unreplayable_reason(trainer) is None
     _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), False)
     assert unreplayable_reason(trainer) is None
     enabled = _tiny_qwen3(attention_dropout=0.1)
     enabled.gradient_checkpointing_enable()
     _with_model(trainer, enabled, False)
+    assert unreplayable_reason(trainer) is None
+
+
+def test_checkpointing_over_live_dropout_on_an_unverified_torch_declines(cuda, monkeypatch):
+    trainer, _ = cuda
+    monkeypatch.setattr(torch, "__version__", "2.10.1")
+    _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), True)
+    reason = unreplayable_reason(trainer)
+    assert reason is not None and "gradient checkpointing recomputes" in reason, reason
+    _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), False)
+    assert unreplayable_reason(trainer) is None, "no recompute, no adapter dropout: nothing to verify"
+    enabled = _tiny_qwen3(attention_dropout=0.1)
+    enabled.gradient_checkpointing_enable()
+    _with_model(trainer, enabled, False)
     assert "gradient checkpointing recomputes" in unreplayable_reason(trainer)
-
-
-def test_the_dropout_decline_is_one_log_line_and_an_eager_run(cuda, caplog):
-    trainer, calls = cuda
-    _with_model(trainer, _peft_qwen3(0.05), True)
-    with caplog.at_level(logging.INFO, logger=step_graph.__name__):
-        trainer._install_step_graph()
-    lines = [r.getMessage() for r in caplog.records if "Step graph" in r.getMessage()]
-    assert len(lines) == 1 and lines[0].startswith("Step graph off: a PEFT model with lora_dropout"), lines
-    trainer.state.global_step = EAGER_STEPS
-    trainer.training_step(nn.Linear(2, 1), _batch(), torch.tensor(3.0))
-    assert trainer._step_graph is None and ("capture", "thread_local") not in calls and "settle" not in calls
 
 
 if __name__ == "__main__":
