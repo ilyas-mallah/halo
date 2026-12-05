@@ -246,12 +246,6 @@ def test_an_fp8_call_without_both_scales_is_refused_before_any_launch():
         cublaslt_gemm._bind_scales(None, None, _call(scale_b=0))  # type: ignore[arg-type]
 
 
-def test_an_unknown_algorithm_setting_is_named_and_the_id_is_read_only():
-    for name in ("tilee", "id"):
-        with pytest.raises(ValueError, match=name):
-            cublaslt_gemm.with_settings(tuple(range(1, 9)), **{name: 1})
-
-
 def test_the_fp8_inventory_is_one_memory_order_and_the_middle_blocks():
     counts = gemm_plans.fp8_inventory((16384,))
     assert {key.split("|")[0] for key in counts} == {"NT"}

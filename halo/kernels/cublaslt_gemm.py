@@ -1,6 +1,6 @@
-"""cuBLASLt through ctypes: the heuristic's candidate algorithms for one GEMM shape, a way to run a chosen one, and the
-configuration a chosen algorithm lets a caller override. Tensor scaled E4M3 operands run through the same calls.
-The build ships no compiled extension, so a plan is applied by calling the library the image already has."""
+"""cuBLASLt through ctypes: a way to run a chosen algorithm on one GEMM shape. Tensor scaled E4M3 operands run through
+the same calls. The build ships no compiled extension, so a plan is applied by calling the library the image already
+has."""
 
 from __future__ import annotations
 
@@ -102,15 +102,6 @@ class GemmCall:
     def scaled(self) -> bool:
         """Whether the operands carry tensor scales, which only a narrow type does."""
         return self.dtype in _SCALED_DTYPES
-
-
-@dataclass(frozen=True)
-class Candidate:
-    """An algorithm the heuristic offers, in the order it offered them (fastest estimate first)."""
-
-    algo: tuple[int, ...]
-    workspace_bytes: int
-    waves: float
 
 
 class _Algo(ctypes.Structure):
@@ -424,110 +415,6 @@ def _shape(call: GemmCall) -> _Shape:
     return shape
 
 
-def _get_attribute(library: ctypes.CDLL, what: str, handle: int, attr: int, width: int) -> int:
-    """One descriptor attribute, read back as the integer width the header declares for it."""
-    buffer = {8: ctypes.c_uint64, 4: ctypes.c_uint32, 1: ctypes.c_uint8}[width](0)
-    written = ctypes.c_size_t(0)
-    if what == "matmul descriptor":
-        getter = library.cublasLtMatmulDescGetAttribute
-    else:
-        getter = library.cublasLtMatrixLayoutGetAttribute
-    _check(
-        getter(ctypes.c_void_p(handle), attr, ctypes.byref(buffer), ctypes.sizeof(buffer), ctypes.byref(written)),
-        f"{what} get attribute {attr}",
-    )
-    return int(buffer.value)
-
-
-def descriptor_report(call: GemmCall) -> dict[str, int]:
-    """What the library holds after the descriptors are built, read back through its own getters. The candidate pass
-    prints this once for its first shape, so a refused heuristic comes with the descriptor it refused rather than a
-    bare status word."""
-    library = _load()
-    shape = _shape(call)
-    report = {
-        "compute_type": _get_attribute(library, "matmul descriptor", shape.desc, _DESC_COMPUTE_TYPE, 4),
-        "scale_type": _get_attribute(library, "matmul descriptor", shape.desc, _DESC_SCALE_TYPE, 4),
-        "transa": _get_attribute(library, "matmul descriptor", shape.desc, _DESC_TRANSA, 4),
-        "transb": _get_attribute(library, "matmul descriptor", shape.desc, _DESC_TRANSB, 4),
-    }
-    if call.scaled:
-        for name, attr, width in (
-            ("fast_accum", _DESC_FAST_ACCUM, 1),
-            ("a_scale_mode", _DESC_A_SCALE_MODE, 4),
-            ("b_scale_mode", _DESC_B_SCALE_MODE, 4),
-        ):
-            report[name] = _get_attribute(library, "matmul descriptor", shape.desc, attr, width)
-    for name, handle in (("a", shape.a), ("b", shape.b), ("c", shape.c)):
-        report[f"{name}_type"] = _get_attribute(library, "matrix layout", handle, _LAYOUT_TYPE, 4)
-        report[f"{name}_rows"] = _get_attribute(library, "matrix layout", handle, _LAYOUT_ROWS, 8)
-        report[f"{name}_cols"] = _get_attribute(library, "matrix layout", handle, _LAYOUT_COLS, 8)
-        report[f"{name}_ld"] = _get_attribute(library, "matrix layout", handle, _LAYOUT_LD, 8)
-    return report
-
-
-def _preference(workspace_bytes: int) -> int:
-    """A preference that asks the heuristic for the best fit it can find within a workspace."""
-    holder = ctypes.c_void_p()
-    library = _load()
-    _check(library.cublasLtMatmulPreferenceCreate(ctypes.byref(holder)), "cublasLtMatmulPreferenceCreate")
-    preference = int(holder.value or 0)
-    for attr, value in (
-        (_PREF_SEARCH_MODE, ctypes.c_int32(_SEARCH_BEST_FIT)),
-        (_PREF_MAX_WORKSPACE_BYTES, ctypes.c_size_t(workspace_bytes)),
-    ):
-        _check(
-            library.cublasLtMatmulPreferenceSetAttribute(preference, attr, ctypes.byref(value), ctypes.sizeof(value)),
-            "cublasLtMatmulPreferenceSetAttribute",
-        )
-    return preference
-
-
-def enumerate_candidates(call: GemmCall, workspace_bytes: int, limit: int = 8) -> list[Candidate]:
-    """The heuristic's candidates for this shape and workspace, best estimate first, with the ones cuBLASLt
-    reports as unusable dropped."""
-    if limit <= 0:
-        return []
-    library = _load()
-    handle = _session()
-    shape = _shape(call)
-    _bind_scales(library, shape, call)
-    preference = _preference(workspace_bytes)
-    results = (_Heuristic * limit)()
-    found = ctypes.c_int32(0)
-    try:
-        _check(
-            library.cublasLtMatmulAlgoGetHeuristic(
-                handle,
-                shape.desc,
-                shape.a,
-                shape.b,
-                shape.c,
-                shape.c,
-                preference,
-                limit,
-                results,
-                ctypes.byref(found),
-            ),
-            "cublasLtMatmulAlgoGetHeuristic",
-        )
-    finally:
-        library.cublasLtMatmulPreferenceDestroy(preference)
-    candidates = []
-    for index in range(min(int(found.value), limit)):
-        result = results[index]
-        if result.state != _CUBLAS_STATUS_SUCCESS:
-            continue
-        candidates.append(
-            Candidate(
-                algo=tuple(int(word) for word in result.algo.data),
-                workspace_bytes=int(result.workspace_bytes),
-                waves=float(result.waves),
-            )
-        )
-    return candidates
-
-
 def _algo_of(algo: tuple[int, ...]) -> _Algo:
     if len(algo) != ALGO_WORDS:
         raise CublasLtError(f"an algorithm is {ALGO_WORDS} words, got {len(algo)}")
@@ -535,103 +422,6 @@ def _algo_of(algo: tuple[int, ...]) -> _Algo:
     for index, word in enumerate(algo):
         chosen.data[index] = int(word)
     return chosen
-
-
-def _words(algo: _Algo) -> tuple[int, ...]:
-    return tuple(int(word) for word in algo.data)
-
-
-def algo_settings(algo: tuple[int, ...]) -> dict[str, int]:
-    """The configuration an algorithm word carries: its id, tile, split-K depth, reduction scheme, CTA swizzle, custom
-    option, stages, inner shape and cluster shape, each read through the library's own getter."""
-    library = _load()
-    chosen = _algo_of(algo)
-    found = {}
-    for name, (attr, ctype) in _ALGO_CONFIG.items():
-        value, written = ctype(0), ctypes.c_size_t(0)
-        _check(
-            library.cublasLtMatmulAlgoConfigGetAttribute(
-                ctypes.byref(chosen), attr, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(written)
-            ),
-            f"cublasLtMatmulAlgoConfigGetAttribute {name}",
-        )
-        found[name] = int(value.value)
-    return found
-
-
-def with_settings(algo: tuple[int, ...], **settings: int) -> tuple[int, ...]:
-    """A copy of ``algo`` with the named configuration changed: ``tile``, ``splitk``, ``reduction``, ``swizzle``,
-    ``custom``, ``stages``, ``inner_shape`` or ``cluster``. Whether the result runs on a shape is :func:`check`'s
-    question, since the library accepts a value here that its kernel then refuses."""
-    unknown = [name for name in settings if name == "id" or name not in _ALGO_CONFIG]
-    if unknown:
-        raise ValueError(f"an algorithm setting is one of {sorted(set(_ALGO_CONFIG) - {'id'})}, got {unknown}")
-    library = _load()
-    chosen = _algo_of(algo)
-    for name, value in settings.items():
-        attr, ctype = _ALGO_CONFIG[name]
-        raw = ctype(int(value))
-        _check(
-            library.cublasLtMatmulAlgoConfigSetAttribute(
-                ctypes.byref(chosen), attr, ctypes.byref(raw), ctypes.sizeof(raw)
-            ),
-            f"cublasLtMatmulAlgoConfigSetAttribute {name}",
-        )
-    return _words(chosen)
-
-
-def algo_options(algo: tuple[int, ...]) -> dict[str, list[int]]:
-    """The tile ids, stage ids and split-K support the library reports for this algorithm. A list is empty when the
-    algorithm has no such choice."""
-    library = _load()
-    chosen = _algo_of(algo)
-    options: dict[str, list[int]] = {}
-    for name, cap in (("tile", _CAP_TILE_IDS), ("stages", _CAP_STAGES_IDS)):
-        written = ctypes.c_size_t(0)
-        _check(
-            library.cublasLtMatmulAlgoCapGetAttribute(ctypes.byref(chosen), cap, None, 0, ctypes.byref(written)),
-            f"cublasLtMatmulAlgoCapGetAttribute {name} size",
-        )
-        ids = (ctypes.c_uint32 * (int(written.value) // ctypes.sizeof(ctypes.c_uint32)))()
-        if len(ids):
-            _check(
-                library.cublasLtMatmulAlgoCapGetAttribute(
-                    ctypes.byref(chosen), cap, ids, ctypes.sizeof(ids), ctypes.byref(written)
-                ),
-                f"cublasLtMatmulAlgoCapGetAttribute {name}",
-            )
-        options[name] = [int(value) for value in ids]
-    splitk, written = ctypes.c_int32(0), ctypes.c_size_t(0)
-    _check(
-        library.cublasLtMatmulAlgoCapGetAttribute(
-            ctypes.byref(chosen),
-            _CAP_SPLITK_SUPPORT,
-            ctypes.byref(splitk),
-            ctypes.sizeof(splitk),
-            ctypes.byref(written),
-        ),
-        "cublasLtMatmulAlgoCapGetAttribute splitk",
-    )
-    options["splitk"] = [int(splitk.value)]
-    return options
-
-
-def check(call: GemmCall, algo: tuple[int, ...]) -> Candidate:
-    """Ask the library whether this algorithm runs this shape, and what workspace and waves it then has. Raises
-    :class:`CublasLtError` for a configuration the kernel refuses, so an override sweep can discard it."""
-    library = _load()
-    handle = _session()
-    shape = _shape(call)
-    _bind_scales(library, shape, call)
-    chosen = _algo_of(algo)
-    result = _Heuristic()
-    _check(
-        library.cublasLtMatmulAlgoCheck(
-            handle, shape.desc, shape.a, shape.b, shape.c, shape.c, ctypes.byref(chosen), ctypes.byref(result)
-        ),
-        "cublasLtMatmulAlgoCheck",
-    )
-    return Candidate(algo=_words(chosen), workspace_bytes=int(result.workspace_bytes), waves=float(result.waves))
 
 
 class Prepared:
