@@ -78,7 +78,7 @@ def _blackwell_main(module, tmp_path, yaml_body: str, dtype: torch.dtype = torch
     with (
         _blackwell(module, dtype),
         mock.patch.object(module, "init_training_script", return_value=_runtime()),
-        mock.patch.object(module, "apply_workspace_env", return_value=0),
+        mock.patch.object(module, "apply_workspace_env", return_value=0, create=True),
         mock.patch.object(module, "with_distributed_teardown", lambda fn: fn),
         mock.patch("halo.entrypoints.script.install_log_tee"),
         mock.patch.object(sys, "argv", ["prog", str(config)]),

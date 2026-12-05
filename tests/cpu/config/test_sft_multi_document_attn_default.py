@@ -483,7 +483,7 @@ def _run_sft_main(
         mock.patch.object(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", _SEGMENT_AWARE_KERNELS_PRESENT),
         mock.patch.object(module, "plan_row_attention", side_effect=plan_rows),
         mock.patch.object(module, "init_training_script", side_effect=init_training_script),
-        mock.patch.object(module, "apply_workspace_env", return_value=0),
+        mock.patch.object(module, "apply_workspace_env", return_value=0, create=True),
         *_run_setup_stubs(tmp_path),
         mock.patch.object(module, "resolve_training_dtype", return_value=torch.bfloat16),
         mock.patch.object(model_setup, "resolve_training_dtype", return_value=torch.bfloat16),
