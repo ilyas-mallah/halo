@@ -186,3 +186,7 @@ def test_a_load_with_no_warm_started_joins_nothing(tmp_path, monkeypatch):
         model_class=AutoModelForCausalLM,
     )
     assert next(model.parameters()).device.type != "meta"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

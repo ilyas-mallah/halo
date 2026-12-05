@@ -68,3 +68,7 @@ def test_an_ep_load_starts_the_prefetch_first_and_a_dense_load_does_not(monkeypa
         loader.load_distributed_model("model", SimpleNamespace(has_ep_group=has_ep_group), trust_remote_code=False)
     assert starts.count("prefetch") == started
     assert starts[:2] == (["checked", "prefetch"] if has_ep_group else ["checked"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

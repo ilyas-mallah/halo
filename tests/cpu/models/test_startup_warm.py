@@ -276,3 +276,7 @@ def test_load_overlap_with_no_units_starts_no_thread(registry, monkeypatch):
         )
         is None
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
