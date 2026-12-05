@@ -92,6 +92,14 @@ def shift_labels_left(labels: torch.Tensor) -> torch.Tensor:
     return shifted
 
 
+def nonzero_count(count: torch.Tensor | int | float) -> torch.Tensor | int | float:
+    """``count`` with a zero read as 1, no host sync. A window that supervises no token sums its loss to 0, and 0 / 0 is
+    the NaN a stock head returns where 0 / 1 is the 0.0 a guarded one scores, with the zero gradient a cross-entropy
+    that stores its gradient in the forward (Liger's) multiplies by the inf of 1 / 0 into NaN. Any other count passes
+    through unchanged."""
+    return torch.where(count == 0, torch.ones_like(count), count) if torch.is_tensor(count) else count or 1
+
+
 def next_token_targets(labels: torch.Tensor, start: int = 0, length: int | None = None) -> torch.Tensor:
     return shift_labels_left(labels)[:, start : None if length is None else start + length]
 

@@ -12,7 +12,7 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
-from halo.kernels.logprobs import next_token_targets
+from halo.kernels.logprobs import next_token_targets, nonzero_count
 from halo.model_loading.liger.flce_head import flce_ce_scores, kernel_serves
 from halo.model_loading.liger.softcap_head import resolve_chunk_mem_const, softcapped_ce_scores
 from halo.models.head_transform import HeadTransform, resolve_head_transform
@@ -79,12 +79,6 @@ def wrapper_head_installed(model: nn.Module) -> bool:
     return getattr(model, _ROUTE_ATTR, None) is not None
 
 
-def _nonzero_count(count: torch.Tensor | int | float) -> torch.Tensor | int | float:
-    """``count`` with a zero read as 1. A window that supervises no row sums to 0, and 0 / 0 is the NaN the stock
-    head returns where 0 / 1 is the 0.0 this one scores; any other count passes through unchanged."""
-    return torch.where(count == 0, torch.ones_like(count), count) if torch.is_tensor(count) else count or 1
-
-
 def wrapper_head_loss(
     head: nn.Linear,
     transform: HeadTransform,
@@ -114,7 +108,7 @@ def wrapper_head_loss(
         budget = chunk_mem_const or resolve_chunk_mem_const(hidden.size(0), hidden.size(-1), head.out_features)
         scores = softcapped_ce_scores(scaled, weight, targets, cap=transform.softcap, chunk_mem_const=budget)
         loss_sum, hits, scored, entropy_sum = scores.loss_sum, scores.hits, scores.scored, scores.entropy_sum
-    denominator = _nonzero_count(scored if num_items_in_batch is None else num_items_in_batch)
+    denominator = nonzero_count(scored if num_items_in_batch is None else num_items_in_batch)
     return HeadTerms(
         loss=loss_sum / denominator,
         token_accuracy=(hits / scored.clamp(min=1)).to(loss_sum.dtype),

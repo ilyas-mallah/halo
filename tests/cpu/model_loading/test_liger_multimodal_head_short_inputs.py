@@ -10,10 +10,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, nonzero_count
 from halo.model_loading.liger.multimodal_head import (
     LIGER_WRAPPER_HEAD_ATTR,
-    _nonzero_count,
     install_wrapper_head_loss,
     wrapper_head_loss,
 )
@@ -147,7 +146,7 @@ def test_the_fused_head_is_never_worse_than_the_stock_head_on_a_short_input(leng
 )
 def test_only_a_zero_count_is_read_as_one(count, expected):
     """A count that is not zero keeps the stock denominator bit for bit: no fractional or small count is floored."""
-    assert float(_nonzero_count(count)) == expected
+    assert float(nonzero_count(count)) == expected
 
 
 @pytest.mark.parametrize("batch", BATCHES)

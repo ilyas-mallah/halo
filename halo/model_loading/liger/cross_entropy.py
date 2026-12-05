@@ -15,7 +15,13 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+    nonzero_count,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -23,6 +29,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Captured before the patch, which replaces it: the sum and divide of every ``ForCausalLMLoss``.
+_STOCK_FIXED_CROSS_ENTROPY = loss_utils.fixed_cross_entropy
 
 
 @functools.lru_cache(maxsize=1)
@@ -87,9 +95,20 @@ _LOSS_UTILS_NN = _AttributeOverride(
 )
 
 
+def counted_cross_entropy(source, target, num_items_in_batch=None, ignore_index=LABEL_IGNORE_INDEX, **kwargs):
+    """``fixed_cross_entropy`` with a count of 0 read as 1. A window nothing supervises sums to 0 and divides by 0: the
+    loss is NaN, and Liger's sum, which stores its gradient in the forward, multiplies the stored zero of every ignored
+    row by the inf of 1 / 0 into NaN gradients. Any other count reaches the stock function unchanged."""
+    if num_items_in_batch is not None:
+        num_items_in_batch = nonzero_count(num_items_in_batch)
+    return _STOCK_FIXED_CROSS_ENTROPY(source, target, num_items_in_batch, ignore_index, **kwargs)
+
+
 def patch_loss_utils_cross_entropy() -> None:
-    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
+    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger, and its count through the zero guard.
+    Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    loss_utils.fixed_cross_entropy = counted_cross_entropy
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
