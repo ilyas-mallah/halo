@@ -259,6 +259,78 @@ def test_a_row_at_the_floor_takes_the_kernel(monkeypatch, ffpa):
     assert len(ffpa.calls) == 1 and out.shape == (2, SHIPPED_MIN_ROW, 4, HEAD_DIM)
 
 
+def _batch_inputs(batch: int, seq: int):
+    return tuple(
+        torch.randn(batch, seq, heads, HEAD_DIM, dtype=torch.bfloat16)
+        .transpose(1, 2)
+        .as_subclass(CudaLike)
+        .requires_grad_()
+        for heads in (4, 2, 2)
+    )
+
+
+def _padded_mask(lengths: list[int], seq: int, side: str) -> torch.Tensor:
+    """The boolean mask transformers builds for rows of ``lengths`` real tokens padded to ``seq``: causal, and no key in
+    the padding."""
+    position = torch.arange(seq)
+    real = torch.tensor(lengths)[:, None]
+    valid = position[None] < real if side == "right" else position[None] >= seq - real
+    return (position[:, None] >= position[None, :])[None, None] & valid[:, None, None, :]
+
+
+@pytest.mark.parametrize("mask", ["none", "causal"])
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("seq", [1, 2, 3, 100, SHIPPED_MIN_ROW - 1])
+def test_a_short_row_of_any_batch_keeps_the_path_below_ffpa(monkeypatch, ffpa, seq, batch, mask):
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
+    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "0")
+    stock = object()
+    monkeypatch.setattr(attention, "_matmul_global_attention", lambda *args: stock)
+    attention_mask = None if mask == "none" else _documents([[0] * seq] * batch)
+    query, key, value = _batch_inputs(batch, seq)
+    assert attention.flex_sliding_attention(causal_attention(4, 2, HEAD_DIM), query, key, value, attention_mask) == (
+        stock,
+        None,
+    )
+    assert ffpa.calls == []
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("seq", [SHIPPED_MIN_ROW, SHIPPED_MIN_ROW + 1])
+def test_a_row_from_the_floor_up_takes_the_kernel_once_for_the_batch(monkeypatch, ffpa, seq, batch):
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
+    query, key, value = _batch_inputs(batch, seq)
+    out, _ = attention.flex_sliding_attention(causal_attention(4, 2, HEAD_DIM), query, key, value, None)
+    assert len(ffpa.calls) == 1 and out.shape == (batch, seq, 4, HEAD_DIM)
+    torch.testing.assert_close(ffpa.calls[0][1][2], torch.arange(batch + 1, dtype=torch.int32) * seq)
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("lengths", [[1, 1, 1], [1, 3, 129], [100, 1, 3]])
+def test_a_padded_row_past_the_floor_keeps_the_path_below_ffpa(monkeypatch, ffpa, lengths, side):
+    """A short row padded into a long batch has queries in the padding, which no one causal document describes."""
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
+    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "0")
+    stock = object()
+    monkeypatch.setattr(attention, "_matmul_global_attention", lambda *args: stock)
+    seq = SHIPPED_MIN_ROW + 1
+    query, key, value = _batch_inputs(len(lengths), seq)
+    mask = _padded_mask(lengths, seq, side)
+    assert attention.flex_sliding_attention(causal_attention(4, 2, HEAD_DIM), query, key, value, mask) == (stock, None)
+    assert ffpa.calls == []
+
+
+def test_a_packed_row_at_the_floor_hands_its_one_token_documents_to_the_kernel(monkeypatch, ffpa):
+    """The floor reads the row's length, not its documents': a row of 128 tokens packing a 1 and a 3 token document
+    reaches the kernel with those documents, which no GPU check has run."""
+    monkeypatch.setattr(attention, "_FFPA_MIN_ROW", SHIPPED_MIN_ROW)
+    row = [0] + [1] * 3 + [2] * (SHIPPED_MIN_ROW - 4)
+    query, key, value = _batch_inputs(1, SHIPPED_MIN_ROW)
+    attention.flex_sliding_attention(causal_attention(4, 2, HEAD_DIM), query, key, value, _documents([row]))
+    assert len(ffpa.calls) == 1
+    torch.testing.assert_close(ffpa.calls[0][1][2], torch.tensor([0, 1, 4, SHIPPED_MIN_ROW], dtype=torch.int32))
+
+
 def test_the_ffpa_target_resolves_only_the_package(monkeypatch, tmp_path, ffpa):
     package = tmp_path / "ffpa_attn"
     package.mkdir()
