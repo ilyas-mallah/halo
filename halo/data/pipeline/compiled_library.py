@@ -22,6 +22,7 @@ from halo.env import env_str
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 _POLL_S = 0.02  # how often a build looks for a helper that failed
+_IDLE_S = 0.002  # how often it looks at the compilers when it has no helper to watch
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 
 
@@ -123,8 +124,11 @@ def build_library(
             if waiting:
                 if time.monotonic() > deadline:
                     raise TimeoutExpired(cc.name, _BUILD_S)
-                if receive is not None and made is None and receive.poll(_POLL_S):
-                    made = _received(receive)
+                if receive is not None and made is None:
+                    if receive.poll(_POLL_S):
+                        made = _received(receive)
+                else:
+                    time.sleep(_IDLE_S)  # nothing else to watch: do not spin a core while the compilers run
         _link(cc, link_flags, work / library.name, list(objects.values()), deadline)
         load_library(work / library.name)
         if helper is not None:
