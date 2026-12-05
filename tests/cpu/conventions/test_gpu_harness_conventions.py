@@ -295,10 +295,10 @@ def test_the_return_scan_reads_the_slip_and_the_right_shapes():
     def scan(body: str) -> list[tuple[str, int]]:
         return _bad_body_returns(ast.parse("@gpu_test_main()\ndef run(ctx):\n" + body))
 
-    assert scan("    checks = {}\n    return checks\n") == [("run", 3)]
-    assert scan("    return metrics\n") == [("run", 2)]
-    assert scan("    return {'metrics': {}}\n") == [("run", 2)]
-    assert scan("    return\n") == [("run", 2)]
+    assert scan("    checks = {}\n    return checks\n") == [("run", 4)]
+    assert scan("    return metrics\n") == [("run", 3)]
+    assert scan("    return {'metrics': {}}\n") == [("run", 3)]
+    assert scan("    return\n") == [("run", 3)]
     assert scan("    return {'checks': {}}\n") == []
     assert scan("    return {'checks': checks, 'metrics': metrics}\n") == []
     assert scan("    return run_dense(ctx) if ARGS.dense else run_moe(ctx)\n") == []
