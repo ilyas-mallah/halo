@@ -165,15 +165,3 @@ below 95 percent of the card. A refusal on any rank, an expert tensor outside pl
 held, optimizer state that differs between ranks, or no CUDA device keeps the contiguous layout everywhere and logs one
 warning on rank 0. Checkpoints write experts in id order (`canonical_expert_shard`, the merged gather and the optimizer
 shards), so a run resumes contiguous and fits again.
-
-## Deferred expert weight gradient
-
-`HALO_GEMMA_DEFERRED_WGRAD=1` splits the bf16 expert grouped GEMM's backward (`halo/kernels/deferred_wgrad.py`). The node
-returns the input gradient on the main stream, which the dispatch backward needs at once, and queues the weight gradient
-with its two operands. `_dispatch_backward` launches the queue on a side stream before its combine, after a main stream
-event, and makes the main stream wait on the side stream's done event right after the combine, which also bounds how long
-the operands live (one layer). The weight gradient is written as `AccumulateGrad` writes it: a fresh tensor from the main
-stream's pool, or an in place `add_` onto the existing gradient, so every gradient equals the fused backward bit for bit.
-The queue runs at the end of backward as well, as a safety net. The kernel warm-up always runs the fused backward. One
-layer's retained tensors are about 15.5 KB per received row (rows times 2,816 plus 704 plus 1,408 plus 2,816
-bf16 values), and a layer that does not fit the free memory plus a 1.5 GiB reserve keeps the fused backward.
