@@ -515,7 +515,16 @@ class _PolicyLoadReached(Exception):
 
 def _runtime(resume_checkpoint=None):
     return types.SimpleNamespace(
-        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1, data_parallel_size=1),
+        parallelism_config=types.SimpleNamespace(
+            cp_size=1,
+            is_cp_mode=False,
+            pp_size=1,
+            data_parallel_size=1,
+            # The FP8 launch gate (sft_fp8_linears defaults to auto) reads these before the data checks.
+            world_size=1,
+            fp32_non_ep_params=False,
+            lowp=types.SimpleNamespace(precision="bf16"),
+        ),
         model_source=_MODEL_ID,
         mode_suffix="",
         local_rank=0,
