@@ -5,6 +5,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from halo.kernels.lowp import fp8_cast
+from tests.common.repo import probe_findings
 
 # The capability the casts feed: a kernel body Triton cannot compile must fail here, not on a paid launch.
 _TARGET = GPUTarget("cuda", 90, 32)
@@ -16,12 +17,14 @@ _CAST_SIGNATURE = {
     "amax_out_ptr": "*fp32",
     "deq_ptr": "*fp32",
     "used_amax_ptr": "*fp32",
+    "keep_ptr": "*fp32",
     "rows": "i32",
     "cols": "i32",
     "TRACK": "constexpr",
     "WRITE_ROW": "constexpr",
     "WRITE_T": "constexpr",
     "SAVE_AMAX": "constexpr",
+    "MASKED": "constexpr",
     "BR": "constexpr",
     "BC": "constexpr",
 }
@@ -32,15 +35,16 @@ def _state(tensor):
 
 
 @pytest.mark.parametrize(
-    ("track", "write_row", "write_t", "save_amax"),
+    ("track", "write_row", "write_t", "save_amax", "masked"),
     [
-        (True, True, True, False),
-        (True, True, False, True),
-        (False, True, False, False),
-        (False, False, True, False),
+        (True, True, True, False, False),
+        (True, True, False, True, False),
+        (False, True, False, False, False),
+        (False, False, True, False, False),
+        (False, True, False, False, True),
     ],
 )
-def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_amax):
+def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_amax, masked):
     source = ASTSource(
         fp8_cast._cast_kernel,
         _CAST_SIGNATURE,
@@ -49,6 +53,7 @@ def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_
             "WRITE_ROW": write_row,
             "WRITE_T": write_t,
             "SAVE_AMAX": save_amax,
+            "MASKED": masked,
             "BR": fp8_cast.BLOCK_ROWS,
             "BC": fp8_cast.BLOCK_COLS,
         },
@@ -64,6 +69,32 @@ def test_the_abs_max_kernel_compiles_without_a_gpu():
         {"BLOCK": fp8_cast.AMAX_CHUNK},
     )
     assert triton.compile(source, target=_TARGET).asm["ptx"]
+
+
+def test_the_column_abs_max_kernel_compiles_without_a_gpu():
+    source = ASTSource(
+        fp8_cast._column_amax_kernel,
+        {"x_ptr": "*bf16", "out_ptr": "*fp32", "rows": "i32", "cols": "i32", "BR": "constexpr", "BC": "constexpr"},
+        {"BR": fp8_cast.BLOCK_ROWS, "BC": fp8_cast.BLOCK_COLS},
+    )
+    assert triton.compile(source, target=_TARGET).asm["ptx"]
+
+
+def test_column_amax_reads_every_column_by_magnitude():
+    x = torch.tensor([[1.0, -8.0, 0.0], [-3.0, 2.0, 0.0]], dtype=torch.bfloat16)
+    torch.testing.assert_close(fp8_cast.column_amax(x), torch.tensor([3.0, 8.0, 0.0]))
+
+
+def test_a_kept_out_column_is_zero_in_both_orientations_and_the_rest_is_untouched():
+    x = torch.tensor([[1.0, 100.0, -2.0], [0.5, -90.0, 2.0]], dtype=torch.bfloat16)
+    keep = torch.tensor([1.0, 0.0, 1.0])
+    row, transposed, deq = fp8_cast.cast(x, torch.tensor(2.0), keep=keep)
+    torch.testing.assert_close(deq, torch.tensor(2.0 / 448))
+    assert transposed is not None
+    assert torch.equal(row[:, 1].float(), torch.zeros(2))
+    assert torch.equal(transposed[1].float(), torch.zeros(2))
+    plain, _, _ = fp8_cast.cast(x, torch.tensor(2.0))
+    torch.testing.assert_close(row[:, [0, 2]].float(), plain[:, [0, 2]].float(), rtol=0, atol=0)
 
 
 def test_cast_divides_by_the_amax_it_is_given():
@@ -170,6 +201,26 @@ def test_a_scale_is_filled_on_the_device_and_never_copied_from_a_host_scalar(mon
 def test_a_device_without_the_scaled_matmul_takes_the_eager_path():
     assert not fp8_cast.fused_casts(torch.ones(4, 4, dtype=torch.bfloat16))
     assert not fp8_cast.fused_casts(torch.ones(4, 4, dtype=torch.float32))
+
+
+_SPLIT_MARKER = "FP8_SPLIT_FINDINGS:"
+_SPLIT_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.fp8_split_reference import split_findings
+print({_SPLIT_MARKER!r} + "|".join(split_findings()))
+"""
+
+
+def test_the_split_launches_agree_with_torch_under_the_interpreter():
+    """The column abs-max against ``abs().amax(0)`` and the masked cast against the unmasked one, in a fresh process."""
+    assert probe_findings(_SPLIT_PROBE, _SPLIT_MARKER) == []
+
+
+def test_the_eager_masked_cast_zeroes_a_kept_out_column_even_where_it_is_not_finite():
+    x = torch.tensor([[1.0, float("inf")], [2.0, float("nan")]], dtype=torch.bfloat16)
+    row, _, _ = fp8_cast.cast(x, torch.tensor(2.0), keep=torch.tensor([1.0, 0.0]))
+    assert torch.equal(row[:, 1].float(), torch.zeros(2))
 
 
 if __name__ == "__main__":
