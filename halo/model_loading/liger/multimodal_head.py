@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from halo.kernels.logprobs import next_token_targets
+from halo.model_loading.liger.flce_head import flce_ce_scores, kernel_serves
 from halo.model_loading.liger.softcap_head import resolve_chunk_mem_const, softcapped_ce_scores
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.runtime.ranks import is_global_main_process
@@ -49,11 +50,12 @@ class WrapperHeadRoute:
 
 @dataclass(frozen=True)
 class HeadTerms:
-    """A fused head's answer: the scalar loss, the token accuracy TRL reads, and the detached entropy moment."""
+    """A fused head's answer: the scalar loss, the token accuracy TRL reads, and the detached entropy moment, which
+    only the torch chunk loop reduces: the fused kernel builds no softmax to take it from, so its metric is absent."""
 
     loss: torch.Tensor
     token_accuracy: torch.Tensor
-    entropy_sum: torch.Tensor
+    entropy_sum: torch.Tensor | None
 
 
 # A wrapper that projects `lm_head` itself after its backbone, so the text tower's fused loss never reaches the head.
@@ -91,10 +93,12 @@ def wrapper_head_loss(
     *,
     num_items_in_batch: torch.Tensor | int | float | None = None,
     chunk_mem_const: int | None = None,
+    fused_kernel: bool | None = None,
 ) -> HeadTerms:
     """``labels`` over ``hidden_states`` scored through ``head``'s projection, cap and cross-entropy, shifted once as the
     stock causal loss shifts and divided by ``num_items_in_batch`` when the caller has the world's count, else the mean
-    over the supervised rows of this rank."""
+    over the supervised rows of this rank. CUDA rows go through Liger's fused kernel (fp32 cap), others, and a call the
+    kernel cannot serve, through the torch chunk loop in the rounded cap mode; ``fused_kernel`` forces either."""
     length = labels.size(1) - 1
     hidden = hidden_states[:, :length].reshape(-1, hidden_states.size(-1))
     targets = next_token_targets(labels, 0, length).reshape(-1)
@@ -102,13 +106,19 @@ def wrapper_head_loss(
     scaled = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         scaled = scaled * transform.logit_scale
-    budget = chunk_mem_const or resolve_chunk_mem_const(hidden.size(0), hidden.size(-1), head.out_features)
-    scores = softcapped_ce_scores(scaled, weight, targets, cap=transform.softcap, chunk_mem_const=budget)
-    denominator = _nonzero_count(scores.scored if num_items_in_batch is None else num_items_in_batch)
+    use_kernel = kernel_serves(scaled, weight) if fused_kernel is None else fused_kernel
+    if use_kernel:
+        flce = flce_ce_scores(scaled, weight, targets, cap=transform.softcap, chunk_mem_const=chunk_mem_const)
+        loss_sum, hits, scored, entropy_sum = flce.loss_sum, flce.hits, flce.scored, None
+    else:
+        budget = chunk_mem_const or resolve_chunk_mem_const(hidden.size(0), hidden.size(-1), head.out_features)
+        scores = softcapped_ce_scores(scaled, weight, targets, cap=transform.softcap, chunk_mem_const=budget)
+        loss_sum, hits, scored, entropy_sum = scores.loss_sum, scores.hits, scores.scored, scores.entropy_sum
+    denominator = _nonzero_count(scored if num_items_in_batch is None else num_items_in_batch)
     return HeadTerms(
-        loss=scores.loss_sum / denominator,
-        token_accuracy=(scores.hits / scores.scored.clamp(min=1)).to(scores.loss_sum.dtype),
-        entropy_sum=scores.entropy_sum,
+        loss=loss_sum / denominator,
+        token_accuracy=(hits / scored.clamp(min=1)).to(loss_sum.dtype),
+        entropy_sum=entropy_sum,
     )
 
 

@@ -132,20 +132,24 @@ on.
 A family that declares a `WrapperHeadRoute` (`halo/model_loading/liger/multimodal_head.py`) is the exception:
 `gemma4` today. The dispatch stamps the wrapper on the config it is about to build, and the loader installs a
 loss-only forward on the built instance over its verified head transform once the build returns. That forward scores
-`lm_head`, the cap chain in the logit dtype and the cross-entropy one row chunk at a time, the chunk planned from
-`chunk_mem_const` against a 512 MiB budget, so a labelled training forward builds no `[T, V]` plane. It serves
+`lm_head`, the cap and the cross-entropy so that a labelled training forward builds no `[T, V]` plane. CUDA rows go
+through Liger's fused linear cross-entropy (`halo/model_loading/liger/flce_head.py`): the cap runs in fp32 inside the
+kernel, the weight gradient accumulates in fp32 and is cast once, and `chunk_mem_const` is the largest multiplier whose
+logits chunk fits 512 MiB (256 MiB past 5,120 rows, never below the operator's own plan). Other rows take a torch row
+chunk loop in the rounded cap chain a BF16 head runs. It serves
 nothing else: generation, eval, `logits_to_keep`, `return_dict=False`, `inputs_embeds`, media inputs, an output
 embedding that is not a plain unbiased `Linear`, PEFT-wrapped embeddings, a run without CUDA, and any TP, PP or CP
 axis all run the stock head, which is why `cross_entropy` stays on for them. The fusion is recorded on the applied
 config only after it lands, and the loader stamps the copy the model carries so TRL's flag reconciliation keeps
-`use_liger_kernel` on; the trainer reads the fused forward's detached entropy sum where the logits path had a plane
-to reduce. HF re-applies Liger at `train()` and upstream's applier would bind its own multimodal forward over the
+`use_liger_kernel` on; the trainer reads the torch loop's detached entropy sum where the logits path had a plane
+to reduce, and the kernel route reports no entropy. HF re-applies Liger at `train()` and upstream's applier would bind its own multimodal forward over the
 install, so a run whose head the toolkit installed hands that re-application a config claiming no fused loss,
 and upstream's class-level patches still run.
 
 The request comes from `liger_kernel_config: {fused_linear_cross_entropy: true}`. `HALO_LIGER_FUSED_HEAD=1` asks
 for the same thing from the environment, for a run whose config cannot carry the key, and stays off by default: the
-head it installs measured 6.7 percent slower a step for 5.4 GiB less peak, so no submitted command sets it, and a
+torch loop head it first installed measured 6.7 percent slower a step for 5.4 GiB less peak, and the kernel route has no
+step measurement yet, so no submitted command sets it, and a
 reference row's config, a kit file the fingerprint covers and the kit's `measure` takes no override for, runs
 without it ([Configuration](../reference/configuration-reference.md#environment-variables)).
 
