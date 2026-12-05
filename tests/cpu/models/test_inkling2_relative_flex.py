@@ -595,7 +595,7 @@ def test_a_refused_tile_leaves_its_own_signature_on_the_pinned_one(monkeypatch):
     monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
     monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
     monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, other), _SWEPT_TILES)
-    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", {(9, signature)})
+    monkeypatch.setattr(kernel, "_refused_kernel_options", {(9, signature)})
     assert resolve_kernel_options(query, key, signature.extent, signature.scaling) == kernel._PINNED_KERNEL_OPTIONS
     assert resolve_kernel_options(query, key, other.extent, signature.scaling) == _SWEPT_TILES
 
@@ -615,7 +615,7 @@ def test_the_warm_up_keeps_the_pinned_tiles_when_the_device_refuses_the_measured
     query, key = _planes(signature)
     monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
     monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
-    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", set())
+    monkeypatch.setattr(kernel, "_refused_kernel_options", set())
     compiled: list = []
 
     def refuse_the_first_compile(call, device, dtype, position_ids):
@@ -627,7 +627,7 @@ def test_the_warm_up_keeps_the_pinned_tiles_when_the_device_refuses_the_measured
     with caplog.at_level("WARNING", logger=kernel.logger.name):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
     assert compiled == [_SWEPT_TILES, kernel._PINNED_KERNEL_OPTIONS, kernel._PINNED_KERNEL_OPTIONS]
-    assert {(9, signature)} == kernel._REFUSED_KERNEL_OPTIONS
+    assert {(9, signature)} == kernel._refused_kernel_options
     assert "keeps the pinned tiles" in caplog.text
 
 
@@ -649,7 +649,7 @@ def test_an_inductor_failure_that_is_not_a_shared_memory_refusal_reaches_the_joi
     signature = _signature(model)
     monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
     monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, signature), _SWEPT_TILES)
-    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", set())
+    monkeypatch.setattr(kernel, "_refused_kernel_options", set())
 
     def fail_the_compile(*args):
         raise _inductor_error("CppCompileError: C++ compile error")
@@ -657,7 +657,7 @@ def test_an_inductor_failure_that_is_not_a_shared_memory_refusal_reaches_the_joi
     monkeypatch.setattr(kernel, "_compile_signature", fail_the_compile)
     with pytest.raises(InductorError):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-    assert not kernel._REFUSED_KERNEL_OPTIONS
+    assert not kernel._refused_kernel_options
 
 
 @pytest.mark.parametrize(("dtype", "dict_tiles"), [(torch.bfloat16, True), (torch.float32, False)])

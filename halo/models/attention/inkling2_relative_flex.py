@@ -92,7 +92,7 @@ _MEASURED_KERNEL_OPTIONS: dict[tuple[int, _WarmupCall], dict[str, int]] = {
 }
 
 # The (major, signature) pairs whose measured tiles this device refused at the warm-up, which keep the pinned tiles.
-_REFUSED_KERNEL_OPTIONS: set[tuple[int, _WarmupCall]] = set()
+_refused_kernel_options: set[tuple[int, _WarmupCall]] = set()
 
 
 def _device_major(device: torch.device) -> int:
@@ -109,7 +109,7 @@ def resolve_kernel_options(
         return None
     signature = _WarmupCall(query.shape[1], key.shape[1], query.shape[3], extent, scaling)
     entry = (_device_major(query.device), signature)
-    if entry in _REFUSED_KERNEL_OPTIONS:
+    if entry in _refused_kernel_options:
         return _PINNED_KERNEL_OPTIONS
     return _MEASURED_KERNEL_OPTIONS.get(entry, _PINNED_KERNEL_OPTIONS)
 
@@ -379,9 +379,9 @@ def warm_inkling2_relative_flex_kernels(
             _compile_signature(call, device, dtype, position_ids)
             _compile_signature(call, device, dtype, batched_positions)
         except (OutOfResources, InductorError) as refusal:
-            if not _is_shared_memory_refusal(refusal) or measured is None or (major, call) in _REFUSED_KERNEL_OPTIONS:
+            if not _is_shared_memory_refusal(refusal) or measured is None or (major, call) in _refused_kernel_options:
                 raise
-            _REFUSED_KERNEL_OPTIONS.add((major, call))
+            _refused_kernel_options.add((major, call))
             logger.warning(
                 f"The swept tiles {measured} of {call} exceed this device's shared memory per block; "
                 "the run keeps the pinned tiles for that signature."
