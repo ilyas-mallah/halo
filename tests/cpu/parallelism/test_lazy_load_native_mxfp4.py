@@ -173,9 +173,12 @@ def test_ep2_rank0_decodes_its_expert_half(checkpoint, reference):
     assert not _mismatches(lazy_sd, reference, expert_slice=slice(0, half))
 
 
-def test_fp32_experts_hold_the_exact_decoded_values(checkpoint, reference):
+def test_fp32_experts_hold_the_exact_decoded_values(checkpoint, reference, monkeypatch):
     """At ep2, as FSDP-managed ep1 experts ignore fp32_experts. Every decoded value is exact in bf16, so the fp32
     master equals the bf16 reference."""
+    monkeypatch.setenv(
+        "HALO_BF16_REMAINDER_MASTER", "0"
+    )  # fp32 masters are the premise; the final head defaults to the remainder master
     lazy_sd = _lazy(checkpoint, ep_size=2, fp32_experts=True).state_dict()
     decoded = [k for k in lazy_sd if k.rpartition(".")[2] in MXFP4_PROJECTIONS]
     assert decoded and {lazy_sd[k].dtype for k in decoded} == {torch.float32}

@@ -302,8 +302,11 @@ def test_full_finetune_trainable_params_all_synced():
         assert not offenders, f"{type(layer).__name__} has unsynced trainable params: {offenders}"
 
 
-def test_expert_fp32_upcast_preserves_frozen_requires_grad():
+def test_expert_fp32_upcast_preserves_frozen_requires_grad(monkeypatch):
     """The default requires_grad=True would silently train the frozen base."""
+    monkeypatch.setenv(
+        "HALO_BF16_REMAINDER_MASTER", "0"
+    )  # fp32 masters are the premise; the final head defaults to the remainder master
     torch.manual_seed(0)
     cfg = _ep_config(experts_fsdp_managed=False)
     cfg.fp32_experts = True

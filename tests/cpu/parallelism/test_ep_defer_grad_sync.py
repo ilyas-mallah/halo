@@ -18,6 +18,14 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
 
 _GS_MOD = "halo.distributed.expert_parallel.moe_layer.grad_sync"
+
+
+@pytest.fixture(autouse=True)
+def blocking_hook_reduce(monkeypatch):
+    """These tests patch the blocking ``reduce_grad``; the asynchronous hook reduce is on by default."""
+    monkeypatch.setenv("HALO_ASYNC_HOOK_REDUCE", "0")
+
+
 # The sweep's globals, which the deferred-sync tests patch.
 _MIXIN_MOD = "halo.trainers.parallelism.grad_sync"
 

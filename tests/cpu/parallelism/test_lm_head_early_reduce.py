@@ -250,5 +250,11 @@ def test_a_model_with_an_mtp_head_is_not_armed_and_says_so(monkeypatch, caplog):
     assert [m for m in caplog.messages if "not armed" in m and "MTP head" in m]
 
 
+def test_a_root_that_is_not_an_fsdp2_module_is_not_armed_and_says_so(caplog):
+    with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
+        assert fsdp._install_early_head_reduce(SimpleNamespace(lm_head=nn.Linear(2, 2))) is False
+    assert [m for m in caplog.messages if "not armed" in m and "not an FSDP2 module" in m]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

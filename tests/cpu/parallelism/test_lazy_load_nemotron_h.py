@@ -175,6 +175,9 @@ def test_the_release_bias_keeps_its_stored_fp32(hub_checkpoint, monkeypatch, rou
 
 def test_the_loaded_banks_take_the_configured_fp32_experts(hub_checkpoint, monkeypatch):
     """Their masters go through the fuser, which reads the keep list by the bank's own name."""
+    monkeypatch.setenv(
+        "HALO_BF16_REMAINDER_MASTER", "0"
+    )  # fp32 masters are the premise; the final head defaults to the remainder master
     path, _ = hub_checkpoint
     _no_ep_layers(monkeypatch)
     state = _lazy(path, "text", stubbed_rank_ep_config(2, 2, 0, E, fp32_experts=True)).state_dict()
@@ -184,8 +187,11 @@ def test_the_loaded_banks_take_the_configured_fp32_experts(hub_checkpoint, monke
     assert state[shared].dtype == RUN_DTYPE, "shared experts stay at the run dtype"
 
 
-def test_an_eager_load_rereads_the_configured_experts_at_fp32(tmp_path):
+def test_an_eager_load_rereads_the_configured_experts_at_fp32(tmp_path, monkeypatch):
     """The reread takes its banks through the fuser too, by the names the eager load recorded."""
+    monkeypatch.setenv(
+        "HALO_BF16_REMAINDER_MASTER", "0"
+    )  # fp32 masters are the premise; the final head defaults to the remainder master
     tensors = write_tiny_hub_checkpoint(tmp_path)
     model = _eager(str(tmp_path), "text")
     banks = {key: value for key, value in model.state_dict(keep_vars=True).items() if key.endswith(_BANKS)}

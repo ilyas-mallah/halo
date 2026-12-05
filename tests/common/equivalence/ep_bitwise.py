@@ -132,6 +132,10 @@ LAUNCHES = {
         Launch("ep2_etp2-overlap1", "ep2_etp2", nproc=4, env={SHARED_OVERLAP_ENV: "1"}),
     ),
 }
+# The cases record the stock arithmetic of every family, which the final Mistral head's default-on levers change (a
+# remainder master refuses expert LoRA and fp32 master cases, the asynchronous hook reduce reorders the recorded
+# hooks), so every producer run pins them off, in a tree that reads neither.
+STOCK_PATH_ENV = {"HALO_BF16_REMAINDER_MASTER": "0", "HALO_ASYNC_HOOK_REDUCE": "0"}
 LAUNCH_BY_LABEL = {launch.label: launch for tier in LAUNCHES.values() for launch in tier}
 
 
@@ -375,7 +379,8 @@ def assess(base: Path, head: Path, control: Path, accept=()) -> tuple[str, dict]
 
 def _produce_in(tree: Path, output: Path, launch: Launch, families, variants, *, perturb: bool = False) -> None:
     args = ["--produce", str(output), "--launch", launch.label, "--families", *families, "--variants", *variants]
-    run_in_tree(tree, __spec__.name, *args, *(["--perturb"] if perturb else []), nproc=launch.nproc, env=launch.env)
+    env = {**STOCK_PATH_ENV, **launch.env}
+    run_in_tree(tree, __spec__.name, *args, *(["--perturb"] if perturb else []), nproc=launch.nproc, env=env)
 
 
 def main(argv: list[str] | None = None) -> int:

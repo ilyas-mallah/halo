@@ -52,8 +52,11 @@ def test_backward_grad_hooks_register_exactly_where_the_config_says(job, build, 
 
 @pytest.mark.parametrize("fp32_experts", [True, False])
 @pytest.mark.parametrize("managed", [True, False])
-def test_fp32_experts_are_kept_only_outside_fsdp_management(fp32_experts, managed):
+def test_fp32_experts_are_kept_only_outside_fsdp_management(monkeypatch, fp32_experts, managed):
     """FSDP2's bf16 param policy casts the experts it manages, so fp32 masters buy nothing there."""
+    monkeypatch.setenv(
+        "HALO_BF16_REMAINDER_MASTER", "0"
+    )  # fp32 masters are the premise; the final head defaults to the remainder master
     config = single_process_ep_config(fp32_experts=fp32_experts, experts_fsdp_managed=managed)
     assert config.keeps_fp32_experts is (fp32_experts and not managed)
 
