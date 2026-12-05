@@ -42,6 +42,7 @@ _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line p
 SEMANTICS = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(_SOURCE.parent.glob("native_bpe*")))).hexdigest()
 _FLAGS = (("-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra", "-pthread"), ("-shared", "-pthread", "-Wl,-z,defs"))
 _ARROW_WINDOW_IDS = 1 << 28
+_ARROW_RANGE_ROWS = 256
 _ahead: list = []  # the build this process started ahead of its loads
 _read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and where it leaves the tables
 
@@ -141,18 +142,42 @@ def _read_into(file: str, tables: Path, library: Path) -> None:
         save_tables(read, tables)
 
 
-class _ArrowRange(ctypes.Structure):
+class _ArrowChunk(ctypes.Structure):
     _fields_ = [
         ("offsets", ctypes.c_void_p),
         ("text", ctypes.c_void_p),
         ("valid", ctypes.c_void_p),
+        ("offsets_size", ctypes.c_size_t),
+        ("text_size", ctypes.c_size_t),
+        ("valid_size", ctypes.c_size_t),
         ("start", ctypes.c_size_t),
         ("count", ctypes.c_size_t),
-        ("out", ctypes.c_void_p),
-        ("ends", ctypes.c_void_p),
-        ("refused", ctypes.c_void_p),
+    ]
+
+
+class _ArrowRange(ctypes.Structure):
+    _fields_ = [
+        ("chunk", ctypes.c_size_t),
+        ("row", ctypes.c_size_t),
+        ("count", ctypes.c_size_t),
+        ("ids_at", ctypes.c_size_t),
+        ("ends_at", ctypes.c_size_t),
+        ("refused_at", ctypes.c_size_t),
         ("kept", ctypes.c_size_t),
         ("n_refused", ctypes.c_size_t),
+        ("ids_count", ctypes.c_size_t),
+    ]
+
+
+class _ArrowOutput(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.c_void_p),
+        ("ends", ctypes.c_void_p),
+        ("refused", ctypes.c_void_p),
+        ("ranges", ctypes.POINTER(_ArrowRange)),
+        ("ids_capacity", ctypes.c_size_t),
+        ("rows", ctypes.c_size_t),
+        ("ranges_capacity", ctypes.c_size_t),
     ]
 
 
@@ -261,108 +286,110 @@ class NativeBpe:
     def _encode_arrow(
         self, column: pa.ChunkedArray, cap: int, eos: int | None, workers: int, with_mask: bool
     ) -> pa.Table | None:
-        if column.type != pa.string() or column.nbytes >= 1 << 30:
+        if column.type != pa.string() or (size := column.nbytes) >= 1 << 30:
             return _stock("direct Arrow text encoding requires a string column below 1 GiB")
-        arrays: list[pa.ListArray] = []
-        window: list[tuple[pa.Array, int]] = []
-        scheduled = 0
-        # A fixed row grain gives workers more ranges than threads, so the tail can consume uneven documents.
-        for chunk in column.chunks:
-            chunk.validate(full=True)
-            bounds = np.frombuffer(chunk.buffers()[1], dtype=np.int32)
-            for base in range(0, len(chunk), 256):
-                start, count = chunk.offset + base, min(len(chunk) - base, 256)
-                capacity = int(bounds[start + count]) - int(bounds[start]) + count
-                if capacity > _ARROW_WINDOW_IDS:
-                    return _stock("an Arrow range exceeds the native encoder's output workspace")
-                if scheduled + capacity > _ARROW_WINDOW_IDS:
-                    result = self._encode_arrow_window(window, cap, eos, workers)
-                    if result is None:
-                        return None
-                    arrays.extend(result)
-                    window, scheduled = [], 0
-                window.append((chunk.slice(base, count), capacity))
-                scheduled += capacity
-        if window:
-            result = self._encode_arrow_window(window, cap, eos, workers)
-            if result is None:
-                return None
-            arrays.extend(result)
+        arrays = self._encode_arrow_ranges(column, size, cap, eos, workers) if len(column) else []
+        if arrays is None:
+            return None
         columns = {"input_ids": pa.chunked_array(arrays, type=pa.list_(pa.int32()))}
         if with_mask:
+            mask_type = pa.list_(pa.int8())
             ones = pa.array(np.ones(max((len(array.values) for array in arrays), default=0), dtype=np.int8))
-            masks = [pa.ListArray.from_arrays(array.offsets, ones.slice(0, len(array.values))) for array in arrays]
-            columns["attention_mask"] = pa.chunked_array(masks, type=pa.list_(pa.int8()))
+            masks = [
+                pa.Array.from_buffers(
+                    mask_type,
+                    len(array),
+                    [None, array.buffers()[1]],
+                    children=[ones.slice(0, len(array.values))],
+                    null_count=0,
+                )
+                for array in arrays
+            ]
+            columns["attention_mask"] = pa.chunked_array(masks, type=mask_type)
         return pa.table(columns)
 
-    def _encode_arrow_window(
-        self, window: list[tuple[pa.Array, int]], cap: int, eos: int | None, workers: int
+    def _encode_arrow_ranges(
+        self, column: pa.ChunkedArray, size: int, cap: int, eos: int | None, workers: int
     ) -> list[pa.ListArray] | None:
-        buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        ranges: list[_ArrowRange] = []
-        for chunk, capacity in window:
+        chunks = column.chunks
+        inputs = (_ArrowChunk * len(chunks))()
+        for i, chunk in enumerate(chunks):
             validity, offsets, data = chunk.buffers()
-            count = len(chunk)
-            ids = np.empty(capacity, dtype=np.int32)
-            ends = np.empty(count + 1, dtype=np.int32)
-            refused = np.empty((count, 2), dtype=np.int32)
-            buffers.append((ids, ends, refused))
-            ranges.append(
-                _ArrowRange(
-                    *_addresses(offsets, data, validity),
-                    chunk.offset,
-                    count,
-                    ids.ctypes.data,
-                    ends.ctypes.data,
-                    refused.ctypes.data,
-                )
+            buffers = offsets, data, validity
+            inputs[i] = _ArrowChunk(
+                *_addresses(*buffers),
+                *(0 if buffer is None else buffer.size for buffer in buffers),
+                chunk.offset,
+                len(chunk),
             )
-        jobs = (_ArrowRange * len(ranges))(*ranges)
-        # Tables read ahead are checked against the backend's own while the workers encode, before any id is used.
+        rows = len(column)
+        ranges = (_ArrowRange * (rows // _ARROW_RANGE_ROWS + len(chunks)))()
+        capacity = max(0, size + rows)
+        ids = pa.allocate_buffer(4 * capacity)
+        ends = pa.allocate_buffer(4 * (rows + len(ranges)))
+        refused = np.empty((rows, 2), dtype=np.int32)
+        output = _ArrowOutput(ids.address, ends.address, refused.ctypes.data, ranges, capacity, rows, len(ranges))
+        # Tables read ahead are checked against the backend's own while the workers encode.
         own: list = []
 
         def check_tables() -> None:
             try:
                 own.extend(self._own_tables())
-            except Exception as error:  # the encode below reports it on the stock path
+            except Exception as error:
                 own.append(error)
 
-        check = None if self.serialized is not None else threading.Thread(target=check_tables)
-        if check is not None:
-            check.start()
-        failed = self.lib.native_bpe_encode_arrow(
-            self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos
-        )
-        if check is not None:
-            check.join()
+        while True:
+            check = None if self.serialized is not None else threading.Thread(target=check_tables)
+            if check is not None:
+                check.start()
+            try:
+                count = self.lib.native_bpe_encode_column(
+                    self.model, inputs, len(inputs), ctypes.byref(output), _ARROW_RANGE_ROWS,
+                    _ARROW_WINDOW_IDS, workers, cap, -1 if eos is None else eos,
+                )  # fmt: skip
+            finally:
+                if check is not None:
+                    check.join()
+            if count == -2:
+                return _stock("ArrowInvalid on the Arrow text column: invalid string offsets or UTF-8")
+            if count == -3:
+                return _stock("an Arrow range exceeds the native encoder's output workspace")
+            if check is None:
+                break
             if isinstance(own[0], Exception):
                 return _stock(f"{type(own[0]).__name__} checking the tables read ahead: {own[0]}")
             tables = self.tables
             if not self._adopt(*own):
                 return _stock("the encoder does not cover this tokenizer configuration")
-            if self.tables is not tables:
-                return self._encode_arrow_window(window, cap, eos, workers)
-        if failed:
+            if self.tables is tables:
+                break
+        if count < 0:
             return _stock("the encoder could not allocate its workers' scratch")
 
+        encoded = ranges[:count]
         texts = [
-            chunk[int(row)].as_py()
-            for (chunk, _), job, (_, _, refused) in zip(window, jobs, buffers, strict=True)
-            for row, _ in refused[: job.n_refused]
-        ]
+            chunks[job.chunk][job.row + int(row)].as_py()
+            for job in encoded if job.n_refused
+            for row, _ in refused[job.refused_at : job.refused_at + job.n_refused]
+        ]  # fmt: skip
         if texts:
             logger.info("The stock tokenizer encodes %d individual Arrow rows", len(texts))
         replacements = iter(self.backend.encode_batch_fast(texts, add_special_tokens=False) if texts else ())
         arrays = []
-        for job, (ids, ends, refused) in zip(jobs, buffers, strict=True):
-            offsets = ends[: job.kept + 1]
-            # The native workers have joined and Arrow does not hold a view of these ids yet.
-            ids.resize(int(offsets[-1]), refcheck=False)
-            array = pa.ListArray.from_arrays(pa.array(offsets), pa.array(ids))
+        id_type = pa.int32()
+        list_type = pa.list_(id_type)
+        for job in encoded:
+            if not (job.kept or job.n_refused):
+                continue
+            values = pa.Array.from_buffers(
+                id_type, job.ids_count, [None, ids.slice(4 * job.ids_at, 4 * job.ids_count)]
+            )
+            offsets = ends.slice(4 * job.ends_at, 4 * (job.kept + 1))
+            array = pa.Array.from_buffers(list_type, job.kept, [None, offsets], children=[values], null_count=0)
             if job.n_refused:
                 pieces = []
                 first = 0
-                for _, slot in refused[: job.n_refused]:
+                for _, slot in refused[job.refused_at : job.refused_at + job.n_refused]:
                     slot = int(slot)
                     if first < slot:
                         pieces.append(array.slice(first, slot - first))
@@ -370,7 +397,7 @@ class NativeBpe:
                     if eos is not None:
                         stock.append(eos)
                     if stock:
-                        pieces.append(pa.array([stock], type=array.type))
+                        pieces.append(pa.array([stock], type=list_type))
                     first = slot
                 if first < len(array):
                     pieces.append(array.slice(first))
@@ -378,7 +405,6 @@ class NativeBpe:
                     array = pa.concat_arrays(pieces)
             if len(array):
                 arrays.append(array)
-
         return arrays
 
     def _stock_rows(self, lengths, ids, texts, rows, cap, eos):
@@ -415,8 +441,18 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_open.restype, lib.native_bpe_open.argtypes = p, [p, p, p]
     lib.native_bpe_free.restype, lib.native_bpe_free.argtypes = None, [p]
     lib.native_bpe_encode.restype, lib.native_bpe_encode.argtypes = i64, [p, p, p, p, n, i64, i32, i32, p, p]
-    lib.native_bpe_encode_arrow.restype = ctypes.c_int
-    lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32]
+    lib.native_bpe_encode_column.restype = i64
+    lib.native_bpe_encode_column.argtypes = [
+        p,
+        ctypes.POINTER(_ArrowChunk),
+        n,
+        ctypes.POINTER(_ArrowOutput),
+        n,
+        n,
+        n,
+        i64,
+        i32,
+    ]
     configure_reader(lib)
     return lib
 
