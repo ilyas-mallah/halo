@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM, Trainer
 from transformers.loss import loss_utils
+from triton.runtime import driver
 
 from halo.data.collators.supervised_capacity import (
     SUPERVISED_POSITIONS_KEY,
@@ -37,6 +38,21 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.world_metrics import fake_world
 
 IGNORE = LABEL_IGNORE_INDEX
+
+
+def _triton_driver_is_active() -> bool:
+    """Whether a Triton kernel can launch here: a card, or a CPU driver. The lane of ``remote-test`` has neither."""
+    try:
+        return driver.active is not None
+    except RuntimeError:
+        return False
+
+
+# The folded loss is a Triton kernel. Where nothing can launch it, its cases run in the interpreter
+# (``test_hidden_point_kernels.py``) and on the card (the hidden point arm), and these skip with that reason on the report.
+needs_triton_driver = pytest.mark.skipif(
+    not _triton_driver_is_active(), reason="no active Triton driver: the interpreter and card cases cover the kernel"
+)
 VOCAB = 64
 BATCHES = (1, 3)
 LENGTHS = (1, 3, 100, 3000, 5000)
@@ -263,6 +279,7 @@ KERNEL_SHAPES = [
 ]
 
 
+@needs_triton_driver
 @pytest.mark.parametrize("rows,vocab", KERNEL_SHAPES)
 @pytest.mark.parametrize("pattern", ["all", "none", "mixed"])
 def test_the_folded_loss_holds_every_row_count_and_vocabulary(rows, vocab, pattern):
@@ -286,20 +303,24 @@ def test_the_folded_loss_holds_every_row_count_and_vocabulary(rows, vocab, patte
     assert gradient.shape == (rows, vocab) and torch.isfinite(gradient).all()
     if pattern == "none":
         # Every row ignored: no row's gradient is written and the sum is the empty one, exactly. The count is the one
-        # a batch like this really carries, whatever the caller divides by, so a zero count changes nothing here.
+        # a batch like this really carries, and a zero count is read as one, so an empty batch scores 0 and never NaN.
         assert float(loss.detach()) == 0.0 and torch.count_nonzero(gradient) == 0
-        zero = cast(torch.Tensor, bf16_cross_entropy_sum(plane.clone(), targets, torch.zeros(())))
-        assert math.isnan(float(zero))
+        zero_logits = plane.clone().requires_grad_(True)
+        zero = cast(torch.Tensor, bf16_cross_entropy_sum(zero_logits, targets, torch.zeros(())))
+        assert float(zero) == 0.0
+        (zero_gradient,) = torch.autograd.grad(zero, zero_logits)
+        assert torch.isfinite(zero_gradient).all() and torch.count_nonzero(zero_gradient) == 0
         return
     if rows <= 100:
         reference_loss, reference_gradient = _fp64_reference(plane, targets)
         assert float(loss.detach()) == pytest.approx(float(reference_loss) / float(count), rel=1e-2)
         torch.testing.assert_close(gradient.to(torch.float64), reference_gradient / float(count), rtol=0.2, atol=1e-3)
-        # A zero count is the caller's own division by nothing, and it is the caller's alone: no raise either way.
+        # A zero count is read as one, so a caller that hands it with supervised rows gets the raw sum, finite.
         zero = cast(torch.Tensor, bf16_cross_entropy_sum(plane.clone(), targets, torch.zeros(())))
-        assert not math.isfinite(float(zero))
+        assert float(zero) == pytest.approx(float(reference_loss), rel=1e-2)
 
 
+@needs_triton_driver
 @pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("length", LENGTHS)
 @pytest.mark.parametrize("pattern", PATTERNS)
@@ -325,7 +346,8 @@ def test_the_loss_replacement_returns_a_scored_batch_or_the_stock_loss(batch, le
         if dtype == "fp32":
             torch.testing.assert_close(loss, stock, rtol=0, atol=0, equal_nan=True)
         elif count == 0:
-            assert math.isnan(loss) and math.isnan(stock)
+            # The stock loss divides the empty sum by zero; the fork clamps the divisor and scores the empty batch 0.
+            assert float(loss) == 0.0 and math.isnan(stock)
         else:
             torch.testing.assert_close(loss, stock, rtol=1e-3, atol=1e-6)
 
