@@ -20,6 +20,7 @@ _SUPPORTS = (
     "supports_fused_rms_norm",
     "supports_fused_l2_clip",
     "supports_fused_softcapped_swiglu",
+    "supports_fused_gate_input",
     "supports_fused_gate_lerp",
     "supports_fused_gated_output",
     "supports_fused_residual_add",
@@ -37,12 +38,13 @@ _COMMON_KERNELS = {
     "flce",
     "read_3",
 }
-_LOOP_KERNELS = _COMMON_KERNELS | {"gate"}
+_LOOP_KERNELS = _COMMON_KERNELS | {"gate", "gate_input"}
 # The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel, and
 # the message read no longer enters a fused kernel, so naming either of the two turns nothing off.
 _UNFUSED_REACH = {
     "block_residual": {"read_3"},
     "dynamic_short_convolution": set(),
+    "gate_input": {"gate_input"},
     "gate_lerp": {"gate"},
     "gated_output": {"gated_output"},
     "l2_clip": {"l2", "scaled_l2"},
@@ -66,6 +68,13 @@ def _eager_swiglu(gate, up, gate_softcap, up_softcap):
 
 def _eager_gate_lerp(forget, gain, hidden, message):
     return (1.0 - forget) * hidden + gain * message
+
+
+def _eager_gate_input(hidden_states, message, eps, out_dtype):
+    def norm(x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+
+    return torch.cat([norm(hidden_states), norm(message)], dim=-1).to(out_dtype)
 
 
 def _eager_block_residual(block_states, partial, query):
@@ -116,6 +125,7 @@ def _reached_kernels(tiny, monkeypatch) -> set[str]:
     monkeypatch.setattr(family, "fused_scaled_l2_clip", recorder("scaled_l2", lambda x, scale, threshold: x))
     monkeypatch.setattr(family, "fused_softcapped_swiglu", recorder("swiglu", _eager_swiglu))
     monkeypatch.setattr(family, "fused_gate_lerp", recorder("gate", _eager_gate_lerp))
+    monkeypatch.setattr(family, "fused_message_gate_input", recorder("gate_input", _eager_gate_input))
     monkeypatch.setattr(
         family, "fused_gated_output", recorder("gated_output", lambda x, gate: x * torch.sigmoid(gate))
     )
@@ -175,6 +185,7 @@ def test_warmup_routes_only_cuda_layouts(monkeypatch):
         ("l2_clip", (torch.bfloat16, torch.float32, 8, 2.0)),
         ("swiglu", (torch.bfloat16, 16, 3.0, 4.0)),
         ("gate_lerp", (torch.float32, 32)),
+        ("gate_input", (torch.float32, torch.bfloat16, 32, 1e-6)),
         ("gated_output", (torch.bfloat16, 64)),
         ("residual_add", (torch.bfloat16, 32)),
         ("block_attention_residual", (torch.bfloat16, torch.float32, torch.bfloat16, 16)),

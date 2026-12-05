@@ -20,6 +20,11 @@ from halo.kernels.block_residual import (
     supports_fused_block_attention_residual,
     warm_fused_block_attention_residual_kernels,
 )
+from halo.kernels.gate_input import (
+    fused_message_gate_input,
+    supports_fused_gate_input,
+    warm_fused_gate_input_kernels,
+)
 from halo.kernels.gate_lerp import (
     fused_gate_lerp,
     supports_fused_gate_lerp,
@@ -411,10 +416,17 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    inputs against the weights it pins to fp32, which the run dtype casts. On CUDA the two norms, their concatenation
+    and the cast into the projection's dtype are one fused launch per row; CPU keeps upstream's chain."""
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
-    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
+    if supports_fused_gate_input(hidden_states) and is_kernel_fused("gate_input"):
+        gate_hidden_states = fused_message_gate_input(
+            hidden_states, message, self.norm.eps, self.down_proj.weight.dtype
+        )
+    else:
+        gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+        gate_hidden_states = gate_hidden_states.to(self.down_proj.weight.dtype)
+    gate_hidden_states = self.down_proj(gate_hidden_states).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
     if supports_fused_gate_lerp(hidden_states) and is_kernel_fused("gate_lerp"):
@@ -800,6 +812,23 @@ def _gate_lerp_layouts(model) -> set[tuple]:
     }
 
 
+def _gate_input_layouts(model) -> set[tuple]:
+    """``(device, x dtype, out dtype, hidden, eps)`` of each message gate's fused input: the gate reads its two halves
+    at fp32 whatever the run dtype, and writes them at the projection's dtype, which is where upstream's cast narrows.
+    The projection reads the two halves back to back, so its input width is twice the gate's."""
+    return {
+        (
+            module.down_proj.weight.device,
+            torch.float32,
+            module.down_proj.weight.dtype,
+            module.down_proj.weight.shape[-1] // 2,
+            float(module.norm.eps),
+        )
+        for module in model.modules()
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
+    }
+
+
 _DECODER_LAYER_CLASSES = (
     inkling2_modeling.Inkling2SlidingDecoderLayer,
     inkling2_modeling.Inkling2FullDecoderLayer,
@@ -905,6 +934,7 @@ def _warm_inkling2_kernels(model) -> None:
         (_l2_clip_layouts, warm_fused_l2_clip_kernels),
         (_swiglu_layouts, warm_fused_softcapped_swiglu_kernels),
         (_gate_lerp_layouts, warm_fused_gate_lerp_kernels),
+        (_gate_input_layouts, warm_fused_gate_input_kernels),
         (_gated_output_layouts, warm_fused_gated_output_kernels),
         (_residual_add_layouts, warm_fused_residual_add_kernels),
         (_block_attention_residual_layouts, warm_fused_block_attention_residual_kernels),
