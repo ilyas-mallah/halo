@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 
+from halo.data.pipeline import compiled_library
 from halo.data.sources import native_parquet, parquet_stream_cache
 from halo.data.sources.native_parquet import SharedArena, decode_into
 from halo.data.sources.parquet_page_groups import Uncovered
@@ -327,6 +328,49 @@ def test_the_input_overlap_off_switch_leaves_the_native_decoder_unused(tmp_path,
     assert not native_parquet.enabled()
     monkeypatch.setenv(native_parquet.ENV, "1")
     assert native_parquet.enabled()
+
+
+def test_the_committed_decoder_is_the_one_these_sources_build():
+    name = compiled_library.library_name((native_parquet._SOURCE,), native_parquet._FLAGS)
+    committed = sorted(path.name for path in native_parquet._PREBUILT.glob("native_parquet-*.so"))
+    assert committed == [f"{name}.so"], (
+        "rebuild it: the decoder command under 'Rebuilding a shipped native library' in agent-docs/reference/configuration-reference.md, and commit prebuilt/"
+    )
+
+
+def test_a_committed_decoder_is_loaded_instead_of_built(monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    library = native_parquet._library()
+    assert library is not None
+    assert '"reason": "committed"' in capfd.readouterr().err
+    assert not (tmp_path / "scratch").exists(), "nothing was built"
+    raw = " ".join(_texts(20, 11, 100)).encode()
+    assert _decode_block(library, _snappy(raw), len(raw)) == raw
+
+
+def test_a_decoder_missing_from_the_prebuilt_dir_is_built_in_the_run(monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(native_parquet, "_PREBUILT", tmp_path / "absent")
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    library = native_parquet._library()
+    assert library is not None, "no C compiler"
+    assert '"reason": "built"' in capfd.readouterr().err
+
+
+def test_a_committed_decoder_that_does_not_load_is_built_in_the_run_and_says_so(monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    real = compiled_library.load_library
+
+    def refuse(path):
+        if native_parquet._PREBUILT in path.parents:
+            raise OSError("wrong ELF class")
+        return real(path)
+
+    monkeypatch.setattr(compiled_library, "load_library", refuse)
+    library = native_parquet._library()
+    err = capfd.readouterr().err
+    assert library is not None, "no C compiler"
+    assert "WARNING native_parquet does not use the committed" in err and "wrong ELF class" in err
+    assert '"reason": "built"' in err
 
 
 def test_an_adopted_table_is_what_load_parquet_file_returns_and_no_cache_is_written(tmp_path):

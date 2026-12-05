@@ -219,6 +219,18 @@ shutil.copyfile(built, SHIPPED / f"{built.parent.name}.so")
 (SHIPPED / f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}.zlib").write_bytes(zlib.compress(build_classes().tobytes(), 9))'
 ```
 
+The committed Parquet decoder `halo/data/pipeline/prebuilt/native_parquet-<hash>.so` is rebuilt the same way, with `HALO_SCRATCH` set to an empty scratch directory outside the tree, and the `.so` it replaces deleted before the commit:
+
+```bash
+HALO_SCRATCH=$(mktemp -d) python -c 'import shutil
+from halo.data.pipeline.compiled_library import build_library
+from halo.data.sources import native_parquet as n
+built = build_library((n._SOURCE,), n._FLAGS)
+shutil.copyfile(built, n._PREBUILT / f"{built.parent.name}.so")'
+```
+
+`tests/cpu/data/test_native_parquet.py::test_the_committed_decoder_is_the_one_these_sources_build` gates it.
+
 `tests/cpu/data/test_native_bpe.py` gates the result: `test_the_committed_library_is_the_one_these_sources_build`
 reads the committed `.so`'s name against a fresh build of the sources, and
 `test_the_committed_class_table_is_the_one_the_regex_engine_gives` rebuilds the table and compares it.
