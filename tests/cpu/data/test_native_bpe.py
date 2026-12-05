@@ -335,6 +335,22 @@ def test_a_cold_build_gives_the_applications_sigterm_handler_back(tmp_path):
         signal.signal(signal.SIGTERM, before)
 
 
+def test_a_replacement_model_that_cannot_be_opened_leaves_the_working_one(library):
+    backend = _tokenizer(_TEKKEN, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    working, real = native.model, native.lib
+    native.lib = types.SimpleNamespace(native_bpe_open=lambda *_: None, native_bpe_free=real.native_bpe_free)
+    try:
+        with pytest.raises(MemoryError):
+            native._open(native.tables)
+    finally:
+        native.lib = real
+    assert native.model == working
+    _, ids = native.encode(_TEXTS, cap=None, eos=None, rejection=None)
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    assert ids.tolist() == [token for row in stock for token in row]
+
+
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_TEKKEN, True)).save_pretrained(folder)
