@@ -8,6 +8,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.two_sequence import install_two_sequence, two_sequence_enabled
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
 
@@ -65,5 +66,9 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         # Registered here so every EP-patch entry point gets it. Idempotent.
         register_forward_generation_hook(model)
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
+        if two_sequence_enabled() and install_two_sequence(model):
+            logger.info(
+                "HALO_W21: the Nemotron-H backbone forwards a micro batch as two interleaved halves where it can"
+            )
 
     return model

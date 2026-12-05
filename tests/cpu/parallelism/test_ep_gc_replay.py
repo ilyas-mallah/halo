@@ -207,12 +207,12 @@ def _trained_step(mode: str, latent: bool, replay_unread: bool, monkeypatch) -> 
     replayed_bytes = []
     replay = ep_dispatcher.ReplayCombineFunction.apply
 
-    def spy(x, topk_weights, handle, dispatcher, combined):
+    def spy(x, topk_weights, handle, dispatcher, combined, *backend):
         replayed_bytes.append(combined.untyped_storage().nbytes())
         # The placeholder is poisoned, so a read of it would reach the gradients.
         if replayed_bytes[-1] == combined.element_size():
             combined.as_strided((1,), (1,)).fill_(float("nan"))
-        return replay(x, topk_weights, handle, dispatcher, combined)
+        return replay(x, topk_weights, handle, dispatcher, combined, *backend)
 
     with monkeypatch.context() as patched:
         patched.setattr(ep_dispatcher.ReplayCombineFunction, "apply", staticmethod(spy))

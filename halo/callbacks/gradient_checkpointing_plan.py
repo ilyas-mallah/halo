@@ -17,6 +17,11 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.distributed.expert_parallel.two_sequence import (
+    hold_two_sequence,
+    release_two_sequence,
+    two_sequence_reserve_bytes,
+)
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import expandable_segments_active
 from halo.hardware import detect_gpu_model
@@ -411,6 +416,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self.plan is None and self._steps_begun == MEASURE_STEP:
+            # The measured step is one batch, as the plan prices; two sequence halves resume once it settles.
+            hold_two_sequence()
             self._probe = StepMemoryProbe(model, self.reader)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
@@ -440,9 +447,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         # An EP rank's expert activations grow with every rank's tokens, so it prices from the world's fewest.
         world = step_memory_across_ranks(reading, fewest if self.context.ep_group_size > 1 else reading.tokens, bound)
         expandable = expandable_segments_active()
+        # The second lane's DeepEP buffer is built after this step, so the budget leaves it out.
         budget = plan_budget_bytes(
             world, self.total_device_bytes, self.context.ep_group_size, expandable_segments=expandable
-        )
+        ) - two_sequence_reserve_bytes(model, bound)
         kept, predicted = resolve_kept_layers(world, budget, self.max_kept)
         self._settle(args, model, kept)
         if is_global_main_process():
@@ -463,6 +471,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
 
     def _settle(self, args, model, kept: frozenset[int]) -> None:
         """COLLECTIVE: agree, apply and record the plan, guarding its token bound while it keeps any layer."""
+        release_two_sequence()
         self.plan = GradientCheckpointingPlan(kept_layers=tuple(sorted(kept)), fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, kept)
