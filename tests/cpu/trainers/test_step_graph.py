@@ -128,6 +128,8 @@ def cuda(monkeypatch):
     trainer.peak = peak
     yield trainer, calls
     sync_free_cross_entropy.configure_sync_free_cross_entropy(False)
+    # An installed graph declares the run's steps launch free; the next test on this worker prices casts by launches.
+    fp8_linear.set_launch_free(False)
 
 
 def _batch(length=4, varlen=True, offset=0):
