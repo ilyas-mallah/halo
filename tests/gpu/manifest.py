@@ -3142,6 +3142,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_collectives.py",
     "profiling/benchmark_convergence.py",
     "profiling/benchmark_first_call.py",
+    "profiling/benchmark_flce_head.py",
     "profiling/benchmark_gated_residual.py",
     "profiling/benchmark_gemma4_attention.py",
     "profiling/benchmark_grouped_mm.py",
