@@ -15,7 +15,7 @@ import pyarrow as pa
 import pytest
 from datasets import Dataset, DatasetDict, load_from_disk
 
-from halo.data.pipeline import coordinated_map, direct_artifact
+from halo.data.pipeline import coordinated_map, direct_artifact, packed_stream
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, _TRL_PACKERS, coordinated_pack
 from halo.data.pipeline.direct_artifact import DATA_FILE, DirectArtifactRefused, pack_into_artifact
 from halo.data.preprocessed import preparation
@@ -111,7 +111,9 @@ def test_rows_schema_and_sidecars_equal_the_stock_pack_and_save(tmp_path, strate
 
 @pytest.mark.parametrize("strategy", sorted(_TRL_PACKERS))
 def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, monkeypatch, strategy):
-    """Each window packed by the compiled library leaves the bytes of the same artifact packed by TRL alone."""
+    """Each window packed by the compiled library in the fork tree leaves the bytes of the same artifact packed by TRL
+    alone (the one call write, which has the stock layout, is tested against the stock file in test_packed_stream)."""
+    monkeypatch.setattr(packed_stream, "write", lambda *args, **kwargs: None)
     documents = _documents(4_321, seed=11)
     files = {}
     for name, library in (("stock", "0"), ("compiled", None)):
@@ -126,7 +128,10 @@ def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, m
     assert files["compiled"] == files["stock"]
 
 
-def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path):
+def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "HALO_NATIVE_PACK_LIBRARY", "0"
+    )  # the workers pack with TRL's packer, one record batch a window
     documents = _documents(3_333, seed=5)
     pack_into_artifact(
         documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4
@@ -267,6 +272,56 @@ def test_a_baked_text_split_is_the_same_with_the_one_pass_off_and_on(tmp_path, m
     for stamp in metadata.values():
         stamp.pop("created_at")
     assert metadata["direct"] == metadata["stock"]
+
+
+def test_documents_at_the_cut_pack_to_the_stock_rows_when_the_encoder_stops_at_max_length(tmp_path, monkeypatch):
+    """The encoder stops a ``bfd`` document at ``max_length`` ids and adds its EOS after the cut, which the pack then cuts
+    again: documents of 60 to 75 ids (max_length is 64) leave the rows of the stock encode, which cuts ids and EOS."""
+    texts = [f"Doc {i}: " + "word " * (56 + i % 20) for i in range(2_000)]
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    stock = _bake(tmp_path, "stock", False, monkeypatch, texts)
+    monkeypatch.delenv("HALO_NATIVE_BPE_LIBRARY")
+    native = _bake(tmp_path, "native", True, monkeypatch, texts)
+    assert native.data.table.equals(stock.data.table)
+
+
+def test_a_bake_asks_for_the_cut_and_the_tokenize_stage_alone_does_not(tmp_path, monkeypatch):
+    """The packing bake sets ``stop_at_max_length`` (and packs to the stock rows); ``tokenize_dataset`` called on its own
+    over the same packed config keeps every id, as the tokenization row of the kit calls it."""
+    texts = [f"Doc {i}: " + "word " * (56 + i % 20) for i in range(500)]
+    seen = []
+    real = preparation.tokenize_dataset
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("stop_at_max_length", False))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(preparation, "tokenize_dataset", spy)
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    stock = _bake(tmp_path, "stock", False, monkeypatch, texts)
+    monkeypatch.delenv("HALO_NATIVE_BPE_LIBRARY")
+    native = _bake(tmp_path, "native", True, monkeypatch, texts)
+    assert seen == [True, True]
+    assert native.data.table.equals(stock.data.table)
+
+    config = PreprocessingConfig(
+        model_name_or_path=QWEN3_0_6B,
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=3,
+    )
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    dataset = Dataset.from_dict({"text": texts})
+    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
+    full = real(dataset, tokenizer, config)
+    monkeypatch.delenv("HALO_NATIVE_BPE_LIBRARY")
+    alone = real(dataset, tokenizer, config)
+    assert alone[:]["input_ids"] == full[:]["input_ids"]
+    assert max(len(row) for row in alone[:]["input_ids"]) > 64
+    cut = real(dataset, tokenizer, config, stop_at_max_length=True)
+    assert max(len(row) for row in cut[:]["input_ids"]) <= 65
 
 
 def test_a_refusal_in_a_bake_packs_the_stock_way(tmp_path, monkeypatch, caplog):
