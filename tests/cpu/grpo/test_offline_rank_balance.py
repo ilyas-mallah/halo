@@ -375,9 +375,8 @@ def test_a_swap_between_the_heaviest_rank_and_another_beats_the_greedy_deal():
         deal_order([1, 2, 3], 2)
 
 
-def test_a_row_costs_its_tokens_and_a_weighted_square_of_them():
+def test_a_row_costs_its_tokens():
     assert row_cost(10, 20) == 30 * 64
-    assert row_cost(10, 20, attention_weight=0.01) == round(64 * (30 + 0.01 * 900))
 
 
 def test_a_batch_that_carries_a_tensor_the_deal_does_not_move_is_named():

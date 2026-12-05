@@ -47,11 +47,9 @@ def rank_balance_enabled() -> bool:
     return os.environ.get(RANK_BALANCE_ENV, "1") != "0"
 
 
-def row_cost(prompt_tokens: int, completion_tokens: int, attention_weight: float = 0.0) -> int:
-    """What a row costs a rank: its attended tokens, plus ``attention_weight`` tokens for each square token of its
-    causal attention, in :data:`_COST_UNITS` a token."""
-    tokens = prompt_tokens + completion_tokens
-    return round(_COST_UNITS * (tokens + attention_weight * tokens * tokens))
+def row_cost(prompt_tokens: int, completion_tokens: int) -> int:
+    """What a row costs a rank: its attended tokens, in :data:`_COST_UNITS` a token."""
+    return _COST_UNITS * (prompt_tokens + completion_tokens)
 
 
 def deal_order(costs: Sequence[int], ranks: int) -> list[int]:
@@ -152,9 +150,7 @@ class DealPlan:
         )
 
 
-def plan_deal(
-    batch: dict, *, min_padded_share: float = 0.0, attention_weight: float = 0.0, group=None, device=None
-) -> DealPlan:
+def plan_deal(batch: dict, *, min_padded_share: float = 0.0, group=None, device=None) -> DealPlan:
     """COLLECTIVE over the world: one all-gather of the rows' lengths, on ``device`` (the masks' own by default; the
     step's choice of checkpoint runs on the collator's host masks). The same plan on every rank."""
     ranks = get_global_world_size()
@@ -172,7 +168,7 @@ def plan_deal(
     )
     table = all_gather_cat(local, 0, group, ranks).cpu().tolist()
     lengths = [(p, c) for p, c, _, _ in table]
-    costs = [row_cost(p, c, attention_weight) for p, c in lengths]
+    costs = [row_cost(p, c) for p, c in lengths]
     identity = list(range(len(lengths)))
     order = deal_order(costs, ranks)
     tokens = [p + c for p, c in lengths]
@@ -188,7 +184,6 @@ def deal_rows_across_ranks(
     *,
     pad_token_id: int,
     min_padded_share: float = 0.0,
-    attention_weight: float = 0.0,
     group=None,
 ) -> DealtBatch:
     """COLLECTIVE over the world. ``batch`` (the collated micro-batch every rank holds, the same number of rows each)
@@ -197,7 +192,7 @@ def deal_rows_across_ranks(
     and its tensors are not written. A micro-batch the deal would not make lighter at its heaviest rank, or would leave
     a rank below ``min_padded_share`` of padding (where the padded path would take over), comes back as it is."""
     ranks = get_global_world_size()
-    plan = plan_deal(batch, min_padded_share=min_padded_share, attention_weight=attention_weight, group=group)
+    plan = plan_deal(batch, min_padded_share=min_padded_share, group=group)
     if not plan.moved:
         return DealtBatch(batch, plan.spread, False)
     rows, table, order = plan.rows, plan.table, plan.order
