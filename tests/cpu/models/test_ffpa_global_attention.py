@@ -2,6 +2,7 @@
 """FFPA takes Gemma 4's 512-wide causal global layers on Hopper: the packed arguments it receives, the layer's scale,
 the autocast dtype, and every guard that keeps a call on the path it takes today."""
 
+import logging
 import sys
 from types import SimpleNamespace
 
@@ -31,6 +32,7 @@ def ffpa(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     monkeypatch.setattr(attention, "_FFPA_MIN_ROW", 1)
+    monkeypatch.setattr(attention, "_ffpa_failed_targets", set())
     return install_ffpa_stub(monkeypatch)
 
 
@@ -425,6 +427,105 @@ def test_a_load_where_ffpa_cannot_run_warms_nothing(ffpa, monkeypatch):
     monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
     warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
     assert ffpa.calls == []
+
+
+def _stock_path(monkeypatch) -> object:
+    """The path a call keeps when FFPA is off: every call below returns this one object."""
+    monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "0")
+    stock = object()
+    monkeypatch.setattr(attention, "_matmul_global_attention", lambda *args: stock)
+    return stock
+
+
+def _unloaded(monkeypatch) -> None:
+    """No ``ffpa_attn`` imported yet, as in a process whose first FFPA call is the one under test."""
+    monkeypatch.setitem(sys.modules, "ffpa_attn", None)
+    monkeypatch.delitem(sys.modules, "ffpa_attn")
+
+
+def _target_with_package(tmp_path, source: str):
+    package = tmp_path / "ffpa_attn"
+    package.mkdir()
+    (package / "__init__.py").write_text(source)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "package_source",
+    [
+        None,
+        "raise OSError('libcutlass: cannot open shared object file')\n",
+        "raise RuntimeError('cutlass codegen needs a newer DSL')\n",
+        "import module_that_is_not_installed\n",
+        "pass\n",
+    ],
+    ids=["no_package", "os_error", "runtime_error", "missing_dependency", "no_entry_point"],
+)
+def test_a_target_that_cannot_be_loaded_keeps_the_path_below_with_one_warning(
+    monkeypatch, tmp_path, ffpa, caplog, package_source
+):
+    """A package missing, broken or lacking the entry point warns and falls back; it never ends the run."""
+    stock = _stock_path(monkeypatch)
+    _unloaded(monkeypatch)
+    if package_source is not None:
+        _target_with_package(tmp_path, package_source)
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(tmp_path))
+    loads = []
+    real_load = attention.load_ffpa_varlen_kernel
+    monkeypatch.setattr(attention, "load_ffpa_varlen_kernel", lambda: loads.append(1) or real_load())
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs()
+
+    with caplog.at_level(logging.WARNING, logger=attention.logger.name):
+        results = [attention.flex_sliding_attention(module, query, key, value, None) for _ in range(3)]
+
+    assert results == [(stock, None)] * 3
+    warnings = [record.getMessage() for record in caplog.records if "FFPA could not be loaded" in record.getMessage()]
+    assert len(warnings) == 1 and str(tmp_path) in warnings[0] and "stock attention path" in warnings[0]
+    assert loads == [1], "a target that failed is not imported again on every layer of every step"
+    if package_source != "pass\n":
+        assert "ffpa_attn" not in sys.modules, "a failed import leaves no partial package behind"
+
+
+def test_a_target_beside_an_already_imported_ffpa_keeps_the_path_below(monkeypatch, tmp_path, ffpa, caplog):
+    """The stub stands for an ``ffpa_attn`` imported from elsewhere, which a configured target refuses to reuse."""
+    stock = _stock_path(monkeypatch)
+    sys.modules["ffpa_attn"].__file__ = "/elsewhere/ffpa_attn/__init__.py"
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(tmp_path))
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs()
+    with caplog.at_level(logging.WARNING, logger=attention.logger.name):
+        assert attention.flex_sliding_attention(module, query, key, value, None) == (stock, None)
+    assert "loaded outside HALO_FFPA_TARGET" in caplog.text
+    assert ffpa.calls == []
+
+
+def test_a_failed_target_does_not_block_a_working_one(monkeypatch, tmp_path, ffpa):
+    stock = _stock_path(monkeypatch)
+    _unloaded(monkeypatch)
+    broken, working = tmp_path / "broken", tmp_path / "working"
+    broken.mkdir()
+    working.mkdir()
+    _target_with_package(working, "def ffpa_attn_varlen_func(query, *args, **kwargs): return query\n")
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs()
+
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(broken))
+    assert attention.flex_sliding_attention(module, query, key, value, None) == (stock, None)
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(working))
+    out, _ = attention.flex_sliding_attention(module, query, key, value, None)
+    torch.testing.assert_close(out, query.transpose(1, 2))
+
+
+def test_a_load_with_a_broken_target_warms_nothing_and_does_not_raise(monkeypatch, tmp_path, ffpa, caplog):
+    """The load-time warm-up is where a bad target would first be imported: it ends there with a warning, not a crash."""
+    _unloaded(monkeypatch)
+    monkeypatch.setenv("HALO_FFPA_TARGET", str(tmp_path))
+    monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
+    with caplog.at_level(logging.WARNING, logger=attention.logger.name):
+        warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert ffpa.calls == []
+    assert caplog.text.count("FFPA could not be loaded") == 1
 
 
 if __name__ == "__main__":

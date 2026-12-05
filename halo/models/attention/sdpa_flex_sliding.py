@@ -102,6 +102,8 @@ _warmed_deterministic: bool | None = None
 _warned_unwarmed_calls: set[tuple] = set()
 _warned_gate: set[tuple[int, ...]] = set()
 _ffpa_import_lock = Lock()
+# The HALO_FFPA_TARGET values whose import failed: each is tried and warned about once, then keeps the path below.
+_ffpa_failed_targets: set[str | None] = set()
 
 
 def _pad_to_tile(length: int) -> int:
@@ -581,6 +583,23 @@ def load_ffpa_varlen_kernel() -> Callable[..., torch.Tensor] | None:
         return module.ffpa_attn_varlen_func
 
 
+def _ffpa_kernel() -> Callable[..., torch.Tensor] | None:
+    """`load_ffpa_varlen_kernel`, except that a package that cannot be loaded warns once and returns ``None``, so the
+    call keeps the path below instead of ending the run."""
+    target = env_str("HALO_FFPA_TARGET")
+    if target in _ffpa_failed_targets:
+        return None
+    try:
+        return load_ffpa_varlen_kernel()
+    except Exception as error:
+        _ffpa_failed_targets.add(target)
+        logger.warning(
+            f"FFPA could not be loaded (HALO_FFPA_TARGET={target}): {type(error).__name__}: {error}. "
+            "The 512-wide global layers keep the stock attention path, and the step time has no FFPA gain."
+        )
+        return None
+
+
 def ffpa_attention_enabled() -> bool:
     return env_flag("HALO_FFPA_ATTENTION", True)
 
@@ -665,7 +684,7 @@ def _ffpa_global_attention(
         documents = causal_documents(attention_mask)
         if documents is None:  # a padded query, a window or a bidirectional span is not one causal sequence
             return None
-    kernel = load_ffpa_varlen_kernel()
+    kernel = _ffpa_kernel()
     if kernel is None:
         return None
     if documents is None:
