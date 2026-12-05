@@ -28,7 +28,7 @@ from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.trainers.grpo.offline import selective_checkpoint_budget as budget_module
 from halo.trainers.grpo.offline import unpadded_rows
 from halo.trainers.grpo.offline.rank_balance import RANK_BALANCE_ENV
-from halo.trainers.grpo.offline.selective_checkpoint_budget import BUDGET_FRACTION, StockStep
+from halo.trainers.grpo.offline.selective_checkpoint_budget import BUDGET_FRACTION, CARD_SHARE_ENV, StockStep
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.offline.unpadded_rows import MIN_SHARE_ENV, UNPADDED_ENV
 from tests.common.gloo import run_gloo_ranks
@@ -43,6 +43,7 @@ from tests.cpu.grpo.test_offline_grpo_selective_checkpoint_run import (
     MEASURED_FROM_STEP,
     NON_TORCH,
     RECORDED_WIDEST_RANK,
+    RUN_CARD_SHARE,
     STOCK_PEAK,
     _planner_budget,
     _RunAllocator,
@@ -172,7 +173,7 @@ BYTES_MULTIPLE = 10
 GLOO_TIMEOUT_S = 300
 
 
-def _fits_series(widest: tuple[int, ...] | list[int], card_share: float = BUDGET_FRACTION) -> list[bool]:
+def _fits_series(widest: tuple[int, ...] | list[int], card_share: float = RUN_CARD_SHARE) -> list[bool]:
     """The policy of each step by the budget's arithmetic through the real ``choose``, a stock step the reference."""
     budget = _planner_budget()
     budget.card_share = card_share
@@ -208,6 +209,14 @@ def test_the_dealt_widest_rank_of_the_recorded_run_fits_more_steps(monkeypatch, 
     assert [step for step, ok in enumerate(sampled, start=1) if not ok][:2] == [1, 2]
 
 
+def test_the_default_card_share_is_the_measured_runs_and_takes_94_of_95_steps_on_the_dealt_rows(monkeypatch):
+    """The shipped default is the share the Modal run ran at: with the deal it takes 94 of the 95 measured steps."""
+    monkeypatch.setattr(budget_module, "rank_max", lambda values: list(values))
+    assert BUDGET_FRACTION == 0.88
+    dealt = _fits_series(RECORDED_DEALT_WIDEST_RANK, BUDGET_FRACTION)
+    assert sum(dealt[MEASURED_FROM_STEP - 1 :]) == RECORDED_WINDOW_COUNTS[BUDGET_FRACTION][1] == 94
+
+
 def _recorded_dataset() -> Dataset:
     """The recorded groups as text of the offline tokenizer's words, lengths cut to an eighth (a row is at least one
     token each of prompt and completion)."""
@@ -235,6 +244,7 @@ def _train_arm(output_dir: str, balance: bool) -> dict:
     """One real ``train()`` of this rank. Returns what the step chose on, what the backbone was given, and the history."""
     os.environ[RANK_BALANCE_ENV] = "1" if balance else "0"
     os.environ[UNPADDED_ENV] = "1"
+    os.environ[CARD_SHARE_ENV] = str(RUN_CARD_SHARE)
     os.environ[MIN_SHARE_ENV] = "0"
     allocator = _RunAllocator()
     tokenizer = make_offline_tokenizer()
@@ -314,7 +324,7 @@ def _expected_policies(widest_by_rank: list[list[int]]) -> list[bool]:
             activations = (STOCK_PEAK - HELD_AT_BEGIN - GRADIENTS) * max(1.0, mine / ref)
             predicted = HELD_AT_BEGIN + GRADIENTS + int(activations)
             predicted += GLIMMER_LAYERS * GLIMMER_RETAINED_PER_TOKEN * BYTES_MULTIPLE * mine
-            fits.append(predicted <= int(CARD * BUDGET_FRACTION) - NON_TORCH)
+            fits.append(predicted <= int(CARD * RUN_CARD_SHARE) - NON_TORCH)
         policies.append(all(fits))
         if not all(fits):
             reference = tokens

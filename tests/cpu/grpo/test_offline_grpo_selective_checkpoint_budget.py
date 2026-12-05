@@ -33,6 +33,8 @@ from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 LAYERS = 52
 PER_TOKEN = 132_224
 DEVICE = int(139.81 * GIB)
+# The unit arithmetic below is worked at 0.93 of the card, whatever the default (``BUDGET_FRACTION``, 0.88) is.
+UNIT_CARD_SHARE = 0.93
 # The head's stock step at 4096x8: 88.8 GiB peak over 40 GiB of weights and optimizer state, 15 GiB of them gradients.
 STOCK = StockStep(tokens=5000, persistent=40 * GIB, floor=55 * GIB, peak=int(88.8 * GIB), non_torch=GIB)
 
@@ -62,6 +64,7 @@ def _budget(*, stock: StockStep | None = STOCK, total: int | None = DEVICE, max_
         total_device_bytes=total,
         max_tokens=max_tokens,
         reader=allocator.reader(),
+        card_share=UNIT_CARD_SHARE,
     )
     budget.stock = stock
     return budget
@@ -99,7 +102,7 @@ def test_a_step_fits_when_the_scaled_stock_peak_and_the_retained_set_are_inside_
     predicted, limit = budget.predicted_peak(5000)
     # The step's own 88.8 GiB with the 32.0 GiB its 52 layers keep (132,224 B a token a layer, 5,000 tokens).
     assert predicted == pytest.approx(STOCK.peak + LAYERS * PER_TOKEN * 5000, rel=1e-6)
-    assert limit == int(DEVICE * BUDGET_FRACTION) - STOCK.non_torch, "no reserved-to-allocated scaling"
+    assert limit == int(DEVICE * UNIT_CARD_SHARE) - STOCK.non_torch, "no reserved-to-allocated scaling"
     assert not budget.fits(8000)[0], "51 GiB of retained set on top of the stock peak is past the card"
 
 
@@ -351,9 +354,9 @@ def test_the_card_share_is_an_env_knob_with_the_default_kept_and_bad_values_refu
     monkeypatch.setenv(MAX_TOKENS_ENV, "4096")
     cp_off = SimpleNamespace(is_cp_mode=False)
     monkeypatch.delenv(CARD_SHARE_ENV, raising=False)
-    assert selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True).card_share == BUDGET_FRACTION == 0.93
-    monkeypatch.setenv(CARD_SHARE_ENV, "0.88")
-    assert selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True).card_share == 0.88
+    assert selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True).card_share == BUDGET_FRACTION == 0.88
+    monkeypatch.setenv(CARD_SHARE_ENV, "0.93")
+    assert selective_checkpoint_budget(_args(), cp_off, _model(), unpadded=True).card_share == 0.93
     for bad in ("0.2", "1.0", "2"):
         monkeypatch.setenv(CARD_SHARE_ENV, bad)
         with pytest.raises(ValueError, match=CARD_SHARE_ENV):
@@ -416,7 +419,7 @@ def test_a_measured_peak_over_its_prediction_raises_the_margin_for_the_next_step
     peer.choose(2584)
     assert peer.margin == 3 * GIB, "a peer rank's margin is the world's"
     peer.choose(2584)
-    assert peer.predicted_peak(2584)[1] == int(DEVICE * 0.93) - STOCK.non_torch - 3 * GIB
+    assert peer.predicted_peak(2584)[1] == int(DEVICE * UNIT_CARD_SHARE) - STOCK.non_torch - 3 * GIB
 
 
 def test_the_margin_turns_a_step_that_fitted_into_a_stock_step(monkeypatch):

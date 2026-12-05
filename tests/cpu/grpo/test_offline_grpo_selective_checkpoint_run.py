@@ -21,7 +21,6 @@ from halo.models.selective_checkpoint import is_selective
 from halo.trainers.grpo.offline import selective_checkpoint_budget as budget_module
 from halo.trainers.grpo.offline import unpadded_rows
 from halo.trainers.grpo.offline.selective_checkpoint_budget import (
-    BUDGET_FRACTION,
     GIB,
     MARGIN_CAP,
     SELECTIVE_ENV,
@@ -54,6 +53,8 @@ GLIMMER_RETAINED_PER_TOKEN = 132_224
 # The card and the stock step of that run (the kit's maxima: 88.77 GiB allocated, 105.21 GiB reserved of 139.81), with the
 # split of the allocated bytes a stock step reads as: 45 GiB held at its begin, 15 GiB of gradients once its backward ended.
 CARD = int(139.81 * GIB)
+# These runs are worked at 0.93 of the card (their step counts and byte multipliers are set for it), not the default.
+RUN_CARD_SHARE = 0.93
 STOCK_PEAK = int(88.77 * GIB)
 RESERVED_PEAK = int(105.21 * GIB)
 HELD_AT_BEGIN = 45 * GIB
@@ -84,7 +85,7 @@ def _expected_policies(widest: tuple[int, ...]) -> list[bool]:
             continue
         activations = (STOCK_PEAK - HELD_AT_BEGIN - GRADIENTS) * max(1.0, tokens / reference_tokens)
         predicted = HELD_AT_BEGIN + GRADIENTS + int(activations) + _retained(tokens)
-        fits = predicted <= int(CARD * BUDGET_FRACTION) - NON_TORCH
+        fits = predicted <= int(CARD * RUN_CARD_SHARE) - NON_TORCH
         policies.append(fits)
         if not fits:
             reference_tokens = tokens
@@ -104,6 +105,7 @@ def _planner_budget() -> SelectiveCheckpointBudget:
         retained_per_token=GLIMMER_RETAINED_PER_TOKEN,
         total_device_bytes=CARD,
         reader=reader,
+        card_share=RUN_CARD_SHARE,
     )
 
 
@@ -200,6 +202,7 @@ def _real_trainer(tmp_path, monkeypatch, allocator: _RunAllocator, widest):
     ``test_muse_glimmer_support``), the pad share is zero and the step's token count is the recorded one."""
     monkeypatch.setattr(unpadded_rows, "reject_unpackable_model", lambda model, attn_impl: None)
     monkeypatch.setenv("HALO_UNPADDED_MIN_SHARE", "0")
+    monkeypatch.setenv("HALO_GRPO_SELECTIVE_CHECKPOINT_CARD_SHARE", str(RUN_CARD_SHARE))
     monkeypatch.setenv("HALO_UNPADDED_MIN_ROWS", "1")  # the toy run steps on 2 rows, below the row gate's 5
     monkeypatch.setattr(budget_module, "CUDA_MEMORY", allocator.reader())
     monkeypatch.setattr(budget_module, "_device_total_bytes", lambda: CARD)
