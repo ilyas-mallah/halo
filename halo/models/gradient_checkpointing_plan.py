@@ -135,6 +135,14 @@ def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
     return max(head_phase, backward, step.peak)
 
 
+def predict_selective_peak(step: StepMemory, num_layers: int, retained_bytes: int) -> int:
+    """Every layer keeps ``retained_bytes`` more than the fully checkpointed step held, through the forward and the
+    backward (the GEMM and attention outputs of ``halo.models.selective_checkpoint``), and the backward still replays the
+    rest, so unlike :func:`predict_peak` with no layer checkpointed it keeps its recompute."""
+    extra = num_layers * retained_bytes
+    return max(step.head_phase_peak + extra, step.backward_peak + extra, step.peak)
+
+
 def candidate_policies(num_layers: int) -> list[int]:
     """From least to most recompute. Every step checkpoints more layers than the last, so a restart whose floor rises
     one step (:func:`recompute_floor_index`) always moves activations into recompute."""
@@ -147,10 +155,13 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
-def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+def plan_budget_bytes(
+    step: StepMemory, total_device_bytes: int, ep_group_size: int, fraction: float | None = None
+) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
-    since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    since the device holds what the allocator reserves, fragmentation included. ``fraction`` replaces the plan's own."""
+    if fraction is None:
+        fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
     device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
