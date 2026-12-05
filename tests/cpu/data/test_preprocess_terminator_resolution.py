@@ -99,8 +99,8 @@ def test_a_raw_text_bake_reads_no_model_config(monkeypatch):
 
 
 def test_plain_text_rows_bake_through_the_direct_encode_without_the_model_config(monkeypatch):
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-    config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=128, mode="text", num_proc=1)
+    tokenizer = load_cached_tokenizer(GPT_OSS_20B_OPENAI)
+    config = PreprocessingConfig(model_name_or_path=GPT_OSS_20B_OPENAI, max_length=128, mode="text", num_proc=1)
     _make_the_model_config_unreadable(monkeypatch)
     _make_a_tokenization_pass_raise(monkeypatch)
     result = preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
