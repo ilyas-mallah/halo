@@ -23,6 +23,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.fsdp._fully_shard import _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.distributed.tensor import DTensor
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.distributed import fsdp
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
@@ -47,12 +48,21 @@ UNARMED = [
     {"name": "root-holds-more", "direct": False, "gc": "off", "extra": True},
 ]
 # A tied head shares its weight with the embedding, whose backward ends the pass: the hook may arm, and then fires there.
+# The head's gradient completes while its group is not PRE_BACKWARD: the hook stays out, and says so once.
+OPAQUE = {"name": "opaque-output", "direct": "opaque", "gc": "off"}
 TIED = {"name": "tied", "direct": False, "gc": "off", "tie": True}
 
 
 def _direct_forward(self, input_ids, **_kwargs):
     """The head's weight read directly, as the chunked log-prob sweep and the fused loss read it: ``lm_head.forward`` never
     runs, so only the root's pre-forward hook has gathered the weight."""
+    hidden = self.model(input_ids=input_ids).last_hidden_state
+    return CausalLMOutputWithPast(logits=F.linear(hidden, self.lm_head.weight))
+
+
+def _opaque_forward(self, input_ids, **_kwargs):
+    """The same, returned in a container FSDP2 cannot see tensors in, so the root never registers its pre-backward hook and
+    its group is not ``PRE_BACKWARD`` when the head's gradient completes."""
     hidden = self.model(input_ids=input_ids).last_hidden_state
     return SimpleNamespace(logits=F.linear(hidden, self.lm_head.weight))
 
@@ -85,15 +95,12 @@ def _train(case: dict, switch: str, mesh) -> dict:
     if case.get("extra"):
         model.register_parameter("extra", torch.nn.Parameter(torch.zeros(4)))
     if case["direct"]:
-        model.forward = MethodType(_direct_forward, model)
+        model.forward = MethodType(_opaque_forward if case["direct"] == "opaque" else _direct_forward, model)
     records = _Records()
     logger = logging.getLogger(fsdp.logger.name)
     logger.addHandler(records)
-    try:
-        policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-        apply_fsdp2_per_layer(model, mesh, policy, False, IdentityParamSet(), layers_per_unit=2)
-    finally:
-        logger.removeHandler(records)
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+    apply_fsdp2_per_layer(model, mesh, policy, False, IdentityParamSet(), layers_per_unit=2)
 
     head_numel = model.lm_head.weight.numel()
     order: list[int] = []
@@ -123,13 +130,14 @@ def _train(case: dict, switch: str, mesh) -> dict:
             record["weights"].append([_digest(p) for p in params])
     finally:
         _fsdp_param_group.foreach_reduce = real
+        logger.removeHandler(records)
     return record
 
 
 def _worker(rank: int, out: str) -> None:
     mesh = init_device_mesh("cpu", (WORLD,))
     results = {}
-    for case in [*CASES, *UNARMED, TIED]:
+    for case in [*CASES, *UNARMED, TIED, OPAQUE]:
         for switch in ("0", "1"):
             try:
                 results[f"{case['name']}|{switch}"] = _train(case, switch, mesh)
@@ -157,7 +165,7 @@ def _pair(rank_runs: dict, name: str) -> tuple[dict, dict]:
     return rank_runs[f"{name}|0"], rank_runs[f"{name}|1"]
 
 
-@pytest.mark.parametrize("case", [*CASES, *UNARMED, TIED], ids=lambda case: case["name"])
+@pytest.mark.parametrize("case", [*CASES, *UNARMED, TIED, OPAQUE], ids=lambda case: case["name"])
 def test_the_switch_trains_bit_for_bit_like_the_stock_wrap(runs, case):
     for rank_runs in runs:
         stock, fast = _pair(rank_runs, case["name"])
@@ -191,6 +199,14 @@ def test_on_is_loud_once_and_off_is_silent(runs, case):
         assert (
             len([m for m in fast["log"] if f"{SWITCH}=1" in m]) == 1 and "as soon as it is complete" in fast["log"][-1]
         )
+
+
+def test_a_group_that_is_not_pre_backward_keeps_the_stock_order_and_says_so_once(runs):
+    for rank_runs in runs:
+        stock, fast = _pair(rank_runs, OPAQUE["name"])
+        assert fast["orders"] == stock["orders"]
+        skipped = [m for m in fast["log"] if "not PRE_BACKWARD" in m]
+        assert len(skipped) == 1, fast["log"]
 
 
 @pytest.mark.parametrize("case", UNARMED, ids=lambda case: case["name"])
