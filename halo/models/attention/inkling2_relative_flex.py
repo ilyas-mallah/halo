@@ -6,6 +6,7 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import logging
+import os
 from typing import NamedTuple, cast
 
 import torch
@@ -54,6 +55,10 @@ _ATTENTION_CLASSES = (
 # One tiling has served every signature and every device since they were pinned; a sweep measures per signature instead.
 _PINNED_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
 
+# Compiled graphs one call keeps: a graph per option set (full, windowed) and input kind (training, forward only,
+# singleton, batched).
+_GRAPH_LIMIT = 32
+
 # FlexAttention's block-sparsity tile.
 _TILE = 128
 # Dynamo specializes an axis of size 1. Pad the sequence past one tile, and warm the singleton and batched graphs.
@@ -94,24 +99,93 @@ _MEASURED_KERNEL_OPTIONS: dict[tuple[int, _WarmupCall], dict[str, int]] = {
 # The (major, signature) pairs whose measured tiles this device refused at the warm-up, which keep the pinned tiles.
 _REFUSED_KERNEL_OPTIONS: set[tuple[int, _WarmupCall]] = set()
 
+# Which attention calls run the forward tile of `_MEASURED_FORWARD_TILES`: "off" none, "full" the calls of full layers
+# (every key, no window), "all" the windowed calls too (sliding layers and the near keys of a split full layer).
+FORWARD_TILES_ENV = "HALO_INKLING2_FLEX_FWD_TILES"
+_FORWARD_TILE_MODES = ("off", "full", "all")
+_DEFAULT_FORWARD_TILE_MODE = "full"
+
+# Forward tiles a bench timed faster than the model's own, keyed by compute capability major, signature and whether the
+# call is windowed. They merge into the call's backward tiles, which they do not touch. `BLOCKS_ARE_CONTIGUOUS` is left
+# out: it is only right where each q block's partial key blocks are consecutive, which a packed row, a padded row and a
+# sliding window break. A windowed call takes its own entry under "all", else the full layer's.
+_MEASURED_FORWARD_TILES: dict[tuple[int, _WarmupCall, bool], dict[str, int]] = {
+    # H200, one full layer at 4096, 8192 and 16384 tokens: the forward 0.542 of the layer's own tiles (geomean), forward
+    # plus backward 0.831, output and gradients within 0.0032 of the largest value (not bit equal), only full layers timed
+    # (`optimization/inkling/sft-step-time/reports/2026-12-05-diagnostic-bench.md` section 2.1, job 6b13807b).
+    (9, _WarmupCall(24, 8, 128, 1024, 0.08838834764831845), False): {"BLOCK_M": 64, "BLOCK_N": 128},
+}
+
+# The (major, signature, windowed) calls whose forward tile this device refused at the warm-up.
+_REFUSED_FORWARD_TILES: set[tuple[int, _WarmupCall, bool]] = set()
+# Warnings already said, so a loud fallback speaks once per cause and not once per layer call.
+_SAID: set[str] = set()
+
 
 def _device_major(device: torch.device) -> int:
     """The compute capability major of a CUDA device, and 0 where there is none (a CPU, the meta device)."""
     return torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 0
 
 
-def resolve_kernel_options(
-    query: torch.Tensor, key: torch.Tensor, extent: int, scaling: float
-) -> dict[str, int] | None:
-    """The FlexAttention tiles of one call: the sweep's entry for this device and signature where one was measured and
-    this device kept it, else the pinned tiles, and no option at all for an fp32 query."""
-    if query.dtype == torch.float32:
+def _say_once(message: str) -> None:
+    if message not in _SAID:
+        _SAID.add(message)
+        logger.warning(message)
+
+
+def forward_tile_mode() -> str:
+    """The calls that take the forward tile, from ``HALO_INKLING2_FLEX_FWD_TILES``: off, full or all. An unknown value
+    is said and means off."""
+    value = os.environ.get(FORWARD_TILES_ENV, "").strip().lower() or _DEFAULT_FORWARD_TILE_MODE
+    if value in _FORWARD_TILE_MODES:
+        return value
+    _say_once(
+        f"{FORWARD_TILES_ENV}={value!r} is not one of {_FORWARD_TILE_MODES}: the run keeps the stock forward tile."
+    )
+    return "off"
+
+
+def _forward_tile(major: int, signature: _WarmupCall, windowed: bool) -> dict[str, int] | None:
+    """The forward tile of one call under the switch, None for the stock tile. A device with a compute capability and a
+    signature with no entry say so once."""
+    mode = forward_tile_mode()
+    key = (major, signature, windowed)
+    if mode == "off" or major == 0 or key in _REFUSED_FORWARD_TILES or (windowed and mode != "all"):
         return None
+    tile = _MEASURED_FORWARD_TILES.get(key) or (
+        _MEASURED_FORWARD_TILES.get((major, signature, False)) if windowed else None
+    )
+    if tile is None:
+        _say_once(
+            f"No forward tile was measured for {signature} on compute capability {major} ({'windowed' if windowed else 'full'} "
+            f"call): the run keeps the stock forward tile. {FORWARD_TILES_ENV}=off silences this."
+        )
+    return tile
+
+
+def _options_of(major: int, signature: _WarmupCall, windowed: bool, dtype: torch.dtype) -> dict[str, int] | None:
+    """The FlexAttention options of one call: the backward tiles of the sweep's entry where one was measured and this
+    device kept it, else the pinned tiles, with the forward tile merged in; no option at all for an fp32 query."""
+    if dtype == torch.float32:
+        return None
+    entry = (major, signature)
+    backward = (
+        _PINNED_KERNEL_OPTIONS
+        if entry in _REFUSED_KERNEL_OPTIONS
+        else _MEASURED_KERNEL_OPTIONS.get(entry, _PINNED_KERNEL_OPTIONS)
+    )
+    forward = _forward_tile(major, signature, windowed)
+    return backward if forward is None else {**backward, **forward}
+
+
+def resolve_kernel_options(
+    query: torch.Tensor, key: torch.Tensor, extent: int, scaling: float, windowed: bool = False
+) -> dict[str, int] | None:
+    """The FlexAttention options of one call: the tiles `_options_of` picks for this device and signature, and for a
+    windowed call (a sliding layer, the near keys of a split full layer) the forward tile only where the switch says
+    ``all``."""
     signature = _WarmupCall(query.shape[1], key.shape[1], query.shape[3], extent, scaling)
-    entry = (_device_major(query.device), signature)
-    if entry in _REFUSED_KERNEL_OPTIONS:
-        return _PINNED_KERNEL_OPTIONS
-    return _MEASURED_KERNEL_OPTIONS.get(entry, _PINNED_KERNEL_OPTIONS)
+    return _options_of(_device_major(query.device), signature, windowed, query.dtype)
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -252,9 +326,8 @@ def inkling2_relative_flex_attention(
         kernel=far_kernel,
     )
     # The near keys of a split layer are a sliding layer's: the same window, so the same cached mask.
-    block_mask = _batch_block_mask(
-        position_ids, attention_mask, extent if far_split else sliding_window, batch, length
-    )
+    window = extent if far_split else sliding_window
+    block_mask = _batch_block_mask(position_ids, attention_mask, window, batch, length)
     raw_query, raw_key, raw_value = query, key, value
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -282,7 +355,7 @@ def inkling2_relative_flex_attention(
             scale=scaling,
             enable_gqa=key.shape[1] != query.shape[1],
             return_aux=AuxRequest(lse=True),
-            kernel_options=resolve_kernel_options(query, key, extent, scaling),
+            kernel_options=resolve_kernel_options(query, key, extent, scaling, window is not None),
         )
     lse = cast(AuxOutput, aux).lse
     assert lse is not None
@@ -332,9 +405,14 @@ def _is_shared_memory_refusal(error: BaseException) -> bool:
 
 
 def _compile_signature(
-    call: _WarmupCall, device: torch.device, dtype: torch.dtype, position_ids: torch.Tensor
+    call: _WarmupCall,
+    device: torch.device,
+    dtype: torch.dtype,
+    position_ids: torch.Tensor,
+    sliding_window: int | None = None,
 ) -> None:
-    """One signature's training and forward-only graphs, over zeros of the warmed length."""
+    """One signature's training and forward-only graphs, over zeros of the warmed length, for a full layer or, with
+    ``sliding_window``, a windowed call."""
     batch, seq = position_ids.shape
     for records_grad in (True, False):
 
@@ -348,6 +426,7 @@ def _compile_signature(
             zeros(batch, call.kv_heads, seq, call.head_dim),
             None,
             call.scaling,
+            sliding_window=sliding_window,
             # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
             position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
             sinks=zeros(batch, call.heads, seq, 1),
@@ -357,12 +436,36 @@ def _compile_signature(
             out.sum().backward()
 
 
+def _demote_after(failure: Exception, major: int, call: _WarmupCall, windowed: bool, dtype: torch.dtype) -> bool:
+    """Drop what a failed warm-up compile can blame and say so: the forward tile first (any failure, the retry tells a
+    tile's fault from a defect), then the swept backward tiles on a shared memory refusal. False when nothing is left to
+    drop, so the failure stands."""
+    forward = _forward_tile(major, call, windowed) if dtype != torch.float32 else None
+    if forward is not None:
+        _REFUSED_FORWARD_TILES.add((major, call, windowed))
+        logger.warning(
+            f"The forward tile {forward} of {call} failed to compile on this device ({type(failure).__name__}: "
+            f"{str(failure)[:300]}); this {'windowed' if windowed else 'full'} call keeps the stock forward tile."
+        )
+        return True
+    measured = _MEASURED_KERNEL_OPTIONS.get((major, call))
+    if _is_shared_memory_refusal(failure) and measured is not None and (major, call) not in _REFUSED_KERNEL_OPTIONS:
+        _REFUSED_KERNEL_OPTIONS.add((major, call))
+        logger.warning(
+            f"The swept tiles {measured} of {call} exceed this device's shared memory per block; "
+            "the run keeps the pinned tiles for that signature."
+        )
+        return True
+    return False
+
+
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
     """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    for singleton and batched inputs. A signature whose measured tiles this device cannot hold keeps the pinned tiles,
-    decided here rather than at a step. Rank-local; the caller fences it."""
+    for singleton and batched inputs, and again for windowed calls where their options differ from the full layer's. A
+    signature whose forward tile or measured tiles this device cannot hold keeps the stock ones, decided here rather than
+    at a step. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return
@@ -373,21 +476,21 @@ def warm_inkling2_relative_flex_kernels(
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        measured = _MEASURED_KERNEL_OPTIONS.get((major, call))
         batched_positions = position_ids.expand(2, -1)
-        try:
-            _compile_signature(call, device, dtype, position_ids)
-            _compile_signature(call, device, dtype, batched_positions)
-        except (OutOfResources, InductorError) as refusal:
-            if not _is_shared_memory_refusal(refusal) or measured is None or (major, call) in _REFUSED_KERNEL_OPTIONS:
-                raise
-            _REFUSED_KERNEL_OPTIONS.add((major, call))
-            logger.warning(
-                f"The swept tiles {measured} of {call} exceed this device's shared memory per block; "
-                "the run keeps the pinned tiles for that signature."
-            )
-            _compile_signature(call, device, dtype, position_ids)
-            _compile_signature(call, device, dtype, batched_positions)
+        windowed_differs = _options_of(major, call, True, dtype) != _options_of(major, call, False, dtype)
+        if windowed_differs:
+            # One graph per option set and input kind: past Dynamo's default of eight, a call would run unfused.
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, _GRAPH_LIMIT)
+        for windowed in (False, True) if windowed_differs else (False,):
+            window = {"sliding_window": call.extent} if windowed else {}
+            while True:
+                try:
+                    _compile_signature(call, device, dtype, position_ids, **window)
+                    _compile_signature(call, device, dtype, batched_positions, **window)
+                    break
+                except Exception as failure:
+                    if not _demote_after(failure, major, call, windowed, dtype):
+                        raise
     far_kernel = resolve_far_kernel(major) if device.type == "cuda" else None
     for call in sorted(calls, key=str) if far_kernel is not None else ():
         warm_far_attention(far_kernel, call.heads, call.kv_heads, call.head_dim, dtype, device)

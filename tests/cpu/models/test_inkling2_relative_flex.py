@@ -745,3 +745,235 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+_FORWARD_TILE = {"BLOCK_M": 64, "BLOCK_N": 128}
+
+
+@pytest.fixture
+def forward_tiles(monkeypatch):
+    """The tiny signature measured on a device of major 9, with fresh refusals and warnings and the switch unset."""
+    signature = _signature(_model())
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setattr(kernel, "_MEASURED_FORWARD_TILES", {(9, signature, False): _FORWARD_TILE})
+    monkeypatch.setattr(kernel, "_REFUSED_FORWARD_TILES", set())
+    monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", set())
+    monkeypatch.setattr(kernel, "_SAID", set())
+    monkeypatch.delenv(kernel.FORWARD_TILES_ENV, raising=False)
+    return signature
+
+
+def _flex_model(dtype: torch.dtype = torch.float32):
+    """A tiny model on the kernel, as the warm-up finds it."""
+    model = _model(dtype)
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    return model
+
+
+def _resolved(signature, windowed: bool = False, length: int = LENGTH, batch: int = 1, dtype=torch.bfloat16):
+    query, key = _planes(signature, length, dtype)
+    query, key = query.expand(batch, -1, -1, -1), key.expand(batch, -1, -1, -1)
+    return resolve_kernel_options(query, key, signature.extent, signature.scaling, windowed)
+
+
+def test_the_switch_defaults_to_the_full_layers_and_reads_off_full_and_all(monkeypatch):
+    monkeypatch.delenv(kernel.FORWARD_TILES_ENV, raising=False)
+    assert kernel.forward_tile_mode() == "full"
+    for value, mode in (("off", "off"), ("full", "full"), ("all", "all"), (" ALL ", "all"), ("", "full")):
+        monkeypatch.setenv(kernel.FORWARD_TILES_ENV, value)
+        assert kernel.forward_tile_mode() == mode
+
+
+def test_an_unknown_switch_value_keeps_the_stock_tile_and_says_so_once(monkeypatch, caplog, forward_tiles):
+    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, "everything")
+    with caplog.at_level("WARNING", logger=kernel.logger.name):
+        assert [kernel.forward_tile_mode() for _ in range(3)] == ["off"] * 3
+        assert _resolved(forward_tiles) == kernel._PINNED_KERNEL_OPTIONS
+    assert caplog.text.count("is not one of") == 1
+    assert kernel.FORWARD_TILES_ENV in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("mode", "full", "windowed"), [("off", False, False), ("full", True, False), ("all", True, True)]
+)
+def test_the_switch_picks_the_calls_that_take_the_forward_tile(monkeypatch, forward_tiles, mode, full, windowed):
+    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
+    stock = kernel._PINNED_KERNEL_OPTIONS
+    tiled = {**stock, **_FORWARD_TILE}
+    assert _resolved(forward_tiles) == (tiled if full else stock)
+    assert _resolved(forward_tiles, windowed=True) == (tiled if windowed else stock)
+
+
+def test_a_windowed_entry_of_its_own_serves_a_windowed_call_under_all_only(monkeypatch, forward_tiles):
+    own = {"BLOCK_M": 128, "BLOCK_N": 64}
+    monkeypatch.setitem(kernel._MEASURED_FORWARD_TILES, (9, forward_tiles, True), own)
+    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, "all")
+    assert _resolved(forward_tiles, windowed=True) == {**kernel._PINNED_KERNEL_OPTIONS, **own}
+    assert _resolved(forward_tiles) == {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
+    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, "full")
+    assert _resolved(forward_tiles, windowed=True) == kernel._PINNED_KERNEL_OPTIONS
+
+
+def test_the_forward_tile_merges_into_the_swept_backward_tiles(monkeypatch, forward_tiles):
+    monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, forward_tiles), _SWEPT_TILES)
+    assert _resolved(forward_tiles) == {**_SWEPT_TILES, **_FORWARD_TILE}
+    assert _resolved(forward_tiles, windowed=True) == _SWEPT_TILES
+
+
+@pytest.mark.parametrize(("length", "batch"), [(1, 1), (5, 2), (129, 1), (200, 2), (4096, 1)])
+def test_the_forward_tile_does_not_depend_on_the_length_or_the_batch(forward_tiles, length, batch):
+    """A hidden short input, a batch of two and a long row take the one table entry."""
+    assert _resolved(forward_tiles, length=length, batch=batch) == {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
+
+
+def test_a_fp32_query_a_cpu_and_a_refused_tile_take_no_forward_tile(monkeypatch, forward_tiles):
+    assert _resolved(forward_tiles, dtype=torch.float32) is None
+    monkeypatch.setattr(kernel, "_REFUSED_FORWARD_TILES", {(9, forward_tiles, False)})
+    assert _resolved(forward_tiles) == kernel._PINNED_KERNEL_OPTIONS
+    monkeypatch.setattr(kernel, "_REFUSED_FORWARD_TILES", set())
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 0)
+    assert _resolved(forward_tiles) == kernel._PINNED_KERNEL_OPTIONS
+
+
+def test_a_signature_with_no_forward_tile_runs_the_stock_tile_and_says_so_once(caplog, forward_tiles):
+    other = forward_tiles._replace(extent=2 * forward_tiles.extent)
+    with caplog.at_level("WARNING", logger=kernel.logger.name):
+        assert [_resolved(other) for _ in range(3)] == [kernel._PINNED_KERNEL_OPTIONS] * 3
+    assert caplog.text.count("No forward tile was measured") == 1
+    assert "stock forward tile" in caplog.text
+
+
+def test_the_measured_forward_tile_is_the_benched_one_and_leaves_out_the_contiguous_flag():
+    ((key, tile),) = kernel._MEASURED_FORWARD_TILES.items()
+    assert key == (9, kernel._WarmupCall(24, 8, 128, 1024, 0.08838834764831845), False)
+    assert tile == {"BLOCK_M": 64, "BLOCK_N": 128}
+
+
+def _flex_options_of_a_call(signature, *, split: bool, sliding_window: int | None, length: int, batch: int):
+    """The ``kernel_options`` one call of the attention function hands the compiled FlexAttention."""
+    options: list = []
+    query = torch.randn(batch, signature.heads, length, signature.head_dim, dtype=torch.bfloat16)
+    key = torch.randn(batch, signature.kv_heads, length, signature.head_dim, dtype=torch.bfloat16)
+    bias = torch.randn(batch, length, signature.heads, signature.extent, dtype=torch.bfloat16).transpose(1, 2)
+    sinks = torch.randn(batch, signature.heads, length, 1, dtype=torch.bfloat16)
+    with (
+        kernel_on_cpu(options=options),
+        mock.patch.object(kernel, "far_split_plan", return_value=split),
+        mock.patch.object(kernel, "merge_near_far", side_effect=lambda out, *rest: out.transpose(1, 2)),
+    ):
+        kernel.inkling2_relative_flex_attention(
+            None,
+            query,
+            key,
+            key,
+            None,
+            signature.scaling,
+            sliding_window=sliding_window,
+            position_bias=bias,
+            sinks=sinks,
+        )
+    (option,) = options
+    return option
+
+
+@pytest.mark.parametrize(("length", "batch"), [(20, 1), (LENGTH, 2), (200, 2)])
+def test_the_option_dict_reaches_the_compiled_call_per_kind_of_call(monkeypatch, forward_tiles, length, batch):
+    """A full layer, a sliding layer and the near call of a split full layer, under each value of the switch."""
+    stock = kernel._PINNED_KERNEL_OPTIONS
+    tiled = {**stock, **_FORWARD_TILE}
+    expected = {"off": (stock, stock, stock), "full": (tiled, stock, stock), "all": (tiled, tiled, tiled)}
+    for mode, (full, sliding, near) in expected.items():
+        monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
+        call = {"length": length, "batch": batch}
+        assert _flex_options_of_a_call(forward_tiles, split=False, sliding_window=None, **call) == full
+        assert _flex_options_of_a_call(forward_tiles, split=False, sliding_window=16, **call) == sliding
+        assert _flex_options_of_a_call(forward_tiles, split=True, sliding_window=None, **call) == near
+
+
+def _record_compiles(monkeypatch, windowed: list, resolved: list, fail=None):
+    """Stand in for the warm-up's compile: it records each call's kind and the options that call would run."""
+
+    def compile_signature(call, device, dtype, position_ids, sliding_window=None):
+        windowed.append(sliding_window is not None)
+        resolved.append(_resolved(call, windowed=sliding_window is not None))
+        if fail is not None:
+            fail()
+
+    monkeypatch.setattr(kernel, "_compile_signature", compile_signature)
+
+
+@pytest.mark.parametrize(
+    ("mode", "kinds"), [("off", [False] * 2), ("full", [False] * 2 + [True] * 2), ("all", [False] * 2)]
+)
+def test_the_warm_up_compiles_the_windowed_graphs_where_their_options_differ(monkeypatch, forward_tiles, mode, kinds):
+    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 8)
+    windowed: list = []
+    _record_compiles(monkeypatch, windowed, [])
+    warm_inkling2_relative_flex_kernels(_flex_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert windowed == kinds
+    assert torch._dynamo.config.cache_size_limit == (kernel._GRAPH_LIMIT if len(kinds) > 2 else 8)
+
+
+@pytest.mark.parametrize("failure", [_out_of_resources, lambda: RuntimeError("unknown kernel option BLOCK_M")])
+def test_a_forward_tile_the_compile_refuses_falls_back_to_the_stock_tile_loudly(
+    monkeypatch, caplog, forward_tiles, failure
+):
+    windowed: list = []
+    resolved: list = []
+    stock = kernel._PINNED_KERNEL_OPTIONS
+
+    def fail_while_tiled():
+        if resolved[-1] != stock:
+            raise failure()
+
+    _record_compiles(monkeypatch, windowed, resolved, fail_while_tiled)
+    with caplog.at_level("WARNING", logger=kernel.logger.name):
+        warm_inkling2_relative_flex_kernels(_flex_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert {(9, forward_tiles, False)} == kernel._REFUSED_FORWARD_TILES
+    assert resolved == [{**stock, **_FORWARD_TILE}, stock, stock, stock, stock]
+    assert windowed == [False] * 3 + [True] * 2
+    assert "keeps the stock forward tile" in caplog.text
+    assert "BLOCK_M" in caplog.text
+
+
+def test_a_failure_the_stock_tile_shares_is_not_blamed_on_the_forward_tile(monkeypatch, forward_tiles):
+    def fail_always():
+        raise RuntimeError("a defect that is not the tile's")
+
+    _record_compiles(monkeypatch, [], [], fail_always)
+    with pytest.raises(RuntimeError, match="not the tile's"):
+        warm_inkling2_relative_flex_kernels(_flex_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert {(9, forward_tiles, False)} == kernel._REFUSED_FORWARD_TILES
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("mode", ["full", "all"])
+def test_a_warmed_model_compiles_nothing_on_its_first_rows_with_the_forward_tile(monkeypatch, forward_tiles, mode):
+    """Sliding and full layers run different options under "full": both graphs are warmed, none compiles at a row."""
+    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
+    model = _model(torch.bfloat16).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    rows = (
+        {"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))},
+        {"input_ids": _ids(model, 2, 77, seed=3)},
+        {"input_ids": _ids(model, 1, 9, seed=4)},
+    )
+    calls: list = []
+    options: list = []
+    tiled = {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
+    with kernel_on_cpu(calls, options):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        assert len(calls) == (8 if mode == "full" else 4)
+        with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+            for row in rows:
+                for train in (True, False):
+                    calls.clear()
+                    options.clear()
+                    with torch.set_grad_enabled(train):
+                        logits = model(**row, use_cache=False).logits
+                    if train:
+                        logits.float().square().mean().backward()
+                    assert len(calls) == _layer_calls(model)
+                    assert tiled in options
+                    assert (kernel._PINNED_KERNEL_OPTIONS in options) == (mode == "full")
