@@ -11,6 +11,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, Popen
@@ -21,14 +22,18 @@ _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 _groups: list[int] = []  # the compiler process groups a build in this process runs, so a stop ends them
+_works: list[Path] = []  # the scratch folders a build in this process fills, removed by a stop
+_before: list = []  # the SIGTERM disposition a running build replaced, given back when it ends
 
 
 def _stop(signum, frame) -> None:
-    """A SIGTERM while a build runs kills its compilers, in their own groups, then dies the default way."""
+    """A SIGTERM while a build runs kills its compilers, in their own groups, then goes on to what the process had."""
     for group in _groups:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(group, signal.SIGKILL)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    for work in _works:
+        shutil.rmtree(work, ignore_errors=True)
+    signal.signal(signal.SIGTERM, _before.pop() if _before else signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -51,9 +56,11 @@ def build_library(
             raise ValueError("the scratch directory must be outside the repo tree")
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
+        _works.append(work)
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         command = [cc or "cc", *flags, "-o", work / library.name, source]
-        signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compiler this build runs, in its own group
+        if threading.current_thread() is threading.main_thread():  # only the main thread takes a handler
+            _before.append(signal.signal(signal.SIGTERM, _stop))  # a stop reaches the compiler this build runs
         # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
         with Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as built:
             _groups.append(built.pid)
@@ -73,6 +80,9 @@ def build_library(
         return None
     finally:
         _groups.clear()
+        _works.clear()
+        if _before:  # the application's own SIGTERM handler comes back once the compilers are gone
+            signal.signal(signal.SIGTERM, _before.pop())
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
