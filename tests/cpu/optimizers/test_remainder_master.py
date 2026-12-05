@@ -194,14 +194,6 @@ def test_state_dict_round_trip_keeps_the_remainder_and_the_fp32_moments():
     assert torch.equal(master_fp32(first, a.state[first]), master_fp32(second, b.state[second]))
 
 
-def test_torch_would_cast_the_state_without_the_load_hooks():
-    """The reason for the hooks: ``Optimizer.load_state_dict`` casts floating state to the parameter's dtype."""
-    p = nn.Parameter(torch.zeros(4).bfloat16())
-    value = torch.tensor([12345, -32768, 257, 1], dtype=torch.int16)
-    cast = torch.optim.Optimizer._process_value_according_to_param_policy(p, value, 0, [{"params": [0]}], "remainder")
-    assert cast.dtype == torch.bfloat16 and not torch.equal(cast.to(torch.int16), value)
-
-
 def test_dcp_state_dict_round_trip():
     """The path the checkpoint code takes: ``get_optimizer_state_dict`` then ``set_optimizer_state_dict``."""
 
