@@ -17,6 +17,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
@@ -237,6 +238,16 @@ def test_the_group_internals_the_hook_drives_exist(single_rank_mesh):
     assert callable(group.post_backward) and isinstance(group._training_state, TrainingState)
     assert group.fsdp_params[0].sharded_param.requires_grad
     assert callable(_fsdp_param_group.foreach_reduce)
+
+
+def test_a_model_with_an_mtp_head_is_not_armed_and_says_so(monkeypatch, caplog):
+    model = SimpleNamespace(
+        _get_fsdp_state=lambda: SimpleNamespace(_fsdp_param_group=object()), lm_head=nn.Linear(2, 2)
+    )
+    monkeypatch.setattr(fsdp, "find_mtp_head", lambda wrapped: object())
+    with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
+        assert fsdp._install_early_head_reduce(model) is False
+    assert [m for m in caplog.messages if "not armed" in m and "MTP head" in m]
 
 
 if __name__ == "__main__":

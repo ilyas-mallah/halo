@@ -342,13 +342,16 @@ def _install_early_head_reduce(model: nn.Module) -> bool:
     only after its last use in the backward, that runs the group's own ``post_backward``: the same reduce on the same
     gradient, started sooner. It is the callback's own call, which then skips the group as already done. It runs only
     while the group is ``PRE_BACKWARD`` (the root's pre-backward hook ran and queued the final callback) and installs only
-    where the root group is exactly the head's one weight, so no other gradient can be missed. Anything else leaves the
+    where the root group is exactly the head's one weight, so no other gradient can be missed, and on no model with an
+    MTP head. Anything else leaves the
     schedule as it was and says so. Returns whether the hook is armed."""
     state = model._get_fsdp_state()
     group = state._fsdp_param_group
     head = _output_head(model)
     if group is None or head is None:
         reason = "the root holds no parameter group" if group is None else "the model has no output head module"
+    elif find_mtp_head(model) is not None:
+        reason = "the model has an MTP head, which reads the output head again after the trunk's backward"
     elif len(group.fsdp_params) != 1 or group.fsdp_params[0]._module_info.module is not head:
         reason = f"the root group holds {len(group.fsdp_params)} parameter(s), not only the head's one weight"
     elif not group.fsdp_params[0].sharded_param.requires_grad:
