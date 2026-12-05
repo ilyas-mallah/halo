@@ -179,6 +179,10 @@ def _interpreting() -> bool:
 
 
 def _launch(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, backward: bool) -> torch.Tensor:
+    # A gradient can arrive with the head dimension strided (a matmul attention's key gradient is the transpose of
+    # k^T's), which the kernel does not index: it reads the plane dense.
+    if x.stride(-1) != 1 or x.dtype != cos.dtype:
+        x = x.to(cos.dtype).contiguous()
     batch, seq, heads, head_dim = x.shape
     plan = rotary_plan(x.dtype, batch * seq, heads, head_dim, cos.dtype, sin.dtype)
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)

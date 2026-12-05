@@ -21,8 +21,16 @@ _MARKER = "ROTARY_EXACT_MISMATCHES:"
 _PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
-from tests.common.rotary_exact_reference import blindness_findings, rotary_mismatches
-findings = rotary_mismatches("cpu", subnormals=False) + blindness_findings("cpu")
+from tests.common.rotary_exact_reference import (
+    blindness_findings,
+    matmul_global_attention_mismatches,
+    rotary_mismatches,
+)
+findings = (
+    rotary_mismatches("cpu", subnormals=False)
+    + matmul_global_attention_mismatches("cpu")
+    + blindness_findings("cpu")
+)
 print({_MARKER!r} + "|".join(findings))
 """
 _ATTENTION_PROBE = f"""
@@ -41,9 +49,12 @@ def toggle(flag):
     os.environ[module.FUSED_QKV_ENV] = "1" if flag else "0"
 
 
-findings = attention_mismatches("cpu", toggle)
-if len(calls) != 4:
-    findings.append(f"the kernel ran {{len(calls)}} times where 2 layers rotate a query and a key each")
+findings = []
+for implementation in ("sdpa", "eager"):
+    calls.clear()
+    findings += attention_mismatches("cpu", toggle, implementation)
+    if len(calls) != 4:
+        findings.append(f"{{implementation}}: the kernel ran {{len(calls)}} times where 2 layers rotate a query and a key each")
 print({_MARKER!r} + "|".join(findings))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100))
@@ -52,7 +63,9 @@ _FLOAT_OP = re.compile(r"^\s*(?:@%p\d+\s+)?((?:fma|mul|add|sub|neg|cvt|selp)\.[\
 
 def test_kernel_matches_upstream_bit_for_bit_interpreted():
     """Forward and the gradient of ``x``: both Gemma 4 head dims, odd head counts, batch broadcast and per batch
-    tables, dense, sliced and transposed planes, and zeros of both signs, infinities, NaNs and extremes."""
+    tables, dense, sliced and transposed planes, a gradient whose head dimension is the strided one (a matmul
+    attention's key gradient, which the repo's global matmul attention returns), and zeros of both signs, infinities,
+    NaNs and extremes."""
     assert probe_findings(_PROBE, _MARKER) == []
 
 

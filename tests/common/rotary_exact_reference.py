@@ -10,6 +10,7 @@ import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
 from halo.kernels.rotary_exact import rotary_exact, unfusable_reason
+from halo.models.attention.sdpa_flex_sliding import _matmul_global_attention
 
 # (batch, seq, heads, head dim, tables per batch): both Gemma 4 head dims, odd head counts and a batched table.
 SHAPES = (
@@ -71,8 +72,11 @@ def _values(
 
 def _layout(kind: str, shape: tuple[int, ...], make: Callable[[tuple[int, ...]], torch.Tensor]) -> torch.Tensor:
     """A tensor of ``shape`` laid out as ``kind``: dense, a slice of a plane twice as wide, or the transpose of a
-    heads first plane (how the attention backward hands the gradient back)."""
+    heads first plane (how the attention backward hands the gradient back), or, for a gradient only, with the head
+    dimension as the fastest one: what a matmul attention hands back for a key, the transpose of ``k^T``'s gradient."""
     batch, seq, heads, head_dim = shape
+    if kind == "strided_last":
+        return make((batch, heads, head_dim, seq)).permute(0, 3, 1, 2)
     if kind == "wide_slice":
         return make((batch, seq, heads, 2 * head_dim))[..., :head_dim]
     if kind == "transposed":
@@ -90,24 +94,30 @@ def rotary_mismatches(device: str, *, subnormals: bool, seed: int = 0) -> list[s
             cos, sin = tables(batch, seq, head_dim, per_batch=per_batch, proportional=proportional, device=device)
             for kind in VALUES:
                 for layout in LAYOUTS:
-                    label = f"{(batch, seq, heads, head_dim)} proportional={proportional} {kind} {layout}"
                     shape = (batch, seq, heads, head_dim)
                     x = _layout(layout, shape, lambda s: _values(kind, s, generator, device, subnormals=subnormals))
-                    grad = _layout(layout, shape, lambda s: _values(kind, s, generator, device, subnormals=subnormals))
                     reason = unfusable_reason(x, cos, sin, 2)
                     if reason is not None:
-                        findings.append(f"{label}: not fusable ({reason})")
+                        findings.append(f"{shape} {kind} {layout}: not fusable ({reason})")
                         continue
-                    x_eager = x.clone().requires_grad_(True)
-                    x_fused = x.clone().requires_grad_(True)
-                    expected = upstream(x_eager, cos, sin, unsqueeze_dim=2)
-                    got = rotary_exact(x_fused, cos, sin)
-                    if not _same_bits(expected, got):
-                        findings.append(f"{label}: forward differs, {_first_difference(expected, got)}")
-                    (expected_grad,) = torch.autograd.grad(expected, x_eager, grad)
-                    (got_grad,) = torch.autograd.grad(got, x_fused, grad)
-                    if not _same_bits(expected_grad, got_grad):
-                        findings.append(f"{label}: backward differs, {_first_difference(expected_grad, got_grad)}")
+                    grad_layouts = (
+                        (layout, "strided_last") if (kind, layout) == ("normal", "contiguous") else (layout,)
+                    )
+                    for grad_layout in grad_layouts:
+                        label = f"{shape} proportional={proportional} {kind} x {layout} grad {grad_layout}"
+                        grad = _layout(
+                            grad_layout, shape, lambda s: _values(kind, s, generator, device, subnormals=subnormals)
+                        )
+                        x_eager = x.clone().requires_grad_(True)
+                        x_fused = x.clone().requires_grad_(True)
+                        expected = upstream(x_eager, cos, sin, unsqueeze_dim=2)
+                        got = rotary_exact(x_fused, cos, sin)
+                        if not _same_bits(expected, got):
+                            findings.append(f"{label}: forward differs, {_first_difference(expected, got)}")
+                        (expected_grad,) = torch.autograd.grad(expected, x_eager, grad)
+                        (got_grad,) = torch.autograd.grad(got, x_fused, grad)
+                        if not _same_bits(expected_grad, got_grad):
+                            findings.append(f"{label}: backward differs, {_first_difference(expected_grad, got_grad)}")
     return findings
 
 
@@ -123,7 +133,32 @@ def blindness_findings(device: str) -> list[str]:
     return []
 
 
-def attention_config() -> Gemma4TextConfig:
+def matmul_global_attention_mismatches(device: str) -> list[str]:
+    """The key gradient of the repo's matmul attention for a global layer (``_matmul_global_attention``): it reaches the
+    rotary with the head dimension as the fastest one, as the transpose of the ``k^T`` gradient. Output and the two
+    input gradients, rotary stock against the kernel."""
+    generator = torch.Generator().manual_seed(3)
+    upstream = gemma4_modeling.apply_rotary_pos_emb
+    findings = []
+    for batch, seq, heads, kv_heads, head_dim in ((1, 24, 4, 2, 16), (2, 20, 4, 1, 32)):
+        cos, sin = tables(batch, seq, head_dim, per_batch=batch > 1, proportional=True, device=device)
+        xq = _values("normal", (batch, seq, heads, head_dim), generator, device).requires_grad_()
+        xk = _values("normal", (batch, seq, kv_heads, head_dim), generator, device).requires_grad_()
+        value = _values("normal", (batch, seq, kv_heads, head_dim), generator, device).transpose(1, 2)
+        weights = _values("normal", (batch, seq, heads * head_dim), generator, device)
+        runs = []
+        for rope in (lambda x: upstream(x, cos, sin, unsqueeze_dim=2), lambda x: rotary_exact(x, cos, sin)):
+            query, key = rope(xq).transpose(1, 2), rope(xk).transpose(1, 2)
+            out = _matmul_global_attention(query, key, value, None, 1.0, True).reshape(batch, seq, -1)
+            grads = torch.autograd.grad((out.float() * weights.float()).sum(), (xq, xk))
+            runs.append((out.detach(), *grads))
+        for name, expected, got in zip(("output", "query gradient", "key gradient"), *runs, strict=True):
+            if not _same_bits(expected, got):
+                findings.append(f"matmul global attention {(batch, seq, heads, kv_heads, head_dim)}: {name} differs")
+    return findings
+
+
+def attention_config(attn_implementation: str = "sdpa") -> Gemma4TextConfig:
     """A tiny Gemma 4 text model with one sliding and one proportional full attention layer."""
     fields = {
         "attention_bias": False,
@@ -153,14 +188,15 @@ def attention_config() -> Gemma4TextConfig:
         "head_dim": 32,
     }
     config = Gemma4TextConfig(**fields)
-    config._attn_implementation = "sdpa"
+    config._attn_implementation = attn_implementation
     return config
 
 
-def attention_mismatches(device: str, fused: Callable[[bool], None]) -> list[str]:
+def attention_mismatches(device: str, fused: Callable[[bool], None], attn_implementation: str = "sdpa") -> list[str]:
     """``Gemma4TextAttention`` of both layer types, forward and every parameter and input gradient, with the dispatcher
-    off and on. ``fused(flag)`` sets the switch."""
-    config = attention_config()
+    off and on. ``fused(flag)`` sets the switch. ``eager`` attention is the matmul one, whose key gradient arrives with
+    the head dimension as the fastest one."""
+    config = attention_config(attn_implementation)
     rotary = gemma4_modeling.Gemma4TextRotaryEmbedding(config)
     findings = []
     for layer_index, layer_type in enumerate(config.layer_types):
@@ -180,9 +216,9 @@ def attention_mismatches(device: str, fused: Callable[[bool], None]) -> list[str
         fused(False)
         (out_off, dx_off, grads_off), (out_on, dx_on, grads_on) = runs
         if not _same_bits(out_off, out_on):
-            findings.append(f"{layer_type}: attention output differs")
+            findings.append(f"{layer_type} on {attn_implementation}: attention output differs")
         if not _same_bits(dx_off, dx_on):
-            findings.append(f"{layer_type}: input gradient differs")
+            findings.append(f"{layer_type} on {attn_implementation}: input gradient differs")
         findings += [
             f"{layer_type}: {n} gradient differs" for n in grads_off if not _same_bits(grads_off[n], grads_on[n])
         ]
