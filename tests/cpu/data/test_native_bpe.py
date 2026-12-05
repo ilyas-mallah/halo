@@ -322,6 +322,18 @@ def test_the_end_of_the_launch_leaves_no_compiler_of_the_build_ahead_running(tmp
                 os.killpg(pid, signal.SIGKILL)
 
 
+def test_a_cold_build_gives_the_applications_sigterm_handler_back(tmp_path):
+    def mine(signum, frame):
+        raise AssertionError("not delivered here")
+
+    before = signal.signal(signal.SIGTERM, mine)
+    try:
+        assert native_bpe.build_native_bpe_library(tmp_path / "scratch") is not None
+        assert signal.getsignal(signal.SIGTERM) is mine
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)
