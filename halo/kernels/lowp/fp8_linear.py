@@ -1,8 +1,8 @@
 """Tensor scaled E4M3FN GEMMs for the bias free BF16 decoder projections of one step, ``x @ W.T``, ``g @ W`` and
 ``g.T @ x``, with fused Triton casts and optional retention of the transposed FP8 weight for backward.
 
-An activation scales by its previous call's abs-max, a weight by its own. A delayed split (``outlier_delayed``) takes
-both from the previous call's column abs-maxes. ``eligible`` is the gate and ``_workspace_fits`` the scratch guard.
+An activation scales by its previous call's abs-max, a weight by its own. ``eligible`` is the gate and
+``_workspace_fits`` the scratch guard.
 """
 
 from __future__ import annotations
@@ -19,16 +19,13 @@ from halo.kernels.lowp.fp8_cast import (
     FP8_DTYPE,
     abs_max,
     cast,
-    cast_split,
     cast_transposed,
     column_amax,
     dequantization_scale,
     fused_casts,
     scalar,
-    take_outliers,
 )
 from halo.kernels.lowp.fp8_gemm_plans import planned_scaled_mm
-from halo.kernels.lowp.quantization import E4M3_MAX
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +41,6 @@ _LAUNCH_SECONDS = 2e-6
 # The sweep's narrow projections underfill the FP8 tiles relative to its wide ones: every shape below 2048 columns lost
 # more of its FP8 advantage than its GEMM size predicts, and above it the loss is flat.
 _FULL_RATE_WIDTH = 16 * 128
-# The opt-in K/V path uses the narrowest measured width. At that width the measured GEMM gain was 1.60x at 4096 rows.
-_KV_RATE_WIDTH = 8 * 128
-_KV_FP8_FLOPS = 1.60 * _BF16_FLOPS
 # The saving a call has to clear by, above the sweep's 3 percent run to run spread.
 _COST_MARGIN = 0.10
 # torch._scaled_mm's operand alignment.
@@ -65,8 +59,6 @@ _OUTLIER_GRANULE = 8
 # The device launches a split call adds: two column reductions, the score, the choice, the mask, two scales and the
 # exact product's gathers and accumulate.
 _SPLIT_LAUNCHES = 9
-# A delayed split's launches beyond the casts: the choice, the exact product's accumulate and the whole abs-maxes.
-_DELAYED_SPLIT_LAUNCHES = 3
 # What one gathered element costs in memory traffic: it reads a 32 byte sector and writes two bytes.
 _GATHER_BYTES = 34
 
@@ -166,12 +158,8 @@ def _cost_wins(
     cols: int,
     fp8_backward: bool,
     *,
-    retain_weight_transpose: bool = False,
-    use_kv_cost: bool = False,
-    reuse_input_cast: bool = False,
     launches_paid: bool = True,
     outlier_share: float = 0.0,
-    outlier_delayed: bool = False,
 ) -> bool:
     """Whether FP8 of this shape saves more than the casts and launches a step of it costs.
 
@@ -193,36 +181,27 @@ def _cost_wins(
     padded_gradients = padded * cols
     flops = (6 if fp8_backward else 2) * rows * weights
     bf16_time = flops / _BF16_FLOPS
-    rate, full_width = (_KV_FP8_FLOPS, _KV_RATE_WIDTH) if use_kv_cost else (_FP8_FLOPS, _FULL_RATE_WIDTH)
-    width_efficiency = min(contraction, cols, full_width) / full_width
-    fp8_time = (6 if fp8_backward else 2) * padded * weights / (rate * width_efficiency)
+    width_efficiency = min(contraction, cols, _FULL_RATE_WIDTH) / _FULL_RATE_WIDTH
+    fp8_time = (6 if fp8_backward else 2) * padded * weights / (_FP8_FLOPS * width_efficiency)
     # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
     if fp8_backward:
-        cast_bytes = (6 if retain_weight_transpose else 8) * weights + 6 * padded_inputs + 4 * padded_gradients
-        launches = 8 if retain_weight_transpose else 9
+        cast_bytes = 8 * weights + 6 * padded_inputs + 4 * padded_gradients
+        launches = 9
     else:
         cast_bytes = 5 * weights + 3 * padded_inputs
         launches = 5
-    if reuse_input_cast:
-        cast_bytes -= 3 * padded_inputs
-        launches -= 2
     if padded != rows:
-        # The tail is copied, not gathered: the input in the forward (once for the siblings that share its cast), then
-        # the input again and the gradient in the backward, 2 bytes read and 2 written an element, over the rows that
-        # exist rather than over the tail the lines above already price.
-        cast_bytes += 4 * ((0 if reuse_input_cast else inputs) + inputs + gradients)
+        # The tail is copied, not gathered: the input in the forward, then the input again and the gradient in the
+        # backward, 2 bytes read and 2 written an element, over the rows that exist rather than over the tail the
+        # lines above already price.
+        cast_bytes += 4 * (inputs + inputs + gradients)
     if outlier_share:
         # The exact channels: their BF16 product and the accumulate that reads and writes the output once more. A call
-        # that chooses its own channels also reads the input's columns and gathers both operands; a delayed one has
-        # the casts write the compact operands, two bytes an element.
+        # that chooses its own channels also reads the input's columns and gathers both operands.
         outliers = outlier_channels(contraction, outlier_share)
         fp8_time += 2 * rows * outliers * cols / _BF16_FLOPS
-        if outlier_delayed:
-            cast_bytes += 4 * gradients + 2 * outliers * (rows + cols)
-            launches += _DELAYED_SPLIT_LAUNCHES
-        else:
-            cast_bytes += 2 * inputs + 4 * gradients + _GATHER_BYTES * outliers * (rows + cols)
-            launches += _SPLIT_LAUNCHES
+        cast_bytes += 2 * inputs + 4 * gradients + _GATHER_BYTES * outliers * (rows + cols)
+        launches += _SPLIT_LAUNCHES
     # A replayed step pays a cast's GPU time and none of its CPU launches: the graph dispatched them at capture.
     fp8_time += cast_bytes / _CAST_BANDWIDTH + (launches * _LAUNCH_SECONDS if launches_paid else 0.0)
     return fp8_time <= bf16_time * (1 - _COST_MARGIN)
@@ -292,7 +271,6 @@ def _backward_bytes(
     dgrad: bool,
     wgrad: bool,
     copy_grad: bool,
-    retain_weight_transpose: bool = False,
 ) -> int:
     """The most a backward holds at once, in bytes: the gradient pair and one GEMM's operand casts.
 
@@ -302,7 +280,7 @@ def _backward_bytes(
     gradient = rows * cols
     inputs = rows * contraction
     weights = contraction * cols
-    dgrad_bytes = gradient + (0 if retain_weight_transpose else weights) + 2 * inputs if dgrad else 0
+    dgrad_bytes = gradient + weights + 2 * inputs if dgrad else 0
     wgrad_bytes = gradient + inputs + 2 * weights if wgrad else 0
     return (2 * gradient if copy_grad else 0) + max(
         2 * gradient if wgrad else gradient,
@@ -311,13 +289,11 @@ def _backward_bytes(
     )
 
 
-def _forward_bytes(
-    rows: int, contraction: int, cols: int, *, retain_weight_transpose: bool = False, outlier_share: float = 0.0
-) -> int:
+def _forward_bytes(rows: int, contraction: int, cols: int, *, outlier_share: float = 0.0) -> int:
     """What a forward holds at once, in bytes: the casts plus the BF16 output the GEMM writes, and a split call's two
     gathered operands."""
     exact = 2 * outlier_channels(contraction, outlier_share) * (rows + cols) if outlier_share else 0
-    return rows * contraction + (2 if retain_weight_transpose else 1) * contraction * cols + 2 * rows * cols + exact
+    return rows * contraction + contraction * cols + 2 * rows * cols + exact
 
 
 def eligible(
@@ -327,12 +303,8 @@ def eligible(
     like: torch.Tensor,
     *,
     fp8_backward: bool = True,
-    retain_weight_transpose: bool = False,
-    use_kv_cost: bool = False,
-    reuse_input_cast: bool = False,
     pad_rows: bool = False,
     outlier_share: float = 0.0,
-    outlier_delayed: bool = False,
 ) -> bool:
     """Whether this device and this shape take the FP8 GEMMs: the aliasing rules of the scaled matmul, the fused casts'
     own requirements, and the cost model's verdict, a model over the sweep's measured rates.
@@ -345,12 +317,8 @@ def eligible(
         contraction,
         cols,
         fp8_backward,
-        retain_weight_transpose=retain_weight_transpose,
-        use_kv_cost=use_kv_cost,
-        reuse_input_cast=reuse_input_cast,
         launches_paid=not _LAUNCH_FREE,
         outlier_share=outlier_share,
-        outlier_delayed=outlier_delayed,
     )
 
 
@@ -389,21 +357,17 @@ def _channel_score(input_columns: torch.Tensor, weight_columns: torch.Tensor) ->
 
 
 def _split_matmul(
-    flat: torch.Tensor, weight: torch.Tensor, share: float, record: torch.Tensor | None = None
+    flat: torch.Tensor, weight: torch.Tensor, share: float
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``flat @ weight.T`` with the few channels that carry the most output multiplied in BF16 and the rest in FP8.
 
     The channels are the top ``share`` of the contraction by :func:`_channel_score`, chosen from the two operands as
     this call finds them. They are zeroed in both FP8 operands, which divide by the abs-max of what is left, so the
     grid is not stretched by the outliers, and their exact product is accumulated into the output. Returns the output
-    and the whole operands' abs-maxes, which the backward's own casts divide by. ``record``, FP32 ``[2, width]``, takes
-    the two column abs-maxes it measured, which is what a delayed split's next call chooses from.
+    and the whole operands' abs-maxes, which the backward's own casts divide by.
     """
     input_columns = column_amax(flat)
     weight_columns = column_amax(weight)
-    if record is not None:
-        record[0].copy_(input_columns)
-        record[1].copy_(weight_columns)
     index = _channel_score(input_columns, weight_columns).topk(outlier_channels(flat.shape[1], share)).indices
     keep = torch.ones_like(input_columns).index_fill_(0, index, 0.0)
     x8, _, sx = cast(flat, (input_columns * keep).amax(), extended=False, keep=keep)
@@ -412,27 +376,6 @@ def _split_matmul(
     del x8, w8
     out.addmm_(flat.index_select(1, index), weight.index_select(1, index).t())
     return out, input_columns.amax(), weight_columns.amax()
-
-
-def _delayed_split_matmul(
-    flat: torch.Tensor, weight: torch.Tensor, share: float, columns: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """:func:`_split_matmul` with the channels and both scales taken from the previous call's column abs-maxes.
-
-    ``columns`` holds them, FP32 ``[2, width]`` at a fixed address; one launch chooses the channels, clears it and
-    reports the abs-max of the rest, each cast measures this call's columns back into it and copies the chosen channels
-    into a compact operand, and the exact product runs on the two compact operands. No column reduction, gather or host
-    read. The whole abs-maxes returned are this call's, read from what the casts measured.
-    """
-    count = outlier_channels(flat.shape[1], share)
-    slots, index, rest = take_outliers(columns, count, fused=fused_casts(flat))
-    x8, sx, x_compact = cast_split(flat, rest[0], slots, index, columns[0])
-    w8, sw, w_compact = cast_split(weight, rest[1], slots, index, columns[1])
-    out = _scaled(x8, w8.t(), sx, sw)
-    del x8, w8
-    out.addmm_(x_compact, w_compact.t())
-    whole = columns.amax(dim=1)
-    return out, whole[0], whole[1]
 
 
 @dataclass
@@ -554,55 +497,12 @@ class _DelayedScale:
         return pending
 
 
-class SharedActivationCast:
-    """Reuse a cast within one attention or MLP forward, with a delayed scale for the shared input."""
-
-    def __init__(self, owner: nn.Module) -> None:
-        self.active = False
-        self.source: torch.Tensor | None = None
-        self.result: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
-        self.scale: _DelayedScale | None = None
-        owner.register_forward_pre_hook(self._enter)
-        owner.register_forward_hook(self._leave, always_call=True)
-
-    def _enter(self, _module, _args) -> None:
-        self.active = True
-
-    def _leave(self, _module, _args, _output) -> None:
-        self.active = False
-        self.source = None
-        self.result = None
-
-    def has_cast(self, source: torch.Tensor) -> bool:
-        return self.source is source and self.result is not None
-
-    def cast(
-        self, source: torch.Tensor, flat: torch.Tensor, *, save_amax: bool
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
-        if not self.active or (self.source is not None and self.source is not source):
-            return None
-        if self.result is None:
-            if self.scale is None:
-                if flat.is_cuda and torch.cuda.is_current_stream_capturing():
-                    return None
-                self.scale = _DelayedScale.like(flat)
-            used_amax = torch.empty_like(self.scale.amax) if save_amax else None
-            row, _, deq = self.scale.cast(flat, extended=False, used_amax=used_amax, fixed_addresses=True)
-            self.source = source
-            self.result = row, deq, used_amax
-        return self.result
-
-
 @dataclass
 class FP8State:
     """A projection's scaling state: one delayed scale for its activations and one for its gradients."""
 
     activation: _DelayedScale
     gradient: _DelayedScale
-    shared_activation: SharedActivationCast | None = None
-    # A delayed split's column abs-maxes, ``[2, width]`` at a fixed address, and whether a call has measured them.
-    split_columns: torch.Tensor | None = None
-    split_primed: bool = False
     # Set once a scaled matmul of an emitted operand was refused, so the producer's group gate stops offering
     # operands to this projection and it dequantizes nothing further.
     emit_failed: bool = False
@@ -707,42 +607,26 @@ class _FP8LinearFunction(torch.autograd.Function):
     """One projection's forward and backward on FP8 operands, keeping the BF16 operands and the scales only."""
 
     @staticmethod
-    def forward(ctx, x, weight, state, fp8_backward, retain_weight_transpose=False, outlier_share=0.0):
+    def forward(ctx, x, weight, state, fp8_backward, outlier_share=0.0):
         flat = x.reshape(-1, weight.shape[1])
         rows = flat.shape[0]
         padded = _padded_rows(rows) if fp8_backward else rows
         ctx.input_shape = x.shape
         ctx.state = state
         ctx.fp8_backward = False
-        # A split call's FP8 operands are quantized without the exact channels, so a retained transpose would not be
-        # the one the backward quantizes: it casts its own at the whole abs-maxes.
-        ctx.retain_weight_transpose = retain_weight_transpose and ctx.needs_input_grad[0] and not outlier_share
-        w8 = w8t = x8 = None
-        # The shared cast is refused at install beside a split, so a split call never reads it.
-        shared = None if outlier_share else state.shared_activation
+        w8 = x8 = None
         # An unaligned token count carries a zero tail through the GEMM: an output row is its own input row's, so the
         # tail changes no number and its rows are dropped below.
-        shared_hit = shared is not None and shared.has_cast(x)
-        operand = flat if padded == rows or shared_hit else F.pad(flat, (0, 0, 0, padded - rows))
+        operand = flat if padded == rows else F.pad(flat, (0, 0, 0, padded - rows))
         if not outlier_share:
             weight_amax = torch.empty((), dtype=torch.float32, device=weight.device)
             abs_max(weight, weight_amax)
-            w8, w8t, sw = cast(weight, weight_amax, extended=ctx.retain_weight_transpose)
-            activation = shared.cast(x, operand, save_amax=fp8_backward) if shared is not None else None
-            if activation is None:
-                input_amax = torch.empty_like(weight_amax) if fp8_backward else None
-                x8, _x8t, sx = state.activation.cast(operand, extended=False, used_amax=input_amax)
-            else:
-                x8, sx, input_amax = activation
+            w8, _w8t, sw = cast(weight, weight_amax, extended=False)
+            input_amax = torch.empty_like(weight_amax) if fp8_backward else None
+            x8, _x8t, sx = state.activation.cast(operand, extended=False, used_amax=input_amax)
         try:
             if outlier_share:
-                columns = state.split_columns
-                if columns is not None and state.split_primed:
-                    out, input_amax, weight_amax = _delayed_split_matmul(operand, weight, outlier_share, columns)
-                else:
-                    # The first call of a delayed split is the exact one, and measures what the second chooses from.
-                    out, input_amax, weight_amax = _split_matmul(operand, weight, outlier_share, record=columns)
-                    state.split_primed = columns is not None and not _capturing()
+                out, input_amax, weight_amax = _split_matmul(operand, weight, outlier_share)
                 sx, sw = dequantization_scale(input_amax), dequantization_scale(weight_amax)
             else:
                 out = _scaled(x8, w8.t(), sx, sw)
@@ -751,7 +635,6 @@ class _FP8LinearFunction(torch.autograd.Function):
                 raise
             _log_decline("cuBLAS rejected the scaled matmul in the forward", (rows, weight.shape[1], weight.shape[0]))
             del x8, w8
-            w8t = None
             out = flat @ weight.t()
         else:
             ctx.fp8_backward = fp8_backward
@@ -760,9 +643,8 @@ class _FP8LinearFunction(torch.autograd.Function):
             # one: the slot is cleared here, so only an offer made after this forward, by the backward launch this
             # step's own graph runs before this backward, can be taken.
             ctx.state.gradient.pending_grad = None
-            # The BF16 operands autograd already keeps, the abs-max each forward cast used, and the two scales. With
-            # the weight transpose retained the backward reads that FP8 copy instead of casting the weight again.
-            ctx.save_for_backward(x, weight, input_amax, w8t if ctx.retain_weight_transpose else weight_amax, sx, sw)
+            # The BF16 operands autograd already keeps, the abs-max each forward cast used, and the two scales.
+            ctx.save_for_backward(x, weight, input_amax, weight_amax, sx, sw)
         else:
             ctx.save_for_backward(x, weight)
         return out[:rows].reshape(*x.shape[:-1], weight.shape[0])
@@ -787,13 +669,12 @@ class _FP8LinearFunction(torch.autograd.Function):
                 dgrad=needs[0],
                 wgrad=needs[1],
                 copy_grad=not grad.is_contiguous(),
-                retain_weight_transpose=ctx.retain_weight_transpose,
             ),
         ):
             logger.debug("FP8 backward workspace exceeds available memory. Using BF16 for this projection.")
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
 
-        input_amax, weight_amax_or_transpose, sx, sw = scales
+        input_amax, weight_amax, sx, sw = scales
         # A producer's backward launch may have cast this exact gradient in flight: the bf16 the edge carried is the
         # tensor this backward received, so its pair is the cast's own output at this scale, bit for bit. The pair
         # is taken before the workspace check and the advance happens only where the cast's would have, so every
@@ -815,15 +696,10 @@ class _FP8LinearFunction(torch.autograd.Function):
                     cast_grad = F.pad(cast_grad, (0, 0, 0, padded - rows))
                 g8, g8t, sg = ctx.state.gradient.cast(cast_grad, extended=needs[1])
                 del cast_grad
-            # The transposes are the ones the forward's casts would have written, replayed at the amax they used, or
-            # the FP8 copy the forward's own cast retained.
+            # The transposes are the ones the forward's casts would have written, replayed at the amax they used.
             grad_x = None
             if needs[0]:
-                w8t = (
-                    weight_amax_or_transpose
-                    if ctx.retain_weight_transpose
-                    else cast_transposed(weight, weight_amax_or_transpose)
-                )
+                w8t = cast_transposed(weight, weight_amax)
                 grad_x = _scaled(g8, w8t.t(), sg, sw)
                 del w8t
             del g8
@@ -961,14 +837,9 @@ class FP8Linear(nn.Linear):
     """Retype an existing linear without replacing any parameters or adding checkpoint state."""
 
     fp8_backward: bool = False
-    retain_weight_transpose: bool = False
-    use_kv_cost: bool = False
-    shared_activation: SharedActivationCast | None = None
     # The share of the contraction a call multiplies in BF16 instead of FP8, the channels that carry the most output;
     # zero keeps every channel in FP8.
     outlier_share: float = 0.0
-    # Whether a split call after the first takes its channels and scales from the previous call's column abs-maxes.
-    outlier_delayed: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
@@ -981,57 +852,26 @@ class FP8Linear(nn.Linear):
         flat = x.reshape(-1, weight.shape[1])
         rows, contraction = flat.shape
         cols = weight.shape[0]
-        shared = self.shared_activation
-        reuse_input_cast = shared is not None and shared.has_cast(x)
-        retain = (
-            self.fp8_backward
-            and self.retain_weight_transpose
-            and not self.outlier_share
-            and torch.is_grad_enabled()
-            and x.requires_grad
-        )
         if not weight.is_contiguous() or not eligible(
             rows,
             contraction,
             cols,
             flat,
             fp8_backward=self.fp8_backward,
-            retain_weight_transpose=retain,
-            use_kv_cost=self.use_kv_cost,
-            reuse_input_cast=reuse_input_cast,
             outlier_share=self.outlier_share,
-            outlier_delayed=self.outlier_delayed,
             pad_rows=True,
         ):
             _declined("", rows, contraction, cols, flat, weight, self.fp8_backward, pad_rows=True)
             return F.linear(x, weight, self.bias)
         padded = _padded_rows(rows) if self.fp8_backward else rows
-        if not _workspace_fits(
-            flat,
-            _forward_bytes(
-                padded, contraction, cols, retain_weight_transpose=retain, outlier_share=self.outlier_share
-            ),
-        ):
-            if not retain or not (
-                _cost_wins(
-                    rows,
-                    contraction,
-                    cols,
-                    self.fp8_backward,
-                    use_kv_cost=self.use_kv_cost,
-                    reuse_input_cast=reuse_input_cast,
-                    launches_paid=not _LAUNCH_FREE,
-                )
-                and _workspace_fits(flat, _forward_bytes(padded, contraction, cols))
-            ):
-                logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
-                return F.linear(x, weight, self.bias)
-            retain = False
-        state = self._scales(flat, shared)
+        if not _workspace_fits(flat, _forward_bytes(padded, contraction, cols, outlier_share=self.outlier_share)):
+            logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
+            return F.linear(x, weight, self.bias)
+        state = self._scales(flat)
         if state is None:
             return F.linear(x, weight, self.bias)
         return _FP8LinearFunction.apply(  # type: ignore[return-value]
-            x, weight, state, self.fp8_backward, retain, self.outlier_share
+            x, weight, state, self.fp8_backward, self.outlier_share
         )
 
     def _operand_forward(self, operand: FP8Operand) -> torch.Tensor:
@@ -1058,7 +898,7 @@ class FP8Linear(nn.Linear):
             row8, operand.grad_edge, operand.transposed, operand.deq, weight, state, self.fp8_backward
         )
 
-    def _scales(self, like: torch.Tensor, shared: SharedActivationCast | None = None) -> FP8State | None:
+    def _scales(self, like: torch.Tensor) -> FP8State | None:
         """The projection's scaling state, created on its first eager call.
 
         ``None`` for a capture that would have to create it: the buffers would be tensors of the graph's pool, which the
@@ -1069,15 +909,8 @@ class FP8Linear(nn.Linear):
         if state is None:
             if _capturing():
                 return None
-            state = FP8State(
-                activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like), shared_activation=shared
-            )
+            state = FP8State(activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like))
             self.__dict__["_fp8_state"] = state
-        if self.outlier_share and self.outlier_delayed and state.split_columns is None:
-            # Allocated outside a capture, at the address every replay reads and writes.
-            if _capturing():
-                return None
-            state.split_columns = torch.zeros((2, self.weight.shape[1]), dtype=torch.float32, device=like.device)
         return state
 
     @classmethod
@@ -1086,93 +919,10 @@ class FP8Linear(nn.Linear):
         linear: nn.Linear,
         *,
         fp8_backward: bool,
-        retain_weight_transpose: bool = False,
-        use_kv_cost: bool = False,
-        shared_activation: SharedActivationCast | None = None,
         outlier_share: float = 0.0,
-        outlier_delayed: bool = False,
     ) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
         linear.__class__ = cls
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
-        linear.retain_weight_transpose = retain_weight_transpose  # type: ignore[union-attr]
-        linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]
-        linear.shared_activation = shared_activation  # type: ignore[union-attr]
         linear.outlier_share = outlier_share  # type: ignore[union-attr]
-        linear.outlier_delayed = outlier_delayed  # type: ignore[union-attr]
-
-
-def _weight_grad_cost_wins(rows: int, contraction: int, cols: int) -> bool:
-    flops = 2 * rows * contraction * cols
-    width_efficiency = min(contraction, cols, _FULL_RATE_WIDTH) / _FULL_RATE_WIDTH
-    # For each of the two operands, a BF16 max pass and a BF16 read plus FP8 write.
-    cast_bytes = 5 * rows * (contraction + cols)
-    fp8_time = flops / (_FP8_FLOPS * width_efficiency) + cast_bytes / _CAST_BANDWIDTH + 10 * _LAUNCH_SECONDS
-    return fp8_time <= (1 - _COST_MARGIN) * flops / _BF16_FLOPS
-
-
-def _current_transpose(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    amax = torch.empty((), dtype=torch.float32, device=x.device)
-    abs_max(x, amax)
-    return cast_transposed(x, amax), amax.clamp_min(1e-30) / E4M3_MAX
-
-
-class _FP8WeightGradFunction(torch.autograd.Function):
-    """Use FP8 only for the weight gradient of a BF16 linear."""
-
-    @staticmethod
-    def forward(ctx, x, weight):
-        ctx.save_for_backward(x, weight)
-        return F.linear(x, weight)
-
-    @staticmethod
-    def backward(ctx, grad):
-        x, weight = ctx.saved_tensors
-        cols, contraction = weight.shape
-        flat = x.reshape(-1, contraction)
-        grad = grad.reshape(-1, cols)
-        grad_x = (grad @ weight).reshape_as(x) if ctx.needs_input_grad[0] else None
-        if not ctx.needs_input_grad[1]:
-            return grad_x, None
-        copy_grad = not grad.is_contiguous()
-        if grad.is_cuda and not _workspace_fits(
-            grad, _backward_bytes(grad.shape[0], contraction, cols, dgrad=False, wgrad=True, copy_grad=copy_grad)
-        ):
-            logger.debug("FP8 weight gradient workspace exceeds available memory. Using BF16 for this projection.")
-            return grad_x, grad.t() @ flat
-        g8t, sg = _current_transpose(grad.contiguous())
-        x8t, sx = _current_transpose(flat)
-        try:
-            grad_weight = _scaled(g8t, x8t.t(), sg, sx)
-        except RuntimeError as error:
-            if not _unsupported(error):
-                raise
-            _log_decline("cuBLAS rejected the weight gradient's scaled matmul", tuple(flat.shape))
-            del g8t, x8t
-            grad_weight = grad.t() @ flat
-        return grad_x, grad_weight
-
-
-class FP8WeightGradLinear(FP8Linear):
-    """Keep logits and the input gradient in BF16 while quantizing the weight-gradient operands."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        weight = self.weight
-        if (
-            fp8_warmup()
-            or self.bias is not None
-            or not weight.requires_grad
-            or weight.dtype != torch.bfloat16
-            or not x.is_cuda
-        ):
-            return F.linear(x, weight, self.bias)
-        cols, contraction = weight.shape
-        flat = x.reshape(-1, contraction)
-        rows = flat.shape[0]
-        if _supports_scaled_mm(rows, contraction, cols, flat, backward=True) and _weight_grad_cost_wins(
-            rows, contraction, cols
-        ):
-            return _FP8WeightGradFunction.apply(x, weight)  # type: ignore[return-value]
-        _declined("the tied head's weight gradient: ", rows, contraction, cols, flat, weight, True, pad_rows=False)
-        return F.linear(x, weight, self.bias)

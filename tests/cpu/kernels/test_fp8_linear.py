@@ -150,91 +150,6 @@ def test_the_backward_replays_the_forward_scales_without_saving_fp8_operands(mon
     torch.testing.assert_close(torch.tensor(replayed[1][1]), x.abs().amax().float())
 
 
-def test_retaining_the_weight_transpose_matches_recasting(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    rng = torch.Generator().manual_seed(23)
-    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
-    recast = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False)
-    expected = torch.autograd.grad(recast, (x, w), g)
-    real = fp8_linear.cast_transposed
-
-    def record(operand, amax):
-        assert operand.shape == x.shape
-        return real(operand, amax)
-
-    monkeypatch.setattr(fp8_linear, "cast_transposed", record)
-    retained = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, True)
-    torch.testing.assert_close(retained, recast, rtol=0, atol=0)
-    for actual, reference in zip(torch.autograd.grad(retained, (x, w), g), expected, strict=True):
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-    assert fp8_linear._forward_bytes(16, 32, 48, retain_weight_transpose=True) == (
-        fp8_linear._forward_bytes(16, 32, 48) + w.numel()
-    )
-
-
-def test_sibling_projections_share_cast_and_match_independent_delayed_scales(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    rng = torch.Generator().manual_seed(29)
-    owner = nn.Module()
-    shared = fp8_linear.SharedActivationCast(owner)
-    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16)
-    weights = [torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True) for _ in range(2)]
-    independent = [_state(x) for _ in weights]
-    grouped = [_state(x) for _ in weights]
-    for state in grouped:
-        state.shared_activation = shared
-    owner.forward = lambda value: tuple(
-        fp8_linear._FP8LinearFunction.apply(value, w, state, True) for w, state in zip(weights, grouped, strict=True)
-    )
-    for factor in (4, 1, 2):
-        value = (x * factor).requires_grad_()
-        expected = tuple(
-            fp8_linear._FP8LinearFunction.apply(value, w, state, True)
-            for w, state in zip(weights, independent, strict=True)
-        )
-        with monkeypatch.context() as context:
-            calls = []
-            real = fp8_linear._DelayedScale.cast
-
-            def count(self, *args, **kwargs):
-                calls.append(self)
-                return real(self, *args, **kwargs)
-
-            context.setattr(fp8_linear._DelayedScale, "cast", count)
-            actual = owner(value)
-        assert len(calls) == 1
-        assert shared.source is None and shared.result is None
-        for result, reference in zip(actual, expected, strict=True):
-            torch.testing.assert_close(result, reference, rtol=0, atol=0)
-        reference_grads = torch.autograd.grad(sum(y.float().sum() for y in expected), (value, *weights))
-        results = torch.autograd.grad(sum(y.float().sum() for y in actual), (value, *weights))
-        for result, reference in zip(results, reference_grads, strict=True):
-            torch.testing.assert_close(result, reference, rtol=0, atol=0)
-
-
-def test_weight_gradient_mode_preserves_logits_and_input_gradient(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    rng = torch.Generator().manual_seed(31)
-    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn(151936, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    g = torch.randn(16, 151936, generator=rng, dtype=torch.bfloat16)
-    expected = F.linear(x, w)
-    expected_x, expected_w = torch.autograd.grad(expected, (x, w), g)
-    actual = fp8_linear._FP8WeightGradFunction.apply(x, w)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert _scaled_mm.calls == []
-    actual_x, actual_w = torch.autograd.grad(actual, (x, w), g)
-    assert _scaled_mm.calls == [(151936, 32, 16)]
-    torch.testing.assert_close(actual_x, expected_x, rtol=0, atol=0)
-    error = (actual_w.float() - expected_w.float()).norm() / expected_w.float().norm()
-    assert error < 0.1
-
-
 def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
     def rejected(*args, **kwargs):
         raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
@@ -308,16 +223,10 @@ def test_a_replayed_run_prices_a_cast_as_kernels_and_not_as_launches(monkeypatch
         assert fp8_linear.eligible(1024, 2560, 9728, x)
         assert fp8_linear.eligible(1024, 2560, 4096, x)
         assert fp8_linear.eligible(1024, 9728, 2560, x)
-        assert not fp8_linear.eligible(1024, 2560, 1024, x), "the 1024 column kv pair misses on its GEMM rate"
+        assert not fp8_linear.eligible(1024, 2560, 1024, x), "a 1024 column projection misses on its GEMM rate"
     finally:
         fp8_linear.set_launch_free(False)
     assert not fp8_linear.launch_free() and not fp8_linear.eligible(1024, 2560, 9728, x)
-
-
-def test_narrow_projection_cost_uses_the_measured_kv_rate():
-    assert not fp8_linear._cost_wins(4096, 2560, 1024, True, use_kv_cost=True)
-    assert fp8_linear._cost_wins(16384, 2560, 1024, True, use_kv_cost=True)
-    assert not fp8_linear._cost_wins(16384, 2560, 1024, True)
 
 
 def test_a_device_without_the_scaled_matmul_is_declined():
@@ -564,33 +473,6 @@ def test_a_forward_alone_pads_nothing(monkeypatch):
     assert _scaled_mm.calls == [(3000, 48, 32)]
 
 
-def test_a_sibling_that_reuses_the_shared_cast_does_not_pad_again(monkeypatch):
-    """The first sibling pads the input and caches the cast at the padded count; the others read it."""
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    pads = []
-    real_pad = F.pad
-    monkeypatch.setattr(fp8_linear.F, "pad", lambda *a, **k: pads.append(a[0].shape) or real_pad(*a, **k))
-    rng = torch.Generator().manual_seed(47)
-    x = torch.randn(40, 32, generator=rng, dtype=torch.bfloat16)
-    weights = [torch.randn(48, 32, generator=rng, dtype=torch.bfloat16) for _ in range(2)]
-    owner = nn.Module()
-    shared = fp8_linear.SharedActivationCast(owner)
-    shared.active = True
-    states = [
-        fp8_linear.FP8State(
-            activation=fp8_linear._DelayedScale.like(x),
-            gradient=fp8_linear._DelayedScale.like(x),
-            shared_activation=shared,
-        )
-        for _ in weights
-    ]
-    outputs = [fp8_linear._FP8LinearFunction.apply(x, w, s, True) for w, s in zip(weights, states, strict=True)]
-    assert [tuple(o.shape) for o in outputs] == [(40, 48), (40, 48)]
-    assert pads == [torch.Size([40, 32])], "one padded copy of the input for both siblings"
-    assert _scaled_mm.calls == [(48, 48, 32), (48, 48, 32)]
-
-
 def _outlier_inputs(rows, contraction=16, cols=8, outliers=(3,)):
     """Small integers an E4M3 grid holds exactly at the abs-max of the ordinary channels, with a few channels three
     orders of magnitude above them. The outliers' weights are small, so the product of the rest is not swamped in the
@@ -665,7 +547,7 @@ def test_a_split_call_at_an_unaligned_count_pads_its_gemms_and_drops_the_tail(mo
     x = (x.float() + 0.01 * torch.randn(100, 64, generator=rng)).bfloat16().requires_grad_()
     w = w.requires_grad_()
     g = torch.randn(100, 48, generator=rng, dtype=torch.bfloat16)
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     assert y.shape == (100, 48) and dx.shape == (100, 64) and dw.shape == (48, 64)
     assert _scaled_mm.calls == [(112, 48, 64), (112, 64, 48), (48, 64, 112)]
@@ -683,7 +565,7 @@ def test_the_split_backward_quantizes_at_the_whole_abs_maxes(monkeypatch):
     x = (x.float() + 0.01 * torch.randn(32, 64, generator=rng)).bfloat16().requires_grad_()
     w = w.requires_grad_()
     g = torch.randn(32, 48, generator=rng, dtype=torch.bfloat16)
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     assert [call[1:] for call in _scaled_mm.calls] == [(48, 64), (64, 48), (48, 64)] or len(_scaled_mm.calls) == 3
     ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
@@ -720,6 +602,8 @@ def test_a_split_projection_is_priced_above_the_same_projection_without_it():
     plain = fp8_linear._cost_wins(2048, 2560, 9728, True)
     assert plain and not fp8_linear._cost_wins(2048, 2560, 9728, True, outlier_share=0.5)
     assert fp8_linear._cost_wins(16384, 2560, 9728, True, outlier_share=0.01)
+    assert not fp8_linear._cost_wins(3200, 2560, 4096, True, outlier_share=0.0016)
+    assert fp8_linear._cost_wins(3200, 2560, 4096, True)
     assert fp8_linear._forward_bytes(4096, 2560, 9728, outlier_share=0.01) > fp8_linear._forward_bytes(
         4096, 2560, 9728
     )
@@ -793,7 +677,7 @@ def test_the_split_stays_within_the_fp8_error_of_the_bf16_linear(monkeypatch, ro
     x = x.requires_grad_()
     w = torch.randn(cols, contraction, generator=rng).bfloat16().requires_grad_()
     g = torch.randn(rows, cols, generator=rng).bfloat16()
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     reference = F.linear(x, w)
     ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)
@@ -816,7 +700,7 @@ def test_the_split_reads_no_scalar_to_the_host(monkeypatch):
     x, w = _outlier_inputs(32, contraction=64, outliers=(5, 40))
     x.requires_grad_()
     with Record():
-        out = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+        out = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     assert out.shape == (32, 8)
     assert {"topk", "index_select", "index_fill_", "addmm_"} <= set(seen)
     host_reads = {"_local_scalar_dense", "item", "nonzero", "equal", "is_nonzero", "masked_select", "unique"}
@@ -845,7 +729,7 @@ def test_a_split_call_neither_reads_nor_moves_the_delayed_scale(monkeypatch):
     x, w = _outlier_inputs(32, contraction=64, outliers=(5,))
     state = _state(x)
     before = (state.activation.amax.clone(), state.activation.next_amax.clone())
-    fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
+    fp8_linear._FP8LinearFunction.apply(x, w, state, True, 0.01)
     assert torch.equal(state.activation.amax, before[0]) and torch.equal(state.activation.next_amax, before[1])
 
 
@@ -858,215 +742,12 @@ def test_a_rejected_split_call_declines_to_the_bf16_linear_and_its_gradients(mon
     x = torch.randn(20, 64, generator=rng).bfloat16().requires_grad_()
     w = torch.randn(16, 64, generator=rng).bfloat16().requires_grad_()
     g = torch.randn(20, 16, generator=rng).bfloat16()
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     reference = F.linear(x, w)
     ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)
     for actual, expected in ((y, reference), (dx, ref_dx), (dw, ref_dw)):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def _delayed_state(x, width):
-    state = _state(x)
-    state.split_columns = torch.zeros(2, width)
-    return state
-
-
-def _distinct(rows, contraction=64, outliers=(5, 40), seed=0):
-    """The outlier inputs with every channel's score its own: ``topk`` breaks a tie either way on a device, so a test
-    that compares the delayed choice with the exact one needs none. Retries the noise until no two scores are equal."""
-    x, w = _outlier_inputs(rows, contraction=contraction, outliers=outliers)
-    for attempt in range(100):
-        rng = torch.Generator().manual_seed(seed + 1000 * attempt)
-        columns = torch.arange(contraction)
-        noisy = (x.float() * (1 + 0.03 * columns) + 0.01 * torch.randn(x.shape, generator=rng)).bfloat16()
-        scaled = (w.float() * (1 + 0.017 * torch.randperm(contraction, generator=rng))).bfloat16()
-        scores = noisy.abs().amax(dim=0).float() * scaled.abs().amax(dim=0).float()
-        if scores.unique().numel() == contraction:
-            return noisy, scaled
-    raise AssertionError("no tie free noise found")
-
-
-def test_the_first_call_of_a_delayed_split_is_the_exact_split_bit_for_bit_and_measures_the_columns(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    x, w = _distinct(32, seed=1)
-    state = _delayed_state(x, 64)
-    delayed = fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-    exact = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False, False, 0.01)
-    assert torch.equal(delayed, exact)
-    assert state.split_primed
-    assert torch.equal(state.split_columns[0], x.abs().amax(dim=0).float())
-    assert torch.equal(state.split_columns[1], w.abs().amax(dim=0).float())
-
-
-def test_a_second_call_on_the_same_operands_is_the_exact_split_again(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    x, w = _distinct(32, seed=2)
-    state = _delayed_state(x, 64)
-    outputs = [fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01) for _ in range(3)]
-    exact = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False, False, 0.01)
-    assert all(torch.equal(out, exact) for out in outputs)
-    assert torch.equal(state.split_columns[0], x.abs().amax(dim=0).float())
-
-
-def test_a_second_call_multiplies_the_channels_the_first_call_measured(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    chosen = []
-    real = fp8_linear.cast_split
-
-    def record(x, amax, slots, index, colmax):
-        chosen.append(sorted(index.tolist()))
-        return real(x, amax, slots, index, colmax)
-
-    monkeypatch.setattr(fp8_linear, "cast_split", record)
-    first, w = _distinct(32, outliers=(5,), seed=3)
-    second, _ = _distinct(32, outliers=(40,), seed=3)
-    state = _delayed_state(first, 64)
-    fp8_linear._FP8LinearFunction.apply(first, w, state, False, False, 0.01)
-    fp8_linear._FP8LinearFunction.apply(second, w, state, False, False, 0.01)
-    fp8_linear._FP8LinearFunction.apply(second, w, state, False, False, 0.01)
-    assert chosen[0] == chosen[1] and 5 in chosen[0] and 40 not in chosen[0]
-    assert 40 in chosen[2], "the third call chooses from what the second measured"
-    # the stale choice costs accuracy, never correctness: every channel set is an exact split
-    reference = F.linear(second, w).float()
-    stale = fp8_linear._FP8LinearFunction.apply(second, w, _delayed_state(first, 64), False, False, 0.01)
-    assert (stale.float() - reference).norm() / reference.norm() < 0.2
-
-
-def test_a_delayed_call_reads_no_column_of_its_own_operands_and_no_scalar_on_the_host(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    x, w = _distinct(32, seed=5)
-    state = _delayed_state(x, 64)
-    fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-
-    def refuse(*args, **kwargs):
-        raise AssertionError("a delayed call chooses from the previous call's measurements")
-
-    seen = []
-
-    class Record(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            seen.append(func.overloadpacket.__name__)
-            return func(*args, **(kwargs or {}))
-
-    monkeypatch.setattr(fp8_linear, "column_amax", refuse)
-    monkeypatch.setattr(torch.Tensor, "topk", refuse)
-    with Record():
-        fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
-    host_reads = {"_local_scalar_dense", "item", "nonzero", "equal", "is_nonzero", "masked_select", "unique", "topk"}
-    assert not host_reads & set(seen)
-    assert "addmm_" in seen and "sort" in seen
-
-
-def test_a_delayed_forward_is_deterministic_and_keeps_its_state_at_one_address(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    inputs = [_distinct(32, outliers=(c,), seed=c)[0] for c in (5, 40, 11, 5)]
-    w = _distinct(32, outliers=(5,), seed=5)[1]
-    runs = []
-    for _ in range(2):
-        state = _delayed_state(inputs[0], 64)
-        address = state.split_columns.data_ptr()
-        runs.append([fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01) for x in inputs])
-        assert state.split_columns.data_ptr() == address
-    assert all(torch.equal(a, b) for a, b in zip(*runs, strict=True))
-
-
-def test_a_capture_replays_the_same_state_and_never_primes_a_state_it_could_not_have_measured(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    x, w = _distinct(32, seed=6)
-    state = _delayed_state(x, 64)
-    monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
-    inside = fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-    assert not state.split_primed and state.split_columns.any(), "an unprimed capture runs the exact call and records"
-    monkeypatch.setattr(fp8_linear, "_capturing", lambda: False)
-    fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-    assert state.split_primed
-    monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
-    address = state.split_columns.data_ptr()
-    replayed = fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-    assert state.split_columns.data_ptr() == address and torch.equal(replayed, inside)
-
-
-def test_the_delayed_backward_quantizes_at_the_whole_abs_maxes_it_measured(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    rng = torch.Generator().manual_seed(3)
-    x, w = _outlier_inputs(32, contraction=64, cols=48, outliers=(5,))
-    x = (x.float() + 0.01 * torch.randn(32, 64, generator=rng)).bfloat16().requires_grad_()
-    w = w.requires_grad_()
-    g = torch.randn(32, 48, generator=rng, dtype=torch.bfloat16)
-    state = _delayed_state(x, 64)
-    fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
-    amaxes = []
-    real = fp8_linear.cast_transposed
-    monkeypatch.setattr(fp8_linear, "cast_transposed", lambda t, amax: amaxes.append(float(amax)) or real(t, amax))
-    y = fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
-    dx, dw = torch.autograd.grad(y, (x, w), g)
-    assert amaxes == [pytest.approx(float(w.detach().abs().amax())), pytest.approx(float(x.detach().abs().amax()))]
-    ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
-    for actual, expected in ((dx, ref_dx), (dw, ref_dw)):
-        assert (actual.float() - expected.float()).norm() / expected.float().norm() < 0.1
-
-
-def test_a_rejected_delayed_split_declines_to_the_bf16_linear_and_its_gradients(monkeypatch):
-    rng = torch.Generator().manual_seed(4)
-    x = torch.randn(20, 64, generator=rng).bfloat16().requires_grad_()
-    w = torch.randn(16, 64, generator=rng).bfloat16().requires_grad_()
-    g = torch.randn(20, 16, generator=rng).bfloat16()
-    state = _delayed_state(x, 64)
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
-
-    def refuse(*args, **kwargs):
-        raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
-
-    monkeypatch.setattr(torch, "_scaled_mm", refuse)
-    y = fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
-    dx, dw = torch.autograd.grad(y, (x, w), g)
-    reference = F.linear(x, w)
-    ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)
-    for actual, expected in ((y, reference), (dx, ref_dx), (dw, ref_dw)):
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_a_delayed_split_cuts_the_forward_error_of_an_outlier_heavy_input_like_the_exact_one(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    rng = torch.Generator().manual_seed(9)
-    x = torch.randn(256, 512, generator=rng)
-    x[:, [7, 300]] *= 400.0
-    w = torch.randn(128, 512, generator=rng)
-    x, w = x.bfloat16(), w.bfloat16()
-    reference = F.linear(x, w).float()
-
-    def error(out):
-        return float((out.float() - reference).norm() / reference.norm())
-
-    state = _delayed_state(x, 512)
-    first = fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-    second = fp8_linear._FP8LinearFunction.apply(x, w, state, False, False, 0.01)
-    plain = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
-    assert torch.equal(first, second) and error(second) < 0.6 * error(plain)
-
-
-def test_the_scales_of_a_delayed_projection_hold_its_columns_and_a_capture_cannot_create_them(monkeypatch):
-    like = torch.randn(16, 64).bfloat16()
-    linear = nn.Linear(64, 32, bias=False).bfloat16()
-    fp8_linear.FP8Linear.convert_(linear, fp8_backward=True, outlier_share=0.01, outlier_delayed=True)
-    monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
-    assert linear._scales(like) is None
-    monkeypatch.setattr(fp8_linear, "_capturing", lambda: False)
-    state = linear._scales(like)
-    assert state.split_columns.shape == (2, 64) and state.split_columns.dtype == torch.float32
-    assert linear._scales(like).split_columns is state.split_columns
-    plain = nn.Linear(64, 32, bias=False).bfloat16()
-    fp8_linear.FP8Linear.convert_(plain, fp8_backward=True, outlier_share=0.01)
-    assert plain._scales(like).split_columns is None
-
-
-def test_a_delayed_split_is_priced_below_the_split_that_reads_its_own_operands():
-    assert not fp8_linear._cost_wins(3200, 2560, 4096, True, outlier_share=0.0016)
-    assert fp8_linear._cost_wins(3200, 2560, 4096, True, outlier_share=0.0016, outlier_delayed=True)
-    assert fp8_linear._cost_wins(16384, 2560, 9728, True, outlier_share=0.0016, outlier_delayed=True)
-    assert fp8_linear._cost_wins(3200, 2560, 4096, True)
 
 
 @pytest.fixture

@@ -90,10 +90,6 @@ class _DeferredTable(dict):
         self._ensure()
         super().__setitem__(key, value)
 
-    def __delitem__(self, key) -> None:
-        self._ensure()
-        super().__delitem__(key)
-
     def __contains__(self, key) -> bool:
         self._ensure()
         return super().__contains__(key)
@@ -102,18 +98,6 @@ class _DeferredTable(dict):
         self._ensure()
         return super().__iter__()
 
-    def __len__(self) -> int:
-        self._ensure()
-        return super().__len__()
-
-    def __eq__(self, other) -> bool:
-        self._ensure()
-        return super().__eq__(other)
-
-    def __repr__(self) -> str:
-        self._ensure()
-        return super().__repr__()
-
     def get(self, key, default=None):
         self._ensure()
         return super().get(key, default)
@@ -121,10 +105,6 @@ class _DeferredTable(dict):
     def keys(self):
         self._ensure()
         return super().keys()
-
-    def values(self):
-        self._ensure()
-        return super().values()
 
     def items(self):
         self._ensure()

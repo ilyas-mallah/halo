@@ -71,7 +71,6 @@ from halo.model_loading.fp8_decoder import (
     fp8_capability_reason,
     fp8_decline_reasons,
     install_fp8_linears,
-    install_fp8_tied_head,
 )
 from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
@@ -393,17 +392,13 @@ def main():
     )
     parallelism_config = context.parallelism_config
     fp8_group = args.sft_fp8_linears
-    fp8_kv = args.sft_fp8_kv
-    fp8_head = args.sft_fp8_tied_head
-    if fp8_group != "off" or fp8_kv or fp8_head != "off":
+    if fp8_group != "off":
         auto_fp8 = fp8_group == "auto"
         # Automatic selection is the run saying "use FP8 where this run can": it declines to BF16 where an explicit
         # request would be an error.
-        asked = not auto_fp8 or fp8_kv or fp8_head != "off"
+        asked = not auto_fp8
         if fp8_group not in ("auto", "attention", "mlp", "all") or args.sft_fp8_backward not in ("bf16", "fp8"):
             raise ValueError(f"Unknown SFT FP8 group or backward precision: {fp8_group!r}, {args.sft_fp8_backward!r}.")
-        if fp8_head not in ("off", "all", "wgrad"):
-            raise ValueError(f"Unknown SFT FP8 tied head mode: {fp8_head!r}.")
         capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
         declined = fp8_decline_reasons(
             capability=capability,
@@ -423,8 +418,6 @@ def main():
             # projections' own gate declines on the same capability, so a config written for a Hopper GPU still trains.
             logger.warning("SFT FP8 declined. Training in BF16: %s.", "; ".join(declined))
             fp8_group = "off"
-            fp8_kv = False
-            fp8_head = "off"
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.
         args.tree_full_attention = resolve_tree_full_form(checkpoint_config, planned_attn, args.tree_full_attention)
@@ -503,26 +496,17 @@ def main():
     mark_startup_phase("weights")
     model = policy.model
     converted = 0
-    if fp8_group != "off" or fp8_kv:
+    if fp8_group != "off":
         converted = install_fp8_linears(
             model,
             fp8_group,
             fp8_backward=args.sft_fp8_backward == "fp8",
-            retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
-            include_boundary_blocks=args.sft_fp8_boundary_blocks,
-            include_kv=fp8_kv,
-            share_activation_cast=args.sft_fp8_share_activation_cast,
             outlier_share=args.sft_fp8_outlier_share,
             outlier_roles=args.sft_fp8_outlier_roles,
-            outlier_delayed=args.sft_fp8_outlier_delayed,
-            exact_projections=args.sft_fp8_exact_projections,
         )
         if converted:
             logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
-    if fp8_head != "off":
-        install_fp8_tied_head(model, fp8_backward=args.sft_fp8_backward == "fp8", weight_grad_only=fp8_head == "wgrad")
-        logger.info("Using FP8 for the tied output head in %s mode.", fp8_head)
-    if fp8_group != "off" or fp8_kv or fp8_head != "off":
+    if fp8_group != "off":
         install_fp8_gemm_plans()
     # The table names Qwen3-4B's decoder shapes, so another family asks for nothing and loads as it did.
     if getattr(model.config, "model_type", None) == "qwen3":

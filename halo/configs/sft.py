@@ -338,25 +338,6 @@ class SFTScriptArguments(
         metadata={"help": "Backward GEMM precision for projections selected by sft_fp8_linears."},
     )
 
-    sft_fp8_retain_weight_transpose: bool = field(
-        default=False,
-        metadata={"help": "Keep one FP8 weight layout per selected projection for backward to avoid recasting it."},
-    )
-
-    sft_fp8_boundary_blocks: bool = field(
-        default=False,
-        metadata={"help": "Include the first and last decoder blocks in the selected FP8 projection groups."},
-    )
-
-    sft_fp8_kv: bool = field(
-        default=False,
-        metadata={"help": "Use the measured narrow projection cost model for K and V in the selected decoder blocks."},
-    )
-    sft_fp8_tied_head: Literal["off", "all", "wgrad"] = field(
-        default="off",
-        metadata={"help": "FP8 on the tied output head, either all selected GEMMs or just the weight gradient."},
-    )
-
     sft_fp8_outlier_share: float = field(
         default=0.0016,
         metadata={
@@ -373,30 +354,12 @@ class SFTScriptArguments(
             "none. Applies only with a non zero sft_fp8_outlier_share."
         },
     )
-    sft_fp8_outlier_delayed: bool = field(
-        default=False,
-        metadata={
-            "help": "A split FP8 call after a projection's first takes its channels and both scales from the previous "
-            "call's column abs-maxes, which the casts measure, instead of reading the operands again: no column "
-            "reduction or gather, one compact copy in the cast. The first call stays exact. Off until a GPU run has "
-            "captured it inside the step graph."
-        },
-    )
     sft_fp8_warmup_steps: int = field(
         default=1,
         metadata={
             "help": "Steps run in bf16 before the FP8 linears arm: step 1 has no delayed amax history and its FP8 "
             "forward is primed from the tensor itself; 0 arms FP8 from step 1"
         },
-    )
-    sft_fp8_exact_projections: list[str] = field(
-        default_factory=list,
-        metadata={"help": "Projection names (for example o_proj) that stay BF16 in every block."},
-    )
-
-    sft_fp8_share_activation_cast: bool = field(
-        default=False,
-        metadata={"help": "Share the FP8 input cast between sibling Qwen3 projections that read the same activation."},
     )
 
     # SFT does not generate during eval by default (the preference/GRPO trainers do).
