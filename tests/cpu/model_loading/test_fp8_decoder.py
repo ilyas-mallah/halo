@@ -4,7 +4,7 @@ from torch import nn
 from transformers import MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from halo.configs.sft import SFTScriptArguments
-from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear
+from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear, outlier_channels
 from halo.model_loading.fp8_decoder import (
     fp8_capability_reason,
     fp8_decline_reasons,
@@ -191,10 +191,20 @@ def test_the_split_refuses_what_it_cannot_do(kwargs, match):
         install_fp8_linears(model, "all", fp8_backward=True, **kwargs)
 
 
-def test_sft_splits_one_percent_of_the_channels_by_default():
+def test_sft_splits_the_few_channels_the_probe_measured_by_default():
     fields = SFTScriptArguments.__dataclass_fields__
-    assert fields["sft_fp8_outlier_share"].default == 0.01
+    assert fields["sft_fp8_outlier_share"].default == 0.0016
     assert fields["sft_fp8_exact_projections"].default_factory() == []
+
+
+@pytest.mark.parametrize(
+    ("role", "contraction", "channels"),
+    [("q_proj", 2560, 8), ("o_proj", 4096, 8), ("gate_proj", 2560, 8), ("up_proj", 2560, 8), ("down_proj", 9728, 16)],
+)
+def test_the_default_share_is_the_channel_count_the_probe_measured_at_each_qwen3_4b_width(role, contraction, channels):
+    """The probe's share of 0.0016 (``split_sweep``, ``per_role`` channels): 8 channels, 16 at the intermediate width."""
+    share = SFTScriptArguments.__dataclass_fields__["sft_fp8_outlier_share"].default
+    assert outlier_channels(contraction, share) == channels
 
 
 @pytest.mark.parametrize("share", [-0.1, 1.0, float("nan"), True])

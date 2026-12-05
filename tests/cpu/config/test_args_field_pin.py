@@ -171,7 +171,7 @@ _EXPECTED = {
         "sft_fp8_exact_projections": "factory:[]",
         "sft_fp8_kv": "False",
         "sft_fp8_linears": "'auto'",
-        "sft_fp8_outlier_share": "0.01",
+        "sft_fp8_outlier_share": "0.0016",
         "sft_fp8_retain_weight_transpose": "False",
         "sft_fp8_share_activation_cast": "False",
         "sft_fp8_tied_head": "'off'",

@@ -356,7 +356,7 @@ class SFTScriptArguments(
     )
 
     sft_fp8_outlier_share: float = field(
-        default=0.01,
+        default=0.0016,
         metadata={
             "help": "Share of each FP8 projection's input channels multiplied in BF16 inside the FP8 call: the ones "
             "carrying the most output, chosen from the call's own operands. Zero keeps every channel in FP8."
