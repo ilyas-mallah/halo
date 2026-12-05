@@ -230,3 +230,7 @@ def test_a_real_two_rank_fsdp2_step_takes_the_same_gradients_with_the_agreement_
             assert verdict["skip_count"] == 0 and verdict["skip_equal"], where
             assert verdict["unmarked_count"] == verdict["base_count"] and verdict["unmarked_equal"], where
             assert verdict["deviating_count"] > 0 and verdict["deviating_equal"], where
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

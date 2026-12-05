@@ -121,3 +121,7 @@ def test_a_built_mistral4_model_runs_every_norm_native_and_keeps_its_logits():
     assert got.dtype == want.dtype and got.shape == want.shape
     scale = want.abs().max().item()
     assert (got - want).abs().max().item() <= 0.05 * scale
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

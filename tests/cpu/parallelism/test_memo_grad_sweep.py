@@ -206,3 +206,7 @@ def test_switching_on_is_loud_once(monkeypatch, caplog):
             trainer.step(seed)
     lines = [record for record in caplog.records if MEMO_GRAD_SWEEP_ENV in record.getMessage()]
     assert len(lines) == 1 and "classifies the model's parameters once" in lines[0].getMessage()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
