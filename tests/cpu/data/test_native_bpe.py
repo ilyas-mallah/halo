@@ -166,9 +166,9 @@ def test_builds_started_ahead_leave_their_files_to_the_encoder(monkeypatch, tmp_
     native = native_bpe.build_native_bpe(backend, source=str(folder))
     stock = [t for row in backend.encode_batch(_TEXTS, add_special_tokens=False) for t in row.ids]
     assert native.encode(_TEXTS, None, None, None)[1].tolist() == stock
-    lines = capfd.readouterr().err
-    assert lines.count('"reason": "built"') == 1, "the library is built once, by the build ahead"
-    assert lines.count('"reason": "reused"') == 1, "the encoder reuses it"
+    lines = [line for line in capfd.readouterr().err.splitlines() if '"key": "native_bpe"' in line]  # the packer builds beside it
+    assert sum('"reason": "built"' in line for line in lines) == 1, "the library is built once, by the build ahead"
+    assert sum('"reason": "reused"' in line for line in lines) == 1, "the encoder reuses it"
     assert len(list((tmp_path / "halo-compiled").glob("native_bpe-*/tables-*.npz"))) == 1, "the check saves its own"
 
 
