@@ -242,3 +242,7 @@ def test_a_header_edited_after_the_load_is_checked_against_the_file_as_before(st
     assert encoded is not None and tokenizer.backend_tokenizer.loaded, "the full tokenizer made the tables' check"
     expected = [[*row[:63], reference.eos_token_id] for row in reference(texts)["input_ids"]]
     assert encoded[0]["input_ids"].to_pylist() == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
