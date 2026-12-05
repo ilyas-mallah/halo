@@ -28,7 +28,6 @@ from halo.distributed.fsdp import (
     mixed_precision_policy,
 )
 from halo.distributed.grad_reduce import finish_async_grad_reduces
-from halo.models.attention.mistral4_query_scale import install_query_scale_skip, positions_below
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.remainder_master import REMAINDER_KEY, is_remainder_master
@@ -123,10 +122,9 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
         assert marked == sum(p.numel() for p in experts) and all(is_remainder_master(p) for p in experts)
         gate = install_mistral4_split_checkpoint(model, RETENTION_BUDGET_BYTES)
         assert gate is not None
-        installed = install_query_scale_skip()
     else:
         assert marked == 0 and all(p.dtype == torch.float32 for p in experts)
-        installed, gate = False, None
+        gate = None
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     wrap_lines: list[str] = []
 
@@ -148,8 +146,7 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
     losses, norms = [], []
     for step in range(STEPS):
         ids, positions = _batch(rank, step)
-        kwargs = positions_below(positions.max().item() + 1) if installed else {}
-        logits = model(input_ids=ids, position_ids=positions, use_cache=False, **kwargs).logits
+        logits = model(input_ids=ids, position_ids=positions, use_cache=False).logits
         loss = logits.float().square().mean()
         loss.backward()
         # The trainer's sweep: finish the asynchronous hook reduces first, then average what the hooks left alone.
@@ -175,7 +172,6 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
     record = {
         "losses": losses,
         "norms": norms,
-        "query_scale_skip": installed,
         "async_reduces": len(reduces),
         "retained_layers": gate.retained_layers if gate is not None else 0,
         "wrap_lines": wrap_lines,
@@ -205,7 +201,6 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
         # Each lever took its own path on the on run and none on the off run.
         assert on[rank]["async_reduces"] > 0 and off[rank]["async_reduces"] == 0
         assert on[rank]["retained_layers"] == 2 and off[rank]["retained_layers"] == 0
-        assert on[rank]["query_scale_skip"] and not off[rank]["query_scale_skip"]
         if fsdp:
             # The two FSDP switches each said what they did at the wrap: scheduled or armed, never silent.
             said = " | ".join(on[rank]["wrap_lines"])
