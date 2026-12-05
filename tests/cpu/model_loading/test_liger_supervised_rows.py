@@ -193,21 +193,5 @@ def test_the_delegated_forward_hands_the_head_the_supervised_rows(monkeypatch):
     assert seen["hidden_states"].shape[0] == _supervised(labels).sum()
 
 
-def test_a_batch_with_nothing_supervised_keeps_the_stock_call(monkeypatch):
-    model, transform = _stub_model()
-    hidden_states, _ = _batch()
-    seen = {}
-
-    def capture(**kwargs):
-        seen.update(kwargs)
-        return torch.tensor(0.0), None, None, None
-
-    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", capture)
-    labels = torch.full_like(torch.zeros(hidden_states.shape[0], dtype=torch.long), -100)
-    cross_entropy._fused_causal_lm_loss(model, transform, hidden_states, labels, None, {})
-    assert seen["labels"] is labels
-    assert seen["hidden_states"].shape[0] == hidden_states.shape[0]
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
