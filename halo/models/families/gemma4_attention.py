@@ -82,9 +82,11 @@ def warm_exact_rotary(model: torch.nn.Module) -> None:
 
 def apply_gemma4_attention_patches() -> None:
     """Idempotent. Replace the module's ``apply_rotary_pos_emb`` with the form that takes the kernel and falls back to
-    upstream's; a moved upstream signature raises."""
+    upstream's; a moved upstream signature raises. The kernel warm-up registers only with the switch on at load, so
+    a load without it leaves the warm-up registry as it was."""
     upstream = gemma4_modeling.apply_rotary_pos_emb
     if not getattr(upstream, _PATCHED_ATTR, False):
         verify_upstream_parameters(upstream, _ROTARY_PARAMETERS, "apply_gemma4_attention_patches")
         gemma4_modeling.apply_rotary_pos_emb = _build_rotary(upstream)
-    register_kernel_warmup(warm_exact_rotary)
+    if uses_fused_qkv():
+        register_kernel_warmup(warm_exact_rotary)
