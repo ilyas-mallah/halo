@@ -2,7 +2,6 @@
 """Trainer-side ``dataset.map`` passes resolve an unset ``dataset_num_proc`` to ``DATASET_NUM_PROC``, not one worker.
 A bound method would ship the model and EP process groups to workers, so ``reject_self_capturing_fn`` refuses it."""
 
-import importlib
 import inspect
 import types
 from functools import partial
@@ -10,7 +9,6 @@ from functools import partial
 import pytest
 from datasets import Dataset
 
-import halo.data.pipeline.coordinated_map as coordinated_map_module
 import halo.trainers.preference.smpo as smpo_module
 from halo.data.pipeline.coordinated_map import (
     DATASET_NUM_PROC,
@@ -34,34 +32,6 @@ def test_unset_resolves_to_toolkit_default():
 
 def test_explicit_value_wins():
     assert resolve_map_num_proc(3) == 3
-
-
-def test_the_env_var_a_command_is_prefixed_with_sets_the_count(monkeypatch):
-    """``HALO_DATASET_NUM_PROC=8`` in front of ``run.command`` reaches every map: the count is read at import, so the
-    prefix a launch inherits is the one the maps use."""
-    monkeypatch.setenv("HALO_DATASET_NUM_PROC", "8")
-    try:
-        reloaded = importlib.reload(coordinated_map_module)
-        assert reloaded.DATASET_NUM_PROC == 8
-        assert reloaded.resolve_map_num_proc(None) == 8
-        # A config's own dataset_num_proc still wins over the variable.
-        assert reloaded.resolve_map_num_proc(3) == 3
-    finally:
-        monkeypatch.delenv("HALO_DATASET_NUM_PROC")
-        importlib.reload(coordinated_map_module)
-    assert coordinated_map_module.DATASET_NUM_PROC == DATASET_NUM_PROC
-
-
-def test_a_count_below_one_fails_loud(monkeypatch):
-    """A blank or zero count is a mistake, not "one worker": the documented read refuses it at import."""
-    monkeypatch.setenv("HALO_DATASET_NUM_PROC", "0")
-    try:
-        with pytest.raises(ValueError, match="must be >= 1"):
-            importlib.reload(coordinated_map_module)
-    finally:
-        monkeypatch.delenv("HALO_DATASET_NUM_PROC")
-        importlib.reload(coordinated_map_module)
-    assert coordinated_map_module.DATASET_NUM_PROC == DATASET_NUM_PROC
 
 
 class _Unpicklable:

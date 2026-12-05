@@ -263,8 +263,7 @@ def _real_loop_trainer(tmp_path, loss_type: str) -> OfflineGRPOTrainer:
         seed=0,
         kl_beta=0.0,
         learning_rate=0.0,
-        # The one evaluation is the epoch's end, after the last step; a run with no evaluation holds no eval split.
-        eval_strategy="epoch",
+        evaluate=False,
         save=False,
         loss_type=loss_type,
         num_train_epochs=1,

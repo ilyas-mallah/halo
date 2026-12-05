@@ -51,7 +51,7 @@ from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns, uses_evaluation
+from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
@@ -149,10 +149,6 @@ class OfflineGRPOTrainer(
         self._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
         self._configure_objective(args, require_tokenizer(processing_class))
-        # A run that never evaluates reads no eval row: the split is neither tokenized nor swept for reference scores,
-        # and the two passes it would cost are gone. A config asking for an evaluation keeps it.
-        if eval_dataset is not None and not uses_evaluation(args):
-            eval_dataset = None
         self._precompute_reference = self.sweeps_run_start_reference(
             model, self.beta, parallelism_config, peft=peft_config is not None
         )

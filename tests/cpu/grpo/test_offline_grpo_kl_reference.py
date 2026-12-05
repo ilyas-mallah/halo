@@ -155,9 +155,6 @@ def test_explicit_reference_scores_both_splits_once_instead_of_the_live_policy(t
         per_device_train_batch_size=2,
         dataset_num_proc=1,
         remove_unused_columns=False,
-        # A run with no evaluation holds no eval split, so the sweep over each split needs a run that evaluates.
-        eval_strategy="steps",
-        eval_steps=1,
     )
     trainer = OfflineGRPOTrainer(
         model=policy,
