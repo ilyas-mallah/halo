@@ -1,0 +1,177 @@
+#!/usr/bin/env python
+"""The Mistral stack's switches all on, on two gloo ranks and the tiny Mistral4 config: the steps run, every loss is
+finite, and step 1's loss is bit equal to the all off run's. Each rank is a data parallel replica with EP layers of
+``ep_size=1``; the switches are set in the parent, so every module reads them at import as a launch would."""
+
+from __future__ import annotations
+
+import os
+import warnings
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+from transformers import Mistral4Config
+from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
+
+from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
+from halo.distributed.expert_parallel.moe_layer import grad_sync
+from halo.distributed.grad_reduce import finish_async_grad_reduces
+from halo.models.attention.mistral4_query_scale import install_query_scale_skip, positions_below
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.remainder_master import REMAINDER_KEY, is_remainder_master
+from halo.trainers.construction.optimizer_selection import mark_ep_expert_masters
+from tests.common.gloo import run_gloo_ranks
+
+WORLD = 2
+STEPS = 3
+LR = 5e-6
+# Every switch of the stack. The values are read at import or at the first use, so the parent sets them.
+STACK_ON = {
+    "HALO_BF16_REMAINDER_MASTER": "1",
+    "HALO_ASYNC_HOOK_REDUCE": "1",
+    "HALO_FSDP_FORWARD_PREFETCH": "1",
+    "HALO_LM_HEAD_OWN_FSDP_UNIT": "1",
+    "HALO_SHARED_EXPERT_AFTER_ROUTED": "1",
+    "HALO_EP_SHARED_OVERLAP": "1",
+    "HALO_FUSED_CLIP_NORM": "1",
+}
+STACK_OFF = {name: "0" for name in STACK_ON}
+# The retention gate is installed by the trainer under HALO_MISTRAL_SPLIT_CHECKPOINT_MIB; here it is installed as that
+# switch does (a budget in bytes), and it has no device reading on CPU, so every layer retains.
+RETENTION_BUDGET_BYTES = 2**30
+
+
+def _tiny_model() -> Mistral4ForCausalLM:
+    torch.manual_seed(1234)
+    config = Mistral4Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        kv_lora_rank=32,
+        q_lora_rank=None,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        max_position_embeddings=512,
+    )
+    return Mistral4ForCausalLM(config).train().to(torch.bfloat16)
+
+
+def _batch(rank: int, step: int, doc_lens=(5, 4, 3)):
+    """One packed row per rank and step, the collator's shape, distinct across ranks."""
+    g = torch.Generator().manual_seed(100 * step + rank)
+    ids = torch.randint(4, 128, (1, sum(doc_lens)), generator=g)
+    positions = torch.cat([torch.arange(n) for n in doc_lens]).unsqueeze(0)
+    return ids, positions
+
+
+def _worker(rank: int, out_dir: str, stack: bool) -> None:
+    ep = EPConfig(
+        1,
+        stage_world_size=WORLD,
+        nvlink_domain_size=1,
+        experts_fsdp_managed=False,
+        use_grouped_gemm=False,
+        fp32_experts=True,
+    )
+    assert ep.has_grad_sync_peers, "the replicas must sync their router and shared expert gradients through the hooks"
+    reduces = []
+    real_async = grad_sync.reduce_grad_async
+
+    def counting_async(*args, **kwargs):
+        reduces.append(1)
+        return real_async(*args, **kwargs)
+
+    model = _tiny_model()
+    ep.finalize_expert_assignment(model.config.num_local_experts)
+    with patch.object(grad_sync, "reduce_grad_async", counting_async):
+        for layer in model.model.layers:
+            wrapped = EPMistral4MoELayer(layer.mlp, ep)
+            layer.add_module("mlp", wrapped)
+            wrapped._use_grouped_mm = True
+            wrapped._expert_kernels_warmed = True
+    experts = [p for layer in model.model.layers for _, p in layer.mlp.expert_named_params()]
+    marked = mark_ep_expert_masters(model)
+    if stack:
+        assert marked == sum(p.numel() for p in experts) and all(is_remainder_master(p) for p in experts)
+        gate = install_mistral4_split_checkpoint(model, RETENTION_BUDGET_BYTES)
+        assert gate is not None
+        installed = install_query_scale_skip()
+    else:
+        assert marked == 0 and all(p.dtype == torch.float32 for p in experts)
+        installed, gate = False, None
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    optimizer = AdamWBF16(model.named_parameters(), lr=LR, weight_decay=0.0)
+    expert_ids = {id(p) for p in experts}
+
+    losses, norms = [], []
+    for step in range(STEPS):
+        ids, positions = _batch(rank, step)
+        kwargs = positions_below(positions.max().item() + 1) if installed else {}
+        logits = model(input_ids=ids, position_ids=positions, use_cache=False, **kwargs).logits
+        loss = logits.float().square().mean()
+        loss.backward()
+        # The trainer's sweep: finish the asynchronous hook reduces first, then average what the hooks left alone.
+        finish_async_grad_reduces()
+        for p in model.parameters():
+            if p.grad is not None and id(p) in expert_ids:
+                grad = p.grad.float()
+                dist.all_reduce(grad)
+                p.grad = (grad / WORLD).to(p.grad.dtype)
+        norm = torch.sqrt(sum(p.grad.float().square().sum() for p in model.parameters() if p.grad is not None))
+        optimizer.step()
+        optimizer.zero_grad()
+        losses.append(loss.detach().float().item())
+        norms.append(norm.item())
+    if stack:
+        assert all(is_remainder_master(p) and REMAINDER_KEY in optimizer.state[p] for p in experts)
+    record = {
+        "losses": losses,
+        "norms": norms,
+        "query_scale_skip": installed,
+        "async_reduces": len(reduces),
+        "retained_layers": gate.retained_layers if gate is not None else 0,
+    }
+    torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
+
+
+def _run(tmp_path, monkeypatch, env: dict[str, str], stack: bool) -> list[dict]:
+    out = tmp_path / ("on" if stack else "off")
+    out.mkdir()
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run_gloo_ranks(_worker, WORLD, str(out), stack)
+    return [torch.load(out / f"{rank}.pt") for rank in range(WORLD)]
+
+
+def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path, monkeypatch):
+    off = _run(tmp_path, monkeypatch, STACK_OFF, stack=False)
+    on = _run(tmp_path, monkeypatch, STACK_ON, stack=True)
+    for rank in range(WORLD):
+        assert len(on[rank]["losses"]) == STEPS
+        assert all(torch.isfinite(torch.tensor(on[rank]["losses"] + on[rank]["norms"])))
+        assert all(torch.isfinite(torch.tensor(off[rank]["losses"])))
+        # Each lever took its own path on the on run and none on the off run.
+        assert on[rank]["async_reduces"] > 0 and off[rank]["async_reduces"] == 0
+        assert on[rank]["retained_layers"] == 2 and off[rank]["retained_layers"] == 0
+        assert on[rank]["query_scale_skip"] and not off[rank]["query_scale_skip"]
+        # Bit equal at step 1: every switch on leaves the forward of the first step unchanged.
+        assert on[rank]["losses"][0] == off[rank]["losses"][0], (on[rank]["losses"], off[rank]["losses"])
+        # Later steps follow the all off run closely (the remainder master keeps bf16 expert gradients).
+        assert on[rank]["losses"] == pytest.approx(off[rank]["losses"], rel=5e-2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
