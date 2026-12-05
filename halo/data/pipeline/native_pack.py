@@ -43,6 +43,11 @@ def _library() -> ctypes.CDLL | None:
     return None if path is None else _load(str(path))
 
 
+def library_for(strategy: str) -> bool:
+    """Whether :func:`pack_column` packs ``strategy`` with a compiled library here, loading (building) it once."""
+    return strategy in _STRATEGIES and _library() is not None
+
+
 def _row_starts(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
     """The address of each row's first id and its length."""
     starts = np.empty(len(column), dtype=np.uintp)
