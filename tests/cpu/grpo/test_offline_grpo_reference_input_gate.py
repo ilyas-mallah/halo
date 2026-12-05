@@ -89,6 +89,9 @@ def test_unused_supplied_reference_column_is_discarded_instead_of_refused(tmp_pa
         max_completion_length=16,
         dataset_num_proc=1,
         remove_unused_columns=False,
+        # The eval split is read only by a run that evaluates; this one checks its column too.
+        eval_strategy="steps",
+        eval_steps=1000,
     )
     dataset = offline_grpo_dataset(2).add_column(REF_PER_TOKEN_LOGPS_COLUMN, ["unused", "unused"])
     parallelism = (
