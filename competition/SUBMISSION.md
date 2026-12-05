@@ -81,7 +81,7 @@ launch under it has been measured.
 ## What it builds on
 
 Liger Kernel 0.8.4 (LinkedIn, BSD 2 Clause) for the fused linear cross entropy, and DeepEP (DeepSeek, MIT) for the
-expert parallel exchange of the base image, and quack-kernels 0.6.4 (Tri Dao and the Dao-AILab authors, Apache-2.0)
+expert parallel exchange of the base image, and quack-kernels 0.6.4 (Dao-AILab quack, copyright headers Tri Dao and co-authors, Apache-2.0)
 for the expert FFN's varlen GEMMs and epilogue frontend. quack is in the judged Halo image: its Dockerfile pins
 `QUACK_VERSION=0.6.4` (line 125) and force reinstalls it twice (lines 141 and 307), so nothing is installed at rerun.
 
