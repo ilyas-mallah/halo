@@ -547,6 +547,12 @@ def main() -> None:
                 head[tag][f"quack_{qt}_24_layers_ms"] = 24 * lay["total_ms"]
                 head[tag][f"quack_{qt}_saves_24_layers_ms"] = 24 * (cur["total_ms"] - lay["total_ms"])
     result["headline"] = head
+    # what a warmed quack compile cache holds (the .o files are what a run would have to compile or ship)
+    import tempfile
+    cache_root = os.environ.get("QUACK_CACHE_DIR") or os.path.join(tempfile.gettempdir(), os.environ.get("USER", "user"), "quack_cache")
+    files = [os.path.join(r, f) for r, _, fs in os.walk(cache_root) for f in fs] if os.path.isdir(cache_root) else []
+    result["quack_cache"] = {"dir": cache_root, "files": len(files), "o_files": sum(f.endswith(".o") for f in files),
+                             "bytes": sum(os.path.getsize(f) for f in files)}
 
     line = json.dumps(result)
     if args.out:
