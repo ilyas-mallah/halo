@@ -44,6 +44,7 @@ from halo.distributed.expert_parallel.config import EPConfig  # noqa: E402
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers  # noqa: E402
 from halo.kernels._rowwise import Rowwise  # noqa: E402
 from halo.kernels.grouped_mm import _GroupedMMFunction  # noqa: E402
+from halo.kernels.moe_expert_combine import MoEGluDownUnpermute  # noqa: E402
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute  # noqa: E402
 from halo.models.families import inkling2 as inkling2_patches  # noqa: E402
 from halo.runtime.ranks import get_global_rank  # noqa: E402
@@ -99,7 +100,14 @@ DIMS = {
 LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 # The predicates that keep Inkling's fused kernels off CPU tensors, in the patches' namespace.
 CUDA_PREDICATES = ("supports_fused_softcapped_swiglu", "supports_fused_gate_lerp")
-CUSTOM_FUNCTIONS = (_GroupedMMFunction, MoEGatherPermute, MoEWeightedUnpermute, Rowwise, CheckpointFunction)
+CUSTOM_FUNCTIONS = (
+    _GroupedMMFunction,
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    MoEGluDownUnpermute,
+    Rowwise,
+    CheckpointFunction,
+)
 CHECKPOINT_INPUTS = ("checkpoint input: hidden states", "checkpoint input: block states", "checkpoint input: messages")
 
 _EXPERT_BLOCK = re.compile(r"\.layers\.\d+\.mlp(\.|$)")
@@ -204,6 +212,8 @@ def role_of(entry: dict, tokens: int, hidden: int, width: int, top_k: int) -> st
             return "expert: GLU output"
         if op == "MoEWeightedUnpermute" and shape == [rows, hidden]:
             return "expert: expert output"
+        if op == "MoEGluDownUnpermute" and shape == [rows, 2 * width]:
+            return "expert: GLU gate and up"
         if op == "Rowwise" or ".act_fn" in scope or shape == [rows, width]:
             return "expert: GLU gate and up"
         return "expert: routing indices, weights"
@@ -314,6 +324,25 @@ def table(result: dict) -> str:
     return "\n".join(lines)
 
 
+def retally(path: str) -> dict:
+    """A saved census with its roles and per call sums recomputed, so a change to :func:`role_of` needs no new run."""
+    with open(path) as handle:
+        result = json.load(handle)
+    config = DIMS[result["dims"]]
+    per_call: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for entry in result["entries"]:
+        entry["role"] = role_of(
+            entry,
+            result["tokens"],
+            config["hidden_size"],
+            config["moe_intermediate_size"],
+            config["num_experts_per_tok"],
+        )
+        per_call[entry["call"]][entry["role"]] += entry["bytes"]
+    result["calls"] = {str(call): dict(roles) for call, roles in sorted(per_call.items())}
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dims", choices=sorted(DIMS), default="tiny")
@@ -323,7 +352,11 @@ def main() -> None:
         "--cuda-save-sets", action="store_true", help="the fused kernels' save sets, under the Triton interpreter"
     )
     parser.add_argument("--json", help="write the full census here")
+    parser.add_argument("--retally", metavar="JSON", help="print the table of a saved census, roles recomputed")
     args = parser.parse_args()
+    if args.retally:
+        print(table(retally(args.retally)))
+        return
     result = run(args)
     print(table(result))
     if args.json:
