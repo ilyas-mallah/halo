@@ -1,4 +1,4 @@
-"""Builds a native byte level BPE encoder from the active tokenizer configuration."""
+"""Builds a native byte level BPE encoder for the letter runs split grammar from the active tokenizer configuration."""
 
 import atexit
 import contextlib
@@ -112,14 +112,11 @@ class NativeBpe:
             self.lib.native_bpe_free(self.model)
             self.model = None
         backend = self.backend
-        *settings, nfc = (int(v) for v in tables["settings"])
-        self.normalize = backend.normalizer.normalize_str if nfc else None
-        self.nfc_literals = (
-            tuple(token.content for token in backend.get_added_tokens_decoder().values()) if nfc else ()
-        )
+        self.normalize = backend.normalizer.normalize_str
+        self.nfc_literals = tuple(token.content for token in backend.get_added_tokens_decoder().values())
         self.tables, self.classes = tables, unicode_classes(self.library)
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
-        counts = np.array([*(len(tables[name]) for name in COUNTS), *settings], dtype=np.int64)
+        counts = np.array([len(tables[name]) for name in COUNTS], dtype=np.int64)
         self.model = self.lib.native_bpe_open(pointers.ctypes.data, counts.ctypes.data, self.classes.ctypes.data)
         if not self.model:
             raise MemoryError("the native BPE tables could not be allocated")
@@ -161,7 +158,7 @@ class NativeBpe:
             texts, stock = texts_in, []
             try:
                 array = pa.array(texts, pa.string())
-                if self.normalize is not None and isinstance(array, pa.StringArray):
+                if isinstance(array, pa.StringArray):
                     edits = {}
                     for i in self._nfc_candidates(array):
                         original = texts[i]
@@ -295,7 +292,7 @@ class NativeBpe:
         if check is not None:
             check.start()
         failed = self.lib.native_bpe_encode_arrow(
-            self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos, self.normalize is not None
+            self.model, jobs, len(jobs), workers, cap, -1 if eos is None else eos
         )
         if check is not None:
             check.join()
@@ -379,7 +376,7 @@ def _load(path: str) -> ctypes.CDLL:
     lib.native_bpe_free.restype, lib.native_bpe_free.argtypes = None, [p]
     lib.native_bpe_encode.restype, lib.native_bpe_encode.argtypes = i64, [p, p, p, p, n, i64, i32, i32, p, p]
     lib.native_bpe_encode_arrow.restype = ctypes.c_int
-    lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32, ctypes.c_int]
+    lib.native_bpe_encode_arrow.argtypes = [p, ctypes.POINTER(_ArrowRange), n, n, i64, i32]
     lib.native_bpe_nfc_rows.restype, lib.native_bpe_nfc_rows.argtypes = None, [p, p, p, p, i64, p]
     configure_reader(lib)
     return lib

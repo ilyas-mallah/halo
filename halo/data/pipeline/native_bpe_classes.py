@@ -11,13 +11,11 @@ import tokenizers
 from tokenizers import Regex
 from tokenizers.pre_tokenizers import Split
 
-from halo.data.pipeline.native_bpe_tables import LOWERS, UPPERS
-
 # Class bits of native_bpe.c, each read from the regex engine the stock pre-tokenizer runs on.
-CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
-# Every code point of CLASSES is in this union: \p{L} covers \p{Lu}, \p{Lt}, \p{Lm} and \p{Lo}, and the marks come with
-# UPPERS and LOWERS. Scanning the union once leaves six scans over a seventh of the code points instead of six over all.
-UNION = r"[\p{L}\p{N}\p{M}\s]+"
+CLASSES = (r"\p{L}", r"\p{N}", r"\s", r"[\r\n]")
+# Every code point of CLASSES is in this union. Scanning the union once leaves four scans over the code points it
+# holds instead of four over all.
+UNION = r"[\p{L}\p{N}\s]+"
 NFC_STOP_BIT = 1 << len(CLASSES)  # a code point after which NFC may differ from its input
 _SCAN_CHARS = 1 << 13  # the splitter costs more than it gains per char on a longer text
 _SOURCE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]  # a generator edit builds a new table
