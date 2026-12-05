@@ -20,7 +20,8 @@ from halo.hardware import available_cpu_count
 
 ENV = "HALO_NATIVE_PARQUET"  # 0 reads every local Parquet file the page group way
 _SOURCE = Path(__file__).with_suffix(".c")
-_FLAGS = ("-std=c11", "-O2", "-fPIC", "-shared", "-Wall", "-Wextra", "-pthread", "-Wl,-z,defs")
+# compile flags, then link flags
+_FLAGS = (("-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-pthread"), ("-shared", "-pthread", "-Wl,-z,defs"))
 _HEADER = struct.Struct("<qq")  # the state (1 once the metadata is whole) and the metadata's length
 _META_BYTES = 8 << 20
 _ARENA_AT = _META_BYTES + 4096
@@ -119,7 +120,7 @@ class SharedArena:
 
 
 def _library() -> ctypes.CDLL | None:
-    path = build_library(_SOURCE, _FLAGS)
+    path = build_library((_SOURCE,), _FLAGS)
     if path is None:
         return None
     library = load_library(path)

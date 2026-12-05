@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -133,6 +134,15 @@ def test_split_behaviors_and_a_bos_template(library, behavior, invert, add_bos):
     assert ids.tolist() == [token for row in stock for token in row]
     if add_bos:
         assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
+
+
+def test_a_process_that_may_start_none_builds_the_class_table_itself(monkeypatch):
+    def refused(self, *args, **kwargs):
+        raise AssertionError("daemonic processes are not allowed to have children")
+
+    monkeypatch.setattr(multiprocessing.context.ForkProcess, "start", refused)
+    classes = native_bpe_classes.build_classes(2)
+    assert classes.tobytes() == native_bpe_classes.build_classes(1).tobytes()
 
 
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch, capsys):
@@ -336,6 +346,55 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
             break
         time.sleep(0.1)
     assert not _running(child)
+
+
+def test_the_reader_is_handed_on_while_the_class_table_still_builds(monkeypatch, tmp_path):
+    marker, real = tmp_path / "handed-on", native_bpe.save_classes
+
+    def slow_classes(library):  # holds the class table until the reader has been handed on
+        for _ in range(300):
+            if marker.exists():
+                break
+            time.sleep(0.1)
+        return real(library)
+
+    def hand_on(reader):
+        assert reader.name == "native_bpe_json-alone.so" and reader.parent.name.endswith(f".work-{os.getpid()}")
+        lib = native_bpe._load_reader(str(reader))
+        assert lib.native_bpe_parse and not hasattr(lib, "native_bpe_open"), "the reader and nothing else"
+        marker.write_text("1")
+
+    monkeypatch.setattr(native_bpe, "save_classes", slow_classes)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on)
+    assert built is not None and marker.exists() and native_bpe_classes.classes_file(built).is_file()
+    assert native_bpe._load(str(built)).native_bpe_open and native_bpe._load_reader(str(built)).native_bpe_parse
+    marker.unlink()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on) == built
+    assert not marker.exists(), "a library that is reused is not handed on"
+
+
+def test_the_units_compile_at_once_and_a_failing_one_fails_the_build(monkeypatch, tmp_path, capsys):
+    fake = tmp_path / "cc"  # the unit of the reader fails; the others would finish after it
+    fake.write_text(
+        '#!/bin/sh\nfor a; do case "$a" in *native_bpe_json.c) echo broken >&2; exit 3;; esac; done\nsleep 20\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    start = time.monotonic()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    assert time.monotonic() - start < 10, "the other units were stopped, not waited for"
+    assert "exited 3" in capsys.readouterr().err
+
+
+def test_a_library_built_in_a_process_that_may_start_none_makes_its_class_table_itself(monkeypatch, tmp_path):
+    class Refused:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("daemonic processes are not allowed to have children")
+
+    refusing = types.SimpleNamespace(Pipe=lambda duplex: (1, 2), Process=Refused)
+    monkeypatch.setattr(compiled_library, "get_context", lambda method: refusing)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s")
+    assert built is not None and native_bpe_classes.classes_file(built).is_file()
 
 
 def test_a_failed_class_table_stops_the_compiler(monkeypatch, tmp_path):
@@ -806,13 +865,15 @@ def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
     assert table["input_ids"].combine_chunks().values.to_numpy().tolist() == stock
 
 
-def test_the_class_table_is_the_one_a_whole_range_scan_gives():
-    """The union scan covers every class, so its table is the table six scans of the whole range give."""
-    union = native_bpe_classes.build_classes()
+@pytest.mark.parametrize("shards", [1, 3, 4])
+def test_the_class_table_is_the_one_a_whole_range_scan_gives(shards):
+    """The union scan covers every class and blocks of code points are independent, so a sharded table is the one six
+    scans of the whole range give."""
+    built = native_bpe_classes.build_classes(shards)
     direct = np.zeros(0x110000, dtype=np.uint8)
     for bit in range(len(native_bpe_classes.CLASSES)):
         direct[native_bpe_classes._class_points(bit)] |= 1 << bit
-    assert np.array_equal(union, direct)
+    assert np.array_equal(built, direct)
 
 
 def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, caplog):
