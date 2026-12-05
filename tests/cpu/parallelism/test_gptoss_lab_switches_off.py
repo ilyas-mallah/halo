@@ -11,9 +11,9 @@ from halo.distributed.expert_parallel import placement as placement_module
 from halo.distributed.expert_parallel.layout_select import ENV_LAYOUT, requested_layout
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from halo.distributed.expert_parallel.placement import ENV_FIT, place_greedily, placement_fit
+from halo.env import env_flag
 from halo.model_loading.liger.cross_entropy import ROWS_GATHER_ENV, rows_gather_mode
 from halo.optimizers import adamw_bf16
-from halo.env import env_flag
 
 LAB_ENV = (
     ENV_FIT,

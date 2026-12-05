@@ -233,8 +233,6 @@ def test_a_proposed_saving_of_0_70_gib_admits_4096x5_and_still_refuses_32768x1(m
 
 
 def test_the_gate_credit_env_lowers_the_head_line_and_unset_leaves_it(monkeypatch):
-    from halo.distributed.expert_parallel import placement as placement_module
-
     total = 141 * 1024**3
     monkeypatch.delenv(placement_module.ENV_GATE_CREDIT, raising=False)
     plain = placement_module._head_reserved_bytes(8192, total, True)
