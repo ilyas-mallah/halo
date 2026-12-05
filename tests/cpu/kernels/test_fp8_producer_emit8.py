@@ -17,11 +17,8 @@ from halo.kernels.fused_add_rms_norm import (
     FusedAddRMSNorm,
     _add_rms_norm_backward_kernel,
     _add_rms_norm_forward_kernel,
-    _rms_norm_forward_kernel,
     add_rms_norm_emit8,
-    rms_norm_emit8,
 )
-from halo.kernels.lowp import fp8_cast
 from halo.kernels.lowp.fp8_cast import abs_max, cast
 
 # The capability the casts feed: a kernel body Triton cannot compile must fail here, not on a paid launch.
@@ -54,29 +51,6 @@ def _stock_linear_state(y: torch.Tensor, amax_used: torch.Tensor) -> fp8_linear.
     return state
 
 
-def test_rms_norm_emit8_operands_match_the_stock_cast():
-    torch.manual_seed(3)
-    rows, cols = 9, 64
-    x = torch.randn(rows, cols, dtype=torch.bfloat16)
-    norm = Qwen3RMSNorm(cols, eps=1e-6).to(torch.bfloat16)
-    scale = _primed_scale(x)
-    amax_used = scale.amax.clone()
-
-    y_stock = norm(x)
-    carried = torch.zeros((), dtype=torch.float32)
-    ref_row, ref_tr, ref_deq = cast(y_stock, amax_used, carried=carried, extended=True)
-    assert ref_tr is not None
-
-    operand = rms_norm_emit8(x, norm, scale)
-    assert operand is not None
-    assert operand.row.dtype == torch.float8_e4m3fn and operand.transposed.shape == (cols, rows)
-    torch.testing.assert_close(operand.row.view(torch.uint8), ref_row.view(torch.uint8), rtol=0, atol=0)
-    torch.testing.assert_close(operand.transposed.view(torch.uint8), ref_tr.view(torch.uint8), rtol=0, atol=0)
-    torch.testing.assert_close(operand.deq, ref_deq, rtol=0, atol=0)
-    # the same launch measured the abs-max the next call divides by, and the scale advanced by the same swap
-    torch.testing.assert_close(scale.amax, carried.clamp_min(fp8_cast.AMAX_FLOOR), rtol=0, atol=0)
-
-
 def test_add_norm_emit8_operands_match_the_stock_cast():
     torch.manual_seed(4)
     rows, cols = 7, 64
@@ -99,49 +73,6 @@ def test_add_norm_emit8_operands_match_the_stock_cast():
     torch.testing.assert_close(operand.row.view(torch.uint8), ref_row.view(torch.uint8), rtol=0, atol=0)
     torch.testing.assert_close(operand.transposed.view(torch.uint8), ref_tr.view(torch.uint8), rtol=0, atol=0)
     torch.testing.assert_close(operand.deq, ref_deq, rtol=0, atol=0)
-
-
-def test_rms_norm_emit8_end_to_end_matches_the_stock_path_bit_for_bit(monkeypatch):
-    """The full graph, producer through consumer: the input layernorm emitting its operand, one projection on it,
-    and the gradients back to the norm's input and both weights, against the stock composition (fused pair with a
-    zero residual, then the stock FP8 linear casting the bf16). The gradient returns through the producer's bf16
-    edge, so nothing on the path quantizes it and every result is bit equal."""
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    torch.manual_seed(5)
-    rows, contraction, cols = 13, 64, 48
-    x0 = torch.randn(rows, contraction, dtype=torch.bfloat16)
-    norm = Qwen3RMSNorm(contraction, eps=1e-6).to(torch.bfloat16)
-    w_proj = torch.randn(cols, contraction, dtype=torch.bfloat16)
-
-    # emit side
-    x1 = x0.detach().clone().requires_grad_(True)
-    scale = _primed_scale(x1)
-    amax_used = scale.amax.clone()
-    operand = rms_norm_emit8(x1, norm, scale)
-    assert operand is not None
-    w1 = w_proj.detach().clone().requires_grad_(True)
-    out1 = fp8_linear._FP8OperandLinearFunction.apply(
-        operand.row,
-        operand.grad_edge,
-        operand.transposed,
-        operand.deq,
-        w1,
-        fp8_linear.FP8State(activation=fp8_linear._DelayedScale.like(x1), gradient=fp8_linear._DelayedScale.like(x1)),
-        True,
-    )
-    dx1, dw_norm1, dw_proj1 = torch.autograd.grad(out1.sum(), (x1, norm.weight, w1))
-
-    # stock side: the fused pair with a zero residual, then the stock linear casting the bf16
-    x2 = x0.detach().clone().requires_grad_(True)
-    _s2, y2 = FusedAddRMSNorm.apply(x2, torch.zeros_like(x2), norm.weight, 1e-6)
-    w2 = w_proj.detach().clone().requires_grad_(True)
-    out2 = fp8_linear._FP8LinearFunction.apply(y2, w2, _stock_linear_state(y2, amax_used), True)
-    dx2, dw_norm2, dw_proj2 = torch.autograd.grad(out2.sum(), (x2, norm.weight, w2))
-
-    torch.testing.assert_close(out1, out2, rtol=0, atol=0)
-    torch.testing.assert_close(dx1, dx2, rtol=0, atol=0)
-    torch.testing.assert_close(dw_norm1, dw_norm2, rtol=0, atol=0)
-    torch.testing.assert_close(dw_proj1, dw_proj2, rtol=0, atol=0)
 
 
 def test_add_norm_emit8_end_to_end_folds_the_residual_gradient_bit_for_bit(monkeypatch):
@@ -273,8 +204,9 @@ def test_emit8_scale_state_matches_the_stock_path_after_every_step():
         assert ref_tr is not None
         stock_scale.advance_after_emit()
         assert ref_tr is not None
-        operand = rms_norm_emit8(x, norm, emit_scale)
-        assert operand is not None
+        emitted = add_rms_norm_emit8(x, torch.zeros_like(x), norm, emit_scale)
+        assert emitted is not None
+        operand = emitted[1]
         torch.testing.assert_close(emit_scale.amax, stock_scale.amax, rtol=0, atol=0)
         torch.testing.assert_close(emit_scale.next_amax, stock_scale.next_amax, rtol=0, atol=0)
         torch.testing.assert_close(operand.row.view(torch.uint8), ref_row.view(torch.uint8), rtol=0, atol=0)
@@ -346,25 +278,6 @@ _NORM_SIGNATURE = {
     "EMIT8": "constexpr",
     "BLOCK_SIZE": "constexpr",
 }
-_RMS_SIGNATURE = {
-    "Y_ptr": "*bf16",
-    "X_ptr": "*bf16",
-    "W_ptr": "*bf16",
-    "RSTD_ptr": "*fp32",
-    "ROW8_ptr": "*fp8e4nv",
-    "TR8_ptr": "*fp8e4nv",
-    "AMAX_IN_ptr": "*fp32",
-    "AMAX_OUT_ptr": "*fp32",
-    "DEQ_ptr": "*fp32",
-    "row_stride": "i32",
-    "rows": "i32",
-    "n_cols": "i32",
-    "eps": "fp32",
-    "EMIT8": "constexpr",
-    "BLOCK_SIZE": "constexpr",
-}
-
-
 _GRAD_SIGNATURE = {
     "DS_ptr": "*bf16",
     "DY_ptr": "*bf16",
@@ -395,7 +308,6 @@ _GRAD_SIGNATURE = {
     [
         (_add_rms_norm_forward_kernel, _NORM_SIGNATURE, {"EMIT8": True, "BLOCK_SIZE": 128}),
         (_add_rms_norm_forward_kernel, _NORM_SIGNATURE, {"EMIT8": False, "BLOCK_SIZE": 128}),
-        (_rms_norm_forward_kernel, _RMS_SIGNATURE, {"EMIT8": True, "BLOCK_SIZE": 128}),
         (
             _add_rms_norm_backward_kernel,
             _GRAD_SIGNATURE,

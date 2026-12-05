@@ -15,7 +15,6 @@ from halo.kernels.fused_add_rms_norm import (
     add_rms_norm_emit8,
     fused_add_rms_norm,
     fused_add_rms_norm_grad_emit,
-    rms_norm_emit8,
 )
 from halo.kernels.lowp.fp8_linear import FP8Operand, operand_scale
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -23,23 +22,6 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 _PATCHED_MARKER = "_halo_s7_fused_add_norm"
 # ``HALO_S12_EMIT8=0`` runs the norm stock, so every projection casts its own operands.
 _EMIT8_ENABLED = env_flag("HALO_S12_EMIT8", True)
-_ATTN_CONSUMERS = ("q_proj", "k_proj", "v_proj")
-
-
-def _emit8_attn_input(self, hidden_states: torch.Tensor) -> torch.Tensor | FP8Operand:
-    """The input layernorm, or its output as the E4M3 operand the q/k/v projections consume in flight, when all
-    three want it and the shared delayed scale can emit."""
-    consumers = [getattr(self.self_attn, name, None) for name in _ATTN_CONSUMERS]
-    if not _EMIT8_ENABLED or hidden_states.dim() != 2 or any(consumer is None for consumer in consumers):
-        return self.input_layernorm(hidden_states)
-    flat = hidden_states.view(-1, hidden_states.shape[-1])
-    scale = operand_scale(
-        [consumer for consumer in consumers if consumer is not None], flat.shape[0], flat.shape[1], flat
-    )
-    if scale is None:
-        return self.input_layernorm(hidden_states)
-    operand = rms_norm_emit8(hidden_states, self.input_layernorm, scale)
-    return operand if operand is not None else self.input_layernorm(hidden_states)
 
 
 def _halo_mlp_forward(self, x: torch.Tensor | FP8Operand) -> torch.Tensor:
@@ -73,11 +55,9 @@ def _fused_decoder_layer_forward(
     ``HALO_S12_EMIT8=0`` runs the norm stock.
     """
     residual = hidden_states
-    # S12: the input layernorm, or its output as the E4M3 operand the q/k/v projections consume in flight.
-    attn_input = _emit8_attn_input(self, hidden_states)
     # Self Attention
     hidden_states, _ = self.self_attn(
-        hidden_states=attn_input,
+        hidden_states=self.input_layernorm(hidden_states),
         attention_mask=attention_mask,
         position_ids=position_ids,
         cache=cache,
