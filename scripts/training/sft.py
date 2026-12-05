@@ -494,6 +494,7 @@ def main():
             include_kv=fp8_kv,
             share_activation_cast=args.sft_fp8_share_activation_cast,
             outlier_share=args.sft_fp8_outlier_share,
+            outlier_roles=args.sft_fp8_outlier_roles,
             exact_projections=args.sft_fp8_exact_projections,
         )
         if converted:

@@ -15,7 +15,7 @@ from transformers import PreTrainedModel
 
 from halo.kernels.lowp.fp8_cast import MIN_CAPABILITY, supported_capability
 from halo.kernels.lowp.fp8_linear import FP8Linear, FP8WeightGradLinear, SharedActivationCast
-from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS
+from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS, OUTLIER_SPLIT_PROJECTIONS
 from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.models.introspection.module_tree import decoder_layers
 
@@ -44,23 +44,24 @@ def install_fp8_linears(
     include_kv: bool = False,
     share_activation_cast: bool = False,
     outlier_share: float = 0.0,
+    outlier_roles: Sequence[str] = OUTLIER_SPLIT_PROJECTIONS,
     exact_projections: Sequence[str] = (),
 ) -> int:
     """Retype the requested projections and return their count. The first and last blocks are opt-in.
 
     ``outlier_share`` is the share of each projection's contraction whose channels multiply in BF16 inside an FP8
-    call. ``exact_projections`` names projections that stay BF16 in every block.
+    call, for the projections ``outlier_roles`` names; the others convert without a split. ``exact_projections``
+    names projections that stay BF16 in every block.
     """
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
-    unknown = sorted(set(exact_projections) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
-    if unknown:
-        raise ValueError(
-            f"Unknown FP8 exact projections {unknown}: choose from {ATTENTION_PROJECTIONS + MLP_PROJECTIONS}."
-        )
+    for label, names in (("exact projections", exact_projections), ("outlier roles", outlier_roles)):
+        unknown = sorted(set(names) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
+        if unknown:
+            raise ValueError(f"Unknown FP8 {label} {unknown}: choose from {ATTENTION_PROJECTIONS + MLP_PROJECTIONS}.")
     if not 0.0 <= outlier_share < 1.0:
         raise ValueError(f"The FP8 outlier share must be in [0, 1), got {outlier_share}.")
-    if share_activation_cast and outlier_share:
+    if share_activation_cast and outlier_share and outlier_roles:
         raise ValueError("SFT FP8 activation cast sharing and the outlier split both cast the input: choose one.")
     implicit = group == "auto"
     if group == "off" and not include_kv:
@@ -76,6 +77,7 @@ def install_fp8_linears(
         raise ValueError("SFT FP8 activation cast sharing requires a Qwen3 decoder.")
     shared: dict[nn.Linear, SharedActivationCast] = {}
     projections: dict[nn.Linear, bool] = {}
+    split: set[nn.Linear] = set()
     try:
         for layer in selected:
             attention = mlp = None
@@ -87,14 +89,20 @@ def install_fp8_linears(
                         for name in ATTENTION_PROJECTIONS
                         if (not include_kv or name not in KV_PROJECTIONS) and name not in exact_projections
                     )
-                    projections.update(dict.fromkeys(_projections(attention, names, "self_attn"), False))
+                    found = _projections(attention, names, "self_attn")
+                    projections.update(dict.fromkeys(found, False))
+                    split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
                 if include_kv:
                     kv = tuple(name for name in KV_PROJECTIONS if name not in exact_projections)
-                    projections.update(dict.fromkeys(_projections(attention, kv, "self_attn"), True))
+                    found = _projections(attention, kv, "self_attn")
+                    projections.update(dict.fromkeys(found, True))
+                    split.update(linear for name, linear in zip(kv, found, strict=True) if name in outlier_roles)
             if group in ("mlp", "all", "auto"):
                 mlp = layer.get_submodule("mlp")
                 names = tuple(name for name in MLP_PROJECTIONS if name not in exact_projections)
-                projections.update(dict.fromkeys(_projections(mlp, names, "mlp"), False))
+                found = _projections(mlp, names, "mlp")
+                projections.update(dict.fromkeys(found, False))
+                split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
             if share_activation_cast:
                 for owner, names in ((attention, ("q_proj", "k_proj", "v_proj")), (mlp, ("gate_proj", "up_proj"))):
                     if owner is None:
@@ -115,7 +123,7 @@ def install_fp8_linears(
             retain_weight_transpose=retain_weight_transpose,
             use_kv_cost=use_kv_cost,
             shared_activation=shared.get(linear),
-            outlier_share=outlier_share,
+            outlier_share=outlier_share if linear in split else 0.0,
         )
     return len(projections)
 

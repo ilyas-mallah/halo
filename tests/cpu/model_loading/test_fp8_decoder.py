@@ -154,10 +154,17 @@ def test_the_capability_reason_follows_the_kernels_floor_not_hopper_alone():
     assert "reports None" in fp8_capability_reason(None)
 
 
-def test_the_outlier_split_reaches_every_converted_projection_and_exact_projections_stay_bf16():
+def test_the_outlier_split_reaches_every_named_role_and_exact_projections_stay_bf16():
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=4, vocab_size=128)
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)
-    count = install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.01, exact_projections=("o_proj",))
+    count = install_fp8_linears(
+        model,
+        "all",
+        fp8_backward=True,
+        outlier_share=0.01,
+        outlier_roles=("q_proj", "k_proj", "v_proj", "gate_proj", "down_proj"),
+        exact_projections=("o_proj",),
+    )
     assert count == 2 * 6
     for layer in model.model.layers[1:3]:
         assert type(layer.self_attn.o_proj) is nn.Linear
@@ -176,10 +183,62 @@ def test_exact_projections_leave_kv_alone_when_it_is_selected_by_name():
     assert type(model.model.layers[1].self_attn.v_proj) is FP8Linear
 
 
+def _split_names(model):
+    """Per block, the projections that carry a split, by name."""
+    return [
+        {
+            name
+            for owner in (layer.self_attn, layer.mlp)
+            for name, module in owner.named_children()
+            if getattr(module, "outlier_share", 0.0)
+        }
+        for layer in model.model.layers[1:-1]
+    ]
+
+
+def test_the_split_reaches_only_the_narrow_roles_unless_the_caller_names_more():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=4, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    assert install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.0016) == 2 * 7
+    assert _split_names(model) == [{"q_proj", "o_proj", "down_proj"}] * 2
+    assert type(model.model.layers[1].mlp.gate_proj) is FP8Linear
+    assert model.model.layers[1].mlp.gate_proj.outlier_share == 0.0
+
+
+def test_naming_every_role_splits_every_converted_projection_and_an_empty_list_splits_none():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=4, vocab_size=128)
+    everything = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.0016, outlier_roles=everything)
+    assert _split_names(model) == [set(everything)] * 2
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.0016, outlier_roles=())
+    assert _split_names(model) == [set(), set()]
+
+
+def test_roles_apply_to_the_kv_projections_selected_by_name():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    install_fp8_linears(
+        model, "off", fp8_backward=True, include_kv=True, outlier_share=0.0016, outlier_roles=("k_proj",)
+    )
+    attention = model.model.layers[1].self_attn
+    assert (attention.k_proj.outlier_share, attention.v_proj.outlier_share) == (0.0016, 0.0)
+
+
+def test_a_split_that_names_no_role_leaves_the_shared_activation_cast_allowed():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    assert install_fp8_linears(
+        model, "all", fp8_backward=True, share_activation_cast=True, outlier_share=0.0016, outlier_roles=()
+    )
+
+
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
         ({"exact_projections": ("lm_head",)}, "lm_head"),
+        ({"outlier_share": 0.01, "outlier_roles": ("q_proj", "lm_head")}, "outlier roles.*lm_head"),
         ({"outlier_share": 1.0}, "outlier share"),
         ({"outlier_share": 0.01, "share_activation_cast": True}, "choose one"),
     ],
@@ -195,6 +254,17 @@ def test_sft_splits_the_few_channels_the_probe_measured_by_default():
     fields = SFTScriptArguments.__dataclass_fields__
     assert fields["sft_fp8_outlier_share"].default == 0.0016
     assert fields["sft_fp8_exact_projections"].default_factory() == []
+
+
+def test_sft_splits_q_o_and_down_by_default_and_refuses_an_unknown_role_at_parse_time():
+    assert SFTScriptArguments().sft_fp8_outlier_roles == ["q_proj", "o_proj", "down_proj"]
+    assert SFTScriptArguments(sft_fp8_outlier_roles=["gate_proj", "up_proj"]).sft_fp8_outlier_roles == [
+        "gate_proj",
+        "up_proj",
+    ]
+    assert SFTScriptArguments(sft_fp8_outlier_roles=[]).sft_fp8_outlier_roles == []
+    with pytest.raises(ValueError, match="sft_fp8_outlier_roles.*lm_head"):
+        SFTScriptArguments(sft_fp8_outlier_roles=["q_proj", "lm_head"])
 
 
 @pytest.mark.parametrize(

@@ -21,6 +21,7 @@ from halo.configs.script_arguments import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.sources.token_mix import TokenSource
+from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS, OUTLIER_SPLIT_PROJECTIONS
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.mtp.spec import MtpHeadRequest, MtpLossType, MtpObjective, MtpScope
 
@@ -362,6 +363,15 @@ class SFTScriptArguments(
             "carrying the most output, chosen from the call's own operands. Zero keeps every channel in FP8."
         },
     )
+    sft_fp8_outlier_roles: list[str] = field(
+        default_factory=lambda: list(OUTLIER_SPLIT_PROJECTIONS),
+        metadata={
+            "help": "Projection names whose FP8 call splits off its outlier channels: q_proj, o_proj and down_proj by "
+            "default, the roles the probe measured. Naming gate_proj and up_proj as well splits them too, which adds "
+            "the exact product's output traffic on 68 percent of the armed output columns. An empty list splits "
+            "none. Applies only with a non zero sft_fp8_outlier_share."
+        },
+    )
     sft_fp8_exact_projections: list[str] = field(
         default_factory=list,
         metadata={"help": "Projection names (for example o_proj) that stay BF16 in every block."},
@@ -386,6 +396,12 @@ class SFTScriptArguments(
         super()._validate_fields()
         # Below one: a split that took every channel would leave nothing for the FP8 GEMM.
         require_finite(type(self).__name__, ge=0, lt=1, sft_fp8_outlier_share=self.sft_fp8_outlier_share)
+        unknown = sorted(set(self.sft_fp8_outlier_roles) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
+        if unknown:
+            raise ValueError(
+                f"{type(self).__name__}: sft_fp8_outlier_roles names {unknown}, choose from "
+                f"{ATTENTION_PROJECTIONS + MLP_PROJECTIONS}."
+            )
         if self.token_sources is None:
             return
         if self.train_on_completions_only:

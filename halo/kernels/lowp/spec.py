@@ -16,6 +16,9 @@ QuantFormat = Literal["mxfp8", "mxfp4", "nvfp4"]
 # Attention q/k/v/o stay bf16 in training, as small GEMMs are FA4's domain.
 MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 ATTENTION_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj")
+# The projections whose FP8 forward multiplies its few outlier channels in BF16 by default: the narrow outputs, which are
+# 32 percent of the armed output columns, where gate and up are 68 percent.
+OUTLIER_SPLIT_PROJECTIONS = ("q_proj", "o_proj", "down_proj")
 
 
 @dataclass(frozen=True)
