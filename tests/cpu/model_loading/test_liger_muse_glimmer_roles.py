@@ -6,7 +6,9 @@ kernel's formulas and signature stands in for the norm and the rotary; the kerne
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import logging
 
 import liger_kernel.transformers.rms_norm as liger_rms_norm
 import pytest
@@ -14,6 +16,7 @@ import torch
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
 import halo.model_loading.liger.fused_modules as fused_modules
+import halo.model_loading.parallel.whole_model as whole_model
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from tests.common.liger_appliers import liger_applier
@@ -246,6 +249,95 @@ def test_the_swaps_compose_in_the_decoder_and_the_rotary_reaches_every_roped_lay
             graded += 1
             assert torch.allclose(got.grad, expected.grad, rtol=2e-3, atol=1e-5), name
     assert graded > 4 * text.num_hidden_layers, "the norm weights and the MLP are among the graded parameters"
+
+
+def _warmed_model(glimmer_modeling, **flags):
+    _apply(**{"rms_norm": True, "swiglu": True, "rope": True, **flags})
+    return tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"])
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    """The three launchers replaced by recorders, so a warm-up's calls are read off without a GPU."""
+    calls = {"norm": [], "glu": [], "rope": []}
+    monkeypatch.setattr(fused_modules, "_launch_norm", lambda *args: calls["norm"].append(args))
+    monkeypatch.setattr(fused_modules, "_launch_glu", lambda *args: calls["glu"].append(args))
+    monkeypatch.setattr(fused_modules, "_launch_rope", lambda *args: calls["rope"].append(args))
+    return calls
+
+
+def test_the_warmup_launches_each_kernel_once_per_layout_at_the_run_dtype(glimmer_modeling, launches, monkeypatch):
+    model = _warmed_model(glimmer_modeling)
+    text = model.config.get_text_config()
+    monkeypatch.setattr(fused_modules, "_runs_on_cuda", lambda device: True)
+    fused_modules.warm_liger_role_kernels(model, dtype=torch.bfloat16)
+
+    device = torch.device("cpu")
+    norm_layout = (device, text.hidden_size, 1.0, "gemma", False, None)
+    # Eight layers of four norms are one layout, launched for the run dtype and for the weights' own (fp32 here).
+    assert sorted(launches["norm"], key=lambda call: str(call[-1])) == [
+        (*norm_layout, text.rms_norm_eps, torch.bfloat16, torch.bfloat16),
+        (*norm_layout, text.rms_norm_eps, torch.bfloat16, torch.float32),
+    ]
+    assert [(call[0], call[1], call[3]) for call in launches["glu"]] == [
+        (device, text.intermediate_size, torch.bfloat16)
+    ]
+    assert launches["rope"] == [
+        (device, text.num_attention_heads, text.num_key_value_heads, text.head_dim, torch.bfloat16)
+    ]
+
+
+def test_a_model_on_cpu_is_warned_about_and_launches_nothing(glimmer_modeling, launches, caplog):
+    model = _warmed_model(glimmer_modeling)
+    with caplog.at_level(logging.WARNING):
+        fused_modules.warm_liger_role_kernels(model, dtype=torch.bfloat16)
+    assert not any(launches.values())
+    assert any("not warmed on cpu" in record.getMessage() for record in caplog.records)
+
+
+def test_a_model_without_liger_roles_is_neither_warmed_nor_warned_about(glimmer_modeling, launches, caplog):
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"])
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fused_modules.warm_liger_role_kernels(model, dtype=torch.bfloat16)
+    assert not any(launches.values()) and not caplog.records
+
+
+def test_a_failed_launch_warns_and_the_others_still_run(glimmer_modeling, launches, monkeypatch, caplog):
+    def refuse(*args):
+        raise RuntimeError("no kernel for this layout")
+
+    model = _warmed_model(glimmer_modeling)
+    monkeypatch.setattr(fused_modules, "_runs_on_cuda", lambda device: True)
+    monkeypatch.setattr(fused_modules, "_launch_glu", refuse)
+    with caplog.at_level(logging.WARNING):
+        fused_modules.warm_liger_role_kernels(model, dtype=torch.bfloat16)
+    assert launches["norm"] and launches["rope"]
+    assert any("no kernel for this layout" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("sm_count", [132, 148, 3])
+def test_the_norm_backward_is_warmed_at_every_multiple_of_sixteen_pattern(sm_count):
+    rows = fused_modules._norm_backward_row_counts(sm_count)
+    patterns = {(count % 16 == 0, -(-count // sm_count) % 16 == 0) for count in rows}
+    assert len(rows) == len(patterns) == 4 and rows == sorted(rows)
+
+
+def test_the_load_warmup_reaches_the_liger_kernels_once_with_the_run_dtype(monkeypatch):
+    seen = []
+    monkeypatch.setattr(whole_model, "get_global_world_size", lambda: 2)
+    monkeypatch.setattr(whole_model, "barrier_on_exit", lambda name: contextlib.nullcontext())
+    for name in (
+        "warm_fa4_kernels",
+        "warm_flex_sliding_kernels",
+        "warm_inkling2_relative_flex_kernels",
+        "warm_masked_matmul_kernels",
+        "_warm_frozen_bank_kernels",
+    ):
+        monkeypatch.setattr(whole_model, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(whole_model, "warm_liger_role_kernels", lambda model, *, dtype: seen.append(dtype))
+    whole_model.warm_attention_kernels(torch.nn.Linear(1, 1), dtype=torch.bfloat16)
+    assert seen == [torch.bfloat16]
 
 
 if __name__ == "__main__":

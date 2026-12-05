@@ -56,8 +56,16 @@ are reused as they are.
 
 ## Limits
 
-- Every switch it adds: `HALO_UNPADDED_GRPO`, unset means on and `0` runs the padded step, and
-  `HALO_UNPADDED_MIN_SHARE`, default 0.10, the padded share below which the padded path stays.
+- Every switch it adds: `HALO_UNPADDED_GRPO`, unset means on and `0` runs the padded step,
+  `HALO_UNPADDED_MIN_SHARE`, default 0.10, the padded share below which the padded path stays, and
+  `HALO_OFFLINE_GRPO_LIGER`, unset means on and `0` runs the Liger roles below eager, with `HALO_OFFLINE_GRPO_LIGER_NORMS`,
+  `HALO_OFFLINE_GRPO_LIGER_SWIGLU` and `HALO_OFFLINE_GRPO_LIGER_ROPE` switching one role off each.
+- A third default moves with no key set, for a run that takes the unpadded step on Hopper whose YAML leaves
+  `use_liger_kernel` off: Muse Glimmer's four `1 + w` norms (Liger's RMSNorm), its SwiGLU (Halo's fused GLU kernel) and its
+  rotary (Liger's) run as kernels, the loss stays eager, a warning at load names the roles, and the kernels are launched
+  once at load so no step compiles one. They are not bit identical to the eager modules (the norm differs by the reduction
+  order of its row mean, the GLU and possibly the rotary by one bf16 rounding point). The result above was measured
+  without them.
 - Two defaults move with no key set, only for a run that takes the unpadded step: the chunked scorer turns on, and a
   run whose YAML pins no attention backend asks the loader for the image's flash varlen kernel in place of the padded
   sdpa default, which is the default on every host but Blackwell, whose own default is the loader's pick already.
