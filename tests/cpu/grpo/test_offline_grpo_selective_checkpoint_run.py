@@ -23,6 +23,7 @@ from halo.trainers.grpo.offline import unpadded_rows
 from halo.trainers.grpo.offline.selective_checkpoint_budget import (
     BUDGET_FRACTION,
     GIB,
+    MARGIN_CAP,
     SELECTIVE_ENV,
     SelectiveCheckpointBudget,
     StockStep,
@@ -136,8 +137,14 @@ class _RunAllocator:
     """This run's allocator readings, from the real model: the bytes held at a step's begin, plus the gradients while the
     real model holds them, and the stock peak the kit read."""
 
-    def __init__(self):
+    def __init__(self, selective_overshoot: int = 0):
         self.model: torch.nn.Module | None = None
+        # Bytes a step's peak reads over the stock peak while the layers hold the selective function.
+        self.selective_overshoot = selective_overshoot
+
+    def peak(self) -> int:
+        selective = self.model is not None and is_selective(plan_layers(self.model)[0])
+        return STOCK_PEAK + (self.selective_overshoot if selective else 0)
 
     def allocated(self) -> int:
         has_gradients = self.model is not None and any(p.grad is not None for p in self.model.parameters())
@@ -146,7 +153,7 @@ class _RunAllocator:
     def reader(self) -> MemoryReader:
         return MemoryReader(
             allocated=self.allocated,
-            peak=lambda: STOCK_PEAK,
+            peak=self.peak,
             reserved_peak=lambda: RESERVED_PEAK,
             reset_peak=lambda: None,
             non_torch=lambda: NON_TORCH,
@@ -272,6 +279,26 @@ def test_the_real_run_takes_the_policies_the_recorded_run_calls_for(tmp_path, mo
     text = caplog.text
     assert text.count("Checkpoint step") >= STEPS and "Selective checkpoint summary" in text
     assert f"{sum(expected)} of {STEPS} steps ran selectively" in text
+
+
+def test_a_selective_step_that_peaks_over_its_prediction_makes_the_later_steps_more_careful(
+    tmp_path, monkeypatch, caplog
+):
+    """The feedback margin through the real loop: the first selective step reads about 16 GiB over its prediction (50 GiB over the stock peak), the margin
+    takes its cap off the budget, and the steps that fitted by less than that go to the stock checkpoint."""
+    widest = RECORDED_WIDEST_RANK[:STEPS]
+    monkeypatch.setattr(budget_module, "rank_max", lambda values: list(values))
+    trainer = _real_trainer(tmp_path, monkeypatch, _RunAllocator(selective_overshoot=50 * GIB), widest)
+    budget = trainer._selective_checkpoint
+    with caplog.at_level("INFO", logger=budget_module.logger.name):
+        _train(trainer)
+    assert budget.margin == MARGIN_CAP
+    chosen = [selective for selective, _ in budget.history]
+    expected_without_margin = _expected_policies(widest)
+    assert sum(chosen) < sum(expected_without_margin), "the margin refused steps the first gate would have run"
+    assert chosen[:3] == expected_without_margin[:3], "up to the first selective step's reading, the same choices"
+    assert any(kind == "over the memory budget" for _, kind in budget.history[3:])
+    assert "error +" in caplog.text and f"margin {MARGIN_CAP / GIB:.2f} GiB" in caplog.text
 
 
 def test_loss_gradients_equal_the_stock_run_step_for_step(tmp_path, monkeypatch):

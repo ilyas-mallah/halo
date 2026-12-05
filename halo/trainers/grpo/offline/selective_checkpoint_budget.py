@@ -15,7 +15,7 @@ import torch
 from transformers import TrainerCallback
 
 from halo.callbacks.gradient_checkpointing_plan import CUDA_MEMORY, MemoryReader
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_float, env_int
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.models.gradient_checkpointing_plan import StepMemory, plan_layers, predict_selective_peak
 from halo.models.selective_checkpoint import (
@@ -35,6 +35,9 @@ SELECTIVE_ENV = "HALO_GRPO_SELECTIVE_CHECKPOINT"
 # Backbone tokens a step may hold under the selective checkpoint, in place of the allocator-based prediction: a bound
 # measured for the shape, which also lets a step run selectively before any stock step has been read.
 MAX_TOKENS_ENV = "HALO_GRPO_SELECTIVE_CHECKPOINT_MAX_TOKENS"
+# The share of the card the predicted allocated peak may fill, in place of BUDGET_FRACTION: a conservative run sets it
+# lower (0.88 runs about half of the first run's steps selectively, 0.90 most of them; see the report).
+CARD_SHARE_ENV = "HALO_GRPO_SELECTIVE_CHECKPOINT_CARD_SHARE"
 # The device share the predicted allocated peak may fill, less the bytes outside the allocator. The stride run that ran
 # out of memory held 136.76 GiB allocated of the card's 139.81 and asked for 1.80 more, so allocated bytes fill the
 # card to within the context's own share: this leaves 7 percent (9.8 GiB) for the step to step spread of a peak the
@@ -43,6 +46,9 @@ MAX_TOKENS_ENV = "HALO_GRPO_SELECTIVE_CHECKPOINT_MAX_TOKENS"
 # it frees before it fails an allocation, and scaling by it took 15 percent off a budget the retained set did not
 # need to fit under.
 BUDGET_FRACTION = 0.93
+# The most the feedback margin may take off the budget: a step whose measured peak went over its prediction raises the
+# margin by the excess (the largest excess seen, any rank's), up to this.
+MARGIN_CAP = 8 * 2**30
 # Steps from which a missing stock reading is a fault: the first step has none, the second is read from the first.
 READING_DUE_STEP = 3
 # Measured window of the reference benchmark, 1-based.
@@ -76,11 +82,16 @@ class SelectiveCheckpointBudget(TrainerCallback):
         total_device_bytes: int | None,
         max_tokens: int | None = None,
         reader: MemoryReader | None = None,
+        card_share: float = BUDGET_FRACTION,
     ):
         self.num_layers = num_layers
         self.retained_per_token = retained_per_token
         self.total_device_bytes = total_device_bytes
         self.max_tokens = max_tokens
+        self.card_share = card_share
+        # Bytes the budget gives up for a measured peak that went over its prediction, and the last step's signed error.
+        self.margin = 0
+        self.error: int | None = None
         self.reader = reader or CUDA_MEMORY
         self.policy = OperatorSavePolicy()
         self.selective = False
@@ -96,6 +107,7 @@ class SelectiveCheckpointBudget(TrainerCallback):
         self._kind = ""
         self._persistent = 0
         self._predicted = 0
+        self._stock_estimate = 0
         self._read_this_step = False
         self._reported_ops = False
 
@@ -115,21 +127,24 @@ class SelectiveCheckpointBudget(TrainerCallback):
         activations = max(stock.peak - stock.floor, 0) * max(1.0, tokens / max(stock.tokens, 1))
         peak = self.reader.allocated() + gradients + int(activations)
         step = StepMemory(peak, peak, peak, 0, 0, 0, stock.non_torch)
-        budget = int(self.total_device_bytes * BUDGET_FRACTION) - stock.non_torch
+        budget = int(self.total_device_bytes * self.card_share) - stock.non_torch - self.margin
+        self._stock_estimate = peak
         return predict_selective_peak(step, self.num_layers, self.retained_per_token * tokens), budget
 
     def fits(self, tokens: int) -> tuple[bool, str]:
         """This rank's verdict and the reason, for a step whose largest micro-batch is ``tokens`` backbone tokens."""
+        self._predicted = self._stock_estimate = 0
+        prediction = self.predicted_peak(tokens)
+        if prediction is not None:
+            self._predicted = prediction[0]
         if self.max_tokens is not None:
             fit = tokens <= self.max_tokens
             self._kind = "fits" if fit else "over the token bound"
             return fit, f"{tokens} tokens against {MAX_TOKENS_ENV}={self.max_tokens}"
-        prediction = self.predicted_peak(tokens)
         if prediction is None:
             self._kind = "no stock reading yet"
             return False, "no stock step has been measured yet"
         predicted, budget = prediction
-        self._predicted = predicted
         self._kind = "fits" if predicted <= budget else "over the memory budget"
         verdict = "fits" if predicted <= budget else "does not fit"
         return (
@@ -149,7 +164,8 @@ class SelectiveCheckpointBudget(TrainerCallback):
         self._decided += 1
         fit, reason = self.fits(tokens)
         unreadable = int(self.max_tokens is None and self.stock is None and self._decided >= READING_DUE_STEP)
-        unfit, widest, no_reading = rank_max([int(not fit), tokens, unreadable])
+        unfit, widest, no_reading, margin = rank_max([int(not fit), tokens, unreadable, self.margin])
+        self.margin = max(self.margin, margin)
         if no_reading:
             raise RuntimeError(
                 f"Selective checkpoint: no stock step has been read by step {self._decided} (a rank's allocator readings "
@@ -220,16 +236,23 @@ class SelectiveCheckpointBudget(TrainerCallback):
         self._read_this_step = True
         if self._local_tokens is None:
             return
+        expected = self._predicted if self.selective else self._stock_estimate
+        self.error = peak - expected if expected else None
+        if self.error is not None and self.error > 0:
+            self.margin = min(MARGIN_CAP, max(self.margin, self.error))
         if not self.selective:
             self.stock = StockStep(self._local_tokens, self._persistent, floor, peak, self.reader.non_torch())
         if is_global_main_process():
             name = "selective" if self.selective else "stock"
-            predicted = (
-                f"predicted {self._predicted / GIB:.2f} GiB" if self.selective and self._predicted else "no prediction"
+            against = (
+                f"{'predicted' if self.selective else 'stock estimate'} {expected / GIB:.2f} GiB, error "
+                f"{self.error / GIB:+.2f} GiB, margin {self.margin / GIB:.2f} GiB"
+                if self.error is not None
+                else "no prediction yet"
             )
             logger.info(
-                f"Checkpoint step {self._decided}: {name}, {self._local_tokens} tokens, peak {peak / GIB:.2f} GiB "
-                f"allocated before the optimizer ({predicted}); {self._reason}"
+                f"Checkpoint step {self._decided}: {name}, {self._local_tokens} tokens, measured peak {peak / GIB:.2f} GiB "
+                f"allocated before the optimizer ({against}); {self._reason}"
             )
             if self.selective:
                 self._report_ops()
@@ -293,6 +316,9 @@ def selective_checkpoint_budget(
     max_tokens = env_int(MAX_TOKENS_ENV, None)
     if max_tokens is not None and max_tokens < 1:
         raise ValueError(f"{MAX_TOKENS_ENV}={max_tokens} is invalid: it is a positive count of backbone tokens.")
+    card_share = env_float(CARD_SHARE_ENV, BUDGET_FRACTION)
+    if not 0.5 <= card_share <= 0.99:
+        raise ValueError(f"{CARD_SHARE_ENV}={card_share} is invalid: it is the share of the card, from 0.5 to 0.99.")
     total = _device_total_bytes()
     if total is None and max_tokens is None:
         if is_global_main_process():
@@ -304,4 +330,5 @@ def selective_checkpoint_budget(
         retained_per_token=retained_bytes_per_token(layers[0], resolve_training_dtype(args).itemsize),
         total_device_bytes=total,
         max_tokens=max_tokens,
+        card_share=card_share,
     )
