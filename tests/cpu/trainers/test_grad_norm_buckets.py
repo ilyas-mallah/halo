@@ -2,19 +2,10 @@
 """The one grad-norm accumulation the mixin's EP/TP norm and the PP clip share: an fp32 sum, additive across ranks.
 Empty buckets are exercised: the reduces that follow are structural, so a missing or ``None`` bucket hangs at scale."""
 
-import os
-import subprocess
-import sys
-import textwrap
-
 import pytest
 import torch
 import torch.distributed as dist
-import triton
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
-from halo.kernels.grad_norm import _TILE, _grad_norm_partials, fused_grad_norm_buckets
 from halo.trainers.parallelism.grad_clipping import local_grad_norm_sq
 from tests.common.gloo import run_gloo_ranks
 
@@ -88,65 +79,6 @@ def test_buckets_are_additive_across_ranks(tmp_path):
     run_gloo_ranks(_worker, WORLD_SIZE, out)
     with open(out) as fh:
         assert fh.read() == "PASS"
-
-
-def test_fused_norm_declines_cpu_layouts():
-    assert (
-        fused_grad_norm_buckets(
-            {"fp32": [torch.ones(2)], "mixed": [torch.ones(2, dtype=torch.bfloat16)], "empty": []},
-            device=torch.device("cpu"),
-        )
-        == {}
-    )
-
-
-def test_fused_norm_partials_across_buckets():
-    code = """
-        import torch
-        from halo.kernels.grad_norm import _TILE, _grad_norm_partials, _norm_plan
-
-        torch.manual_seed(7)
-        bank = torch.randn(4 * _TILE)
-        compact = torch.randn(2 * _TILE, dtype=torch.bfloat16)
-        buckets = {
-            "expert": [bank[_TILE : 2 * _TILE + 17], bank[:23]],
-            "empty": [],
-            "other": [bank[3 * _TILE :], bank[:0], bank[100:211], torch.ones(173)],
-            "compact": [compact[_TILE:], compact[:9]],
-        }
-        divisors = {"compact": 8}
-        bases, table, ranges = _norm_plan(buckets, divisors)
-        count = table.shape[1]
-        partials = torch.empty(ranges["compact"].stop)
-        _grad_norm_partials[(partials.numel(),)](
-            bases[torch.float32], bases[torch.bfloat16], table, partials, count,
-            (count - 1).bit_length(), _TILE, True, False, True,
-        )
-        for name, span in ranges.items():
-            scaled = [x.double() / divisors.get(name, 1) for x in buckets[name]]
-            expected = sum((x.square().sum() for x in scaled), torch.tensor(0.0, dtype=torch.float64))
-            actual = partials[span.start : span.stop].sum()
-            torch.testing.assert_close(actual.double(), expected, rtol=2e-7, atol=0)
-    """
-    subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)], env={**os.environ, "TRITON_INTERPRET": "1"}, check=True
-    )
-
-
-@pytest.mark.parametrize("arch", [90, 103])
-def test_mixed_norm_kernel_compiles_offline(arch):
-    constants = {"LEVELS": 10, "BLOCK": _TILE, "MIXED": True, "BF16_ONLY": False, "SCALED": True}
-    signature = {
-        "fp32_base": "*fp32",
-        "bf16_base": "*bf16",
-        "table": "*i64",
-        "partials": "*fp32",
-        "num_shards": "i32",
-        **dict.fromkeys(constants, "constexpr"),
-    }
-    source = ASTSource(fn=_grad_norm_partials, signature=signature, constexprs=constants)
-    asm = triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": 8}).asm
-    assert f'ttg.target = "cuda:{arch}"' in asm["ttgir"]
 
 
 if __name__ == "__main__":

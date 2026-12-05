@@ -67,7 +67,6 @@ LIGER_NORM = {name: "0" for name in NOT_BIT_EQUAL}
 # Levers the final head keeps off by default; a developer's shell must not turn them on under these tests.
 OFF_BY_DEFAULT = (
     "HALO_FAST_DW_CAST",
-    "HALO_FUSED_CLIP_NORM",
     "HALO_MISTRAL_BF16_EXPERT_GRADS",
 )
 # Which launch shows each switch, as a key of the worker's record and the value it holds when the switch is on.

@@ -12,9 +12,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
-from halo.env import env_flag
 from halo.hardware import current_device
-from halo.kernels.grad_norm import fused_grad_norm_buckets
 from halo.optimizers.compact_expert_grad import compact_expert_gradient
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
@@ -190,14 +188,10 @@ class GradientClippingMixin:
             if compact_shards:
                 buckets["compact_expert"] = compact_shards
                 divisors["compact_expert"] = ep_cfg.stage_world_size
-        norm_sq = (
-            fused_grad_norm_buckets(buckets, device=device, divisors=divisors)
-            if env_flag("HALO_FUSED_CLIP_NORM")
-            else {}
-        )
-        for name, shards in buckets.items():
-            if name not in norm_sq:
-                norm_sq[name] = local_grad_norm_sq(shards, device=device, divisor=divisors.get(name, 1))
+        norm_sq = {
+            name: local_grad_norm_sq(shards, device=device, divisor=divisors.get(name, 1))
+            for name, shards in buckets.items()
+        }
         total_norm_sq = norm_sq["other"]
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
