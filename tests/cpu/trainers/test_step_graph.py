@@ -418,5 +418,12 @@ def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkey
     assert len(rows) == 2 and rows[0] == (1.0, 1), "the earlier record kept, the eager step's added"
 
 
+def test_the_sft_trainer_declares_the_step_graph_on_its_own_class():
+    """``unreplayable_reason`` reads the class's own dict, so a merge that drops the line turns every SFT run eager."""
+    from halo.trainers.sft import DistributedSFTTrainer
+
+    assert vars(DistributedSFTTrainer).get("SUPPORTS_STEP_GRAPH") is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
