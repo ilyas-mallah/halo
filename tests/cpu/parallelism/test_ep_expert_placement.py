@@ -124,8 +124,8 @@ def test_place_greedily_refuses_an_expert_count_the_width_does_not_divide():
 def test_expert_placement_maps_slots_to_ids_and_back():
     placement = ExpertPlacement((0, 3, 5, 7, 1, 2, 4, 6), 2)
     assert placement.slot_ids(torch.tensor([1, 2, 4, 6])).tolist() == [4, 5, 6, 7]
-    assert placement.local_rows(0) == (0, 3, 5, 7)
-    assert placement.local_rows(4) == (1, 2, 4, 6)
+    assert tuple(placement._row[:4].tolist()) == (0, 3, 5, 7)
+    assert tuple(placement._row[4:].tolist()) == (1, 2, 4, 6)
 
 
 def test_slot_ids_copies_its_table_once_per_device(monkeypatch):

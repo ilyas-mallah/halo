@@ -239,10 +239,6 @@ class ExpertPlacement:
             table = self._slots_on[ids.device] = self._slots.to(ids.device)
         return table[ids]
 
-    def local_rows(self, first_slot: int) -> tuple[int, ...]:
-        """The original ids the slots from ``first_slot`` on hold, in slot order: this rank's experts."""
-        return tuple(self._row[first_slot : first_slot + self.experts_per_rank].tolist())
-
     def inverse(self) -> ExpertPlacement:
         return ExpertPlacement(tuple(self._slots.tolist()), self.ep_size)
 
