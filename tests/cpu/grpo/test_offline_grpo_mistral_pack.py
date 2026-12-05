@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Mistral4 offline GRPO packs the policy forward using the FlashAttention varlen interface."""
 
+import logging
 from functools import partial
 from types import SimpleNamespace
 
@@ -12,7 +13,12 @@ from transformers.models.mistral4.modeling_mistral4 import Mistral4TopkRouter
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.trainers.grpo.offline.offline_rules import packs_mistral_fa4_rows
+from halo.trainers.grpo.offline import offline_rules
+from halo.trainers.grpo.offline.offline_rules import (
+    decide_mistral_fa4_packing,
+    pack_gate_reason,
+    packs_mistral_fa4_rows,
+)
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.offline_grpo import (
     ROW_POSITION_FAMILIES,
@@ -28,19 +34,76 @@ ROWS = ((40, 8), (6, 4), (32, 6), (12, 4), (37, 5), (11, 3), (25, 4), (9, 2))
 
 @pytest.mark.parametrize(
     "change",
-    [None, "batch_one", "cp", "pp", "rdma", "sdpa", "other_tower", "dropout", "dynamic_rope"],
+    [None, "batch_one", "cp", "pp", "rdma", "sdpa", "other_tower", "dropout", "dynamic_rope", "legacy_dynamic_rope"],
 )
 def test_pack_gate(change):
+    assert packs_mistral_fa4_rows(*_gate_inputs(change)) is (change is None)
+
+
+def _gate_inputs(change, *, batch=8):
+    """A Mistral4 run for which the gate holds, with one clause turned off by ``change``."""
     text = MistralConfig() if change == "other_tower" else Mistral4Config()
     if change == "dynamic_rope":
         text.rope_parameters = {"rope_type": "dynamic"}
+    if change == "legacy_dynamic_rope":
+        text.rope_parameters = None
+        text.rope_scaling = {"rope_type": "dynamic", "factor": 2.0}
     config = Mistral3Config(text_config=text)
     config._attn_implementation = "sdpa" if change == "sdpa" else FA4
     args = SimpleNamespace(
-        per_device_train_batch_size=1 if change == "batch_one" else 8, disable_dropout=change != "dropout"
+        per_device_train_batch_size=1 if change == "batch_one" else batch, disable_dropout=change != "dropout"
     )
     parallelism = SimpleNamespace(is_cp_mode=change == "cp", is_pp_mode=change == "pp", requires_rdma=change == "rdma")
-    assert packs_mistral_fa4_rows(args, parallelism, config) is (change is None)
+    return args, parallelism, config
+
+
+@pytest.fixture
+def gate_log(caplog):
+    offline_rules._PACK_GATE_LOGGED.clear()
+    caplog.set_level(logging.WARNING, logger=offline_rules.logger.name)
+    yield caplog
+    offline_rules._PACK_GATE_LOGGED.clear()
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("batch_one", "per_device_train_batch_size is 1"),
+        ("dropout", "disable_dropout is false"),
+        ("dynamic_rope", "rope type 'dynamic'"),
+        ("legacy_dynamic_rope", "rope type 'dynamic'"),
+        ("sdpa", "not 'flash_attention_4'"),
+        ("cp", "context or pipeline parallelism"),
+        ("pp", "context or pipeline parallelism"),
+        ("rdma", "context or pipeline parallelism"),
+    ],
+)
+def test_a_refused_gate_logs_its_reason_once_per_process(gate_log, change, reason):
+    inputs = _gate_inputs(change)
+    assert reason in pack_gate_reason(*inputs)
+    for _ in range(3):
+        assert decide_mistral_fa4_packing(*inputs) is False
+    lines = [record.getMessage() for record in gate_log.records]
+    assert len(lines) == 1 and "row packing is off" in lines[0] and reason in lines[0]
+
+
+def test_a_batch_of_one_row_logs_and_takes_the_dense_path(gate_log):
+    assert decide_mistral_fa4_packing(*_gate_inputs("batch_one", batch=1)) is False
+    assert "per_device_train_batch_size is 1" in gate_log.text
+    gate_log.clear()
+    assert decide_mistral_fa4_packing(*_gate_inputs(None)) is True
+    assert not gate_log.records
+
+
+def test_the_gate_stays_silent_when_it_holds_or_the_tower_is_not_mistral4(gate_log):
+    assert decide_mistral_fa4_packing(*_gate_inputs(None)) is True
+    assert decide_mistral_fa4_packing(*_gate_inputs("other_tower")) is False
+    assert not gate_log.records
+
+
+def test_chunked_scoring_off_is_logged(gate_log):
+    assert decide_mistral_fa4_packing(*_gate_inputs(None), chunked_scoring=False) is False
+    assert "use_chunked_grpo_logprobs is off" in gate_log.text
 
 
 @pytest.fixture
