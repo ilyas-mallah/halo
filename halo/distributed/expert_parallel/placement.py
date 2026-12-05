@@ -22,8 +22,6 @@ ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
 # Under ``auto``, the GiB a point's predicted pressure must sit under the limit before the recompute stays off.
 ENV_RECOMPUTE_AUTO_MARGIN = "HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB"
 _RECOMPUTE_AUTO_MARGIN_GIB = 5.0
-# "1" copies the slot table to each device once; unset or 0 copies it on every ``slot_ids`` call, as the head does.
-ENV_SLOT_CACHE = "HALO_EP_SLOT_TABLE_CACHE"
 _GIB = 1024**3
 logger = logging.getLogger(__name__)
 _warned_modes: set[str] = set()
@@ -227,17 +225,10 @@ class ExpertPlacement:
         self._row = torch.tensor(row, dtype=torch.long, device="cpu")
         # Routed (original) id -> placement slot, so the router's id space never moves.
         self._slots = self._row.argsort()
-        self._slots_on: dict[torch.device, torch.Tensor] = {}
 
     def slot_ids(self, ids: torch.Tensor) -> torch.Tensor:
-        """The placement slots of the routed ``ids``: the one gather a layer's forward pays. The table is copied to
-        each device once, not on every call (a pageable host to device copy per layer and step)."""
-        if os.environ.get(ENV_SLOT_CACHE) != "1":
-            return self._slots.to(ids.device)[ids]
-        table = self._slots_on.get(ids.device)
-        if table is None:
-            table = self._slots_on[ids.device] = self._slots.to(ids.device)
-        return table[ids]
+        """The placement slots of the routed ``ids``: the one gather a layer's forward pays."""
+        return self._slots.to(ids.device)[ids]
 
     def inverse(self) -> ExpertPlacement:
         return ExpertPlacement(tuple(self._slots.tolist()), self.ep_size)

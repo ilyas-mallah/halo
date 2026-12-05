@@ -42,7 +42,6 @@ ENV_NAMES = (
     ENV_LAYOUT,
     ROWS_GATHER_ENV,
     placement_module.ENV_GATE_CREDIT,
-    placement_module.ENV_SLOT_CACHE,
     ENV_RECOMPUTE_EXPERT_ACT,
     ENV_RECOMPUTE_AUTO_MARGIN,
     adamw_bf16._HOPPER_MULTI_TENSOR_ENV,
@@ -258,12 +257,6 @@ def test_a_knob_that_built_the_layers_on_is_reported_on_and_priced_with_the_cred
         layer._recompute_expert_act = True
     plan, engage, why = _decide(4096, 5, layers)
     assert engage and why == "ON, the knob is 1"
-
-
-def test_the_slot_table_is_copied_on_every_call_by_default():
-    placement = placement_module.ExpertPlacement((0, 3, 5, 7, 1, 2, 4, 6), 2)
-    placement.slot_ids(torch.tensor([[1, 2]]))
-    assert placement._slots_on == {}
 
 
 @pytest.mark.parametrize("major_minor", [(9, 0), (10, 0), (10, 3)], ids=["sm90", "sm100", "sm103"])

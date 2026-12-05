@@ -51,7 +51,7 @@ the allocator option `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, which t
 | Quack varlen GEMM hybrid for the expert FFN (quack-kernels 0.6.4), with its own recompute rule | No, not bitwise equal to `F.grouped_mm`: the bias and GLU round once and the tile order differs; error against fp32 is 0.66 to 1.0 times the stock path's, at most 0.0029 on the output and 0.0052 on a gradient on the production probe; step 1 loss and the mean loss within 0.07 percent of the twin in the pair | on, `HALO_EP_QUACK_GEMM=auto` (quack on Hopper where it imports at 0.6.4 and every rank warms it, else the stock GEMMs with an ERROR), `off` turns it off; `HALO_EP_QUACK_RECOMPUTE=1` |
 | Gate credit reads whether the recompute is effective on the rank, loud log reasons of the rows gather | Decides the placement only, log only | with placement and with the fused head |
 | Allocator option `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in the run line | Same math, memory layout only | set by the run line for both sides, `unset` to remove |
-| ZeRO-2 shard group size, slot table cache, empty receive guards, checkpoint save in canonical order when placed | Yes at the defaults | off or inert in the row |
+| ZeRO-2 shard group size, empty receive guards, checkpoint save in canonical order when placed | Yes at the defaults | off or inert in the row |
 | Compiled raw text encoder carved to o200k, in process packer (with the worker wait fix), one pass artifact write | Same token ids, not reached by the SFT row | `HALO_NATIVE_BPE_LIBRARY`, `HALO_SCRATCH` |
 | CPU fit check and CPU parity scripts of the rows gather | n/a | not run by the row |
 
