@@ -44,6 +44,7 @@ typedef struct {
     const int32_t *added_ids;
     const uint8_t *added_text;
     int style, contractions, max_digits;
+    int ascii_runs; /* a to z are only LOWERS and A to Z only UPPERS among the ASCII classes: runs of them can be skipped */
 } Model;
 
 static size_t table_size(size_t count) {
@@ -129,6 +130,11 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
                      .added_buckets = t[BUCKETS], .added_offsets = t[ADDED_OFFSETS],
                      .added_ids = t[ADDED_IDS], .added_text = t[ADDED_TEXT]};
     memcpy(model->byte_ids, t[BYTE_IDS], sizeof(model->byte_ids));
+    model->ascii_runs = 1;
+    for (unsigned c = 0; c < 0x80; ++c) {
+        unsigned want = c >= 'A' && c <= 'Z' ? UPPERS : c >= 'a' && c <= 'z' ? LOWERS : 0;
+        model->ascii_runs &= (classes[c] & (UPPERS | LOWERS)) == want;
+    }
     size_t merge_size = table_size((size_t)n[MERGE_COUNT]);
     model->merge_mask = merge_size - 1;
     model->merges = malloc(merge_size * sizeof(Merge));
@@ -383,10 +389,31 @@ typedef struct {
     const uint8_t *upper; /* end of the uppers run */
 } Letters;
 
+/* The first byte at or after at outside low to high. Sixteen bytes at a time with SSE2. */
+static const uint8_t *skip_range(const uint8_t *at, const uint8_t *end, uint8_t low, uint8_t high) {
+#ifdef __SSE2__
+    const __m128i below = _mm_set1_epi8((char)(low - 1)), above = _mm_set1_epi8((char)(high + 1));
+    for (; end - at >= 16; at += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)at);
+        unsigned mask = (unsigned)_mm_movemask_epi8(_mm_and_si128(_mm_cmpgt_epi8(v, below), _mm_cmplt_epi8(v, above)));
+        if (mask != 0xffff)
+            return at + __builtin_ctz(~mask);
+    }
+#endif
+    while (at < end && *at >= low && *at <= high)
+        ++at;
+    return at;
+}
+
 static Letters letters(const Model *model, const uint8_t *at, const uint8_t *end) {
     const uint8_t *last_both = at, *next;
     unsigned cls = class_at(model, at, end, &next);
     while (cls & UPPERS) {
+        if (model->ascii_runs && *at < 0x80) { /* A to Z, which are not LOWERS */
+            at = skip_range(at, end, 'A', 'Z');
+            cls = class_at(model, at, end, &next);
+            continue;
+        }
         at = next;
         if (cls & LOWERS)
             last_both = at;
@@ -395,7 +422,7 @@ static Letters letters(const Model *model, const uint8_t *at, const uint8_t *end
     Letters found = {last_both, at};
     if (cls & LOWERS) {
         while (cls & LOWERS) {
-            at = next;
+            at = model->ascii_runs && *at < 0x80 ? skip_range(at, end, 'a', 'z') : next;
             cls = class_at(model, at, end, &next);
         }
         found.lower = at;
