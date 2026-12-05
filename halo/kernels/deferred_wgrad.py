@@ -50,7 +50,9 @@ def note_fused(reason: str) -> None:
     if reason not in _warned_reasons:
         _warned_reasons.add(reason)
         if is_global_main_process():
-            logger.warning(f"{DEFERRED_WGRAD_ENV}=1: an expert weight gradient stays in the fused backward ({reason}).")
+            logger.warning(
+                f"{DEFERRED_WGRAD_ENV}=1: an expert weight gradient stays in the fused backward ({reason})."
+            )
 
 
 class StreamRuntime:
@@ -299,7 +301,9 @@ def deferred_grouped_mm(mat_a: torch.Tensor, param: nn.Parameter, *, offs: torch
     return _DeferredWgradGroupedMM.apply(mat_a, param, offs, _begin_use(param))
 
 
-def deferral_refusal(param: Any, mat_a: torch.Tensor, out_dtype: torch.dtype, *, lowp: bool, paused: bool) -> str | None:
+def deferral_refusal(
+    param: Any, mat_a: torch.Tensor, out_dtype: torch.dtype, *, lowp: bool, paused: bool
+) -> str | None:
     """Why this projection keeps the fused backward, or None when its weight gradient can be deferred."""
     if paused:
         return "kernel warm-up"

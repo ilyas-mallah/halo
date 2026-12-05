@@ -25,6 +25,7 @@ from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 ENV = dw.DEFERRED_WGRAD_ENV
+_AT_END = "fused:launched at the end of backward, not under a combine"
 HIDDEN, INTER, EXPERTS = 16, 8, 3
 # Rows per expert, with an expert that got none: the empty group a rank routed no token for.
 GROUPS = (5, 0, 11)
@@ -165,7 +166,8 @@ def test_the_deferred_gradients_equal_the_fused_ones_bit_for_bit(monkeypatch):
     _backward(layer, tokens)
     _assert_equal(_grads(layer, tokens), expected)
     assert dw.STATS["deferred"] == 2, dw.STATS
-    assert not [key for key in dw.STATS if key.startswith("fused")], dw.STATS
+    # No dispatch backward in this graph, so the end of backward launched the queue.
+    assert [key for key in dw.STATS if key.startswith("fused")] == [_AT_END], dw.STATS
 
 
 def test_a_second_backward_adds_onto_the_existing_gradient_as_autograd_does(monkeypatch):
@@ -197,7 +199,7 @@ def test_the_end_of_backward_callback_writes_what_no_dispatch_backward_launched(
     layer, tokens = _GemmaLayer(), _tokens()
     _backward(layer, tokens)
     _assert_equal(_grads(layer, tokens), expected)
-    assert dw.STATS["fused:launched at the end of backward, not under a combine"] == 2, dw.STATS
+    assert dw.STATS[_AT_END] == 1, dw.STATS
     kinds = [entry[0] for entry in log]
     assert kinds.count("wgrad") == 2 and kinds[-1] == "wait", log
     queue = dw._queues[torch.device("cpu")]
@@ -209,7 +211,9 @@ class _Dispatch(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, log):
-        ctx.dispatcher = SimpleNamespace(backend=SimpleNamespace(dispatch_backward=lambda g, w, handle: _combine(log, g)))
+        ctx.dispatcher = SimpleNamespace(
+            backend=SimpleNamespace(dispatch_backward=lambda g, w, handle: _combine(log, g))
+        )
         ctx.handle, ctx.input_dtype = "handle", x.dtype
         return x.clone()
 
