@@ -204,9 +204,7 @@ class CheckpointingMixin:
         self._sum_input_tokens()
         checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
         output_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
-        store = None if self.args.save_only_model else self._optimizer_store()
-        placed = any(layer._placement is not None for layer in self._ep_layers())
-        if store is not None and not store.writes_shards and placed:
+        if self._placed_ep_layers() and not self.args.save_only_model and not self._optimizer_store().writes_shards:
             raise ValueError("A training checkpoint with placed experts requires per-rank optimizer shards.")
         prepare_checkpoint_rewrite(output_dir)
         # Do not force save_only_model for EP/CP here: it drops scheduler.pt and RNG.
@@ -232,6 +230,7 @@ class CheckpointingMixin:
             )
         guard.reject()
         self._save_merged_checkpoint_resume_adapter(output_dir)
+        store = None if self.args.save_only_model else self._optimizer_store()
         # The base save writes no scheduler.pt under save_only_model, nor beside per-rank optimizer shards
         # (_save_optimizer_and_scheduler); without one the LR re-warms from step 0 on resume.
         if store is None or store.writes_shards:
@@ -242,17 +241,22 @@ class CheckpointingMixin:
                 store.save(output_dir)
         self._publish_checkpoint(output_dir, trial)
 
+    def _placed_ep_layers(self) -> "list[EPMoELayerBase]":
+        """The EP layers whose experts sit in a placement; none before the model exists."""
+        if getattr(self, "model", None) is None:
+            return []
+        return [layer for layer in self._ep_layers() if layer._placement is not None]
+
     @contextmanager
     def _canonical_expert_optimizer(self):
         """Hold each placed layer's optimizer rows in the contiguous layout, as the exported weights are, while a shard
         is written; they return to their slots after."""
         moved = []
         try:
-            for layer in self._ep_layers():
+            for layer in self._placed_ep_layers():
                 placement = layer._placement
-                if placement is not None:
-                    layer.redistribute_expert_rows(placement.inverse(), self.optimizer, move_weights=False)
-                    moved.append((layer, placement))
+                layer.redistribute_expert_rows(placement.inverse(), self.optimizer, move_weights=False)
+                moved.append((layer, placement))
             yield
         finally:
             for layer, placement in moved:
