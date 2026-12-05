@@ -4,7 +4,6 @@
 import json
 import os
 import threading
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
