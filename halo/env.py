@@ -21,6 +21,10 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+# Rows of a micro-batch of a multi-row SFT step, and the shortest row that splits: the Inkling head runs a one-row
+# micro-batch of 4096 tokens faster than the rows together, and shorter rows several to a micro-batch lose to the whole.
+DEFAULT_MICRO_BATCH_ROWS = 1
+DEFAULT_MICRO_BATCH_MIN_ROW_TOKENS = 4096
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -135,6 +139,29 @@ def store_timeout() -> timedelta:
 def fs_probe_timeout() -> timedelta:
     """How long a shared-storage rank polls for the filesystem probe's sentinel: at least the attribute-cache bound."""
     return timedelta(seconds=env_positive_int("DIST_FS_PROBE_TIMEOUT_SECONDS", DEFAULT_FS_PROBE_TIMEOUT_SECONDS))
+
+
+def micro_batch_split_rows() -> int:
+    """``HALO_MICRO_BATCH_ROWS``: rows of a micro-batch of a multi-row step; ``0``/``off`` splits nothing. Any malformed
+    value warns and splits nothing, so a typo never changes the step's memory."""
+    raw = os.environ.get("HALO_MICRO_BATCH_ROWS")
+    if not _is_set(raw):
+        return DEFAULT_MICRO_BATCH_ROWS
+    if parse_flag(raw) is False:
+        return 0
+    try:
+        rows = int(raw)
+    except ValueError:
+        rows = -1
+    if rows < 0:
+        logger.warning(f"Ignoring invalid HALO_MICRO_BATCH_ROWS={raw!r} (expected rows or off); splitting nothing.")
+        return 0
+    return rows
+
+
+def micro_batch_min_row_tokens() -> int:
+    """``HALO_MICRO_BATCH_MIN_ROW_TOKENS``: rows shorter than this keep their step whole."""
+    return env_positive_int("HALO_MICRO_BATCH_MIN_ROW_TOKENS", DEFAULT_MICRO_BATCH_MIN_ROW_TOKENS)
 
 
 @overload
