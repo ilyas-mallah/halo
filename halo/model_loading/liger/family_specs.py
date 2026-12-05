@@ -4,8 +4,15 @@ model."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Literal, get_args
+
+import torch.nn.functional as functional
+
+from halo.env import env_flag
+
+logger = logging.getLogger(__name__)
 
 # Upstream flags a delegating spec may withhold, each mapped to the spec field that must then be non-empty.
 _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "geglu": "glu_mlp"}
@@ -115,6 +122,30 @@ class LigerFamilySpec:
             )
 
 
+MISTRAL4_NATIVE_RMSNORM_ENV = "HALO_MISTRAL_NATIVE_RMSNORM"
+
+
+def mistral4_rms_norm_kernel() -> _RmsNormKernel:
+    """The norm kernel of the Mistral 4 spec: Liger's, unless ``HALO_MISTRAL_NATIVE_RMSNORM`` is on, which serves it
+    through torch's fused ``F.rms_norm`` (``native``) under the same llama casting mode. The two agree to bf16 rounding,
+    not to the bit: Liger and torch reduce the fp32 sum of squares and take the reciprocal root in their own order, so
+    a few activations land one bf16 ulp apart. The native norm costs the host an aten launch where Liger's Triton
+    launch costs the main thread 456 us a call. Read once, when this module imports; torch without ``F.rms_norm``
+    keeps Liger and says so."""
+    if not env_flag(MISTRAL4_NATIVE_RMSNORM_ENV):
+        return "liger"
+    if not hasattr(functional, "rms_norm"):
+        logger.warning(
+            f"{MISTRAL4_NATIVE_RMSNORM_ENV}=1 ignored: this torch has no F.rms_norm, so Mistral4RMSNorm keeps Liger's kernel."
+        )
+        return "liger"
+    logger.warning(
+        f"{MISTRAL4_NATIVE_RMSNORM_ENV}=1: Mistral4RMSNorm runs on torch's fused F.rms_norm (llama casting mode) "
+        f"instead of Liger's kernel; activations differ from Liger's by up to one bf16 ulp."
+    )
+    return "native"
+
+
 # A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one
 # whose tower may be either of two siblings resolves through `text_config.model_type` instead. GLM-5 Next
 # and Step-3.7 define no `*ForCausalLM`, and both Inklings' heads truncate the vocabulary, so they keep the
@@ -126,6 +157,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
         rms_norm=("Mistral4RMSNorm",),
+        rms_norm_kernel=mistral4_rms_norm_kernel(),
         glu_mlp=("Mistral4MLP",),
         causal_lm=("Mistral4ForCausalLM",),
     ),
