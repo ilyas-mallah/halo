@@ -1,15 +1,7 @@
-"""A tokenizer backend built from the header of a ``tokenizer.json``, with the vocabulary and merges loaded only when
-something asks for them.
-
-The Rust parse of a 17 MB Mistral file holds the GIL for 0.2 to 0.35 s, and the native encoder reads the same file
-into its own tables in the build ahead. :class:`LazyBackend` stands where ``tokenizers.Tokenizer`` stands in a
-``PreTrainedTokenizerFast``, and answers from a tokenizer that holds the file's header (normalizer, pre-tokenizer,
-post-processor, decoder, added tokens, the model's settings) and an empty model, which loads in milliseconds. Whatever
-reads the vocabulary or merges, or encodes, loads the whole tokenizer once from the header as it is by then with the
-file's own vocabulary and merges put back, so every answer equals the one the full tokenizer gives.
-
-The layout the scanner takes is the one ``Tokenizer.save(pretty=True)`` writes, one vocabulary entry a line; any
-other file is not read lazily."""
+"""A tokenizer backend built from a tokenizer.json's header, its vocabulary and merges loaded only on demand.
+Header calls go to a tokenizer holding the file with an empty model; any other call loads the whole tokenizer once,
+from the header as it is then with the file's vocabulary and merges put back, so every answer is the full one's.
+Only the layout ``Tokenizer.save(pretty=True)`` writes is read this way; any other file loads whole."""
 
 import copy
 import hashlib
