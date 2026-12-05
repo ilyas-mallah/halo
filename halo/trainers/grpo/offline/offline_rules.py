@@ -5,13 +5,80 @@ from collections.abc import Mapping
 from datasets import Dataset
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
+from halo.env import env_str
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.selection import effective_attn_implementation
+from halo.models.introspection.config_access import text_config
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
+from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
+
+# "auto" packs where the rules below admit it, "0" keeps the padded or per-row forward (logged), "1" refuses to start
+# where the rules do not admit it. Read on every rank, and the trainer refuses a run whose ranks resolve it apart.
+PACK_ROWS_ENV = "HALO_OFFLINE_GRPO_PACK_ROWS"
+PACK_ROWS_MODES = ("auto", "0", "1")
+
+# Attention that reads a token's row index, and does so only through positions that restart at 0 in every packed
+# row, so the packed forward scores a row as it does alone (Mistral 4's stepped query scale, checked against the
+# per-row forward on CPU in tests/cpu/grpo/test_offline_grpo_fa4_pack.py).
+_ROW_RESTARTING_MODEL_TYPES = frozenset({"mistral4"})
+# Rope tables fixed by position alone: a packed row's restarted positions give the values the row has alone. A
+# dynamic or longrope table is chosen by the sequence length, which the flattened row changes.
+_POSITION_ONLY_ROPE_TYPES = (None, "default", "yarn", "linear", "llama3")
+
+
+def resolve_pack_rows_mode() -> str:
+    mode = env_str(PACK_ROWS_ENV, "auto").strip().lower() or "auto"
+    if mode not in PACK_ROWS_MODES:
+        raise ValueError(f"{PACK_ROWS_ENV}={mode!r} is not one of {list(PACK_ROWS_MODES)}.")
+    return mode
+
+
+def fa4_pack_refusal(args, parallelism_config, model) -> str | None:
+    """Why this run keeps its padded or per-row forward, or ``None`` when training can merge a micro-batch's rows
+    into one FA4 varlen call of the real tokens. Every refusal names its cause; none is silent (the trainer logs the
+    verdict once, and :data:`PACK_ROWS_ENV` ``=1`` turns a refusal into an error)."""
+    config = model.config
+    attn = effective_attn_implementation(config)
+    if attn != "flash_attention_4":
+        return (
+            f"attn_implementation resolved to {attn!r}, and only flash_attention_4 takes the packed varlen call here"
+        )
+    if args.per_device_train_batch_size <= 1:
+        return "per_device_train_batch_size is 1, so a micro-batch holds no rows to merge"
+    if not args.disable_dropout:
+        return "disable_dropout is false, and a packed forward draws its dropout masks in another order"
+    if parallelism_config.is_cp_mode or parallelism_config.is_pp_mode:
+        return "context and pipeline parallelism score rows through their own layouts"
+    if parallelism_config.requires_rdma:
+        return "the EP group spans NVLink domains, whose dispatch ceiling a merged micro-batch could pass"
+    text = text_config(config)
+    rope_type = (getattr(text, "rope_parameters", None) or {}).get("rope_type")
+    if rope_type not in _POSITION_ONLY_ROPE_TYPES:
+        return f"rope_type {rope_type!r} is chosen by sequence length, which flattening the rows changes"
+    if getattr(text, "model_type", None) in _ROW_RESTARTING_MODEL_TYPES:
+        return None
+    try:
+        reject_unpackable_model(model, attn)
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def packs_fa4_rows(args, parallelism_config, model) -> bool:
+    """Whether training scores each micro-batch's rows as one flattened FA4 varlen call (``fa4_pack_refusal`` is
+    ``None``), unless :data:`PACK_ROWS_ENV` says otherwise. Local and deterministic, so every rank of a run agrees."""
+    mode = resolve_pack_rows_mode()
+    if mode == "0":
+        return False
+    refusal = fa4_pack_refusal(args, parallelism_config, model)
+    if refusal is not None and mode == "1":
+        raise ValueError(f"{PACK_ROWS_ENV}=1 asks for packed rows, and this run cannot take them: {refusal}")
+    return refusal is None
 
 
 def require_tokenizer(processing_class):

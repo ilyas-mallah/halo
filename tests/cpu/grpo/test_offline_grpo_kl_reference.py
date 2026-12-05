@@ -280,6 +280,7 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         _live_min_log_prob=None,
         beta=0.1,
         _precompute_reference=False,
+        _pack_fa4_rows=False,
         parallelism_config=ParallelismConfig(),
         ref_model=ref_model,
         accelerator=types.SimpleNamespace(unwrap_model=lambda model: model),

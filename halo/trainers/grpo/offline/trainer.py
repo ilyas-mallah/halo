@@ -50,6 +50,7 @@ from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_p
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
+from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -67,7 +68,10 @@ from halo.trainers.grpo.objective.offline_loss import (
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
+    PACK_ROWS_ENV,
+    fa4_pack_refusal,
     forwards_rows_alone,
+    packs_fa4_rows,
     reject_encoder_decoder,
     reject_offline_cp_options,
     reject_offline_pp_options,
@@ -94,6 +98,8 @@ class OfflineGRPOTrainer(
     adapters disabled; native expert LoRA uses an explicit frozen base model."""
 
     _tag_names = ["trl", "offline-grpo"]
+    # Set at construction: training scores each micro-batch's rows as one flattened FA4 varlen call.
+    _pack_fa4_rows = False
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
     # is scored by the shared reference sweep before training.
@@ -182,6 +188,7 @@ class OfflineGRPOTrainer(
             model=model,
         )
         model = dist_kwargs.pop("model")
+        self._pack_fa4_rows = self._resolve_row_packing(args, model)
         data_collator = (
             OfflineGRPOCPDataCollatorWithPadding(pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size)
             if parallelism_config.is_cp_mode
@@ -224,6 +231,29 @@ class OfflineGRPOTrainer(
             **dist_kwargs,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
+
+    def _resolve_row_packing(self, args: OfflineGRPOConfig, model) -> bool:
+        """COLLECTIVE when the world has peers. Whether training packs rows, agreed across ranks, and logged once with its
+        cause: a run that keeps its padded or per-row forward says why."""
+        packs = packs_fa4_rows(args, self.parallelism_config, model)
+        reject_divergent_settings(
+            {"offline GRPO row packing": packs},
+            "Offline GRPO row packing",
+            f"{PACK_ROWS_ENV} and the model's attention must resolve alike on every rank.",
+        )
+        if is_global_main_process():
+            if packs:
+                logger.info(
+                    f"Offline GRPO packs each micro-batch's rows into one FA4 varlen call of their real tokens "
+                    f"(per_device_train_batch_size={args.per_device_train_batch_size}, {PACK_ROWS_ENV}=auto or 1)."
+                )
+            else:
+                reason = fa4_pack_refusal(args, self.parallelism_config, model)
+                logger.info(
+                    f"Offline GRPO keeps its padded or per-row forward: "
+                    f"{reason if reason is not None else f'{PACK_ROWS_ENV}=0'}."
+                )
+        return packs
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
@@ -289,6 +319,9 @@ class OfflineGRPOTrainer(
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
+        if self._pack_fa4_rows and not self._use_chunked_grpo_logprobs:
+            # The packed forward scores through the chunked head even where the run's other scoring does not.
+            self._resolve_output_embedding(self.accelerator.unwrap_model(self.model))
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
@@ -350,7 +383,14 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        if self._pack_fa4_rows and self.model.training:
+            # One flattened varlen backbone call over the rows' real tokens, scored through the chunked head. No
+            # fallback to the padded forward: a row the packed path cannot take raises in the span check.
+            logps, _ = self._chunked_completion_logps(
+                model, input_ids, attention_mask, logits_to_keep, pack_fa4_rows=True
+            )
+        else:
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
         ref_logps = None
         if self.beta != 0.0:

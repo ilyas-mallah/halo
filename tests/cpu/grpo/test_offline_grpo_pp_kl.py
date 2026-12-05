@@ -87,6 +87,7 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
         model=types.SimpleNamespace(training=True),
         ref_model=_FixedLogits(reference),
         _precompute_reference=False,
+        _pack_fa4_rows=False,
         # The non-PP side scores through TRL's full-logits path, the one PP's last stage replaces.
         _scores_full_logits=True,
         _sign_metrics={"train": WorldMetrics(), "eval": WorldMetrics()},

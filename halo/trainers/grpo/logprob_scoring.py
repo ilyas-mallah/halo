@@ -6,7 +6,7 @@ import logging
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import ClassVar
 
@@ -309,7 +309,15 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return torch.cat([completion_ids.unsqueeze(-1), candidates.to(completion_ids.dtype)], dim=-1)
 
     def _chunked_completion_logps(
-        self, model, input_ids, attention_mask, logits_to_keep, batch_size=None, compute_entropy=False
+        self,
+        model,
+        input_ids,
+        attention_mask,
+        logits_to_keep,
+        batch_size=None,
+        compute_entropy=False,
+        *,
+        pack_fa4_rows=False,
     ):
         """Redirects through the wrapper so its pre-forward hooks fire (FSDP2 unshards root params, ``lm_head``
         included) before the sweep runs on the unwrapped module. An armed completion term's values come back as an
@@ -325,6 +333,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             logits_to_keep,
             batch_size,
             compute_entropy,
+            pack_fa4_rows,
         )
         if term_values is not None:
             self._armed_completion_term.per_token.append(term_values)
@@ -342,15 +351,28 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
 
     def _chunked_logps_impl(
-        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy
+        self,
+        unwrapped_model,
+        input_ids,
+        attention_mask,
+        logits_to_keep,
+        batch_size,
+        compute_entropy,
+        pack_fa4_rows=False,
     ):
         """``(logps, entropies, term_values)``, the last the armed completion term's ``[rows, C]`` values, else
         ``None``."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
-        if self._packs_microbatches and self.model.training:
+        if pack_fa4_rows or (self._packs_microbatches and self.model.training):
             logps, entropies = self._packed_logps(
-                unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
+                unwrapped_model,
+                input_ids,
+                attention_mask,
+                logits_to_keep,
+                compute_entropy,
+                head,
+                pack_fa4_rows=pack_fa4_rows,
             )
             return logps, entropies, None
         dense = rows_forward_densely(unwrapped_model, batch_size)
@@ -391,14 +413,20 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
         return logps, entropies, torch.cat(term_values) if term is not None else None
 
-    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+    def _packed_logps(
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head, *, pack_fa4_rows=False
+    ):
         """All rows handed in as one flattened varlen backbone call (their ``batch_size`` chunking ignored: the caller
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
         if self._armed_completion_term is not None:
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        markers = segment_markers_for(unwrapped_model.config)
+        if pack_fa4_rows:
+            # FA4 gets the explicit varlen set, which keeps transformers from testing the row for packing per layer.
+            markers = replace(markers, cu_seq_lens=True)
+        rows = build_packed_rows(input_ids, spans, widths, markers)
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
