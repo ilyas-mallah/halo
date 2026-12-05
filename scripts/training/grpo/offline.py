@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
+import os
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -84,6 +85,7 @@ def _load_kl_reference(
 
 
 def main():
+    os.environ.setdefault("HALO_FSDP_FORWARD_PREFETCH", "1")
     args, offline_grpo_config, model_config, dist_args = parse_script_args(
         OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments
     )

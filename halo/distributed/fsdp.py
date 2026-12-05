@@ -281,7 +281,8 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
 
 
 def _forward_prefetch_enabled() -> bool:
-    return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+    """Off by default; the offline GRPO script, the one step it was measured on, sets the variable before the wrap."""
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", False)
 
 
 def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]], calls: list[int]) -> None:
