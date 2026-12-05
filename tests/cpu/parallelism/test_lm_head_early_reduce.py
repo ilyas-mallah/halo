@@ -241,10 +241,22 @@ def test_the_group_internals_the_hook_drives_exist(single_rank_mesh):
     assert callable(_fsdp_param_group.foreach_reduce)
 
 
-def _fsdp_stub(**attrs):
-    return SimpleNamespace(
-        _get_fsdp_state=lambda: SimpleNamespace(_fsdp_param_group=object()), lm_head=nn.Linear(2, 2), **attrs
-    )
+class _FsdpStub(nn.Module):
+    """A root with an FSDP2 state holding a group, and an ``lm_head``; the group's contents are never read."""
+
+    def __init__(self):
+        super().__init__()
+        self.lm_head = nn.Linear(2, 2)
+
+    def _get_fsdp_state(self):
+        return SimpleNamespace(_fsdp_param_group=object())
+
+
+def _fsdp_stub(*, text_only: bool = False) -> nn.Module:
+    model = _FsdpStub()
+    if text_only:
+        fsdp.mark_text_only_run(model)
+    return model
 
 
 def test_a_run_not_marked_text_only_is_not_armed_and_says_so(caplog):
@@ -254,7 +266,7 @@ def test_a_run_not_marked_text_only_is_not_armed_and_says_so(caplog):
 
 
 def test_a_model_with_an_mtp_head_is_not_armed_and_says_so(monkeypatch, caplog):
-    model = _fsdp_stub(**{fsdp.TEXT_ONLY_RUN_ATTR: True})
+    model = _fsdp_stub(text_only=True)
     monkeypatch.setattr(fsdp, "find_mtp_head", lambda wrapped: object())
     with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
         assert fsdp._install_early_head_reduce(model) is False
