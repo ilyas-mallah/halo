@@ -8,6 +8,14 @@ Required columns per method. [Async GRPO with Environments](../training-methods/
 Sources are S3, the HuggingFace Hub (including the `:config` and `@split` suffixes) or local paths;
 [S3 Utilities](s3-utilities.md) holds the resolution rules and caching.
 
+A local `.parquet` file is decoded once into Arrow stream pieces under `HF_DATASETS_CACHE`, keyed by its real path
+and stat identity, and mapped back as one dataset (`halo/data/sources/parquet_stream_cache.py`). The decode
+uses every usable CPU even on a file of one row group: each column chunk's pages are cut into groups, each framed as a
+Parquet file of its own under a footer rewritten from the file's, and pyarrow decodes them on a thread pool
+(`halo/data/sources/parquet_page_groups.py`). Row groups are decoded in windows of at most 1 GiB, and the pieces are
+written through memory maps into a directory published by one rename. A nested, repeated or dictionary-typed column,
+an encrypted file or an index page reads row group by row group with pyarrow's own reader instead.
+
 ## Splits and combining
 
 A dataset must have a `train` split; loading raises otherwise (with an `@split` suggestion). With no

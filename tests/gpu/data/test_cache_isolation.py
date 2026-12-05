@@ -178,7 +178,7 @@ def test_coordinated_map_cache_isolation() -> None:
 
 def test_same_class_tokenizers_key_distinct_caches() -> None:
     """Two checkpoints of one family, or one tokenizer mutated in place: a fingerprint on the type name collides and
-    the second run trains on the first model's IDs. ``_tokenizer_identity`` folds in vocab size, ``len()`` and a
+    the second run trains on the first model's IDs. ``tokenizer_identity`` folds in vocab size, ``len()`` and a
     chat-template hash."""
     dataset = create_test_dataset(4)
 
