@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.kernels.deferred_wgrad import join_inflight, launch_pending
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -49,10 +50,13 @@ def _release_uninitialized_memory_fill() -> None:
 
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
-    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
+    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``. Weight gradients the expert
+    backward deferred (``HALO_GEMMA_DEFERRED_WGRAD``) run on a side stream beside the combine."""
+    launch_pending(grad_recv_x.device)
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
         grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
     )
+    join_inflight(grad_recv_x.device)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x, grad_topk_weights
