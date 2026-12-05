@@ -15,6 +15,7 @@ from collections.abc import Callable
 import torch
 
 from halo.log import warn_once
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,7 @@ POSITION_BOUND_KWARG = "llama_4_positions_below"
 # sha256 of the whitespace-stripped source of transformers 5.24.1's ``Mistral4Attention.forward``.
 _STOCK_FORWARD_SHA256 = "9b0cbe930d3793ec51813431d097a2b5d04292abc7cea9fa877ad6eeb91957e6"
 _INSTALLED_ATTR = "_halo_skips_llama_4_scale"
-_WARNED: set[str] = set()
+_warned: set[str] = set()
 
 
 @functools.cache
@@ -66,14 +67,14 @@ def install_query_scale_skip() -> bool:
     if found != _STOCK_FORWARD_SHA256:
         warn_once(
             logger,
-            _WARNED,
+            _warned,
             found,
             "Mistral4 query-scale skip is off: transformers' Mistral4Attention.forward is not the release it was "
             "copied from (source hash %s), so every layer builds the llama-4 scale as the stock code does.",
             found[:12],
         )
         return False
-    attention.forward = _forward_with_position_bound
+    patch_layer_forward(attention, _forward_with_position_bound)
     return True
 
 
