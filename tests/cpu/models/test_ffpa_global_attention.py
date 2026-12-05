@@ -33,6 +33,7 @@ def ffpa(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     monkeypatch.setattr(attention, "_FFPA_MIN_ROW", 1)
     monkeypatch.setattr(attention, "_ffpa_failed_targets", set())
+    monkeypatch.setattr(attention, "_ffpa_launch_failed", False)
     return install_ffpa_stub(monkeypatch)
 
 
@@ -514,6 +515,61 @@ def test_a_load_with_a_broken_target_warms_nothing_and_does_not_raise(monkeypatc
         warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
     assert ffpa.calls == []
     assert caplog.text.count("FFPA could not be loaded") == 1
+
+
+def _kernel_that_fails_at_launch(monkeypatch, error: Exception) -> list[int]:
+    """An importable FFPA whose kernel raises at its first launch: the JIT or launch error of a bad build, which the
+    load-time warm-up meets before any run's call does. The list counts the launch attempts."""
+    attempts: list[int] = []
+
+    def kernel(*args, **kwargs):
+        attempts.append(1)
+        raise error
+
+    monkeypatch.setattr(attention, "load_ffpa_varlen_kernel", lambda: kernel)
+    return attempts
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("the cutlass JIT build failed at the first launch"),
+        OSError("libffpa_attn.so: cannot open shared object file"),
+    ],
+    ids=["jit_error", "launch_error"],
+)
+def test_a_warmup_launch_failure_turns_ffpa_off_for_the_process(monkeypatch, ffpa, caplog, error):
+    """A package that imports but cannot JIT or launch ends the load-time warm-up with one WARNING instead of raising
+    through model load: FFPA is off for the process, and a later call takes the path the base takes."""
+    attempts = _kernel_that_fails_at_launch(monkeypatch, error)
+    calls = {_ffpa_call(), AttentionCall(8, 2, HEAD_DIM, HEAD_DIM, None, HEAD_DIM**-0.5, None)}
+    monkeypatch.setattr(attention, "attention_calls", lambda model: calls)
+    with caplog.at_level(logging.WARNING, logger=attention.logger.name):
+        warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    warnings = [
+        record.getMessage() for record in caplog.records if "FFPA is off for this process" in record.getMessage()
+    ]
+    assert len(warnings) == 1, "one WARNING for the whole process, whatever the number of wide global calls"
+    assert type(error).__name__ in warnings[0] and "stock attention path" in warnings[0]
+    assert attempts == [1], "a kernel that failed the warm-up is not launched again on the next wide global call"
+    stock = _stock_path(monkeypatch)
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs()
+    assert attention.flex_sliding_attention(module, query, key, value, None) == (stock, None)
+    assert attempts == [1], "the dispatch checks the process flag before it reaches the kernel"
+
+
+def test_a_working_warmup_leaves_the_process_gate_as_it_is(ffpa, monkeypatch):
+    """A kernel that launches leaves the flag unset: the warm-up runs both of its calls and the dispatch still takes
+    FFPA, exactly as it does today."""
+    monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
+    warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert attention._ffpa_launch_failed is False
+    assert len(ffpa.calls) == 2, "the training call and the forward-only one, as today"
+    module = causal_attention(4, 2, HEAD_DIM)
+    query, key, value = _inputs()
+    attention.flex_sliding_attention(module, query, key, value, None)
+    assert len(ffpa.calls) == 3, "a call the gate admits still takes the kernel"
 
 
 if __name__ == "__main__":

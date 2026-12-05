@@ -120,6 +120,8 @@ _warned_gate: set[tuple[int, ...]] = set()
 _ffpa_import_lock = Lock()
 # The HALO_FFPA_TARGET values whose import failed: each is tried and warned about once, then keeps the path below.
 _ffpa_failed_targets: set[str | None] = set()
+# Whether FFPA's own kernel failed at the load-time warm-up: the process then keeps the stock path on every layer.
+_ffpa_launch_failed = False
 
 
 def _pad_to_tile(length: int) -> int:
@@ -640,6 +642,18 @@ def ffpa_attention_enabled() -> bool:
     return env_flag("HALO_FFPA_ATTENTION", True)
 
 
+def _decline_ffpa_for_the_process(error: Exception) -> None:
+    """Turn FFPA off for the process after its kernel failed at the warm-up: one WARNING, and every later call keeps
+    the path the base takes, instead of the failure raising through model load."""
+    global _ffpa_launch_failed
+    _ffpa_launch_failed = True
+    logger.warning(
+        f"FFPA is off for this process: its kernel failed at the load-time warm-up "
+        f"({type(error).__name__}: {error}). The 512-wide global layers keep the stock attention path, "
+        "and the step time has no FFPA gain."
+    )
+
+
 def shape_gate_enabled() -> bool:
     """``HALO_SHAPE_GATE=0`` lifts the gate below, the A/B of the gated and the ungated dispatch on one row."""
     return env_flag("HALO_SHAPE_GATE", True)
@@ -927,7 +941,13 @@ def flex_sliding_attention(
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     # Known from the shape alone, so a call the gate keeps below runs no mask analysis, kernel entry or host sync.
-    ffpa_call = eligible and sliding_window is None and is_causal is not False and query.shape[-1] == _FFPA_HEAD_DIM
+    ffpa_call = (
+        eligible
+        and sliding_window is None
+        and is_causal is not False
+        and query.shape[-1] == _FFPA_HEAD_DIM
+        and not _ffpa_launch_failed
+    )
     if ffpa_call and query.shape[0] * query.shape[-2] >= ffpa_min_tokens():
         out = _ffpa_global_attention(query, key, value, attention_mask, scale)
         if out is not None:
@@ -1021,7 +1041,10 @@ def ffpa_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 
 def _warm_ffpa(call: AttentionCall, device: torch.device, dtype: torch.dtype) -> None:
     """One two-document row past a tile, trained and forward only, so the entry point's JIT builds its kernels and loads
-    its library at load rather than inside the first long global step."""
+    its library at load rather than inside the first long global step. A kernel that cannot JIT or launch here is off
+    for the process: one WARNING, and the run's calls keep the path the base takes."""
+    if _ffpa_launch_failed:
+        return
     span = _TILE
     seq = 2 * span + 3
     positions = torch.arange(seq, device=device)
@@ -1033,15 +1056,18 @@ def _warm_ffpa(call: AttentionCall, device: torch.device, dtype: torch.dtype) ->
         (1, call.kv_heads, seq, call.head_dim),
         (1, call.kv_heads, seq, call.v_head_dim),
     )
-    for records_grad in (True, False):
-        query, key, value = (
-            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
-        )
-        out = _ffpa_global_attention(query, key, value, mask, scale)
-        if out is None:  # a call this hardware or dtype keeps off FFPA, as the run's own calls will
-            return
-        if records_grad:
-            out.sum().backward()
+    try:
+        for records_grad in (True, False):
+            query, key, value = (
+                torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
+            )
+            out = _ffpa_global_attention(query, key, value, mask, scale)
+            if out is None:  # a call this hardware or dtype keeps off FFPA, as the run's own calls will
+                return
+            if records_grad:
+                out.sum().backward()
+    except Exception as error:  # a package that imports but cannot JIT or launch
+        _decline_ffpa_for_the_process(error)
 
 
 def warm_flex_sliding_kernels(
