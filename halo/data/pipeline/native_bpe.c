@@ -77,11 +77,6 @@ static uint64_t load64(const uint8_t *at) {
     memcpy(&value, at, 8);
     return value;
 }
-static uint32_t load32(const uint8_t *at) {
-    uint32_t value;
-    memcpy(&value, at, 4);
-    return value;
-}
 
 /* A piece of 1 to 16 bytes as two words. Under eight bytes it is the bytes themselves in the low end of the first word, the
    second word zero: one masked load when room, the bytes readable from text on, is eight or more, a byte copy when not.
