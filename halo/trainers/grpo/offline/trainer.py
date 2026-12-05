@@ -351,9 +351,15 @@ class OfflineGRPOTrainer(
 
     def _choose_checkpoint_policy(self, batch_samples: list) -> None:
         """COLLECTIVE when the selective checkpoint is on: the policy of this step, from the most backbone tokens any of
-        its micro-batches hands a layer, which the budget agrees across the ranks."""
+        its micro-batches hands a layer, which the budget agrees across the ranks. The count is the rows' after the rank
+        balance deals them (``compute_loss`` does it later, from the same row lengths), so the budget reads the widest
+        rank the layers will see and the allocator reading of a stock step is filed under the tokens it ran."""
         if self._selective_checkpoint is not None:
-            self._selective_checkpoint.choose(max(self._backbone_tokens(batch) for batch in batch_samples))
+            self._selective_checkpoint.choose(max(self._rank_backbone_tokens(batch) for batch in batch_samples))
+
+    def _rank_backbone_tokens(self, batch: dict[str, torch.Tensor]) -> int:
+        dealt = self._dealt_backbone_tokens(batch)
+        return self._backbone_tokens(batch) if dealt is None else dealt
 
     @staticmethod
     def _backbone_tokens(batch: dict[str, torch.Tensor]) -> int:

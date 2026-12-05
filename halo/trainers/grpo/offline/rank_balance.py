@@ -133,6 +133,56 @@ def _padded_shares(lengths: list[tuple[int, int]], order: Sequence[int], ranks: 
     return shares
 
 
+@dataclass(frozen=True)
+class DealPlan:
+    """What the deal does to a micro-batch, from every rank's row lengths alone: ``table`` has a row ``(prompt tokens,
+    completion tokens, prompt width, completion width)`` for each of the world's rows in rank order, ``order`` the
+    rows by rank after the deal, ``moved`` whether it is made."""
+
+    table: list[list[int]]
+    order: list[int]
+    rows: int
+    spread: RankSpread
+    moved: bool
+
+    def rank_tokens(self, rank: int) -> int:
+        """The real tokens ``rank`` holds once the deal is made."""
+        return sum(
+            self.table[row][0] + self.table[row][1] for row in self.order[rank * self.rows : (rank + 1) * self.rows]
+        )
+
+
+def plan_deal(
+    batch: dict, *, min_padded_share: float = 0.0, attention_weight: float = 0.0, group=None, device=None
+) -> DealPlan:
+    """COLLECTIVE over the world: one all-gather of the rows' lengths, on ``device`` (the masks' own by default; the
+    step's choice of checkpoint runs on the collator's host masks). The same plan on every rank."""
+    ranks = get_global_world_size()
+    rows = batch["advantage"].size(0)
+    prompt_mask, completion_mask = batch["prompt_attention_mask"], batch["completion_attention_mask"]
+    device = prompt_mask.device if device is None else device
+    local = torch.stack(
+        [
+            prompt_mask.sum(dim=1, dtype=torch.long).to(device),
+            completion_mask.sum(dim=1, dtype=torch.long).to(device),
+            torch.full((rows,), prompt_mask.size(1), dtype=torch.long, device=device),
+            torch.full((rows,), completion_mask.size(1), dtype=torch.long, device=device),
+        ],
+        dim=1,
+    )
+    table = all_gather_cat(local, 0, group, ranks).cpu().tolist()
+    lengths = [(p, c) for p, c, _, _ in table]
+    costs = [row_cost(p, c, attention_weight) for p, c in lengths]
+    identity = list(range(len(lengths)))
+    order = deal_order(costs, ranks)
+    tokens = [p + c for p, c in lengths]
+    before, after = max_over_mean(costs, identity, ranks), max_over_mean(costs, order, ranks)
+    spread = RankSpread(max_over_mean(tokens, identity, ranks), max_over_mean(tokens, order, ranks))
+    if after >= before or min(_padded_shares(lengths, order, ranks)) < min_padded_share:
+        return DealPlan(table, identity, rows, RankSpread(spread.before, spread.before), False)
+    return DealPlan(table, order, rows, spread, True)
+
+
 def deal_rows_across_ranks(
     batch: dict,
     *,
@@ -147,28 +197,12 @@ def deal_rows_across_ranks(
     and its tensors are not written. A micro-batch the deal would not make lighter at its heaviest rank, or would leave
     a rank below ``min_padded_share`` of padding (where the padded path would take over), comes back as it is."""
     ranks = get_global_world_size()
-    rows = batch["advantage"].size(0)
-    prompt_mask, completion_mask = batch["prompt_attention_mask"], batch["completion_attention_mask"]
-    local = torch.stack(
-        [
-            prompt_mask.sum(dim=1, dtype=torch.long),
-            completion_mask.sum(dim=1, dtype=torch.long),
-            torch.full((rows,), prompt_mask.size(1), dtype=torch.long, device=prompt_mask.device),
-            torch.full((rows,), completion_mask.size(1), dtype=torch.long, device=prompt_mask.device),
-        ],
-        dim=1,
-    )
-    table = all_gather_cat(local, 0, group, ranks).cpu().tolist()
+    plan = plan_deal(batch, min_padded_share=min_padded_share, attention_weight=attention_weight, group=group)
+    if not plan.moved:
+        return DealtBatch(batch, plan.spread, False)
+    rows, table, order = plan.rows, plan.table, plan.order
     lengths = [(p, c) for p, c, _, _ in table]
-    costs = [row_cost(p, c, attention_weight) for p, c in lengths]
-    identity = list(range(len(lengths)))
-    order = deal_order(costs, ranks)
-    tokens = [p + c for p, c in lengths]
-    before, after = max_over_mean(costs, identity, ranks), max_over_mean(costs, order, ranks)
-    spread = RankSpread(max_over_mean(tokens, identity, ranks), max_over_mean(tokens, order, ranks))
-    if after >= before or min(_padded_shares(lengths, order, ranks)) < min_padded_share:
-        return DealtBatch(batch, RankSpread(spread.before, spread.before), False)
-
+    prompt_mask = batch["prompt_attention_mask"]
     prompt_width = max(row[2] for row in table)
     completion_width = max(row[3] for row in table)
     mine = order[get_global_rank() * rows : (get_global_rank() + 1) * rows]
@@ -190,7 +224,7 @@ def deal_rows_across_ranks(
             dealt[key] = all_gather_cat(value, 0, group, ranks)[index][:, :keep_completion].contiguous()
     for key in ROW_KEYS:
         dealt[key] = all_gather_cat(batch[key], 0, group, ranks)[index]
-    return DealtBatch(batch | dealt, spread, True)
+    return DealtBatch(batch | dealt, plan.spread, True)
 
 
 class OfflineRankBalanceMixin:
@@ -240,17 +274,37 @@ class OfflineRankBalanceMixin:
                 )
         return reason
 
-    def _rank_balanced(self, inputs: dict) -> dict:
-        """COLLECTIVE when balancing runs. ``inputs`` in a training micro-step, with its rows dealt across the ranks;
-        evaluation, one rank and any run that keeps the sampler's rows get ``inputs`` back."""
+    def _rank_balance_share(self, inputs: dict) -> float | None:
+        """COLLECTIVE once (the run's decision). The padded share a deal must leave every rank above when this
+        micro-step deals, ``None`` when it keeps the sampler's rows: evaluation, one rank, a run that refuses, a batch
+        carrying a tensor the deal does not move."""
         if get_global_world_size() < 2 or not getattr(self.model, "training", False):
-            return inputs
+            return None
         # getattr: a trainer built without the scorer's flags (a test host) is not one the unpadded step runs on.
         chunked = getattr(self, "_use_chunked_grpo_logprobs", False)
         min_padded_share = unpadded_min_share() if chunked else None
         if self._rank_balance_state is None:
             self._rank_balance_state = self._decide_rank_balance(min_padded_share)
         if self._rank_balance_state:
+            return None
+        return min_padded_share
+
+    def _dealt_backbone_tokens(self, inputs: dict) -> int | None:
+        """COLLECTIVE when balancing runs. The real tokens this rank's backbone gets from ``inputs`` once
+        :meth:`_rank_balanced` has dealt them, which is what the step's checkpoint choice must count (the sampler's rows
+        carry the heaviest rank's extra tokens, 6,543 against 4,645 at the row's worst step). ``None`` when the micro-batch keeps the sampler's rows
+        and its own count stands. The plan is a function of the row lengths, so it is the one ``compute_loss`` makes."""
+        share = self._rank_balance_share(inputs)
+        if share is None or unbalanceable_keys(inputs):
+            return None
+        plan = plan_deal(inputs, min_padded_share=share, device=self.accelerator.device)
+        return plan.rank_tokens(get_global_rank()) if plan.moved else None
+
+    def _rank_balanced(self, inputs: dict) -> dict:
+        """COLLECTIVE when balancing runs. ``inputs`` in a training micro-step, with its rows dealt across the ranks;
+        evaluation, one rank and any run that keeps the sampler's rows get ``inputs`` back."""
+        min_padded_share = self._rank_balance_share(inputs)
+        if min_padded_share is None:
             return inputs
         refused = unbalanceable_keys(inputs)
         if refused:
@@ -258,9 +312,7 @@ class OfflineRankBalanceMixin:
                 logger.warning(f"Offline GRPO rank balance keeps the sampler's rows: the batch carries {refused}.")
             self._rank_balance_steps += 1
             return inputs
-        dealt = deal_rows_across_ranks(
-            inputs, pad_token_id=self.padding_value, min_padded_share=min_padded_share or 0.0
-        )
+        dealt = deal_rows_across_ranks(inputs, pad_token_id=self.padding_value, min_padded_share=min_padded_share)
         step = self._rank_balance_steps
         self._rank_balance_steps += 1
         if self._rank_balance_values is None:
