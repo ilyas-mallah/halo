@@ -111,19 +111,14 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
         offline_script.main()
 
     # The prepared copy's name holds the source of the code that renders it.
-    assert {fn.__name__ for fn in reached.value.args[1]} == {
-        "_render_offline_splits",
-        "render_offline_grpo_row",
-        "render_offline_grpo_row_with_generation",
-    }
+    assert {fn.__name__ for fn in reached.value.args[1]} == {"_render_offline_splits", "render_offline_grpo_row"}
     prepared = reached.value.args[0]()
     assert prepared["train"][0]["prompt"] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
     assert prepared["test"][0]["completions"] == ["<|assistant|>4<|end|>", "<|assistant|>five<|end|>"]
 
 
 def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, tmp_path):
-    """``main()``'s prepared render is the one path from the template columns to the generation prompts, and it carries
-    them in the same pass: one publish holds the rendered splits and the generation split."""
+    """``main()``'s eval-generation map is the one path from the template columns to the generation prompts."""
     tokenizer = load_cached_tokenizer(GPT_OSS_20B)
     tools = [
         {
@@ -139,13 +134,14 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
     args = OfflineGRPOScriptArguments(
         dataset="org/offline", reasoning_effort_field="effort", tools_field="tools", generate_eval_examples=True
     )
-    config = OfflineGRPOConfig(
-        output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none", eval_strategy="steps", eval_steps=1
-    )
+    config = OfflineGRPOConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to="none")
     splits = DatasetDict(train=Dataset.from_list([row]), test=Dataset.from_list([row]))
 
-    def reach_the_prepared_pass(_dataset, transform, *_args, **_kwargs):
-        raise _RenderMapReached(transform)
+    def render_the_splits(_dataset, transform, *_args, **_kwargs):
+        return transform()
+
+    def reach_the_generation_map(_dataset, function, **_kwargs):
+        raise _RenderMapReached(function)
 
     stubs = {
         "parse_script_args": lambda *_: (args, config, ModelArguments(model_name_or_path="local"), SimpleNamespace()),
@@ -157,21 +153,18 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
         "configure_adapter_training": lambda *a, **k: None,
         "_load_kl_reference": lambda *a, **k: None,
         "log_model_info": lambda *a, **k: None,
-        "coordinated_dataset_transform": reach_the_prepared_pass,
+        "coordinated_dataset_transform": render_the_splits,
+        "coordinated_map": reach_the_generation_map,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(offline_script, name, stub)
     with pytest.raises(_RenderMapReached) as reached:
         offline_script.main()
 
-    prepared = reached.value.args[0]()
-    generation = prepared["generation"]
-    prompt = tokenizer.decode(generation[0]["input_ids"])
+    prompt = tokenizer.decode(reached.value.args[0](row)["input_ids"])
     assert "Reasoning: high" in prompt and "lookup_weather" in prompt
-    assert generation.column_names == ["input_ids", "attention_mask"], generation.column_names
-    # The rendered splits keep the row's own render, and the generation columns stay out of them.
-    assert "What is 2+2?" in prepared["train"][0]["prompt"]
-    assert "generation_input_ids" not in prepared["test"].column_names
+    default = tokenizer.decode(reached.value.args[0](ROW)["input_ids"])
+    assert "Reasoning: high" not in default and "lookup_weather" not in default
 
 
 def test_offline_grpo_rendered_supplied_references_are_refused_by_the_trainer():

@@ -18,11 +18,7 @@ from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.trainers.grpo.offline import group_rows
 
 ROWS = 4
-RENDER_FUNCTIONS = (
-    offline_script._render_offline_splits,
-    offline_script.render_offline_grpo_row,
-    offline_script.render_offline_grpo_row_with_generation,
-)
+RENDER_FUNCTIONS = (offline_script._render_offline_splits, offline_script.render_offline_grpo_row)
 
 
 class TemplateTokenizer:
