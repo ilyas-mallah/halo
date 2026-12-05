@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -328,7 +329,7 @@ def _gpu_ep_case(family: str, mode: str, *, perturb: bool, device):
 
 def produce(output: Path, launch: Launch, families, variants, *, perturb: bool = False) -> None:
     """Record ``launch``'s cases under ``output/<launch label>/<family>/<variant>``."""
-    with quiet_logs():
+    with quiet_logs(), patch.dict(os.environ, STOCK_PATH_ENV):
         if launch.mode == "cpu":
             for family in families:
                 for variant in launch_variants(launch, variants):

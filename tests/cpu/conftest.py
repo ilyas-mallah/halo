@@ -49,6 +49,16 @@ def pytest_runtest_protocol(item, nextitem):
             gc.collect()
 
 
+@pytest.fixture(autouse=True)
+def no_async_grad_reduce_left_pending():
+    """The in-backward hook reduce is asynchronous by default and keeps its in-flight reduces in a module dict; a test that
+    stubs the collective must not leave one for the next test's sweep to wait on."""
+    yield
+    grad_reduce = sys.modules.get("halo.distributed.grad_reduce")
+    if grad_reduce is not None:
+        grad_reduce._pending.clear()
+
+
 def pytest_unconfigure(config):
     if _MODULES_CACHE is not None:
         shutil.rmtree(_MODULES_CACHE, ignore_errors=True)
