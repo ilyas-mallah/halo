@@ -23,7 +23,9 @@ pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C c
 
 @pytest.fixture(scope="module")
 def stock():
-    return _tokenizer(_O200K, True)
+    backend = _tokenizer(_O200K, True)
+    backend.post_processor = processors.ByteLevel(trim_offsets=True)  # as the Mistral file has, so the load edits no part
+    return backend
 
 
 @pytest.fixture
