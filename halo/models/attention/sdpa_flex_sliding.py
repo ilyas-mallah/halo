@@ -1010,7 +1010,13 @@ def warm_flex_sliding_kernels(
         return
     calls = flex_attention_calls(model)
     ffpa = ffpa_attention_calls(model) if ffpa_attention_enabled() and is_hopper_gpu() else set()
-    windowed = set() if not sliding_flash_enabled() or _window_flash_kernel() is None else windowed_flash_calls(model)
+    # The flash varlen entry has no CPU kernel, and a run's own calls reach it only on CUDA tensors
+    # (``flex_sliding_attention`` gates on ``query.is_cuda``), so a warm-up on another device skips it.
+    windowed = (
+        windowed_flash_calls(model)
+        if sliding_flash_enabled() and _window_flash_kernel() is not None and (device is None or device.type == "cuda")
+        else set()
+    )
     if not calls and not windowed and not ffpa:  # no graph for a later mode to miss
         return
     if device is None:
