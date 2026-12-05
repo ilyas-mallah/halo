@@ -1,9 +1,7 @@
 """Offline GRPO's operator-level selective checkpoint (``halo.models.selective_checkpoint``) on the steps whose retained
-set the device holds, and the stock layer checkpoint on the others. The unpadded step hands the backbone one varlen row
-of the batch's real tokens, so a layer's GEMM and attention outputs are a few GB and the replay of the matmuls is
-what the selective checkpoint removes. Every layer then keeps ``retained_bytes_per_token`` for each token of the step
-through the forward and the backward, so the choice is made per step, on the token count and on the allocator readings
-of the last step that ran stock, and every rank takes the same one."""
+set the device holds, and the stock layer checkpoint on the others. Every layer keeps ``retained_bytes_per_token`` for
+each token of the step through the forward and the backward, so the choice is made per step, on the token count and on
+the allocator readings of the last step that ran stock, and every rank takes the same one."""
 
 from __future__ import annotations
 
