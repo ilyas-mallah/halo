@@ -23,7 +23,7 @@ from transformers import AutoTokenizer
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.data.pipeline.lazy_backend import LazyBackend, lazy_backend
-from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
+from halo.data.pipeline.native_bpe_classes import SHIPPED, save_classes, shipped_classes, unicode_classes
 from halo.data.pipeline.native_bpe_json import configure_reader, read_spec
 from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, load_tables, read_tables, save_tables, saved_tables
 from halo.data.pipeline.native_pack import build_native_pack_library, native_pack_library
@@ -32,6 +32,7 @@ from halo.env import env_flag, env_str
 logger = logging.getLogger(__name__)
 
 LIBRARY_ENV = "HALO_NATIVE_BPE_LIBRARY"  # a built library to use; 0 turns the encoder off
+SHIPPED_ENV = "HALO_NATIVE_BPE_SHIPPED"  # 0 builds the library in the run instead of loading the committed one
 _SOURCE = Path(__file__).with_suffix(".c")
 _UNITS = (_SOURCE, _SOURCE.with_name("native_bpe_model.c"), _SOURCE.with_name("native_bpe_json.c"))
 _HEADERS = (_SOURCE.with_suffix(".h"),)
@@ -52,7 +53,8 @@ def build_native_bpe_library(
     compile at once and the class table builds in a process of its own beside them, and ``on_reader`` gets the
     tokenizer.json reader alone, linked the moment its unit is compiled."""
     early = None if on_reader is None else (_READER, on_reader)
-    return build_library(_UNITS, _FLAGS, scratch, save_classes, early, _HEADERS)
+    shipped = (SHIPPED, lambda: shipped_classes() is not None) if env_flag(SHIPPED_ENV, True) else None
+    return build_library(_UNITS, _FLAGS, scratch, save_classes, early, _HEADERS, shipped)
 
 
 def _library(named: str | None = None, on_reader: Callable[[Path], None] | None = None) -> Path | None:
@@ -61,6 +63,12 @@ def _library(named: str | None = None, on_reader: Callable[[Path], None] | None 
     if not named and configured == "0":
         return None
     return Path(configured) if configured else build_native_bpe_library(on_reader=on_reader)
+
+
+def _tables_beside(library: Path) -> Path:
+    """Where tables checked against a backend are cached: beside the library the run built, but never in the tree
+    next to the committed one, which a launch must leave as it found it."""
+    return Path(tempfile.gettempdir()) / library.name if SHIPPED in library.parents else library
 
 
 def _tokenizer_file(source: str | None) -> str | None:
@@ -78,7 +86,7 @@ def lazy_tokenizer_object(source: str | None) -> LazyBackend | None:
     """A backend for ``AutoTokenizer.from_pretrained`` to take as ``tokenizer_object``, read from the header of the
     local tokenizer directory ``source``'s tokenizer.json, or None when the stock load should read it. Whatever of the
     vocabulary and merges is not read here the build ahead's child reads into tables, and the backend loads whole the
-    first time something else asks for them (``HALO_TOK_LAZY_BACKEND=0`` never reads it lazily)."""
+    first time something else asks for them (``HALO_TOK_LAZY_BACKEND=0`` loads the whole file)."""
     file = _tokenizer_file(source)
     if file is None or not env_flag("HALO_TOK_LAZY_BACKEND", True) or env_str(LIBRARY_ENV) == "0":
         return None
@@ -181,7 +189,7 @@ class NativeBpe:
         """The backend's serialization and the tables built from it, None for a configuration the encoder skips."""
         text = self.backend.to_str()
         read = functools.partial(read_spec, lib=self.lib)
-        return text, saved_tables(self.backend, self.library, text, read) if isinstance(
+        return text, saved_tables(self.backend, _tables_beside(self.library), text, read) if isinstance(
             self.backend.model, models.BPE
         ) else None
 
@@ -432,7 +440,8 @@ def build_native_bpe(
             return NativeBpe(path, backend, ahead, None)
         text = backend.to_str() if text is None else text
         read = functools.partial(read_spec, lib=_load(str(path)))
-        tables = saved_tables(backend, path, text, read) if isinstance(backend.model, models.BPE) else None
+        beside = _tables_beside(path)
+        tables = saved_tables(backend, beside, text, read) if isinstance(backend.model, models.BPE) else None
         if tables is None:
             return _stock("the encoder does not cover this tokenizer configuration")
         return NativeBpe(path, backend, tables, text)
