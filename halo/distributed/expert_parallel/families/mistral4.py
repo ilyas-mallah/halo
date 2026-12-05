@@ -21,7 +21,6 @@ from halo.kernels.grouped_mm import grouped_mm
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import _declares_non_reentrant, active_recompute_scope
 from halo.models.moe.family_specs import MISTRAL4
-from halo.optimizers.compact_expert_grad import CompactExpertCast, compact_expert_gradient
 
 logger = logging.getLogger(__name__)
 _checkpoint_budget_warnings: set[Hashable] = set()
@@ -47,17 +46,10 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             and torch.is_grad_enabled() == scope.is_recompute
         )
         param = getattr(self, weight_attr)
-        compact = (
-            compact_expert_gradient(param)
-            if out_dtype == torch.bfloat16 and scope is not None and scope.is_recompute
-            else None
-        )
-        if not replay_gate and compact is None:
+        if not replay_gate:
             return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
 
-        weight = CompactExpertCast.apply(param, compact) if compact is not None else param.to(out_dtype)
-        if not replay_gate:
-            return grouped_mm(x, weight, offs=offs)
+        weight = param.to(out_dtype)
         assert scope is not None
         needed = x.shape[0] * weight.shape[-1] * x.element_size()
         if needed > scope.gate_up_budget:

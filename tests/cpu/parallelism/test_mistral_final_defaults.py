@@ -65,10 +65,7 @@ NOT_BIT_EQUAL = ("HALO_MISTRAL_NATIVE_RMSNORM",)
 BIT_EXACT = tuple(name for name in STACK_VALUES if name not in NOT_BIT_EQUAL)
 LIGER_NORM = {name: "0" for name in NOT_BIT_EQUAL}
 # Levers the final head keeps off by default; a developer's shell must not turn them on under these tests.
-OFF_BY_DEFAULT = (
-    "HALO_FAST_DW_CAST",
-    "HALO_MISTRAL_BF16_EXPERT_GRADS",
-)
+OFF_BY_DEFAULT = ("HALO_FAST_DW_CAST",)
 # Which launch shows each switch, as a key of the worker's record and the value it holds when the switch is on.
 MARKERS = {
     "HALO_BF16_REMAINDER_MASTER": "remainder",

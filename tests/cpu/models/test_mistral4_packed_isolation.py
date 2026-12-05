@@ -3,7 +3,6 @@
 ``Mistral4Attention`` hands ``position_ids`` to the attention interface; flash kernels cannot run on CPU, so a spy
 checks the interface's inputs."""
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -15,9 +14,6 @@ from transformers.models.mistral4.modeling_mistral4 import ALL_ATTENTION_FUNCTIO
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
-from halo.optimizers.adamw_bf16 import AdamWBF16
-from halo.optimizers.compact_expert_grad import compact_expert_gradient
-from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, local_grad_norm_sq
 
 SEED = 1234
 
@@ -154,81 +150,6 @@ def test_split_checkpoint_matches_full_layer(dtype, budget, attention_replays, g
     torch.testing.assert_close(grads, base_grads, rtol=0, atol=0)
     assert attention_calls == base_attention_calls - int(not attention_replays)
     assert gemm_calls == base_gemm_calls - (0 if gate_replays else len(layers))
-
-
-@pytest.mark.parametrize("split", [False, True])
-def test_compact_expert_gradients_keep_the_clipped_adamw_step(monkeypatch, split):
-    monkeypatch.setenv("HALO_BF16_REMAINDER_MASTER", "0")  # the compact path is for fp32 masters
-
-    class Clip(GradientClippingMixin):
-        _device_mesh = None
-        _fsdp_wrapped = False
-        _pp_chain_group = None
-        _ep_config = SimpleNamespace(stage_world_size=8, expert_tp_size=1, dispatch_ep_group=None)
-
-        def __init__(self, optimizer, experts):
-            self.optimizer = optimizer
-            self.experts = experts
-
-        def _get_sharded_expert_param_ids(self):
-            return {id(p) for p in self.experts}
-
-        def _tp_sharded_plain_param_ids(self):
-            return set()
-
-        def clip(self, model):
-            def sync(_):
-                for p in self.experts:
-                    if p.grad is not None:
-                        p.grad.div_(8)
-
-            return self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)(model, 1.0)
-
-    def setup(compact):
-        model = _ep_model(torch.bfloat16, fp32_experts=True)
-        if split and compact:
-            install_mistral4_split_checkpoint(model, 2**17)
-        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
-        experts = []
-        for layer in model.model.layers:
-            wrapped = layer.mlp
-            assert isinstance(wrapped, EPMistral4MoELayer)
-            experts.extend(p for _, p in wrapped.expert_named_params())
-        optimizer = AdamWBF16(model.named_parameters(), lr=5e-6, weight_decay=0)
-        if compact:
-            optimizer.store_compact_expert_gradients(experts, 8)
-        return model, experts, optimizer, Clip(optimizer, experts)
-
-    base, base_experts, base_optimizer, base_clip = setup(False)
-    compact, compact_experts, compact_optimizer, compact_clip = setup(True)
-    input_ids, position_ids = _packed_inputs((5, 4, 3))
-
-    for _ in range(2):
-        for model in (base, compact):
-            logits = model(input_ids=input_ids, position_ids=position_ids, use_cache=False).logits
-            (128 * logits.float().square().mean()).backward()
-        for p, q in zip(base_experts, compact_experts, strict=True):
-            stored = compact_expert_gradient(q)
-            assert stored is not None and stored.grad is not None
-            assert q.grad is None and stored.grad.dtype == torch.bfloat16
-            torch.testing.assert_close(p.grad, stored.grad.float(), rtol=0, atol=0)
-        torch.testing.assert_close(compact_clip.clip(compact), base_clip.clip(base), rtol=1e-6, atol=0)
-        for optimizer in (base_optimizer, compact_optimizer):
-            optimizer.step()
-            optimizer.zero_grad()
-        for p, q in zip(base_experts, compact_experts, strict=True):
-            torch.testing.assert_close(p, q, rtol=0, atol=0)
-            for key in ("exp_avg", "exp_avg_sq"):
-                torch.testing.assert_close(
-                    base_optimizer.state[p][key], compact_optimizer.state[q][key], rtol=0, atol=0
-                )
-
-
-def test_compact_norm_divides_before_squaring():
-    raw = torch.full((2,), 2e19, dtype=torch.bfloat16)
-    expected = local_grad_norm_sq([raw.float().div_(8)], device="cpu")
-    assert expected.isfinite()
-    torch.testing.assert_close(local_grad_norm_sq([raw], device="cpu", divisor=8), expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
