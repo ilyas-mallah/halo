@@ -72,7 +72,8 @@ def test_a_unit_that_fails_stops_the_other_compiler(monkeypatch, tmp_path):
     fake.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        "  *HALO_READER_UNIT*) echo broken >&2; exit 1;;\n"
+        # The failing unit waits for the other to be running, else its failure could stop that compiler before it started.
+        f"  *HALO_READER_UNIT*) for i in $(seq 100); do [ -s {marker} ] && break; sleep 0.1; done; echo broken >&2; exit 1;;\n"
         f"  *) sleep 60 & echo $! > {marker}; wait;;\n"
         "esac\n"
     )
