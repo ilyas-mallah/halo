@@ -11,6 +11,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, Popen
@@ -20,6 +21,16 @@ from halo.env import env_str
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
+_groups: set[int] = set()  # the compiler process groups a build in this process runs, so a stop ends them
+
+
+def _stop(signum, frame) -> None:
+    """A SIGTERM while a build runs kills its compilers, in their own groups, then dies the default way."""
+    for group in tuple(_groups):  # a copy: the build's own thread may be recording another group as this runs
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def build_library(
@@ -79,14 +90,18 @@ def _compile(
     ld), then ``then`` once they have all succeeded. ``extras`` is made while the compilers run."""
     started: list[Popen] = []
     try:
-        for command in commands:
+        if threading.current_thread() is threading.main_thread():  # a stop reaches the compilers this build runs
+            signal.signal(signal.SIGTERM, _stop)
+        for command in commands:  # each in its own process group, so a stop also reaches cc1 and as
             started.append(Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True))
+            _groups.add(started[-1].pid)
         written = extras(library) if extras else []
         for process in started:
             _finished(process, process.communicate(timeout=_BUILD_S)[1])
         if then:
             with Popen(then, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as linker:
                 started.append(linker)
+                _groups.add(linker.pid)
                 _finished(linker, linker.communicate(timeout=_BUILD_S)[1])
         return written
     except BaseException:
@@ -97,6 +112,7 @@ def _compile(
     finally:
         for process in started:
             process.wait()
+            _groups.discard(process.pid)  # a build that is done records nothing a later stop would kill twice
             if process.stderr:
                 process.stderr.close()
 
