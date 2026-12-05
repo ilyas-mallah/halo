@@ -1,0 +1,30 @@
+"""The hidden point arm's lines parse where the pod side check reads them: its selftest, run on a tiny model on CPU, ends
+on ``HIDDEN_POINT_ARM SELFTEST `` and one JSON object, after one ``CASE`` line of the same shape per arm and row count."""
+
+import json
+import subprocess
+import sys
+
+import pytest
+
+from scripts.benchmarks.hidden_point_fp8_arm import ARMS, MARK, ROWS
+from tests.common.repo import REPO_ROOT
+
+
+def test_the_selftest_prints_one_case_per_arm_and_row_and_a_json_selftest_line():
+    proc = subprocess.run(
+        [sys.executable, "-m", "scripts.benchmarks.hidden_point_fp8_arm", "selftest"],
+        capture_output=True, text=True, cwd=REPO_ROOT, check=False,
+    )  # fmt: skip
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    lines = [line for line in proc.stdout.splitlines() if line.startswith(MARK)]
+    cases = [json.loads(line[len(MARK + "CASE ") :]) for line in lines if line.startswith(MARK + "CASE ")]
+    assert [(case["arm"], case["rows"]) for case in cases] == [(arm, rows) for arm in ARMS for rows in ROWS]
+    assert all(case["finite"] and case["error"] is None for case in cases)
+    selftest = [line for line in lines if line.startswith(MARK + "SELFTEST ")]
+    assert len(selftest) == 1
+    assert json.loads(selftest[0][len(MARK + "SELFTEST ") :]) == {"ok": True, "cases": len(ARMS) * len(ROWS)}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
