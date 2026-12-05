@@ -10,7 +10,7 @@ decoder hands them, timed with CUDA events: ``eager`` is the chain the head runs
 fused unweighted norm, two matmuls, softmax), ``old`` the three-query kernel, ``new`` the closed form kernel. A row also
 carries the peak memory above the inputs of one forward and backward and the new kernel's error against the eager chain,
 which a timing is not reported without. A second table sweeps the new kernel's tile settings (tokens per backward
-program, warps, loop unroll, tile elements) at the lead point. The last line, ``BLOCK_READ_BENCH`` and a JSON object, carries both
+program and warps) at the lead point. The last line, ``BLOCK_READ_BENCH`` and a JSON object, carries both
 tables and the decision figures: the new kernel's speed over eager at the lead point and the slowest ratio over the whole
 table. ``total`` is a forward and a backward, ``checkpointed`` adds the no-grad forward a checkpointed layer runs first."""
 
@@ -128,7 +128,8 @@ def _row(module, positions: int, slots: int, queries: int, repeats: int, device)
 
 
 def _sweep(module, repeats: int, device) -> list[dict]:
-    """The new kernel's backward tokens, warps, loop unroll and tile size at the lead point; it reads them from its module."""
+    """The new kernel's backward tokens and warps (1, 2, 4 and 8) at the lead point; it reads them from its module.
+    Loop unroll and tile size stay at their defaults, which the probe found within 5 percent of every other setting."""
     point = LEAD_POINT
     block_states, partial, query, grad = _inputs(point["positions"], point["slots"], point["queries"], device)
     tensors = (block_states, partial, query)
@@ -136,7 +137,7 @@ def _sweep(module, repeats: int, device) -> list[dict]:
     saved = [getattr(block_residual_read, name) for name in names]
     rows = []
     try:
-        for settings in itertools.product((1, 2), (4, 8), (1, 3, 9), (2048, 4096)):
+        for settings in itertools.product((1, 2), (1, 2, 4, 8), (3,), (4096,)):
             for name, value in zip(names, settings, strict=True):
                 setattr(block_residual_read, name, value)
             _, forward, backward, peak = _time_arm(_new, module, tensors, grad, repeats)
