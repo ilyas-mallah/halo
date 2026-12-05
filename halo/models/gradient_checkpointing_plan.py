@@ -18,7 +18,7 @@ RUN_PLAN_VERSION = 2
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed, unless expandable segments hold
 # its reserved-to-allocated ratio flat after the probe.
-DENSE_BUDGET_FRACTION = 0.85
+DENSE_BUDGET_FRACTION = 0.93
 EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"

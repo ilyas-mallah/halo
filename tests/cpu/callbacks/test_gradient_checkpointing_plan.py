@@ -443,13 +443,13 @@ def test_resolve_kept_layers_takes_the_most_time_per_byte_that_fits_a_reserved_a
     assert resolve_kept_layers(step, 10**9, 0)[0] == frozenset()
     # The optimizer step is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(optimizer_peak=300), ALL) == 300
-    assert plan_budget_bytes(step, 1000, ep_group_size=1, expandable_segments=False) == 850
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, expandable_segments=False) == 930
     assert plan_budget_bytes(step, 1000, ep_group_size=8, expandable_segments=False) == 750
     # Expandable segments hold fragmentation flat, so an EP group takes the dense share.
-    assert plan_budget_bytes(step, 1000, ep_group_size=8, expandable_segments=True) == 850
-    assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1, expandable_segments=False) == 750
+    assert plan_budget_bytes(step, 1000, ep_group_size=8, expandable_segments=True) == 930
+    assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1, expandable_segments=False) == 830
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
-    assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1, expandable_segments=False) == 680
+    assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1, expandable_segments=False) == 744
 
 
 def test_keep_order_ranks_time_saved_per_kept_byte_and_skips_what_no_longer_fits():
@@ -622,11 +622,11 @@ def test_the_budget_takes_the_reserve_ratio_of_the_most_fragmented_rank(tmp_path
     since each device holds its own reserve."""
     run_gloo_ranks(_ratio_worker, 2, str(tmp_path))
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
-    assert all(r == {"peak": 100, "reserved": 134, "budget": 850 * 100 // 134} for r in results)
-    # At this budget the fragmented rank's reserve fits its 850-byte share; at max(peak) / max(reserved) it would not.
+    assert all(r == {"peak": 100, "reserved": 134, "budget": 930 * 100 // 134} for r in results)
+    # At this budget the fragmented rank's reserve fits its 930-byte share; at max(peak) / max(reserved) it would not.
     assert (
         results[0]["budget"] * 120 / 90
-        <= 850
+        <= 930
         < plan_budget_bytes(_memory(reserved_peak=120), 1000, 1, expandable_segments=False) * 120 / 90
     )
 
