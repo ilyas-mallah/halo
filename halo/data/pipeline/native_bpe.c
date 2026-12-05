@@ -357,8 +357,27 @@ static size_t cache_set(const uint64_t key[2]) {
     return (size_t)(((key[0] ^ key[1] * UINT64_C(0x9e3779b97f4a7c15)) * UINT64_C(0xff51afd7ed558ccd)) >> (64 - CACHE_SET_BITS));
 }
 
+/* The ids of a piece the cache does not hold, from the vocabulary or the merges, then into the cache when they are three
+   or fewer. Out of line: a piece the cache holds, which is most of them, does not reach it. */
+__attribute__((noinline)) static int encode_miss(const Model *model, Scratch *scratch, const uint8_t *text, size_t n,
+                                                 const uint64_t key[2], CacheSlot *set, int32_t *out) {
+    int count = 1;
+    if (model->style == SENTENCEPIECE)
+        count = sentencepiece_piece(model, scratch->symbols, text, n, out);
+    else if (!model->words ||
+             (out[0] = n <= CACHE_BYTES ? whole_word(model, text, n, key_hash(key, n), key) : whole_word_of(model, text, n)) < 0)
+        count = merge_piece(model, scratch->symbols, text, n, out);
+    if (set && count > 0 && count <= CACHE_IDS) {
+        set[1] = set[0];
+        set[0] = (CacheSlot){.text = {key[0], key[1]}, .length = (uint8_t)n, .count = (uint8_t)count};
+        memcpy(set[0].ids, out, (size_t)count * sizeof(int32_t));
+    }
+    return count;
+}
+
 /* room is the number of bytes readable from text on, the rest of the row. */
-static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text, size_t n, size_t room, int32_t *out) {
+__attribute__((always_inline)) static inline int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text,
+                                                              size_t n, size_t room, int32_t *out) {
     if (n == 1 && model->style != SENTENCEPIECE) {
         out[0] = model->byte_ids[text[0]];
         return 1;
@@ -385,18 +404,7 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
             }
         }
     }
-    int count = 1;
-    if (model->style == SENTENCEPIECE)
-        count = sentencepiece_piece(model, scratch->symbols, text, n, out);
-    else if (!model->words ||
-             (out[0] = n <= CACHE_BYTES ? whole_word(model, text, n, key_hash(key, n), key) : whole_word_of(model, text, n)) < 0)
-        count = merge_piece(model, scratch->symbols, text, n, out);
-    if (set && count > 0 && count <= CACHE_IDS) {
-        set[1] = set[0];
-        set[0] = (CacheSlot){.text = {key[0], key[1]}, .length = (uint8_t)n, .count = (uint8_t)count};
-        memcpy(set[0].ids, out, (size_t)count * sizeof(int32_t));
-    }
-    return count;
+    return encode_miss(model, scratch, text, n, key, set, out);
 }
 
 static unsigned class_at(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **next) {
