@@ -212,7 +212,7 @@ class OfflineRankBalanceMixin:
         """COLLECTIVE once. ``""`` when the deal runs, else why the run keeps the sampler's rows."""
         if not rank_balance_enabled():
             reason = f"{RANK_BALANCE_ENV}=0"
-        elif min_padded_share is None or not self._use_chunked_grpo_logprobs or self._pp_runner is not None:
+        elif min_padded_share is None or self._pp_runner is not None:
             reason = "the unpadded step is not in use, so tokens are not what a rank pays for"
         elif self._unpadded_refusal() is not None:
             reason = f"the unpadded step is refused ({self._unpadded_refusal()})"
@@ -243,9 +243,11 @@ class OfflineRankBalanceMixin:
     def _rank_balanced(self, inputs: dict) -> dict:
         """COLLECTIVE when balancing runs. ``inputs`` in a training micro-step, with its rows dealt across the ranks;
         evaluation, one rank and any run that keeps the sampler's rows get ``inputs`` back."""
-        if get_global_world_size() < 2 or not self.model.training:
+        if get_global_world_size() < 2 or not getattr(self.model, "training", False):
             return inputs
-        min_padded_share = unpadded_min_share() if self._use_chunked_grpo_logprobs else None
+        # getattr: a trainer built without the scorer's flags (a test host) is not one the unpadded step runs on.
+        chunked = getattr(self, "_use_chunked_grpo_logprobs", False)
+        min_padded_share = unpadded_min_share() if chunked else None
         if self._rank_balance_state is None:
             self._rank_balance_state = self._decide_rank_balance(min_padded_share)
         if self._rank_balance_state:
