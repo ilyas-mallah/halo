@@ -236,9 +236,12 @@ def test_step_guard_timing_seam_is_carried_by_the_trainer_mixin():
 
 def test_the_trainers_own_step_counts_a_batch_before_the_step_graph_delegates():
     """A replayed step returns from the graph mixin without reaching the base Trainer, so the trainer's own step must
-    have counted this batch's loss tokens and attention work before it delegates: counted once, not zero times."""
+    have counted this batch's loss tokens and attention work before it delegates: counted once, not zero times. The
+    concrete SFT trainer declares a step of its own, which only declares the FP8 warm up flag and delegates."""
     order = [base for base in DistributedSFTTrainer.__mro__ if "training_step" in base.__dict__]
-    assert order[:2] == [DistributedTrainerMixin, StepGraphMixin], [base.__name__ for base in order]
+    assert order[:3] == [DistributedSFTTrainer, DistributedTrainerMixin, StepGraphMixin], [
+        base.__name__ for base in order
+    ]
     body = inspect.getsource(DistributedTrainerMixin.training_step)
     for count in ("_accumulate_unmasked_output_tokens", "_accumulate_attention_flops"):
         assert body.index(count) < body.index("super().training_step"), f"{count} runs after the delegation"

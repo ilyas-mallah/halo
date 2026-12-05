@@ -85,6 +85,8 @@ class _Trainer(DistributedTrainerMixin, _Backward):
 
     def __init__(self, *, pipeline: bool):
         self.accelerator = SimpleNamespace(sync_gradients=True)
+        # The step graph reads the step count it stays eager under, as every real trainer's own ``state`` gives it.
+        self.state = SimpleNamespace(global_step=0)
         self._pp_runner = object() if pipeline else None
         self._pp_training_step = lambda inputs: torch.zeros(())
         self._accumulate_unmasked_output_tokens = lambda count: None
