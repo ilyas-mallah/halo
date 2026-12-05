@@ -92,6 +92,14 @@ def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None, corpus=_CORPU
     return Tokenizer.from_str(json.dumps(spec))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def built_in_the_run():
+    """The tests of the build build in the run; the committed library has its own tests."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(native_bpe.SHIPPED_ENV, "0")
+        yield
+
+
 @pytest.fixture(scope="module")
 def library(tmp_path_factory):
     return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
@@ -209,6 +217,71 @@ def test_a_process_that_may_start_none_builds_the_class_table_itself(monkeypatch
     monkeypatch.setattr(multiprocessing.context.ForkProcess, "start", refused)
     classes = native_bpe_classes.build_classes(2)
     assert classes.tobytes() == native_bpe_classes.build_classes(1).tobytes()
+
+
+def _shipped_here() -> bool:
+    return native_bpe_classes.shipped_classes() is not None
+
+
+def test_the_committed_library_is_the_one_these_sources_build():
+    name = compiled_library.library_name(native_bpe._UNITS, native_bpe._FLAGS, native_bpe._HEADERS)
+    committed = sorted(path.name for path in native_bpe_classes.SHIPPED.glob("native_bpe-*.so"))
+    assert committed == [f"{name}.so"], "rebuild it: python -m halo.data.pipeline.native_bpe_ship, and commit prebuilt/"
+
+
+def test_the_committed_class_table_is_the_one_the_regex_engine_gives():
+    shipped = native_bpe_classes.shipped_classes()
+    if shipped is None:
+        pytest.skip("no table is committed for this tokenizers and Unicode data version: the run builds its own")
+    assert shipped.tobytes() == native_bpe_classes.build_classes().tobytes()
+
+
+@pytest.mark.skipif(not _shipped_here(), reason="no class table is committed for this tokenizers version")
+def test_a_committed_library_is_loaded_instead_of_built_and_encodes_as_stock(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV, raising=False)
+    handed = []
+    library = native_bpe.build_native_bpe_library(tmp_path, on_reader=handed.append)
+    assert library is not None and library.parent == native_bpe_classes.SHIPPED and handed == [library]
+    assert '"reason": "committed"' in capfd.readouterr().err and not list(tmp_path.iterdir()), "nothing was built"
+    backend = _tokenizer(_O200K, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    stock = [e.ids for e in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    assert native.encode(_TEXTS, None, None, None)[1].tolist() == [t for row in stock for t in row]
+    assert native_bpe_classes.unicode_classes(library).tobytes() == native_bpe_classes.shipped_classes().tobytes()
+    before = sorted(native_bpe_classes.SHIPPED.iterdir())
+    monkeypatch.setattr(native_bpe.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert native_bpe.build_native_bpe(backend, str(library), text=backend.to_str()) is not None
+    assert sorted(native_bpe_classes.SHIPPED.iterdir()) == before, "a launch writes nothing in the tree"
+    assert list(tmp_path.glob("tables-*.npz")), "its tables are cached in the temp directory"
+
+
+def test_a_committed_library_that_does_not_load_is_built_in_the_run_and_says_so(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV)
+    real = compiled_library.load_library
+
+    def refuse(path):
+        if native_bpe_classes.SHIPPED in path.parents:
+            raise OSError("wrong ELF class")
+        return real(path)
+
+    monkeypatch.setattr(compiled_library, "load_library", refuse)
+    library = native_bpe.build_native_bpe_library(tmp_path)
+    err = capfd.readouterr().err
+    assert library is not None and library.parent.parent == tmp_path, "built here"
+    assert "WARNING native_bpe does not use the committed" in err and "wrong ELF class" in err
+    assert '"reason": "built"' in err
+
+
+def test_the_committed_library_is_not_used_when_turned_off_or_when_the_class_table_is_not_committed(
+    monkeypatch, tmp_path
+):
+    built = native_bpe.build_native_bpe_library(tmp_path / "off")  # turned off by the module's fixture
+    assert built is not None and built.parent.parent == tmp_path / "off"
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV)
+    monkeypatch.setattr(native_bpe_classes, "shipped_classes", lambda: None)
+    monkeypatch.setattr(native_bpe, "shipped_classes", lambda: None)
+    built = native_bpe.build_native_bpe_library(tmp_path / "no-table")
+    assert built is not None and built.parent.parent == tmp_path / "no-table"
 
 
 def test_the_nfc_scan_marks_rows_with_a_stop_code_point(library):

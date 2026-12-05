@@ -6,6 +6,7 @@ import hashlib
 import multiprocessing
 import os
 import unicodedata
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,7 @@ CLASSES = (r"\p{L}", r"\p{N}", r"\s", UPPERS, LOWERS, r"[\r\n]")
 # UPPERS and LOWERS. Scanning the union once leaves six scans over a seventh of the code points instead of six over all.
 UNION = r"[\p{L}\p{N}\p{M}\s]+"
 NFC_STOP_BIT = 1 << len(CLASSES)  # a code point after which NFC may differ from its input
+SHIPPED = Path(__file__).with_name("prebuilt")  # what is committed beside the sources: the library, the class table
 _BLOCK = 1 << 14  # code points a shard builds at a time
 _MAX_SHARDS = 4
 _HANGUL_STOPS = (*range(0x1161, 0x1176), *range(0x11A8, 0x11C3))  # stops the per code point scan does not name
@@ -37,15 +39,28 @@ def classes_file(library: Path) -> Path:
     return library.with_name(f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}-{_SOURCE}.bin")
 
 
+def shipped_classes() -> np.ndarray | None:
+    """The table committed for this ``tokenizers`` and Unicode data version, or None (it is the regex engine's answer,
+    so another version of either builds its own); ``native_bpe_ship.py`` writes it."""
+    shipped = SHIPPED / f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}.zlib"
+    try:
+        classes = np.frombuffer(zlib.decompress(shipped.read_bytes()), dtype=np.uint8)
+    except (OSError, zlib.error):
+        return None
+    return classes.copy() if classes.size == 0x110000 else None
+
+
 @functools.lru_cache(maxsize=2)
 def unicode_classes(library: Path | None) -> np.ndarray:
-    """Reads or builds one byte of stock regex classes per code point."""
+    """Reads one byte of stock regex classes per code point from the file beside ``library``, else the committed table,
+    else builds it."""
     saved = classes_file(library) if library is not None else None
     if saved is not None and saved.exists():
         classes = np.fromfile(saved, dtype=np.uint8)
         if classes.size == 0x110000:
             return classes
-    return build_classes()
+    shipped = shipped_classes()
+    return build_classes() if shipped is None else shipped
 
 
 def build_classes(shards: int | None = None) -> np.ndarray:
