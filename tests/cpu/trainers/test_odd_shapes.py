@@ -21,7 +21,6 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM, Trainer
 from transformers.loss import loss_utils
-from triton.runtime import driver
 
 from halo.data.collators.supervised_capacity import (
     SUPERVISED_POSITIONS_KEY,
@@ -35,24 +34,12 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import bf16_for_causal_lm_loss
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.triton_driver import needs_triton_driver
 from tests.common.world_metrics import fake_world
 
 IGNORE = LABEL_IGNORE_INDEX
 
 
-def _triton_driver_is_active() -> bool:
-    """Whether a Triton kernel can launch here: a card, or a CPU driver. The lane of ``remote-test`` has neither."""
-    try:
-        return driver.active is not None
-    except RuntimeError:
-        return False
-
-
-# The folded loss is a Triton kernel. Where nothing can launch it, its cases run in the interpreter
-# (``test_hidden_point_kernels.py``) and on the card (the hidden point arm), and these skip with that reason on the report.
-needs_triton_driver = pytest.mark.skipif(
-    not _triton_driver_is_active(), reason="no active Triton driver: the interpreter and card cases cover the kernel"
-)
 VOCAB = 64
 BATCHES = (1, 3)
 LENGTHS = (1, 3, 100, 3000, 5000)

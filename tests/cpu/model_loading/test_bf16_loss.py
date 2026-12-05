@@ -19,6 +19,7 @@ from halo.model_loading.liger.cross_entropy import (
     unpatch_loss_utils_bf16_loss,
 )
 from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.triton_driver import needs_triton_driver
 
 
 @pytest.fixture(autouse=True)
@@ -98,6 +99,7 @@ def _truncated_to_bf16(values: torch.Tensor) -> torch.Tensor:
     return (values.view(torch.int32) >> 16 << 16).view(torch.float32)
 
 
+@needs_triton_driver
 def test_the_forks_loss_and_plane_gradient_are_the_stock_ones_at_a_fixed_seed():
     """The free kill test the ceiling note asks for (row J): transformers' own ``ForCausalLMLoss`` against the fork on
     one bf16 plane, at a fixed seed, comparing the scalar loss and the gradient the loss writes into the plane.
@@ -173,6 +175,7 @@ def test_the_folded_op_refuses_a_count_it_would_have_to_move():
         bf16_cross_entropy_sum(plane, targets, torch.tensor(3, device="meta"))
 
 
+@needs_triton_driver
 def test_the_accuracy_comes_from_the_loss_where_the_plane_is_reused():
     """The review's case: one row whose logits are ``[8, 0, 0]`` against target 0. Its gradient is negative in column 0
     and positive in the others, so a metric read off the logits after the loss would move the argmax to column 1 and
