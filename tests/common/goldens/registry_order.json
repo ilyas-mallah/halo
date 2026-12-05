@@ -364,7 +364,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -388,7 +389,8 @@
    "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -410,7 +412,8 @@
    "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -436,7 +439,8 @@
    "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -466,7 +470,8 @@
     "LagunaForCausalLM"
    ],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -492,7 +497,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -516,7 +522,8 @@
    "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -539,7 +546,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -566,7 +574,8 @@
    "delegates_to_upstream": true,
    "upstream_off": [
     "swiglu"
-   ]
+   ],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -592,7 +601,8 @@
    "delegates_to_upstream": true,
    "upstream_off": [
     "swiglu"
-   ]
+   ],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -614,7 +624,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -638,7 +649,8 @@
    "delegates_to_upstream": true,
    "upstream_off": [
     "rms_norm"
-   ]
+   ],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -662,7 +674,8 @@
    "delegates_to_upstream": true,
    "upstream_off": [
     "rms_norm"
-   ]
+   ],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -689,7 +702,8 @@
    "upstream_off": [
     "geglu",
     "rms_norm"
-   ]
+   ],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -697,20 +711,29 @@
     "muse_glimmer_text"
    ],
    "modeling_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
-   "rms_norm": [],
-   "rms_norm_casting_mode": "llama",
-   "rms_norm_offset": 0.0,
+   "rms_norm": [
+    "MuseGlimmerTextCenteredRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 1.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
-   "glu_mlp": [],
+   "glu_mlp": [
+    "MuseGlimmerTextMLP"
+   ],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
-   "rope": false,
+   "rope": true,
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": [
+    "rms_norm",
+    "swiglu",
+    "rope"
+   ]
   },
   {
    "model_types": [
@@ -733,7 +756,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -756,7 +780,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -779,7 +804,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -803,7 +829,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -827,7 +854,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -851,7 +879,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -877,7 +906,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -900,7 +930,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -923,7 +954,8 @@
    "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -951,7 +983,8 @@
     "BailingMoeV2MLP"
    ],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   },
   {
    "model_types": [
@@ -978,7 +1011,8 @@
     "BailingMoeV3MLP"
    ],
    "delegates_to_upstream": false,
-   "upstream_off": []
+   "upstream_off": [],
+   "offline_grpo_default": []
   }
  ],
  "sequence-classification heads": {
