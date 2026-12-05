@@ -113,12 +113,14 @@ def test_the_switches_default_as_documented(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     assert startup_warm.triton_warm_enabled() is False
+    assert startup_warm.deep_ep_import_enabled() is False
+    assert startup_warm.compile_report_enabled() is False
+    monkeypatch.setenv(startup_warm.TRITON_WARM_ENV, "1")
+    monkeypatch.setenv(startup_warm.DEEPEP_IMPORT_ENV, "1")
+    monkeypatch.setenv(startup_warm.COMPILE_REPORT_ENV, "1")
+    assert startup_warm.triton_warm_enabled() is True
     assert startup_warm.deep_ep_import_enabled() is True
     assert startup_warm.compile_report_enabled() is True
-    monkeypatch.setenv(startup_warm.TRITON_WARM_ENV, "1")
-    monkeypatch.setenv(startup_warm.DEEPEP_IMPORT_ENV, "0")
-    assert startup_warm.triton_warm_enabled() is True
-    assert startup_warm.deep_ep_import_enabled() is False
 
 
 class _Hooks:
@@ -149,6 +151,7 @@ def _compile(kernel: str, *, launch: str = "k[num_warps=4](x: *bf16)") -> None:
 
 def test_the_report_names_a_kernel_the_warm_built_and_the_launch_compiled_again(quiet_rank, caplog, monkeypatch):
     monkeypatch.setattr(startup_warm, "_COMPILE_FLOOR_S", 0.0)
+    monkeypatch.setenv(startup_warm.COMPILE_REPORT_ENV, "1")
     with _Hooks():
         reporter = startup_warm.install_compile_report()
         assert reporter is not None
@@ -170,7 +173,8 @@ def test_the_report_names_a_kernel_the_warm_built_and_the_launch_compiled_again(
     )
 
 
-def test_a_disk_cache_load_is_not_reported(quiet_rank, caplog):
+def test_a_disk_cache_load_is_not_reported(quiet_rank, caplog, monkeypatch):
+    monkeypatch.setenv(startup_warm.COMPILE_REPORT_ENV, "1")
     with _Hooks():
         reporter = startup_warm.install_compile_report()
         with caplog.at_level(logging.INFO):
@@ -179,7 +183,8 @@ def test_a_disk_cache_load_is_not_reported(quiet_rank, caplog):
     assert not [r for r in caplog.records if "first use" in r.getMessage()]
 
 
-def test_the_report_chains_the_hooks_it_finds_and_never_skips_a_compile(quiet_rank):
+def test_the_report_chains_the_hooks_it_finds_and_never_skips_a_compile(quiet_rank, monkeypatch):
+    monkeypatch.setenv(startup_warm.COMPILE_REPORT_ENV, "1")
     calls: list[str] = []
 
     def earlier_before(**_):
@@ -203,11 +208,16 @@ def test_the_report_chains_the_hooks_it_finds_and_never_skips_a_compile(quiet_ra
 
 
 def test_the_report_installs_once_and_the_switch_turns_it_off(monkeypatch):
+    monkeypatch.setenv(startup_warm.COMPILE_REPORT_ENV, "1")
     with _Hooks():
         first = startup_warm.install_compile_report()
         assert startup_warm.install_compile_report() is first
     with _Hooks():
         monkeypatch.setenv(startup_warm.COMPILE_REPORT_ENV, "0")
+        assert startup_warm.install_compile_report() is None
+        assert triton.knobs.runtime.jit_cache_hook is None
+    with _Hooks():
+        monkeypatch.delenv(startup_warm.COMPILE_REPORT_ENV, raising=False)
         assert startup_warm.install_compile_report() is None
         assert triton.knobs.runtime.jit_cache_hook is None
 

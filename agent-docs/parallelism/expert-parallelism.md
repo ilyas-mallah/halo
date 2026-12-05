@@ -436,9 +436,9 @@ compile also serves routing weights that need no gradient.
 A family can also register kernel units that need no weight (`register_load_overlap_warmup`, `halo/models/kernel_warmups.py`).
 With `HALO_STARTUP_TRITON_WARM=1` the lazy EP and PP loaders run them on a background thread beside the checkpoint read
 and join it before they return, so a cold launch compiles those kernels under the read; Nemotron-H registers its Mamba
-mixer. A unit that fails is a warning, and the kernel compiles at its first use. The compile report
-(`HALO_STARTUP_COMPILE_REPORT`) logs each Triton kernel that compiles at its first use and warns when it is one the warm
-already built.
+mixer. A unit that fails is a warning, and the kernel compiles at its first use. With
+`HALO_STARTUP_COMPILE_REPORT=1`, the compile report logs each Triton kernel that compiles at its first use and warns
+when it is one the warm already built; off (the default), no hook is installed.
 
 A first launch also loads its kernel (CUDA lazy loading).
 `index_select` takes a separate kernel for an index of up to 16 rows, so the routing sort's backward reads the

@@ -61,8 +61,9 @@ exports.
 no kernel. The elastic kernels (`dispatch`, `dispatch_copy_epilogue`, `combine`, `combine_reduce_epilogue`, the barrier)
 build with nvcc on their first launch, in `~/.deep_ep` or `EP_JIT_CACHE_DIR`, and `num_max_tokens_per_rank` is a
 template argument of the dispatch, so a build belongs to the arena's capacity, which the first forward's all-reduce
-sets. The arena's first build and a grow therefore compile inside the step that triggers them. An EP load starts
-`import deep_ep` on a background thread (`HALO_STARTUP_DEEPEP_IMPORT`), which moves only the import.
+sets. The arena's first build and a grow therefore compile inside the step that triggers them. With
+`HALO_STARTUP_DEEPEP_IMPORT=1`, an EP load starts `import deep_ep` on a background thread, which moves only the
+import; off (the default), the first MoE dispatcher imports it in line.
 
 ## Environment variables
 
