@@ -96,19 +96,48 @@ def _log_decline(cause: str, shape: tuple, *, loud: bool = True) -> None:
 
 
 def _decline_cause(
-    rows: int, contraction: int, cols: int, like: torch.Tensor, weight: torch.Tensor, fp8_backward: bool
+    rows: int,
+    contraction: int,
+    cols: int,
+    like: torch.Tensor,
+    weight: torch.Tensor,
+    fp8_backward: bool,
+    *,
+    pad_rows: bool = True,
 ) -> tuple[str, bool]:
-    """Why :meth:`FP8Linear.forward` declined this call, and whether the cause is a shape the scaled matmul cannot take
-    (loud) or the cost model's verdict (quiet)."""
+    """Why a projection declined this call, and whether the cause is a shape the scaled matmul cannot take (loud) or the
+    cost model's verdict (quiet). ``pad_rows`` is false for a call that holds its operands at the rows they have."""
     if not weight.is_contiguous():
         return "the weight is not contiguous", True
     if rows <= 0:
         return "the batch holds no rows", True
     if contraction % _ALIGNMENT or cols % _ALIGNMENT:
         return f"a projection width is not a multiple of {_ALIGNMENT}", True
+    if fp8_backward and not pad_rows and rows % _ALIGNMENT:
+        return f"the token count is not a multiple of {_ALIGNMENT} and this call carries no zero tail", True
     if not _supports_scaled_mm(rows, contraction, cols, like, backward=fp8_backward, pad_rows=True):
         return "this device has no fused FP8 casts", True
     return "the cost model prices BF16 below FP8 at this shape", False
+
+
+def _declined(
+    where: str,
+    rows: int,
+    contraction: int,
+    cols: int,
+    like: torch.Tensor,
+    weight: torch.Tensor,
+    fp8_backward: bool,
+    *,
+    pad_rows: bool,
+) -> None:
+    """Log a declined call's cause once per cause, and its shape's verdict once per shape."""
+    shape = (where, rows, contraction, cols, fp8_backward)
+    if shape in _DECLINED_SHAPES:
+        return
+    _DECLINED_SHAPES.add(shape)
+    cause, loud = _decline_cause(rows, contraction, cols, like, weight, fp8_backward, pad_rows=pad_rows)
+    _log_decline(f"{where}{cause}", (rows, contraction, cols), loud=loud)
 
 
 def _padded_rows(rows: int) -> int:
@@ -953,11 +982,7 @@ class FP8Linear(nn.Linear):
             outlier_delayed=self.outlier_delayed,
             pad_rows=True,
         ):
-            shape = (rows, contraction, cols, self.fp8_backward, bool(self.outlier_share))
-            if shape not in _DECLINED_SHAPES:
-                _DECLINED_SHAPES.add(shape)
-                cause, loud = _decline_cause(rows, contraction, cols, flat, weight, self.fp8_backward)
-                _log_decline(cause, shape[:3], loud=loud)
+            _declined("", rows, contraction, cols, flat, weight, self.fp8_backward, pad_rows=True)
             return F.linear(x, weight, self.bias)
         padded = _padded_rows(rows) if self.fp8_backward else rows
         if not _workspace_fits(
@@ -999,8 +1024,12 @@ class FP8Linear(nn.Linear):
             or not self.fp8_backward
             or weight.dtype != torch.bfloat16
             or not weight.is_contiguous()
-            or not eligible(rows, contraction, weight.shape[0], row8, fp8_backward=True)
         ):
+            return _dequantized_linear(operand, weight, self.bias)
+        if not eligible(rows, contraction, weight.shape[0], row8, fp8_backward=True):
+            _declined(
+                "an emitted operand: ", rows, contraction, weight.shape[0], row8, weight, True, pad_rows=False
+            )
             return _dequantized_linear(operand, weight, self.bias)
         state = self._scales(row8)
         if state is None:
@@ -1119,4 +1148,5 @@ class FP8WeightGradLinear(FP8Linear):
             rows, contraction, cols
         ):
             return _FP8WeightGradFunction.apply(x, weight)  # type: ignore[return-value]
+        _declined("the tied head's weight gradient: ", rows, contraction, cols, flat, weight, True, pad_rows=False)
         return F.linear(x, weight, self.bias)

@@ -200,5 +200,64 @@ def test_a_decline_does_not_poison_the_next_armed_call_of_the_same_module(card, 
             assert _error(actual, reference) < FP8_ERROR, rows
 
 
+def _emitted_operand(rows, contraction):
+    """What a producer kernel hands a consumer: the E4M3 rows, their transpose, the dequantization scale, the gradient edge."""
+    row8 = (torch.randn(rows, contraction, generator=torch.Generator().manual_seed(rows)) * 2).to(torch.float8_e4m3fn)
+    return fp8_linear.FP8Operand(
+        row8.as_subclass(CudaLike),
+        row8.t().contiguous().as_subclass(CudaLike),
+        torch.tensor(0.02),
+        torch.zeros(rows, contraction, dtype=torch.bfloat16),
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 3, 17, 127, 129])
+def test_an_emitted_operand_at_an_unaligned_count_dequantizes_and_says_so_once(card, monkeypatch, caplog, rows):
+    """An emitted operand is held at the rows it has, so the alignment stays a requirement of its FP8 backward: the
+    consumer multiplies the dequantized operand in BF16 and logs the cause once."""
+    monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
+    linear = _projection(64, 96)
+    operand = _emitted_operand(rows, 64)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for _ in range(3):
+            out = linear(operand)
+    expected = F.linear((operand.row.as_subclass(torch.Tensor).float() * operand.deq).to(torch.bfloat16), linear.weight)
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), expected, rtol=0, atol=0)
+    assert card == []
+    lines = [r for r in caplog.records if "emitted operand" in r.message]
+    assert len(lines) == 1 and "multiple of 16" in lines[0].message and lines[0].levelno == logging.WARNING
+
+
+@pytest.mark.parametrize("rows", [1, 3, 17, 127, 129])
+def test_the_tied_head_weight_gradient_at_an_unaligned_count_is_bf16_and_says_so_once(card, monkeypatch, caplog, rows):
+    monkeypatch.setattr(fp8_linear, "_weight_grad_cost_wins", lambda *args: True)
+    torch.manual_seed(1)
+    head = torch.nn.Linear(64, 96, bias=False).to(torch.bfloat16)
+    fp8_linear.FP8WeightGradLinear.convert_(head, fp8_backward=True)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for call in range(3):
+            x = torch.randn(rows, 64, generator=torch.Generator().manual_seed(call)).bfloat16()
+            on_card = x.clone().as_subclass(CudaLike).requires_grad_(True)
+            out = head(on_card).as_subclass(torch.Tensor)
+            (dx, dw) = torch.autograd.grad(out, (on_card, head.weight), torch.ones_like(out))
+            reference = F.linear(x.clone().requires_grad_(True), head.weight)
+            torch.testing.assert_close(out, reference, rtol=0, atol=0)
+            assert torch.isfinite(dw.float()).all() and torch.isfinite(dx.float()).all()
+    assert card == []
+    lines = [r for r in caplog.records if "tied head" in r.message]
+    assert len(lines) == 1 and lines[0].levelno == logging.WARNING
+
+
+def test_the_tied_head_weight_gradient_at_an_aligned_count_runs_fp8(card, monkeypatch):
+    monkeypatch.setattr(fp8_linear, "_weight_grad_cost_wins", lambda *args: True)
+    torch.manual_seed(1)
+    head = torch.nn.Linear(64, 96, bias=False).to(torch.bfloat16)
+    fp8_linear.FP8WeightGradLinear.convert_(head, fp8_backward=True)
+    x = torch.randn(32, 64).bfloat16().as_subclass(CudaLike).requires_grad_(True)
+    out = head(x).as_subclass(torch.Tensor)
+    torch.autograd.grad(out, (x, head.weight), torch.ones_like(out))
+    assert len(card) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
