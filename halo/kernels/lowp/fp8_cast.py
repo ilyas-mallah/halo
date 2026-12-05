@@ -38,6 +38,15 @@ def _amax_kernel(x_ptr, amax_ptr, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _column_amax_kernel(x_ptr, out_ptr, rows, cols, BR: tl.constexpr, BC: tl.constexpr):
+    offs_r = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
+    offs_c = tl.program_id(1) * BC + tl.arange(0, BC)
+    mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
+    x = tl.load(x_ptr + offs_r[:, None] * cols + offs_c[None, :], mask=mask, other=0.0).to(tl.float32)
+    tl.atomic_max(out_ptr + offs_c, tl.max(tl.abs(x), axis=0), mask=offs_c < cols)
+
+
+@triton.jit
 def _cast_kernel(
     x_ptr,
     row_ptr,
@@ -46,12 +55,14 @@ def _cast_kernel(
     amax_out_ptr,
     deq_ptr,
     used_amax_ptr,
+    keep_ptr,
     rows,
     cols,
     TRACK: tl.constexpr,
     WRITE_ROW: tl.constexpr,
     WRITE_T: tl.constexpr,
     SAVE_AMAX: tl.constexpr,
+    MASKED: tl.constexpr,
     BR: tl.constexpr,
     BC: tl.constexpr,
 ):
@@ -67,6 +78,8 @@ def _cast_kernel(
     offs_c = pid_c.to(tl.int64) * BC + tl.arange(0, BC)
     mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
     x = tl.load(x_ptr + offs_r[:, None] * cols + offs_c[None, :], mask=mask, other=0.0).to(tl.float32)
+    if MASKED:
+        x = tl.where(tl.load(keep_ptr + offs_c, mask=offs_c < cols, other=0.0)[None, :] > 0.0, x, 0.0)
     if TRACK:
         # The next call's delayed scale, so this launch is the only one the tensor costs
         tl.atomic_max(amax_out_ptr, tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 448.0 * 1.1754944e-38))
@@ -129,6 +142,23 @@ def abs_max(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def column_amax(x: torch.Tensor) -> torch.Tensor:
+    """The largest magnitude of every column of 2D ``x``, as a 1D FP32 vector, in one launch on a fused device."""
+    if not fused_casts(x):
+        return x.abs().amax(dim=0).float()
+    rows, cols = x.shape
+    out = torch.zeros(cols, dtype=torch.float32, device=x.device)
+    _column_amax_kernel[(triton.cdiv(rows, BLOCK_ROWS), triton.cdiv(cols, BLOCK_COLS))](
+        x, out, rows, cols, BR=BLOCK_ROWS, BC=BLOCK_COLS, num_warps=8
+    )
+    return out
+
+
+def dequantization_scale(amax: torch.Tensor) -> torch.Tensor:
+    """The scale :func:`cast` reports for an abs-max, for a caller that quantized at another one."""
+    return amax.float().clamp_min(1e-30) / E4M3_MAX
+
+
 def _fused_cast(
     x: torch.Tensor,
     amax: torch.Tensor,
@@ -138,12 +168,14 @@ def _fused_cast(
     deq: torch.Tensor | None = None,
     carried: torch.Tensor | None = None,
     used_amax: torch.Tensor | None = None,
+    keep: torch.Tensor | None = None,
 ) -> None:
     """One launch over ``x``, writing only the operands and the scalars the caller passes.
 
     A pointer the caller leaves out is a destination the launch does not write, so a cast that needs one orientation
     allocates one FP8 tensor and not both. ``carried`` takes the abs-max this call measures, ``used_amax`` the abs-max
-    it divides by, which is what lets a backward replay the forward's exact quantization.
+    it divides by, which is what lets a backward replay the forward's exact quantization. ``keep`` is one FP32 entry a
+    column, and a column it marks zero is written as zeros.
     """
     if carried is not None:
         carried.zero_()
@@ -156,12 +188,14 @@ def _fused_cast(
         carried if carried is not None else amax,
         deq if deq is not None else amax,
         used_amax if used_amax is not None else amax,
+        keep if keep is not None else amax,
         rows,
         cols,
         TRACK=carried is not None,
         WRITE_ROW=row is not None,
         WRITE_T=transposed is not None,
         SAVE_AMAX=used_amax is not None,
+        MASKED=keep is not None,
         BR=BLOCK_ROWS,
         BC=BLOCK_COLS,
         num_warps=8,
@@ -175,6 +209,7 @@ def cast(
     carried: torch.Tensor | None = None,
     extended: bool = True,
     used_amax: torch.Tensor | None = None,
+    keep: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Cast ``x`` to E4M3 by ``amax`` and return ``(row major, transposed, dequantization scale)``.
 
@@ -182,7 +217,8 @@ def cast(
     ``carried``, a 0-dim tensor distinct from ``amax``, the cast also tracks this call's abs-max there for the next one,
     in the same launch; without it the caller already knows the scale. ``extended`` false skips the transposed copy.
     ``used_amax``, when given, is written the abs-max this call divides by, so :func:`cast_transposed` can replay the
-    same quantization later without the caller keeping the FP8 tensor.
+    same quantization later without the caller keeping the FP8 tensor. ``keep``, one FP32 entry a column, zeroes the
+    columns it marks zero: the ones a caller multiplies exactly instead.
     """
     if not fused_casts(x):
         deq = (amax.float() / E4M3_MAX).clamp_min(_TINY)
@@ -190,14 +226,16 @@ def cast(
             used_amax.copy_(amax)
         if carried is not None:
             abs_max(x, carried).clamp_min_(AMAX_FLOOR)
-        row_major, transposed = _eager_pair(x, deq)
+        row_major, transposed = _eager_pair(x if keep is None else x.masked_fill(keep == 0, 0.0), deq)
         return row_major, (transposed if extended else None), deq
 
     rows, cols = x.shape
     quantized = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
     transposed = torch.empty((cols, rows), dtype=FP8_DTYPE, device=x.device) if extended else None
     deq = torch.empty((), dtype=torch.float32, device=x.device)
-    _fused_cast(x, amax, row=quantized, transposed=transposed, deq=deq, carried=carried, used_amax=used_amax)
+    _fused_cast(
+        x, amax, row=quantized, transposed=transposed, deq=deq, carried=carried, used_amax=used_amax, keep=keep
+    )
     return quantized, transposed, deq
 
 

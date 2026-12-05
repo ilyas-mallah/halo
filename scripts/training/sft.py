@@ -493,6 +493,8 @@ def main():
             include_boundary_blocks=args.sft_fp8_boundary_blocks,
             include_kv=fp8_kv,
             share_activation_cast=args.sft_fp8_share_activation_cast,
+            outlier_share=args.sft_fp8_outlier_share,
+            exact_projections=args.sft_fp8_exact_projections,
         )
         if converted:
             logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)

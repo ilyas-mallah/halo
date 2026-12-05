@@ -154,5 +154,54 @@ def test_the_capability_reason_follows_the_kernels_floor_not_hopper_alone():
     assert "reports None" in fp8_capability_reason(None)
 
 
+def test_the_outlier_split_reaches_every_converted_projection_and_exact_projections_stay_bf16():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=4, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    count = install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.01, exact_projections=("o_proj",))
+    assert count == 2 * 6
+    for layer in model.model.layers[1:3]:
+        assert type(layer.self_attn.o_proj) is nn.Linear
+        for owner, names in (
+            (layer.self_attn, ("q_proj", "k_proj", "v_proj")),
+            (layer.mlp, ("gate_proj", "down_proj")),
+        ):
+            assert all(getattr(owner, name).outlier_share == 0.01 for name in names)
+
+
+def test_exact_projections_leave_kv_alone_when_it_is_selected_by_name():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    assert install_fp8_linears(model, "off", fp8_backward=True, include_kv=True, exact_projections=("k_proj",)) == 1
+    assert type(model.model.layers[1].self_attn.k_proj) is nn.Linear
+    assert type(model.model.layers[1].self_attn.v_proj) is FP8Linear
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"exact_projections": ("lm_head",)}, "lm_head"),
+        ({"outlier_share": 1.0}, "outlier share"),
+        ({"outlier_share": 0.01, "share_activation_cast": True}, "choose one"),
+    ],
+)
+def test_the_split_refuses_what_it_cannot_do(kwargs, match):
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    with pytest.raises(ValueError, match=match):
+        install_fp8_linears(model, "all", fp8_backward=True, **kwargs)
+
+
+def test_sft_splits_one_percent_of_the_channels_by_default():
+    fields = SFTScriptArguments.__dataclass_fields__
+    assert fields["sft_fp8_outlier_share"].default == 0.01
+    assert fields["sft_fp8_exact_projections"].default_factory() == []
+
+
+@pytest.mark.parametrize("share", [-0.1, 1.0, float("nan"), True])
+def test_sft_refuses_an_outlier_share_that_leaves_no_fp8_channel(share):
+    with pytest.raises(ValueError, match="sft_fp8_outlier_share"):
+        SFTScriptArguments(sft_fp8_outlier_share=share)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

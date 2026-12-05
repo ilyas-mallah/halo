@@ -355,6 +355,18 @@ class SFTScriptArguments(
         metadata={"help": "FP8 on the tied output head, either all selected GEMMs or just the weight gradient."},
     )
 
+    sft_fp8_outlier_share: float = field(
+        default=0.01,
+        metadata={
+            "help": "Share of each FP8 projection's input channels multiplied in BF16 inside the FP8 call: the ones "
+            "carrying the most output, chosen from the call's own operands. Zero keeps every channel in FP8."
+        },
+    )
+    sft_fp8_exact_projections: list[str] = field(
+        default_factory=list,
+        metadata={"help": "Projection names (for example o_proj) that stay BF16 in every block."},
+    )
+
     sft_fp8_share_activation_cast: bool = field(
         default=False,
         metadata={"help": "Share the FP8 input cast between sibling Qwen3 projections that read the same activation."},
@@ -372,6 +384,8 @@ class SFTScriptArguments(
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        # Below one: a split that took every channel would leave nothing for the FP8 GEMM.
+        require_finite(type(self).__name__, ge=0, lt=1, sft_fp8_outlier_share=self.sft_fp8_outlier_share)
         if self.token_sources is None:
             return
         if self.train_on_completions_only:
