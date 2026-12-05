@@ -6,27 +6,12 @@ from datasets import Dataset
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
-from halo.models.introspection.config_access import text_config
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
-
-
-def packs_mistral_fa4_rows(args, parallelism_config, config) -> bool:
-    """Whether training can merge the per-row forwards of a Mistral4 text tower into one FA4 varlen call."""
-    text = text_config(config)
-    return (
-        getattr(text, "model_type", None) == "mistral4"
-        and effective_attn_implementation(config) == "flash_attention_4"
-        and args.per_device_train_batch_size > 1
-        and args.disable_dropout
-        and (getattr(text, "rope_parameters", None) or {}).get("rope_type") in (None, "default", "yarn")
-        and not (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode or parallelism_config.requires_rdma)
-    )
 
 
 def require_tokenizer(processing_class):
