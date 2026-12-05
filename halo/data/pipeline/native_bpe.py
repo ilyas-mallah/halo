@@ -77,9 +77,9 @@ def lazy_tokenizer_object(source: str | None) -> LazyBackend | None:
     """A backend for ``AutoTokenizer.from_pretrained`` to take as ``tokenizer_object``, read from the header of the
     local tokenizer directory ``source``'s tokenizer.json, or None when the stock load should read it. Whatever of the
     vocabulary and merges is not read here the build ahead's child reads into tables, and the backend loads whole the
-    first time something else asks for them. Off unless ``HALO_TOK_LAZY_BACKEND=1``."""
+    first time something else asks for them (``HALO_TOK_LAZY_BACKEND=0`` loads the whole file)."""
     file = _tokenizer_file(source)
-    if file is None or not env_flag("HALO_TOK_LAZY_BACKEND", False) or env_str(LIBRARY_ENV) == "0":
+    if file is None or not env_flag("HALO_TOK_LAZY_BACKEND", True) or env_str(LIBRARY_ENV) == "0":
         return None
     try:
         with open(Path(source) / "tokenizer_config.json", encoding="utf-8") as handle:
