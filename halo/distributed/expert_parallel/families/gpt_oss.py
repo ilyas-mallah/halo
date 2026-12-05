@@ -247,7 +247,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if ok:
             first = is_local_main_process()
             ok = rank_consensus(not first or self._try_quack_warm(device, dtype, hidden), group).all_ok
-            ok = rank_consensus(first or not ok or self._try_quack_warm(device, dtype, hidden), group).all_ok
+            ok = rank_consensus(ok and (first or self._try_quack_warm(device, dtype, hidden)), group).all_ok
         self._quack_active = ok
         self._log_quack_outcome(ok, reason)
 
