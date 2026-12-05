@@ -18,11 +18,16 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
 
 logger = logging.getLogger(__name__)
+
+MEMO_GRAD_SWEEP_ENV = "HALO_MEMO_GRAD_SWEEP"
+# The classification's slot in the trainer's ``_param_id_caches``, the one store the FSDP2 wrap clears.
+_MEMO_KEY = "deferred_sweep_classification"
 
 
 def register_grad_sync_step_hook(
@@ -56,6 +61,38 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
         return False
     setattr(trainer, marker_attr, (state, state.global_step))
     return True
+
+
+def memoized_deferred_classification(
+    trainer, ep_cfg
+) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+    """``trainer._classify_deferred_params(ep_cfg)``, walked once and reused, for ``HALO_MEMO_GRAD_SWEEP=1``. The walk
+    probes every parameter's ``.data`` for a ``DTensor``, 14.6 ms of host Python once a step on the Mistral 4 row, and its
+    answer changes only when the parameter objects, the EP config or the trainer's own state do.
+
+    The memo lives in ``trainer._param_id_caches``, which the FSDP2 wrap clears because it replaces the Parameter
+    objects. It is also keyed, each by identity, on the model, the optimizer, the trainer state (a fresh one per
+    ``train()`` call, a resume included) and the EP config. It is rebuilt, with one warning, when a memoized parameter has
+    stopped requiring a gradient. A parameter that starts requiring one with no wrap in between is not seen; a run that
+    toggles ``requires_grad`` between steps must leave the switch off."""
+    key = (trainer._top_level_model(), getattr(trainer, "optimizer", None), getattr(trainer, "state", None), ep_cfg)
+    cached = trainer._param_id_caches.get(_MEMO_KEY)
+    if cached is not None and all(held is now for held, now in zip(cached[0], key, strict=True)):
+        lists = cached[1]
+        if all(param.requires_grad for group in lists for param in group):
+            return lists
+        logger.warning(
+            f"{MEMO_GRAD_SWEEP_ENV}=1: a memoized parameter no longer requires a gradient, so the deferred sweep's "
+            f"classification is rebuilt."
+        )
+    elif cached is None and is_global_main_process():
+        logger.warning(
+            f"{MEMO_GRAD_SWEEP_ENV}=1: the deferred grad sweep classifies the model's parameters once and reuses the "
+            f"lists until the FSDP2 wrap, the optimizer, the trainer state or the EP config changes."
+        )
+    lists = trainer._classify_deferred_params(ep_cfg)
+    trainer._param_id_caches[_MEMO_KEY] = (key, lists)
+    return lists
 
 
 class GradientSyncMixin:
@@ -169,7 +206,11 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        expert_params, world_params, replica_params = (
+            memoized_deferred_classification(self, ep_cfg)
+            if env_flag(MEMO_GRAD_SWEEP_ENV)
+            else self._classify_deferred_params(ep_cfg)
+        )
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
