@@ -23,6 +23,7 @@ SWITCHES = (
     EMBEDDING_GATHER_HOIST,
     "HALO_GEMMA4_FUSED_CHAINS",
     "HALO_EP_SHARED_OVERLAP",
+    "HALO_CUDA_MAX_CONNECTIONS",
 )
 _MARKER = "GEMMA4_R4_OFF_FINDINGS:"
 
@@ -32,6 +33,7 @@ for name in {SWITCHES!r}:
     os.environ.pop(name, None)
 for name in {tuple(ALLOCATOR_CONF_NAMES)!r}:
     os.environ.pop(name, None)
+connections = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS")
 import torch
 from transformers import AutoModelForCausalLM
 from transformers.models.gemma4 import Gemma4TextConfig, modeling_gemma4
@@ -44,6 +46,8 @@ forward = layer.forward
 warmups = list(_warmups)
 if "PYTORCH_CUDA_ALLOC_CONF" in os.environ:
     findings.append("importing halo wrote an allocator conf")
+if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != connections:
+    findings.append("importing halo wrote the CUDA connection count")
 
 def build():
     config = Gemma4TextConfig(

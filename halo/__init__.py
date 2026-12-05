@@ -2,7 +2,7 @@
 
 import os
 
-from halo.env import apply_expandable_segments, env_positive_int
+from halo.env import apply_expandable_segments, apply_max_connections, env_positive_int
 from halo.log import configure_root_logging
 
 # Tokenizer parallelism deadlocks against dataset multiprocessing; setdefault so a user export wins.
@@ -13,6 +13,9 @@ configure_root_logging()
 # default: a run starts the halo of the tree it was launched from, so the base side, exported from the base commit,
 # never reaches this line.
 apply_expandable_segments()
+
+# The driver latches the connection count when CUDA first initializes, which no import above this line does.
+apply_max_connections()
 
 import torch  # noqa: E402  after the logging setup above
 
