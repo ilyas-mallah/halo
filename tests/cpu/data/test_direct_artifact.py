@@ -68,8 +68,22 @@ def _sidecars(directory) -> dict:
     }
 
 
+_HALO_ENV = {name: value for name, value in os.environ.items() if name.startswith("HALO_")}  # as the process began
+
+
+@pytest.fixture
+def _keep_the_halo_switches():
+    """What a test here leaves of the HALO_ variables (``HALO_NATIVE_BPE_LIBRARY=0`` and ``HALO_DIRECT_ARTIFACT=0`` stayed
+    after a test that set each of them twice) is put back to the process's own, after the monkeypatch fixture has undone
+    its own: it is set up first, so it is torn down last."""
+    yield
+    for name in [name for name in os.environ if name.startswith("HALO_") and name not in _HALO_ENV]:
+        del os.environ[name]
+    os.environ.update(_HALO_ENV)
+
+
 @pytest.fixture(autouse=True)
-def _isolated_cache(tmp_path, monkeypatch):
+def _isolated_cache(_keep_the_halo_switches, tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets-cache"))
     monkeypatch.setattr(coordinated_map, "_scratch_cache_dir", None)
 
