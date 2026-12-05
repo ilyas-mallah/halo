@@ -182,3 +182,7 @@ def test_the_trainers_metrics_of_a_no_label_window_stay_finite_on_the_fused_head
     assert all(
         math.isfinite(float(value)) for key, value in flushed.items() if key in ("mean_token_accuracy", "entropy")
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
