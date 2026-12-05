@@ -1,8 +1,8 @@
 """The allocator guard: expandable segments for the head's allocator, and nothing that reaches the base.
 
 The head side is ``halo/``, which no kit file hashes and which the base side never runs: a launch starts the halo of the
-tree it was launched from, and the base side runs an export of the base commit. One unconditional call ahead of torch's
-first allocation is therefore a per side switch. These cases hold the four things the lever needs to be one: the conf
+tree it was launched from, and the base side runs an export of the base commit. One call ahead of torch's first allocation,
+which writes only under ``HALO_GEMMA_KH1``, is therefore a per side switch. These cases hold the four things the lever needs to be one: the conf
 lands on the name PyTorch reads, only when the run carries none, before the import that could allocate, and the hashed
 kit file set is the one this branch was cut from.
 """
@@ -15,6 +15,7 @@ import yaml
 
 from halo.env import (
     ALLOCATOR_CONF_NAME,
+    ALLOCATOR_GUARD_ENV,
     ALLOCATOR_CONF_NAMES,
     EXPANDABLE_SEGMENTS_CONF,
     apply_expandable_segments,
@@ -60,12 +61,23 @@ KIT_AT_BASE = {
 def _unset(monkeypatch) -> None:
     for name in ALLOCATOR_CONF_NAMES:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ALLOCATOR_GUARD_ENV, "1")
 
 
 def test_the_guard_writes_the_conf_pytorch_reads(monkeypatch):
     _unset(monkeypatch)
     assert apply_expandable_segments() is True
     assert os.environ[ALLOCATOR_CONF_NAME] == EXPANDABLE_SEGMENTS_CONF
+
+
+def test_the_guard_is_off_unless_asked(monkeypatch):
+    _unset(monkeypatch)
+    monkeypatch.delenv(ALLOCATOR_GUARD_ENV)
+    assert apply_expandable_segments() is False
+    assert ALLOCATOR_CONF_NAME not in os.environ
+    monkeypatch.setenv(ALLOCATOR_GUARD_ENV, "0")
+    assert apply_expandable_segments() is False
+    assert ALLOCATOR_CONF_NAME not in os.environ
 
 
 def test_a_conf_the_run_carries_is_kept(subtests, monkeypatch):

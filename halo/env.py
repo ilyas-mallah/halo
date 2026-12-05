@@ -167,10 +167,13 @@ def env_pinned(name: str, value: str) -> Iterator[None]:
 ALLOCATOR_CONF_NAME = "PYTORCH_CUDA_ALLOC_CONF"
 ALLOCATOR_CONF_NAMES = (ALLOCATOR_CONF_NAME, "PYTORCH_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
 EXPANDABLE_SEGMENTS_CONF = "expandable_segments:True"
+# The guard is off unless a launch asks for it, so a paired arm toggles it without changing the tree.
+ALLOCATOR_GUARD_ENV = "HALO_GEMMA_KH1"
 
 
 def apply_expandable_segments() -> bool:
-    """Ask the caching allocator for expandable segments, unless the run already carries an allocator conf.
+    """Ask the caching allocator for expandable segments when ``HALO_GEMMA_KH1`` is on and the run carries no allocator
+    conf. Off by default: with the switch unset the call writes nothing.
 
     PyTorch reads this conf once, when it first allocates, so a caller has to run before the first CUDA allocation and a
     write after it changes nothing: the call in ``halo/__init__.py`` sits ahead of its ``import torch`` for that reason.
@@ -183,6 +186,8 @@ def apply_expandable_segments() -> bool:
     that sets any of :data:`ALLOCATOR_CONF_NAMES`, even to ``max_split_size_mb`` alone, keeps its own and the guard
     stands down.
     """
+    if not env_flag(ALLOCATOR_GUARD_ENV, False):
+        return False
     if any(_is_set(os.environ.get(name)) for name in ALLOCATOR_CONF_NAMES):
         return False
     os.environ[ALLOCATOR_CONF_NAME] = EXPANDABLE_SEGMENTS_CONF
