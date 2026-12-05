@@ -27,10 +27,6 @@ _LINKED = "_halo_message_layers_linked"
 MESSAGES_PER_LAYER = 4
 
 
-def shared_message_read_enabled() -> bool:
-    return _SHARED_MESSAGE_READ
-
-
 def _normed_stack(norm, block_states: torch.Tensor, partial_block_states: torch.Tensor) -> torch.Tensor:
     return norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
 
