@@ -272,7 +272,10 @@ def bf16_cross_entropy_sum(
     """
     _check(logits, targets, num_items_in_batch)
     device = logits.device
-    normalizer = num_items_in_batch
+    # A batch with no supervised label counts 0: the sum is 0 and the gradient plane is all zeros, so the loss is 0 and
+    # the gradient 0 once the divisor is 1. Unclamped, 0 / 0 logs NaN for the rest of the run and 1 / 0 multiplies an
+    # infinite scale into the plane. A count of 1 or more is untouched, so every other batch keeps its bits.
+    normalizer = num_items_in_batch.clamp(min=1)
     # The quotient's gradient, as autograd builds it for ``loss / num_items_in_batch``: one fp32 division of 1 by the
     # count.
     scale = torch.ones((), dtype=torch.float32, device=device) / normalizer

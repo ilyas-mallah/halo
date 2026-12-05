@@ -272,4 +272,26 @@ def interpreted_findings() -> list[str]:
         torch.Tensor.item = original_item
         torch.equal = original_equal
 
+    # 11. A window with no supervised label scores 0 with a zero gradient, not NaN, at one and at three rows; a 3 token
+    # window with labels keeps the count's own divisor. The clamp is on the divisor, so a count of 1 or more is untouched.
+    for rows, supervised_rows in ((1, 0), (3, 0), (3, 2)):
+        window = _logits(rows, 64, 7).requires_grad_(True)
+        window_targets = _targets(rows, 64, 7)
+        window_targets[:] = LABEL_IGNORE_INDEX
+        window_targets[:supervised_rows] = torch.arange(supervised_rows) + 1
+        window_count = torch.tensor(supervised_rows)
+        window_loss = bf16_cross_entropy_sum(window, window_targets, window_count)
+        (window_gradient,) = torch.autograd.grad(window_loss, window)
+        label = f"{rows} rows, {supervised_rows} supervised"
+        if not bool(torch.isfinite(window_loss)):
+            findings.append(f"{label}: the loss reads {float(window_loss)}")
+        if not bool(torch.isfinite(window_gradient.float()).all()):
+            findings.append(f"{label}: the gradient is not finite")
+        if supervised_rows == 0 and (float(window_loss) != 0.0 or bool((window_gradient != 0).any())):
+            findings.append(f"{label}: an empty batch must score 0 with a zero gradient")
+        if supervised_rows > 0:
+            expected = _plain_cross_entropy_values(window.detach(), window_targets, supervised_rows)[0].sum()
+            if abs(float(window_loss) * supervised_rows - float(expected)) > 1e-4 * abs(float(expected)):
+                findings.append(f"{label}: the loss {float(window_loss)} is not the sum over its own count")
+
     return findings
