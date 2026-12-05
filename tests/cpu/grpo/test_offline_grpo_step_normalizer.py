@@ -263,7 +263,10 @@ def _real_loop_trainer(tmp_path, loss_type: str) -> OfflineGRPOTrainer:
         seed=0,
         kl_beta=0.0,
         learning_rate=0.0,
-        evaluate=False,
+        # Evaluation armed but never due inside the run: the test calls ``evaluate()`` itself, and a run that does not
+        # evaluate keeps no eval split.
+        evaluate=True,
+        eval_steps=1000,
         save=False,
         loss_type=loss_type,
         num_train_epochs=1,
