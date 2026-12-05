@@ -117,3 +117,7 @@ def test_an_sft_step_calls_nothing_the_unpadded_step_changed(tmp_path, switch, m
     assert "halo/trainers/sft.py" in called or any("trainers/sft" in name for name in called)
     assert not called & set(CHANGED)
     assert not [name for name in called if "trainers/grpo" in name]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

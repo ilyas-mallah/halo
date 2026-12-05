@@ -148,3 +148,7 @@ def test_the_unpadded_step_matches_the_padded_step_on_nemotron_h(loss_type, monk
     print(f"{loss_type}: loss gap {loss_gap:.3e}, worst gradient gap {worst:.3e}")
     assert loss_gap <= LOSS_RTOL
     assert worst <= GRAD_RTOL
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
