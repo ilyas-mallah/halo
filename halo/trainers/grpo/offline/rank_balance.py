@@ -274,11 +274,12 @@ class OfflineRankBalanceMixin:
                 )
         return reason
 
-    def _rank_balance_share(self, inputs: dict) -> float | None:
+    def _rank_balance_share(self, inputs: dict, *, train_loop: bool = False) -> float | None:
         """COLLECTIVE once (the run's decision). The padded share a deal must leave every rank above when this
-        micro-step deals, ``None`` when it keeps the sampler's rows: evaluation, one rank, a run that refuses, a batch
-        carrying a tensor the deal does not move."""
-        if get_global_world_size() < 2 or not getattr(self.model, "training", False):
+        micro-step deals, ``None`` when it keeps the sampler's rows: evaluation, one rank, a run that refuses. A
+        checkpoint loaded for training is in eval mode until its first ``training_step``, so ``train_loop`` (the caller
+        runs only in the train loop) stands for ``model.training``."""
+        if get_global_world_size() < 2 or not (train_loop or getattr(self.model, "training", False)):
             return None
         # getattr: a trainer built without the scorer's flags (a test host) is not one the unpadded step runs on.
         chunked = getattr(self, "_use_chunked_grpo_logprobs", False)
@@ -294,7 +295,7 @@ class OfflineRankBalanceMixin:
         :meth:`_rank_balanced` has dealt them, which is what the step's checkpoint choice must count (the sampler's rows
         carry the heaviest rank's extra tokens, 6,543 against 4,645 at the row's worst step). ``None`` when the micro-batch keeps the sampler's rows
         and its own count stands. The plan is a function of the row lengths, so it is the one ``compute_loss`` makes."""
-        share = self._rank_balance_share(inputs)
+        share = self._rank_balance_share(inputs, train_loop=True)
         if share is None or unbalanceable_keys(inputs):
             return None
         plan = plan_deal(inputs, min_padded_share=share, device=self.accelerator.device)

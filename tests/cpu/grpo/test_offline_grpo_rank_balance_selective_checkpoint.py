@@ -84,6 +84,7 @@ def _agreement_worker(rank: int, nprocs: int) -> None:
     os.environ[MIN_SHARE_ENV] = "0.1"
     os.environ[RANK_BALANCE_ENV] = "1"
     chooser = _trainer(_llama(torch.float32), "dapo", rank, nprocs)
+    chooser.model.eval()  # a checkpoint loaded for training is in eval mode when the first step's choice is made
     runner = _trainer(_llama(torch.float32), "dapo", rank, nprocs)
     for batch in _micro_batches(rank, nprocs):
         assert chooser._dealt_backbone_tokens(batch) == _tokens(runner._rank_balanced(batch))
@@ -113,7 +114,10 @@ def test_a_step_the_deal_does_not_touch_keeps_the_sampler_count(monkeypatch):
     monkeypatch.setattr(rank_balance_module, "get_global_world_size", lambda: 8)
     trainer = _trainer(_llama(torch.float32), "dapo", 0, 8)
     trainer.model.eval()
-    assert trainer._dealt_backbone_tokens(batch) is None
+    assert trainer._rank_balance_share(batch) is None, "an evaluation micro-batch keeps the sampler's rows"
+    assert trainer._rank_balance_share(batch, train_loop=True) is not None, (
+        "a model loaded for training is in eval mode until its first training step, and the choice is made before it"
+    )
     trainer = _trainer(_llama(torch.float32), "dapo", 0, 8)
     assert trainer._dealt_backbone_tokens(batch | {"extra": torch.zeros(batch["advantage"].size(0))}) is None
     monkeypatch.setenv(RANK_BALANCE_ENV, "0")
