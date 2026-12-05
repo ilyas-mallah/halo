@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # Every file the unpadded step adds or edits outside tests and notes.
 CHANGED = (
     "halo/trainers/grpo/logprob_scoring.py",
+    "halo/trainers/grpo/offline/checkpointing_plan.py",
     "halo/trainers/grpo/offline/trainer.py",
     "halo/trainers/grpo/offline/unpadded_rows.py",
     "scripts/training/grpo/offline.py",
