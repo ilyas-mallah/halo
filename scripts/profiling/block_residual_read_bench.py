@@ -9,10 +9,11 @@ Each row is one read at Inkling-2-Mini's width (2304) with the finished blocks i
 decoder hands them, timed with CUDA events: ``eager`` is the chain the head runs for a one query read (cat, fp32 cast, the
 fused unweighted norm, two matmuls, softmax), ``old`` the three-query kernel, ``new`` the closed form kernel. A row also
 carries the peak memory above the inputs of one forward and backward and the new kernel's error against the eager chain,
-which a timing is not reported without. A second table sweeps the new kernel's tile settings (tokens per backward
-program and warps) at the lead point. The last line, ``BLOCK_READ_BENCH`` and a JSON object, carries both
-tables and the decision figures: the new kernel's speed over eager at the lead point and the slowest ratio over the whole
-table. ``total`` is a forward and a backward, ``checkpointed`` adds the no-grad forward a checkpointed layer runs first."""
+which a timing is not reported without. The ``deferred`` arm (one query) is the new kernel with its feature reduction
+done once after the tile loop. A second table sweeps the new kernel's tokens per backward program, warps and that
+setting at the lead point. The last line, ``BLOCK_READ_BENCH`` and a JSON object, carries both tables and the decision
+figures: the new kernel's speed over eager at the lead point and the slowest ratio over the whole table. ``total`` is a
+forward and a backward, ``checkpointed`` adds the no-grad forward a checkpointed layer runs first."""
 
 from __future__ import annotations
 
@@ -57,7 +58,17 @@ def _new(module, block_states, partial, query):
     return fused_block_residual_read(block_states, partial, query)
 
 
-ARMS = {"eager": _eager, "old": _old, "new": _new}
+def _deferred(module, block_states, partial, query):
+    """The new kernel with its feature reduction deferred past the tile loop, one query only; the backward follows the
+    forward's setting."""
+    block_residual_read._DEFERRED_REDUCTION = True
+    try:
+        return fused_block_residual_read(block_states, partial, query)
+    finally:
+        block_residual_read._DEFERRED_REDUCTION = False
+
+
+ARMS = {"eager": _eager, "old": _old, "new": _new, "deferred": _deferred}
 
 
 def _inputs(positions: int, slots: int, queries: int, device: torch.device):
@@ -99,9 +110,9 @@ def _time_arm(arm, module, tensors, grad, repeats: int) -> tuple[float, float, f
     return statistics.median(nograd_ms), statistics.median(forward_ms), statistics.median(backward_ms), peak
 
 
-def _parity(module, tensors) -> float:
+def _parity(module, tensors, arm=_new) -> float:
     reference = _eager(module, *tensors)
-    got = _new(module, *tensors)
+    got = arm(module, *tensors)
     return ((got.double() - reference.double()).norm() / reference.double().norm()).item()
 
 
@@ -112,7 +123,10 @@ def _row(module, positions: int, slots: int, queries: int, repeats: int, device)
     row["error"] = _parity(module, tensors)
     if row["error"] > _PARITY:
         raise AssertionError(f"the new kernel differs from the eager chain by {row['error']:.2e} at {row}")
-    for name in ARMS:
+    arms = [name for name in ARMS if name != "deferred" or queries == 1]
+    if queries == 1 and _parity(module, tensors, _deferred) > _PARITY:
+        raise AssertionError(f"the deferred kernel differs from the eager chain at {row}")
+    for name in arms:
         nograd, forward, backward, peak = _time_arm(ARMS[name], module, tensors, grad, repeats)
         row[name] = {
             "nograd_ms": nograd,
@@ -123,21 +137,24 @@ def _row(module, positions: int, slots: int, queries: int, repeats: int, device)
             "peak_gib": peak,
         }
     row["speed_over_eager"] = row["eager"]["total_ms"] / row["new"]["total_ms"]
+    if "deferred" in row:
+        row["deferred_speed_over_eager"] = row["eager"]["total_ms"] / row["deferred"]["total_ms"]
     row["checkpointed_speed_over_eager"] = row["eager"]["checkpointed_ms"] / row["new"]["checkpointed_ms"]
     return row
 
 
 def _sweep(module, repeats: int, device) -> list[dict]:
-    """The new kernel's backward tokens and warps (1, 2, 4 and 8) at the lead point; it reads them from its module.
+    """The new kernel's backward tokens, warps (1, 2, 4 and 8) and deferred reduction at the lead point; it reads
+    them from its module.
     Loop unroll and tile size stay at their defaults, which the probe found within 5 percent of every other setting."""
     point = LEAD_POINT
     block_states, partial, query, grad = _inputs(point["positions"], point["slots"], point["queries"], device)
     tensors = (block_states, partial, query)
-    names = ("_BACKWARD_TOKENS", "_NUM_WARPS", "_UNROLL", "_TILE_ELEMENTS")
+    names = ("_BACKWARD_TOKENS", "_NUM_WARPS", "_UNROLL", "_TILE_ELEMENTS", "_DEFERRED_REDUCTION")
     saved = [getattr(block_residual_read, name) for name in names]
     rows = []
     try:
-        for settings in itertools.product((1, 2), (1, 2, 4, 8), (3,), (4096,)):
+        for settings in itertools.product((1, 2), (1, 2, 4, 8), (3,), (4096,), (False, True)):
             for name, value in zip(names, settings, strict=True):
                 setattr(block_residual_read, name, value)
             _, forward, backward, peak = _time_arm(_new, module, tensors, grad, repeats)
@@ -160,6 +177,7 @@ def _print_row(row: dict) -> None:
     cells = " ".join(
         f"{name} {row[name]['forward_ms']:.3f}+{row[name]['backward_ms']:.3f} ms {row[name]['peak_gib']:.2f} GiB"
         for name in ARMS
+        if name in row
     )
     print(
         f"P={row['positions']} N={row['slots']} Q={row['queries']}: {cells}, new {row['speed_over_eager']:.2f}x eager "
@@ -205,6 +223,7 @@ def main() -> int:
         "slowest_one_query_checkpointed_speed": (
             min(row["checkpointed_speed_over_eager"] for row in one_query) if one_query else None
         ),
+        "lead_deferred_speed_over_eager": lead.get("deferred_speed_over_eager") if lead else None,
         "worst_peak_over_eager": max(row["new"]["peak_gib"] - row["eager"]["peak_gib"] for row in rows),
     }
     print(

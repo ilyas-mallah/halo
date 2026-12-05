@@ -19,6 +19,8 @@ _MARKER = "BLOCK_RESIDUAL_READ_INTERPRETED:"
 _PROBE = """
 import os
 os.environ["TRITON_INTERPRET"] = "1"
+from halo.kernels import block_residual_read
+block_residual_read._DEFERRED_REDUCTION = {defer}
 from tests.common.block_residual_read_reference import {check}
 print({marker!r} + "|".join({check}({args})))
 """
@@ -39,8 +41,8 @@ _POINTERS = {
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 
 
-def _findings(check: str, args: str = "") -> list[str]:
-    return probe_findings(_PROBE.format(check=check, marker=_MARKER, args=args), _MARKER)
+def _findings(check: str, args: str = "", defer: bool = False) -> list[str]:
+    return probe_findings(_PROBE.format(check=check, marker=_MARKER, args=args, defer=defer), _MARKER)
 
 
 @pytest.mark.parametrize(("positions", "blocks", "hidden", "queries"), SHAPES, ids=_IDS)
@@ -51,6 +53,21 @@ def test_the_forward_matches_the_eager_chain(positions, blocks, hidden, queries)
 @pytest.mark.parametrize(("positions", "blocks", "hidden", "queries"), SHAPES, ids=_IDS)
 def test_the_gradients_match_the_eager_chain(positions, blocks, hidden, queries):
     assert _findings("gradient_findings", f"{positions}, {blocks}, {hidden}, {queries}") == []
+
+
+_DEFERRED_SHAPES = [shape for shape in SHAPES if shape[3] == 1] + [(5, 3, 64, 3)]
+
+
+@pytest.mark.parametrize(
+    ("positions", "blocks", "hidden", "queries"),
+    _DEFERRED_SHAPES,
+    ids=["x".join(str(part) for part in shape) for shape in _DEFERRED_SHAPES],
+)
+def test_the_deferred_reduction_matches_the_eager_chain(positions, blocks, hidden, queries):
+    """One query reads reduce once after the feature loop; three queries ignore the setting."""
+    args = f"{positions}, {blocks}, {hidden}, {queries}"
+    assert _findings("forward_findings", args, defer=True) == []
+    assert _findings("gradient_findings", args, defer=True) == []
 
 
 def test_bf16_and_mixed_dtype_states_keep_the_bounds_and_the_leaf_dtypes():
@@ -135,13 +152,17 @@ def _signature(kernel, constexprs: dict, floats: tuple[str, ...]) -> dict:
 
 
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
-@pytest.mark.parametrize(("queries", "slots_pad"), [(1, 8), (1, 16), (4, 8), (3, 4)])
-def test_the_kernels_compile_for_every_target(target, queries, slots_pad):
+@pytest.mark.parametrize(
+    ("queries", "slots_pad", "defer"),
+    [(1, 8, False), (1, 16, False), (4, 8, False), (3, 4, False), (1, 8, True), (1, 16, True)],
+)
+def test_the_kernels_compile_for_every_target(target, queries, slots_pad, defer):
     shared = {
         "HIDDEN": 2304,
         "BLOCK_SLOTS": slots_pad,
         "QUERIES": queries,
         "BLOCK_QUERIES": triton.next_power_of_2(queries),
+        "DEFER": defer,
     }
     forward_tile = block_residual_read._hidden_tile(block_residual_read._FORWARD_TOKENS, slots_pad, queries, 2304)
     backward_tile = block_residual_read._hidden_tile(block_residual_read._BACKWARD_TOKENS, slots_pad, queries, 2304)

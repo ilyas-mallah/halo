@@ -34,6 +34,8 @@ _UNROLL = 3
 _FORWARD_TOKENS = 1
 _BACKWARD_TOKENS = 2
 _NUM_WARPS = 4
+# One query reads reduce over the features once per program rather than once per tile; off until a probe shows it faster.
+_DEFERRED_REDUCTION = False
 
 
 @functools.cache
@@ -118,7 +120,9 @@ def _block_residual_read_fwd_kernel(
     BLOCK_SLOTS: tl.constexpr,
     QUERIES: tl.constexpr,
     BLOCK_QUERIES: tl.constexpr,
+    DEFER: tl.constexpr,
 ):
+    tl.static_assert(not DEFER or QUERIES == 1)
     tokens = tl.program_id(0).to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
     token_in = tokens < positions
     slots = blocks + 1
@@ -126,17 +130,30 @@ def _block_residual_read_fwd_kernel(
     query_offs = tl.arange(0, BLOCK_QUERIES)
     slot_in = slot_offs < slots
 
-    # Pass one: the squared norm of every slot and each slot's dot with every query.
-    squares = tl.zeros((TOKENS, BLOCK_SLOTS), dtype=tl.float32)
-    dots = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_QUERIES), dtype=tl.float32)
-    for tile in tl.range(0, TILES, loop_unroll_factor=UNROLL):
-        cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
-        x = _load_states(blocks_ptr, partial_ptr, tokens, slot_offs, cols, token_in, blocks, HIDDEN)
-        squares += tl.sum(x * x, axis=2)
-        for q in tl.static_range(QUERIES):
-            query = tl.load(query_ptr + q * HIDDEN + cols, mask=cols < HIDDEN, other=0.0).to(tl.float32)
-            dot = tl.sum(x * query[None, None, :], axis=2)
-            dots += tl.where(query_offs[None, None, :] == q, dot[:, :, None], 0.0)
+    # Pass one: the squared norm of every slot and each slot's dot with every query. With DEFER (one query) the products
+    # stay elementwise across the feature loop and the feature axis is reduced once after it, not once per tile.
+    if DEFER:
+        square_acc = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_HIDDEN), dtype=tl.float32)
+        dot_acc = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_HIDDEN), dtype=tl.float32)
+        for tile in tl.range(0, TILES, loop_unroll_factor=UNROLL):
+            cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
+            x = _load_states(blocks_ptr, partial_ptr, tokens, slot_offs, cols, token_in, blocks, HIDDEN)
+            query = tl.load(query_ptr + cols, mask=cols < HIDDEN, other=0.0).to(tl.float32)
+            square_acc += x * x
+            dot_acc += x * query[None, None, :]
+        squares = tl.sum(square_acc, axis=2)
+        dots = tl.where(query_offs[None, None, :] == 0, tl.sum(dot_acc, axis=2)[:, :, None], 0.0)
+    else:
+        squares = tl.zeros((TOKENS, BLOCK_SLOTS), dtype=tl.float32)
+        dots = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_QUERIES), dtype=tl.float32)
+        for tile in tl.range(0, TILES, loop_unroll_factor=UNROLL):
+            cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
+            x = _load_states(blocks_ptr, partial_ptr, tokens, slot_offs, cols, token_in, blocks, HIDDEN)
+            squares += tl.sum(x * x, axis=2)
+            for q in tl.static_range(QUERIES):
+                query = tl.load(query_ptr + q * HIDDEN + cols, mask=cols < HIDDEN, other=0.0).to(tl.float32)
+                dot = tl.sum(x * query[None, None, :], axis=2)
+                dots += tl.where(query_offs[None, None, :] == q, dot[:, :, None], 0.0)
 
     # The logit is ``scale * rstd * (query . x)``, the norm factor moved out of the dot; a masked slot reads -inf.
     rstd = tl.rsqrt(squares / HIDDEN + eps)
@@ -190,7 +207,9 @@ def _block_residual_read_bwd_kernel(
     QUERIES: tl.constexpr,
     BLOCK_QUERIES: tl.constexpr,
     NEEDS_QUERY_GRAD: tl.constexpr,
+    DEFER: tl.constexpr,
 ):
+    tl.static_assert(not DEFER or QUERIES == 1)
     group = tl.program_id(0).to(tl.int64)
     tokens = group * TOKENS + tl.arange(0, TOKENS)
     token_in = tokens < positions
@@ -206,19 +225,33 @@ def _block_residual_read_bwd_kernel(
     weights = tl.load(weights_ptr + stat_offs, mask=stat_mask, other=0.0)
     dots = tl.load(dots_ptr + stat_offs, mask=stat_mask, other=0.0)
 
-    # Pass one: ``e = grad . x`` for every slot and query, the only feature reduction the gradient needs.
-    grad_dots = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_QUERIES), dtype=tl.float32)
-    for tile in tl.range(0, TILES, loop_unroll_factor=UNROLL):
-        cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
-        x = _load_states(blocks_ptr, partial_ptr, tokens, slot_offs, cols, token_in, blocks, HIDDEN)
-        for q in tl.static_range(QUERIES):
+    # Pass one: ``e = grad . x`` for every slot and query, the only feature reduction the gradient needs (once after the
+    # loop with DEFER, as in the forward).
+    if DEFER:
+        grad_acc = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_HIDDEN), dtype=tl.float32)
+        for tile in tl.range(0, TILES, loop_unroll_factor=UNROLL):
+            cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
+            x = _load_states(blocks_ptr, partial_ptr, tokens, slot_offs, cols, token_in, blocks, HIDDEN)
             grad = tl.load(
-                grad_ptr + (tokens[:, None] * QUERIES + q) * HIDDEN + cols[None, :],
+                grad_ptr + tokens[:, None] * HIDDEN + cols[None, :],
                 mask=token_in[:, None] & (cols[None, :] < HIDDEN),
                 other=0.0,
             ).to(tl.float32)
-            dot = tl.sum(x * grad[:, None, :], axis=2)
-            grad_dots += tl.where(query_offs[None, None, :] == q, dot[:, :, None], 0.0)
+            grad_acc += x * grad[:, None, :]
+        grad_dots = tl.where(query_offs[None, None, :] == 0, tl.sum(grad_acc, axis=2)[:, :, None], 0.0)
+    else:
+        grad_dots = tl.zeros((TOKENS, BLOCK_SLOTS, BLOCK_QUERIES), dtype=tl.float32)
+        for tile in tl.range(0, TILES, loop_unroll_factor=UNROLL):
+            cols = tile * BLOCK_HIDDEN + tl.arange(0, BLOCK_HIDDEN)
+            x = _load_states(blocks_ptr, partial_ptr, tokens, slot_offs, cols, token_in, blocks, HIDDEN)
+            for q in tl.static_range(QUERIES):
+                grad = tl.load(
+                    grad_ptr + (tokens[:, None] * QUERIES + q) * HIDDEN + cols[None, :],
+                    mask=token_in[:, None] & (cols[None, :] < HIDDEN),
+                    other=0.0,
+                ).to(tl.float32)
+                dot = tl.sum(x * grad[:, None, :], axis=2)
+                grad_dots += tl.where(query_offs[None, None, :] == q, dot[:, :, None], 0.0)
 
     # ``dx = alpha * grad + beta * query + gamma * x`` per slot and query, three scalars each.
     rstd3 = rstd[:, :, None]
@@ -281,6 +314,7 @@ class _FusedBlockResidualRead(torch.autograd.Function):
         rstd = torch.empty((positions, slots), device=device, dtype=torch.float32)
         weights = torch.empty((positions, slots, num_queries), device=device, dtype=torch.float32)
         dots = torch.empty_like(weights)
+        defer = _DEFERRED_REDUCTION and num_queries == 1
         forward_tile = _hidden_tile(_FORWARD_TOKENS, slots_pad, num_queries, hidden)
         forward_tiles = triton.cdiv(hidden, forward_tile)
         cast(JITFunction, _block_residual_read_fwd_kernel)[(triton.cdiv(positions, _FORWARD_TOKENS),)](
@@ -303,8 +337,10 @@ class _FusedBlockResidualRead(torch.autograd.Function):
             BLOCK_SLOTS=slots_pad,
             QUERIES=num_queries,
             BLOCK_QUERIES=cast(int, triton.next_power_of_2(num_queries)),
+            DEFER=defer,
             num_warps=_NUM_WARPS,
         )
+        ctx.defer = defer
         ctx.save_for_backward(block_states, partial, query, rstd, weights, dots)
         return out
 
@@ -351,6 +387,7 @@ class _FusedBlockResidualRead(torch.autograd.Function):
             QUERIES=num_queries,
             BLOCK_QUERIES=cast(int, triton.next_power_of_2(num_queries)),
             NEEDS_QUERY_GRAD=needs_query_grad,
+            DEFER=ctx.defer,
             num_warps=_NUM_WARPS,
         )
         dquery = partials.sum(0).to(query.dtype) if needs_query_grad else None
