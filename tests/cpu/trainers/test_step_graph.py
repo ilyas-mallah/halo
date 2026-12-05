@@ -486,23 +486,6 @@ def test_a_failed_capture_returns_its_pool_before_the_eager_step(cuda, monkeypat
     assert trainer._step_graph_off is not None, "the run stays eager and never tries a second capture"
 
 
-def test_the_diagnostic_switch_keeps_the_raw_graph(monkeypatch):
-    """HALO_GRAPH_KEEP builds the graph with keep_graph: the driver API counts a graph's nodes through the raw nodes,
-    and a capture without them drops the handles, so the census reads nothing."""
-    built = []
-
-    class _KeepingGraph:
-        def __init__(self, **kwargs):
-            built.append(kwargs)
-
-    monkeypatch.setattr(step_graph.torch.cuda, "CUDAGraph", _KeepingGraph)
-    monkeypatch.setenv("HALO_GRAPH_KEEP", "1")
-    step_graph._new_graph()
-    monkeypatch.delenv("HALO_GRAPH_KEEP")
-    step_graph._new_graph()
-    assert built == [{"keep_graph": True}, {}]
-
-
 def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkeypatch):
     trainer, calls = _installed(cuda)
     trainer.sink.fraction("accuracy", 1.0, 1)

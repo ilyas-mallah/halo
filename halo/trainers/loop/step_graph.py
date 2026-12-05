@@ -16,7 +16,6 @@ from torch import nn
 from torch.nn.modules.dropout import _DropoutNd
 from torch.utils.checkpoint import checkpoint
 
-from halo.env import env_flag
 from halo.kernels.lowp.fp8_linear import set_launch_free
 from halo.model_loading.liger.sync_free_cross_entropy import configure_sync_free_cross_entropy
 from halo.models.segment_markers import is_single_row_varlen_batch
@@ -33,10 +32,7 @@ PEAK_SHARE = 0.75
 
 
 def _new_graph() -> torch.cuda.CUDAGraph:
-    """A fresh graph, built the way the step path always builds it. The diagnostic switch ``HALO_GRAPH_KEEP`` keeps the
-    raw nodes instead, which is what lets the driver API count them; nothing in the step path reads them."""
-    if env_flag("HALO_GRAPH_KEEP"):
-        return torch.cuda.CUDAGraph(keep_graph=True)
+    """A fresh graph, built the way the step path always builds it."""
     return torch.cuda.CUDAGraph()
 
 

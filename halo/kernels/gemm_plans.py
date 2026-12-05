@@ -185,12 +185,6 @@ def plan_key(op_a: Op, op_b: Op, m: int, n: int, k: int) -> str:
     return f"{op_a}{op_b}|{m}|{n}|{k}"
 
 
-def operand_leading_dimensions(op_a: Op, op_b: Op, m: int, n: int, k: int) -> tuple[int, int, int]:
-    """A, B and D are row major: A is ``[m, k]`` under N and ``[k, m]`` under T, B ``[k, n]`` under N and
-    ``[n, k]`` under T, D always ``[m, n]``. Returns the three leading dimensions."""
-    return (k if op_a == "N" else m, n if op_b == "N" else k, n)
-
-
 def plans_enabled(environ: Mapping[str, str] | None = None, switch: str = ENABLE_ENV, default: bool = True) -> bool:
     """Whether the switch lets a table in: ``default`` when it is absent or blank, else off for ``0``, ``false``, ``no``
     and ``off`` and on for anything else."""

@@ -205,12 +205,8 @@ def test_the_inventory_names_three_products_per_projection_at_each_point():
     assert len(gemm_plans.inventory()) == per_point * len(gemm_plans.QWEN3_4B_TOKENS_PER_STEP)
 
 
-def test_plan_keys_and_leading_dimensions_agree_with_the_memory_orders():
+def test_plan_keys_agree_with_the_memory_orders():
     assert gemm_plans.plan_key("N", "T", 16384, 4096, 2560) == _KEY
-    assert gemm_plans.operand_leading_dimensions("N", "T", 16384, 4096, 2560) == (2560, 2560, 4096)
-    # The weight gradient reads the activation gradient as [tokens, out] under T, so A's ld is ``m`` = out.
-    assert gemm_plans.operand_leading_dimensions("T", "N", 4096, 2560, 16384) == (4096, 2560, 2560)
-    assert gemm_plans.operand_leading_dimensions("N", "N", 16384, 2560, 151936) == (151936, 2560, 2560)
     with pytest.raises(ValueError, match="N or T"):
         gemm_plans.plan_key("C", "T", 1, 1, 1)
     with pytest.raises(ValueError, match="positive"):

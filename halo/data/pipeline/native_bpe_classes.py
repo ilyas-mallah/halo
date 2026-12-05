@@ -113,14 +113,6 @@ def _union() -> tuple[np.ndarray, str]:
     )
 
 
-def _class_points(bit: int) -> np.ndarray:
-    """The code points of one class bit, scanned over the whole range."""
-    points = np.arange(0x110000, dtype=np.uint32)
-    points = points[(points < 0xD800) | (points >= 0xE000)]
-    found = [points[begin:end] for begin, end in _spans(CLASSES[bit] + "+", _text(points))]
-    return np.concatenate(found) if found else np.zeros(0, np.uint32)
-
-
 def _nfc_stop_points() -> np.ndarray:
     """The code points after which NFC can differ: composition tails, unknown ones, and inputs NFC changes."""
     stop = {*range(0x1161, 0x1176), *range(0x11A8, 0x11C3)}
