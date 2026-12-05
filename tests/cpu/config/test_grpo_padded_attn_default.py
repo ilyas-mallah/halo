@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Scripts with padded batches request the padded-workload backend: nothing on Blackwell (FA4 outruns SDPA) except a
 remote-code or softcapped checkpoint, ``sdpa`` elsewhere. With live sinks the resolver refuses a sink-dropping
-impl, so ``default_padded_attn_implementation`` drops the default."""
+impl, so ``default_padded_attn_implementation`` drops the default. The offline GRPO script leaves the kernel to the
+loader instead, since its unpadded step runs a batch's real tokens as one varlen row that ``sdpa`` cannot keep apart."""
 
 import ast
 import contextlib
@@ -112,10 +113,25 @@ def _requested_attn(
     return captured["requested"]
 
 
-@pytest.mark.parametrize("script", _GRPO_SCRIPTS)
+# The offline script differs: a run it can pack reads the loader's own pick (below), so only the on-policy scripts keep
+# the padded default here.
+_PADDED_SCRIPTS = [script for script in _GRPO_SCRIPTS if script != "grpo/offline.py"]
+
+
+@pytest.mark.parametrize("script", _PADDED_SCRIPTS)
 def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path):
     """Padded GRPO batches would land on FA4's varlen path."""
     assert _requested_attn(script, "", tmp_path) == "sdpa"
+
+
+def test_unpinned_offline_grpo_leaves_the_kernel_to_the_loader(tmp_path):
+    """Its unpadded step runs the batch's real tokens as one varlen row, which sdpa would score as one document."""
+    assert _requested_attn("grpo/offline.py", "", tmp_path) is None
+
+
+def test_offline_grpo_that_cannot_pack_keeps_the_padded_default(tmp_path):
+    """A per-device batch of 1 stays on the padded step, so the padded default stands."""
+    assert _requested_attn("grpo/offline.py", "per_device_train_batch_size: 1\n", tmp_path) == "sdpa"
 
 
 # Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap.

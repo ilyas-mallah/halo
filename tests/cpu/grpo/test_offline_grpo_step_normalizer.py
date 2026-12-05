@@ -77,6 +77,8 @@ def _trainer(path: str, loss_type: str, theta: torch.Tensor, beta: float, cp: tu
     trainer.accelerator = SimpleNamespace(device=torch.device("cpu"))
     trainer._peft_has_been_casted_to_bf16 = False
     trainer._precompute_reference = True
+    # The padded scorer: these steps test the loss's denominators, not the packed call.
+    trainer._use_chunked_grpo_logprobs = False
     trainer.model_accepts_loss_kwargs = False
     trainer.compute_loss_func = None
     trainer.min_log_prob = None

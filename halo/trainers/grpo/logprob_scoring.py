@@ -191,6 +191,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     _row_span_mismatches: torch.Tensor | None = None
     # Set by :meth:`_scoring_with_row_spans`: the host spans of the one mask the next scoring call reads.
     _given_row_spans: tuple[list[tuple[int, int]], list[int]] | None = None
+    # Set by :meth:`_scoring_unpadded`: the next chunked scoring call runs the batch's real tokens as one packed row.
+    _scores_unpadded = False
     # Set by :meth:`_scoring_with_candidates`: the ``[rows, completion_width, K]`` candidate ids the next scoring call
     # also scores, so its log-probs come back ``[rows, completion_width, 1 + K]`` with the sampled token first.
     _armed_candidate_ids: torch.Tensor | None = None
@@ -287,6 +289,17 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             self._given_row_spans = None
 
     @contextmanager
+    def _scoring_unpadded(self, spans: tuple[list[tuple[int, int]], list[int]]) -> Iterator[None]:
+        """The block's chunked scoring forward packs the rows' real tokens (``spans``, :func:`dense_row_spans` of the
+        mask it is handed) into one varlen row and returns the log-probs in the padded completion window."""
+        self._scores_unpadded = True
+        with self._scoring_with_row_spans(spans):
+            try:
+                yield
+            finally:
+                self._scores_unpadded = False
+
+    @contextmanager
     def _scoring_with_candidates(self, candidate_ids: torch.Tensor) -> Iterator[None]:
         """The block's chunked scoring forward also scores ``candidate_ids`` (ids below 0 are unused slots)."""
         self._armed_candidate_ids = candidate_ids
@@ -348,7 +361,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         ``None``."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
-        if self._packs_microbatches and self.model.training:
+        if self._scores_unpadded or (self._packs_microbatches and self.model.training):
             logps, entropies = self._packed_logps(
                 unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
             )

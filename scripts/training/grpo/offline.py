@@ -36,6 +36,7 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training, w
 from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.grpo.offline.unpadded_rows import unpadded_attn_default
 
 
 def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
@@ -117,8 +118,13 @@ def main():
     )
 
     # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
-    requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    requested_attn = unpadded_attn_default(
+        default_padded_attn_implementation(
+            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+        ),
+        model_config,
+        offline_grpo_config,
+        parallelism_config,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn

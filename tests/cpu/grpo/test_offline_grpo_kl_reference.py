@@ -265,7 +265,8 @@ class _ReferenceReached(Exception):
 
 
 def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
-    """Records each ``_get_per_token_logps`` call ``_compute_loss_inner`` makes under ``kl_beta > 0``."""
+    """Records each ``_policy_token_logps`` and ``_get_per_token_logps`` call ``_compute_loss_inner`` makes under
+    ``kl_beta > 0``."""
     policy = _PeftPolicy()
     forwards = []
 
@@ -283,6 +284,8 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         parallelism_config=ParallelismConfig(),
         ref_model=ref_model,
         accelerator=types.SimpleNamespace(unwrap_model=lambda model: model),
+        # The policy's scoring seam and the reference's one forward are both this recorder.
+        _policy_token_logps=per_token_logps,
         _get_per_token_logps=per_token_logps,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
     )

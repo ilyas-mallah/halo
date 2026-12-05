@@ -77,6 +77,12 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.unpadded_rows import (
+    packs_unpadded_rows,
+    unpadded_batch,
+    unpadded_min_share,
+    unpadded_refusal,
+)
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -171,6 +177,8 @@ class OfflineGRPOTrainer(
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )
+        # The unpadded step runs inside the chunked scorer, so a run it would pack scores through it.
+        self._use_chunked_grpo_logprobs |= packs_unpadded_rows(args, parallelism_config, model)
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -350,7 +358,7 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        logps = self._policy_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -376,6 +384,29 @@ class OfflineGRPOTrainer(
 
         self._record_sign_metrics(sample_values, advantages, completion_mask)
         return loss
+
+    def _policy_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+        """The policy's log-probs over the completion window. A training batch whose pads reach the share
+        ``unpadded_batch`` takes runs its backbone on the real tokens alone; every other batch, and any model the packed
+        call would change, takes the padded path."""
+        min_share = unpadded_min_share() if self.model.training and self._use_chunked_grpo_logprobs else None
+        if min_share is None or self._pp_runner is not None or self._unpadded_refusal() is not None:
+            return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        batch = unpadded_batch(attention_mask, logits_to_keep, min_share)
+        if batch is None:
+            return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        with self._scoring_unpadded(batch.spans):
+            return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+
+    def _unpadded_refusal(self) -> str | None:
+        """Decided once per run from the model and batch size, and logged on the main process when it refuses."""
+        if not hasattr(self, "_unpadded_reason"):
+            self._unpadded_reason = unpadded_refusal(
+                self.accelerator.unwrap_model(self.model), self.args.per_device_train_batch_size
+            )
+            if self._unpadded_reason is not None and is_global_main_process():
+                logger.info(f"Offline GRPO keeps the padded path: {self._unpadded_reason}")
+        return self._unpadded_reason
 
     def _compute_cp_loss_inner(self, model, inputs, normalizer=None):
         """Reduce only each logical row's token sums. The scorer shifts the target at every shard boundary; reference
