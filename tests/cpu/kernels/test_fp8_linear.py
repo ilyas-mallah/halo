@@ -278,7 +278,7 @@ def test_a_real_fault_propagates(monkeypatch):
 )
 def test_the_shape_gate_is_the_sweep_verdict_in_cost_form(monkeypatch, rows, contraction, cols, expected):
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
-    x = torch.empty(1, dtype=torch.bfloat16)
+    x = torch.zeros(1, dtype=torch.bfloat16)
     assert fp8_linear.eligible(rows, contraction, cols, x) is expected
 
 
@@ -299,7 +299,7 @@ def test_a_replayed_run_prices_a_cast_as_kernels_and_not_as_launches(monkeypatch
     """A step a CUDA graph replays pays no CPU launch for its casts, so the shapes it qualifies are the ones it
     replays: every covered projection qualifies at 1024 tokens, and the narrow kv pair still does not."""
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
-    x = torch.empty(1, dtype=torch.bfloat16)
+    x = torch.zeros(1, dtype=torch.bfloat16)
     assert not fp8_linear.eligible(1024, 2560, 9728, x), "an eager step of 1024 tokens pays the launches"
     fp8_linear.set_launch_free(True)
     try:
@@ -353,7 +353,7 @@ def test_the_backward_scratch_is_the_gradient_pair_plus_one_operand_cast(monkeyp
 
 
 def test_the_workspace_guard_counts_free_and_reusable_bytes(monkeypatch):
-    x = torch.empty(1, dtype=torch.bfloat16)
+    x = torch.zeros(1, dtype=torch.bfloat16)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 140 * 2**30))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 400)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 100)
@@ -436,7 +436,7 @@ def test_a_capture_does_not_query_the_allocator_for_workspace(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "mem_get_info", refuse)
     monkeypatch.setattr(fp8_linear, "_capturing", lambda: True)
-    assert fp8_linear._workspace_fits(torch.empty(1, dtype=torch.bfloat16), 2**40) is True
+    assert fp8_linear._workspace_fits(torch.zeros(1, dtype=torch.bfloat16), 2**40) is True
 
 
 def test_a_capture_does_not_create_the_scale_state_inside_the_graph_pool(monkeypatch):
@@ -458,7 +458,7 @@ def test_an_unaligned_token_count_is_a_cost_and_not_a_decline(monkeypatch):
     directions. A caller that pads takes the shape on its cost; one that holds operands at the rows they have (an emitted
     operand) still needs the alignment, and a forward alone never did."""
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda tensor: True)
-    x = torch.empty(1, dtype=torch.bfloat16)
+    x = torch.zeros(1, dtype=torch.bfloat16)
     assert [fp8_linear._padded_rows(rows) for rows in (1, 16, 3000, 3008, 5000, 9000)] == [
         16,
         16,
