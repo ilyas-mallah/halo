@@ -123,6 +123,16 @@ def test_expert_placement_maps_slots_to_ids_and_back():
     assert placement.local_rows(4) == (1, 2, 4, 6)
 
 
+def test_slot_ids_copies_its_table_once_per_device():
+    placement = ExpertPlacement((0, 3, 5, 7, 1, 2, 4, 6), 2)
+    ids = torch.tensor([[1, 2], [4, 6]])
+    first = placement.slot_ids(ids)
+    table = placement._slots_on[ids.device]
+    assert placement.slot_ids(ids).tolist() == first.tolist() == [[4, 5], [6, 7]]
+    assert placement._slots_on[ids.device] is table and len(placement._slots_on) == 1
+    assert placement.slot_ids(torch.arange(8)).tolist() == placement._slots.tolist()
+
+
 @pytest.mark.parametrize("dtype", list(_DTYPE_IDS), ids=lambda d: _DTYPE_IDS[d])
 def test_placed_gptoss_matches_contiguous_within_the_sum_order_band(dtype):
     """Top_k 3 sums three per-expert outputs, and the placement only reorders those summands, so the band covers

@@ -96,10 +96,15 @@ class ExpertPlacement:
         self._row = torch.tensor(row, dtype=torch.long, device="cpu")
         # Routed (original) id -> placement slot, so the router's id space never moves.
         self._slots = self._row.argsort()
+        self._slots_on: dict[torch.device, torch.Tensor] = {}
 
     def slot_ids(self, ids: torch.Tensor) -> torch.Tensor:
-        """The placement slots of the routed ``ids``: the one gather a layer's forward pays."""
-        return self._slots.to(ids.device)[ids]
+        """The placement slots of the routed ``ids``: the one gather a layer's forward pays. The table is copied to
+        each device once, not on every call (a pageable host to device copy per layer and step)."""
+        table = self._slots_on.get(ids.device)
+        if table is None:
+            table = self._slots_on[ids.device] = self._slots.to(ids.device)
+        return table[ids]
 
     def local_rows(self, first_slot: int) -> tuple[int, ...]:
         """The original ids the slots from ``first_slot`` on hold, in slot order: this rank's experts."""
