@@ -67,8 +67,8 @@ def test_the_roster_order(balancing_mode, balancing_callback):
     assert _roster(balancing_mode) == [
         "ParameterStatsCallback",
         "_GenerateStandIn",
-        "EfficiencyCallback",
         balancing_callback,
+        "EfficiencyCallback",
         "TorchProfilerCallback",
     ]
 

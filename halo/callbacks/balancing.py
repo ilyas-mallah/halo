@@ -5,7 +5,7 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import MoELoadMetricsBase, compute_moe_load_metrics
+from halo.callbacks.moe_metrics import MoELoadMetricsBase, summarize_moe_load
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.config_access import (
     config_model_types,
@@ -411,9 +411,9 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 "The forward path is not reaching the balancing-enabled routers' load recording."
             )
 
-        # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
+        # The summary's host read is on_log's, so it is built on logged steps only (a rank-uniform gate).
         if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
+            self._pending = summarize_moe_load(counters, exclude_last_slot=self.exclude_last_slot)
 
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
@@ -433,6 +433,6 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                     f"BalancingBiasCallback: first update applied to {len(routers)} routers "
                     f"(reduce-group per-slot totals, router 0 — under TP/ETP partners recount shared "
                     f"tokens, a uniform scale the sign update is invariant to): {counters[0].tolist()} | "
-                    f"metrics: {self._pending}"
+                    f"metrics: {self._pending.read()}"
                 )
             self._first_log = False

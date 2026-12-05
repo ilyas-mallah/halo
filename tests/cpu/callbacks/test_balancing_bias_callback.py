@@ -11,6 +11,7 @@ import torch
 
 import halo.callbacks.balancing as balancing
 from halo.callbacks.balancing import BalancingBiasCallback
+from halo.callbacks.moe_metrics import compute_moe_load_metrics
 
 
 class _Router(torch.nn.Module):
@@ -76,6 +77,33 @@ def test_metric_summary_derives_on_the_first_step_and_every_nth():
             derived.append(step)
     assert derived == [1, 3, 6]
     assert slot0_bias == pytest.approx([1e-3 * k for k in range(1, 8)])
+
+
+def test_a_logged_step_end_reads_nothing_back_and_on_log_reads_the_same_metrics(monkeypatch):
+    """The summary stays on its device from ``on_step_end`` to ``on_log``, which is where the host waits for it."""
+    model = _Model([_Router(counts=[1, 2, 3, 4]) for _ in range(3)])
+    callback = BalancingBiasCallback(log_every_n_steps=1)
+    _step(callback, model)
+    logs: dict = {}
+    callback.on_log(args=None, state=None, control=None, logs=logs)
+    first_metrics = dict(logs)
+    for router in model.routers:
+        router.expert_load_counter = torch.tensor([1.0, 2.0, 3.0, 5.0])
+    reads = []
+    for name in ("tolist", "item", "__bool__", "__float__"):
+        original = getattr(torch.Tensor, name)
+        monkeypatch.setattr(
+            torch.Tensor, name, lambda self, *a, _o=original, _n=name, **k: (reads.append(_n), _o(self, *a, **k))[1]
+        )
+    callback.on_step_end(args=None, state=SimpleNamespace(global_step=2), control=None, model=model)
+    assert reads == []
+    logs = {}
+    callback.on_log(args=None, state=None, control=None, logs=logs)
+    assert reads == ["tolist"]
+    assert set(logs) == set(first_metrics) and logs["moe/load_max"] != first_metrics["moe/load_max"]
+    assert logs == compute_moe_load_metrics(torch.tensor([[1.0, 2.0, 3.0, 5.0]] * 3))
+    callback.on_log(args=None, state=None, control=None, logs=(again := {}))
+    assert again == {}
 
 
 def test_missing_counter_is_created_at_the_bias_width():
