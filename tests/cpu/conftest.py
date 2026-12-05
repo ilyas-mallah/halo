@@ -52,3 +52,10 @@ def pytest_runtest_protocol(item, nextitem):
 def pytest_unconfigure(config):
     if _MODULES_CACHE is not None:
         shutil.rmtree(_MODULES_CACHE, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _shape_gate_off(monkeypatch):
+    """The attention kernels' size floors (``HALO_SHAPE_GATE``) are off here: these tests build few-token rows to reach
+    the kernels. ``test_attention_shape_gate`` turns the gate back on."""
+    monkeypatch.setenv("HALO_SHAPE_GATE", "0")

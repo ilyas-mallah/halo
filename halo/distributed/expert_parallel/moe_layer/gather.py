@@ -12,6 +12,7 @@ from typing import ClassVar
 import torch
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
 from halo.models.moe.expert_lora_spec import expert_lora_delta
@@ -61,6 +62,15 @@ class EPGatherMixin:
     _expert_lora_attrs: frozenset[str]
     _base_expert_named_params: Callable[[], list]
     expert_named_params: Callable[[], list]
+    _placement: ExpertPlacement | None = None
+    expert_start: int
+
+    def canonical_expert_shard(self, tensor: torch.Tensor) -> torch.Tensor:
+        """This rank's block of a placed expert tensor in the contiguous layout, which every checkpoint, merge and resume
+        addresses experts by. COLLECTIVE over the EP group when a placement is armed; else ``tensor``."""
+        if self._placement is None:
+            return tensor
+        return self._placement.inverse().exchange(tensor, self.expert_start, self.ep_config.dispatch_ep_group)
 
     # The axis expert TP shards each runtime attribute along; ``down_proj_bias`` stays whole on expert-TP rank 0.
     EXPERT_TP_SHARD_DIMS: ClassVar[Mapping[str, int]] = {
@@ -117,6 +127,14 @@ class EPGatherMixin:
             elif get_global_rank() != dst:
                 tensor = None
             if retain and failure is None and tensor is not None:
+                if self._placement is not None:
+                    # Gathered in slot order; the export wants expert ``i`` at row ``i``.
+                    try:
+                        tensor = tensor.index_select(0, self._placement.canonical_order().to(tensor.device))
+                    except torch.cuda.OutOfMemoryError as oom:
+                        failure = oom
+                        gathered.clear()
+                        continue
                 gathered[attr] = tensor
         if failure is not None:
             raise failure

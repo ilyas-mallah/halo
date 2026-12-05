@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.placement import ExpertPlacement
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -48,6 +49,7 @@ class EPExpertComputeMixin:
     _expert_adapters_enabled: bool
     expert_lora_scaling: float
     expert_lora_dropout: nn.Module
+    expert_named_params: Callable[[], list]
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
@@ -95,6 +97,56 @@ class EPExpertComputeMixin:
     def _local_expert_range(self, weights_already_sharded: bool) -> tuple[int, int]:
         """This rank's ``[start, end)`` in the HF expert container: all of it once the lazy loader sliced it."""
         return (0, self.experts_per_rank) if weights_already_sharded else (self.expert_start, self.expert_end)
+
+    def expert_rows_to_move(
+        self, optimizer, *, move_weights: bool = True
+    ) -> tuple[list[tuple[torch.Tensor, torch.device]], dict, str]:
+        """``(tensors, schema, blocker)`` for the rows a placement moves: this rank's expert weights, when
+        ``move_weights``, and the optimizer tensors that follow them. ``schema`` names what each is (shape, dtype or
+        scalar) so the ranks can compare, and ``blocker`` says why this layer cannot move, empty when it can. Local."""
+        if self.expert_tp_size > 1:
+            return [], {}, "expert tensor parallel is on"
+        if self.frozen_expert_banks():
+            return [], {}, "the expert banks are frozen and quantized"
+        if self.has_expert_lora:
+            return [], {}, "expert LoRA adapters are on"
+        tensors, schema, problems = [], {}, []
+        for name, param in self.expert_named_params():
+            if type(param.data) is not torch.Tensor or param.data.shape[:1] != (self.experts_per_rank,):
+                problems.append(f"{name} is not a plain tensor of {self.experts_per_rank} expert rows")
+                continue
+            if move_weights:
+                if param.grad is not None:
+                    problems.append(f"{name} holds a gradient")
+                schema[name, None] = (tuple(param.shape), param.dtype)
+                tensors.append((param, param.device))
+            state = optimizer.state.get(param, {}) if optimizer is not None else {}
+            for key, value in sorted(state.items()):
+                if isinstance(value, torch.Tensor) and value.ndim:
+                    if value.layout != torch.strided or value.shape[0] != self.experts_per_rank:
+                        problems.append(f"{name} optimizer state {key} is not one row an expert")
+                        continue
+                    schema[name, key] = (tuple(value.shape), value.dtype)
+                    tensors.append((value, param.device))
+                else:
+                    scalar = value.item() if isinstance(value, torch.Tensor) else value
+                    if not isinstance(scalar, (int, float, bool)):
+                        problems.append(f"{name} optimizer state {key} is neither a row an expert nor a number")
+                        continue
+                    schema[name, key] = scalar
+        return tensors, schema, "; ".join(problems)
+
+    @torch.no_grad()
+    def redistribute_expert_rows(self, placement: ExpertPlacement, optimizer, *, move_weights: bool = True) -> None:
+        """Move expert rows in place, one tensor at a time, so the parameters keep their identity and their address.
+        COLLECTIVE over the EP group. Raises on what :meth:`expert_rows_to_move` names; the trainer's plan checks that
+        on every rank before any layer moves, so reaching it here is a bug."""
+        tensors, schema, blocker = self.expert_rows_to_move(optimizer, move_weights=move_weights)
+        if blocker:
+            raise RuntimeError(f"Expert placement cannot move {type(self).__name__}: {blocker}.")
+        group = self.ep_config.dispatch_ep_group
+        for tensor, device in tensors:
+            tensor.copy_(placement.exchange(tensor.to(device), self.expert_start, group))
 
     @staticmethod
     def _require_fused_experts(experts: nn.Module) -> nn.Module:

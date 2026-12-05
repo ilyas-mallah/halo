@@ -56,8 +56,11 @@ _TOOL_SAFE = frozenset(
     {"models", "model_loading", "checkpoint.model_free", "checkpoint.model_aware", "kernels", "inference"}
 )
 _TOOL_UNSAFE = frozenset({"runtime", "distributed", "weight_sync", "model_loading.parallel", "checkpoint.parallel"})
-# The one torch.distributed import a tool-safe module makes: the DTensor type a low-precision Linear checks for.
-_TOOL_SAFE_TORCH_DISTRIBUTED = {"kernels.lowp.linear": "torch.distributed.tensor"}
+# The torch.distributed imports a tool-safe module makes, both of them the DTensor type a kernel checks for: the one a
+# low-precision Linear quantizes, and the one a fused chain reads its own shard of and hands its weight gradient back to.
+_TOOL_SAFE_TORCH_DISTRIBUTED = {
+    "kernels.lowp.linear": "torch.distributed.tensor",
+}
 # Rank queries start no process group, collective or sync, so a tool-safe unit may import them; their own imports are
 # pinned to _RANK_QUERIES_IMPORTS.
 _TOOL_SAFE_RANK_QUERIES = frozenset({"runtime.ranks"})
@@ -75,6 +78,7 @@ _MEMBER_ORDERS = {
         ("pipeline_parallel",),
     ),
     "distributed.expert_parallel": (
+        ("placement",),
         ("config",),
         ("deepep",),
         ("moe_layer",),

@@ -1,16 +1,28 @@
-"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: windowed sliding layers on the flash varlen entry, the other masked causal
+layers on compiled FlexAttention, wide-head global layers on matmul attention, on FFPA's varlen kernel where it is
+installed, or, on packed rows past the budget, mem-efficient attention per document; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
+import inspect
 import logging
+import sys
+from collections.abc import Callable
+from functools import lru_cache
+from importlib import import_module
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
+from pathlib import Path
+from threading import Lock
 
 import torch
+from torch.autograd.function import once_differentiable
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int, env_str
+from halo.hardware import is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -19,9 +31,14 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
+    layer_widths_fit_flash,
+    preferred_flash_impl,
 )
+from halo.models.moe.family_specs import GEMMA4
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +51,15 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+_CHUNKED_GLOBAL_ROWS = 256
+_CHUNKED_GLOBAL_HEAD_DIM = 512
+# The width Gemma 4's global layers attend at, the one shape FFPA's varlen kernel was measured on.
+_FFPA_HEAD_DIM = 512
+# FFPA's kernel is checked on rows of 700 tokens and more; a shorter row keeps the path below, which serves any length.
+_FFPA_MIN_ROW = 128
+# Query tokens (batch times row length) under which a global call keeps the base's matmul attention, FFPA's fixed cost
+# per layer not being paid back there (S1 points, the short shape report). `HALO_SHAPE_GATE=0` lifts the floor.
+_FFPA_MIN_TOKENS = 2048
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100 (compute capability 10.x). A length-dependent choice would be
 # a guard the compiled kernel recompiles on.
@@ -75,8 +101,12 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_WINDOWED_DOCUMENTS_ATTR = "_flex_sliding_windowed_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
+
+# The dtypes the flash kernels run.
+_FLASH_DTYPES = (torch.bfloat16, torch.float16)
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
@@ -86,6 +116,10 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _warmed_deterministic: bool | None = None
 
 _warned_unwarmed_calls: set[tuple] = set()
+_warned_gate: set[tuple[int, ...]] = set()
+_ffpa_import_lock = Lock()
+# The HALO_FFPA_TARGET values whose import failed: each is tried and warned about once, then keeps the path below.
+_ffpa_failed_targets: set[str | None] = set()
 
 
 def _pad_to_tile(length: int) -> int:
@@ -181,6 +215,39 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
     return documents
+
+
+def window_documents(attention_mask: torch.Tensor, window: int) -> torch.Tensor | None:
+    """``cu_seqlens`` when each query attends its own document from ``max(document start, itself - window + 1)`` up to
+    itself, which the flash entry's causal window reproduces; ``None`` for any other mask, which keeps the present path.
+    Built once per mask and window, as every sliding layer of a forward shares them."""
+    cache = getattr(attention_mask, _WINDOWED_DOCUMENTS_ATTR, None) or {}
+    if window not in cache:
+        cache[window] = _windowed_cu_seqlens(attention_mask, window)
+        setattr(attention_mask, _WINDOWED_DOCUMENTS_ATTR, cache)
+    return cache[window]
+
+
+def _windowed_cu_seqlens(attention_mask: torch.Tensor, window: int) -> torch.Tensor | None:
+    """The document offsets of a windowed causal mask, or ``None`` where a query reads keys outside its own document's
+    window or a non-contiguous run of them, which the flash entry cannot reproduce."""
+    batch, _, seq, _ = attention_mask.shape
+    positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
+    reaches = positions - (window - 1)
+    banded = torch.ones((), dtype=torch.bool, device=attention_mask.device)
+    starts = []
+    for row in attention_mask:
+        intervals = key_intervals(row[0])
+        if intervals is None:
+            return None
+        first, last = intervals
+        begins = first == positions
+        document_start = torch.where(begins, positions, 0).cummax(dim=0).values
+        banded &= ((last == positions) & (first == torch.maximum(document_start, reaches))).all()
+        starts.append(positions[begins] + len(starts) * seq)
+    if not banded.item():  # one host sync per mask, which every sliding layer of a forward shares
+        return None
+    return torch.cat([*starts, positions.new_tensor([batch * seq])])
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -309,6 +376,143 @@ def _matmul_global_attention(
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
+def _chunked_scores(
+    query: torch.Tensor, key: torch.Tensor, positions: torch.Tensor, start: int, stop: int, scale: float
+) -> torch.Tensor:
+    scores = bmm_fp32(query[:, start:stop].flatten(1, 2), key[:, :stop].transpose(1, 2))
+    if scale != 1.0:
+        scores.mul_(scale)
+    causal_mask = positions[:stop] > positions[start:stop, None, None]
+    scores.unflatten(1, (stop - start, query.shape[2])).masked_fill_(causal_mask, -torch.inf)
+    return scores
+
+
+class _ChunkedGlobalAttention(torch.autograd.Function):
+    """Causal attention that saves row statistics and recomputes scores in backward."""
+
+    @staticmethod
+    def forward(ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float) -> torch.Tensor:
+        batch, heads, seq, dim = query.shape
+        kv_heads = key.shape[1]
+        group = heads // kv_heads
+        rows = env_int("HALO_CHUNKED_GLOBAL_BWD_ROWS", _CHUNKED_GLOBAL_ROWS)
+        rows = min(rows, _CHUNKED_GLOBAL_ROWS) if rows > 0 else _CHUNKED_GLOBAL_ROWS
+        query, key, value = to_autocast_dtype(query, key, value)
+        q = query.reshape(batch * kv_heads, group, seq, dim).transpose(1, 2).contiguous()
+        k = key.reshape(batch * kv_heads, seq, dim)
+        v = value.reshape_as(k)
+        out = torch.empty_like(q)
+        row_max = q.new_empty(q.shape[:-1], dtype=torch.float32)
+        row_sum = torch.empty_like(row_max)
+        positions = torch.arange(seq, device=q.device)
+        with torch.autocast(q.device.type, enabled=False):
+            for start in range(0, seq, rows):
+                stop = min(start + rows, seq)
+                scores = _chunked_scores(q, k, positions, start, stop, scaling)
+                maximum = scores.amax(dim=-1, keepdim=True)
+                weights = scores.sub_(maximum).exp_()
+                total = weights.sum(dim=-1, keepdim=True)
+                row_max[:, start:stop] = maximum.reshape(-1, stop - start, group)
+                row_sum[:, start:stop] = total.reshape(-1, stop - start, group)
+                chunk = torch.bmm(weights.div_(total).to(q.dtype), v[:, :stop])
+                out[:, start:stop] = chunk.reshape(-1, stop - start, group, dim)
+        ctx.save_for_backward(q, k, v, row_max, row_sum)
+        ctx.rows, ctx.scaling = rows, scaling
+        return out.view(batch, kv_heads, seq, group, dim).transpose(1, 2).reshape(batch, seq, heads, dim)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        q, k, v, row_max, row_sum = ctx.saved_tensors
+        kv_batches, seq, group, dim = q.shape
+        batch, _, heads, _ = grad_out.shape
+        dout = grad_out.to(q.dtype).reshape(batch, seq, heads // group, group, dim)
+        dout = dout.transpose(1, 2).reshape_as(q)
+        needs_query, needs_key, needs_value = ctx.needs_input_grad[:3]
+        grad_query = torch.empty_like(q) if needs_query else None
+        grad_key = torch.zeros_like(k, dtype=torch.float32) if needs_key else None
+        grad_value = torch.zeros_like(v, dtype=torch.float32) if needs_value else None
+        positions = torch.arange(seq, device=q.device)
+        with torch.autocast(q.device.type, enabled=False):
+            for start in range(0, seq, ctx.rows):
+                stop = min(start + ctx.rows, seq)
+                maximum = row_max[:, start:stop].flatten(1)[..., None]
+                total = row_sum[:, start:stop].flatten(1)[..., None]
+                scores = _chunked_scores(q, k, positions, start, stop, ctx.scaling)
+                weights = scores.sub_(maximum).exp_().div_(total)
+                dout_chunk = dout[:, start:stop].flatten(1, 2)
+                if grad_value is not None:
+                    grad_value[:, :stop].add_(bmm_fp32(weights.to(q.dtype).transpose(1, 2), dout_chunk))
+                if grad_query is None and grad_key is None:
+                    continue
+                d_probs = bmm_fp32(dout_chunk, v[:, :stop].transpose(1, 2))
+                # Center on the largest weight to retain gradients when the softmax is saturated.
+                d_probs.sub_(d_probs.gather(-1, weights.argmax(dim=-1, keepdim=True)))
+                d_probs.sub_((d_probs * weights).sum(-1, keepdim=True))
+                d_scores = weights.mul_(d_probs)
+                if ctx.scaling != 1.0:
+                    d_scores.mul_(ctx.scaling)
+                # Keep the score gradient in fp32: casting it to fp16 here rounds the subnormal grades a
+                # saturated softmax produces to zero, so dQ loses them and the fp32 dK accumulator never sees them.
+                if grad_query is not None:
+                    dq = bmm_fp32(d_scores, k[:, :stop]).to(q.dtype)
+                    grad_query[:, start:stop] = dq.reshape(kv_batches, stop - start, group, dim)
+                if grad_key is not None:
+                    chunk = q[:, start:stop].flatten(1, 2)
+                    grad_key[:, :stop].add_(bmm_fp32(d_scores.transpose(1, 2), chunk))
+        dq = grad_query.transpose(1, 2).reshape(batch, heads, seq, dim) if grad_query is not None else None
+        dk = grad_key.to(k.dtype).reshape(batch, heads // group, seq, dim) if grad_key is not None else None
+        dv = grad_value.to(v.dtype).reshape(batch, heads // group, seq, dim) if grad_value is not None else None
+        return dq, dk, dv, None
+
+
+def chunked_global_backward_enabled() -> bool:
+    return env_flag("HALO_CHUNKED_GLOBAL_BWD", True)
+
+
+def _chunked_global_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    is_causal: bool | None,
+    module: torch.nn.Module,
+) -> bool:
+    # Tracing this custom backward can produce zero gradients.
+    if torch.compiler.is_compiling() or not chunked_global_backward_enabled():
+        return False
+    causal = getattr(module, "is_causal", False) if is_causal is None else is_causal
+    tensors = (query, key, value)
+    if not (
+        causal
+        and sliding_window is None
+        and attention_mask is None
+        and all(t.is_cuda and t.device == query.device and t.ndim == 4 and t.layout == torch.strided for t in tensors)
+    ):
+        return False
+    batch, heads, seq, dim = query.shape
+    if not (
+        batch > 0
+        and heads > 0
+        and seq > 0
+        and dim == _CHUNKED_GLOBAL_HEAD_DIM
+        and key.shape == value.shape
+        and key.shape[0] == batch
+        and key.shape[2:] == (seq, dim)
+        and key.shape[1] > 0
+        and heads % key.shape[1] == 0
+    ):
+        return False
+    half = (torch.bfloat16, torch.float16)
+    device_type = query.device.type
+    if torch.is_autocast_enabled(device_type):
+        return torch.get_autocast_dtype(device_type) in half and all(
+            t.dtype in (*half, torch.float32) for t in tensors
+        )
+    return query.dtype in half and query.dtype == key.dtype == value.dtype
+
+
 class _VarlenCausalAttention(torch.autograd.Function):
     """The kernel SDPA runs these heads on, causal within each ``cu_seqlens`` document, over their own tiles."""
 
@@ -379,6 +583,254 @@ def _varlen_causal_attention(
     with torch.autocast(query.device.type, enabled=False):
         out = _VarlenCausalAttention.apply(tokens(query), tokens(key), tokens(value), *documents, scaling)
     return out.view(batch, seq, heads, dim)
+
+
+def load_ffpa_varlen_kernel() -> Callable[..., torch.Tensor] | None:
+    """Resolve FFPA from its configured pip target or the interpreter's optional packages."""
+    target = env_str("HALO_FFPA_TARGET")
+    name = "ffpa_attn"
+    if target is None:
+        try:
+            return import_module(name).ffpa_attn_varlen_func
+        except (AttributeError, ImportError, OSError):
+            return None
+
+    path = Path(target).absolute()
+    with _ffpa_import_lock:
+        module = sys.modules.get(name)
+        if module is None:
+            # Search only for FFPA in the target. Its dependencies still use the image's import path.
+            spec = PathFinder.find_spec(name, [str(path)])
+            if spec is None or spec.loader is None:
+                raise ImportError(f"HALO_FFPA_TARGET has no ffpa_attn package at {path}")
+            module = module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                for key in tuple(sys.modules):
+                    if key == name or key.startswith(f"{name}."):
+                        del sys.modules[key]
+                raise
+        else:
+            origin = getattr(module, "__file__", None)
+            if origin is None or Path(origin).parent.parent != path:
+                raise ImportError("ffpa_attn was loaded outside HALO_FFPA_TARGET")
+        return module.ffpa_attn_varlen_func
+
+
+def _ffpa_kernel() -> Callable[..., torch.Tensor] | None:
+    """`load_ffpa_varlen_kernel`, except that a package that cannot be loaded warns once and returns ``None``, so the
+    call keeps the path below instead of ending the run."""
+    target = env_str("HALO_FFPA_TARGET")
+    if target in _ffpa_failed_targets:
+        return None
+    try:
+        return load_ffpa_varlen_kernel()
+    except Exception as error:
+        _ffpa_failed_targets.add(target)
+        logger.warning(
+            f"FFPA could not be loaded (HALO_FFPA_TARGET={target}): {type(error).__name__}: {error}. "
+            "The 512-wide global layers keep the stock attention path, and the step time has no FFPA gain."
+        )
+        return None
+
+
+def ffpa_attention_enabled() -> bool:
+    return env_flag("HALO_FFPA_ATTENTION", True)
+
+
+def shape_gate_enabled() -> bool:
+    """``HALO_SHAPE_GATE=0`` lifts the gate below, the A/B of the gated and the ungated dispatch on one row."""
+    return env_flag("HALO_SHAPE_GATE", True)
+
+
+def ffpa_min_tokens() -> int:
+    """The query tokens a call needs for FFPA to take it (``HALO_FFPA_MIN_TOKENS``), 0 with the gate off."""
+    return max(0, env_int("HALO_FFPA_MIN_TOKENS", _FFPA_MIN_TOKENS)) if shape_gate_enabled() else 0
+
+
+def _matmul_global_fits(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """Whether the scores saved for backward fit the matmul attention's budget, the base's own memory plan."""
+    return query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+
+
+def _warn_ffpa_kept_below(query: torch.Tensor) -> None:
+    """One WARNING per call shape on the main process, so a call the gate keeps on the base path is never silent."""
+    if is_global_main_process():
+        batch, heads, seq, dim = query.shape
+        warn_once(
+            logger,
+            _warned_gate,
+            tuple(query.shape),
+            "%s: FFPA keeps the base path (matmul attention) for a global call of batch %d, %d heads, %d tokens, "
+            "width %d, under its floor of %d query tokens (HALO_FFPA_MIN_TOKENS); HALO_SHAPE_GATE=0 lifts the gate.",
+            SDPA_FLEX_SLIDING,
+            batch,
+            heads,
+            seq,
+            dim,
+            ffpa_min_tokens(),
+        )
+
+
+def _ffpa_global_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scale: float,
+) -> torch.Tensor | None:
+    """`ffpa-attn`'s varlen causal GQA kernel over the call's documents: one per row where the call carries no mask,
+    else the packed boundaries `causal_documents` proves. Returns ``[B, S, H, D]``, or ``None`` for anything that keeps
+    the call on the path below."""
+    # A call Dynamo is tracing stays below, as the chunked kernel's does: the graph would break, and a custom
+    # backward traced through Dynamo can produce zero gradients. A deterministic one keeps SDPA, whose kernels are.
+    if (
+        not ffpa_attention_enabled()
+        or not is_hopper_gpu()
+        or torch.compiler.is_compiling()
+        or torch.are_deterministic_algorithms_enabled()
+    ):
+        return None
+    tensors = query, key, value
+    if not all(t.ndim == 4 and t.layout == torch.strided and t.device == query.device for t in tensors):
+        return None
+    batch, heads, seq, dim = query.shape
+    if not (
+        batch
+        and heads
+        and seq >= _FFPA_MIN_ROW
+        and key.shape == value.shape
+        and key.shape[0] == batch
+        and key.shape[2:] == (seq, dim)
+        and key.shape[1]
+        and heads % key.shape[1] == 0
+    ):
+        return None
+    # Under autocast the inputs take the autocast dtype, as SDPA's do, and the kernel runs on it. bf16 is the one dtype
+    # its output and gradients were checked in.
+    packed = to_autocast_dtype(*tensors)
+    if any(t.dtype != torch.bfloat16 for t in packed):
+        return None
+    documents = None
+    if attention_mask is not None:
+        if attention_mask.device != query.device or attention_mask.shape != (batch, 1, seq, seq):
+            return None
+        documents = causal_documents(attention_mask)
+        if documents is None:  # a padded query, a window or a bidirectional span is not one causal sequence
+            return None
+    kernel = _ffpa_kernel()
+    if kernel is None:
+        return None
+    if documents is None:
+        cu_seqlens, max_len = torch.arange(batch + 1, dtype=torch.int32, device=query.device) * seq, seq
+    else:
+        cu_seqlens, max_len = documents
+    # The kernel takes the packed THD layout, with the native K/V head count: ``enable_gqa`` repeats each one itself.
+    q, k, v = (t.transpose(1, 2).reshape(batch * seq, t.shape[1], dim) for t in packed)
+    with torch.autocast(query.device.type, enabled=False):
+        out = kernel(
+            q, k, v, cu_seqlens, cu_seqlens, max_len, max_len, causal=True, softmax_scale=scale, enable_gqa=True
+        )
+    assert isinstance(out, torch.Tensor)
+    return out.view(batch, seq, heads, dim)
+
+
+@lru_cache(maxsize=1)
+def _window_flash_kernel() -> Callable | None:
+    """The flash varlen entry whose signature takes a ``window_size``, or ``None`` when no installed build has one.
+    FA2 comes first: it is a prebuilt extension with no first-call JIT, and the per-layer profiler's windowed arm
+    already runs that call, then this GPU's own arch, whose build a wheel may not ship."""
+    for attn_impl in dict.fromkeys(("flash_attention_2", preferred_flash_impl())):
+        try:
+            kernel = flash_kernel(attn_impl)
+        except (ImportError, OSError, RuntimeError):
+            continue
+        if "window_size" in inspect.signature(kernel).parameters:
+            return kernel
+    return None
+
+
+def _token_major(tensor: torch.Tensor) -> torch.Tensor:
+    """``[B, H, S, D]`` as the varlen kernels' ``[B*S, H, D]``, which repeats no KV head."""
+    return tensor.transpose(1, 2).reshape(-1, tensor.shape[1], tensor.shape[-1])
+
+
+def _windowed_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    window: int,
+    scaling: float,
+) -> torch.Tensor:
+    """The flash varlen entry over the call's packed documents: causal, and each query reads the ``window`` keys up to
+    itself, past its document's start no further. Returns ``[B, S, H, D]``."""
+    kernel = _window_flash_kernel()
+    batch, heads, seq, dim = query.shape
+    query, key, value = to_autocast_dtype(query, key, value)
+    out = kernel(
+        _token_major(query),
+        _token_major(key),
+        _token_major(value),
+        cu_seqlens,
+        cu_seqlens,
+        seq,
+        seq,
+        causal=True,
+        window_size=(window - 1, 0),
+        softmax_scale=scaling,
+    )
+    return out.reshape(batch, seq, heads, dim)
+
+
+def sliding_flash_enabled() -> bool:
+    """``HALO_SLIDING_FLASH=0`` keeps the windowed layers on FlexAttention, the A/B of the two kernels on one row."""
+    return env_flag("HALO_SLIDING_FLASH", True)
+
+
+def _windowed_flash_is_gemma4_lever(module: torch.nn.Module) -> bool:
+    """Whether the windowed flash entry may take ``module``'s sliding calls: it is Gemma 4's lever (its sliding layers
+    are 256 wide while the model stays on this dispatch for its 512-wide global ones), so another family's windowed
+    calls keep the path the base runs, on every device. A module that declares no config is no family's layer, so the
+    entry's own geometry checks stay the decider for it."""
+    model_type = getattr(getattr(module, "config", None), "model_type", None)
+    return model_type is None or model_type in GEMMA4.model_types
+
+
+def _windowed_flash_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    window: int,
+) -> torch.Tensor | None:
+    """``cu_seqlens`` when the windowed flash entry takes this call, ``None`` to keep the present path: an installed
+    windowed build outside deterministic mode, half-precision operands, the layer's own widths within the flash limit,
+    a row past the window, and a mask that is exactly causal-from-each-document within it."""
+    batch, heads, seq, dim = query.shape
+    half = torch.get_autocast_dtype(query.device.type) if torch.is_autocast_enabled(query.device.type) else query.dtype
+    if not (
+        sliding_flash_enabled()
+        and _window_flash_kernel() is not None
+        and not torch.are_deterministic_algorithms_enabled()
+        and half in _FLASH_DTYPES
+        and query.dtype == key.dtype == value.dtype
+        and attention_mask is not None
+        and attention_mask.dtype == torch.bool
+        and attention_mask.shape == (batch, 1, seq, key.shape[-2])
+        and key.shape[0] == value.shape[0] == batch
+        and key.shape[-2] == value.shape[-2] == seq
+        and key.shape[-1] == value.shape[-1] == dim
+        and key.shape[1] > 0
+        and heads % key.shape[1] == 0
+        # At or below the window every query SDPA serves already reads the same keys.
+        and seq > window
+        and layer_widths_fit_flash(dim, value.shape[-1])
+    ):
+        return None
+    return window_documents(attention_mask, window)
 
 
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
@@ -453,8 +905,10 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    """Mem-efficient-only causal global calls within the budget on matmul attention, a Gemma 4 windowed sliding call
+    on the flash varlen entry, the other masked causal calls on FlexAttention, wide-head global calls on FFPA where
+    it is installed, the rest on ``sdpa``. FFPA takes a call only from its token floor and the chunked kernel only
+    past the matmul attention's budget (``HALO_SHAPE_GATE``); under either the call runs the path the base runs."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -472,10 +926,27 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    # Known from the shape alone, so a call the gate keeps below runs no mask analysis, kernel entry or host sync.
+    ffpa_call = eligible and sliding_window is None and is_causal is not False and query.shape[-1] == _FFPA_HEAD_DIM
+    if ffpa_call and query.shape[0] * query.shape[-2] >= ffpa_min_tokens():
+        out = _ffpa_global_attention(query, key, value, attention_mask, scale)
+        if out is not None:
+            return out, None
+    elif ffpa_call and ffpa_attention_enabled() and is_hopper_gpu():
+        _warn_ffpa_kept_below(query)
+    if eligible and sliding_window and _windowed_flash_is_gemma4_lever(module):
+        cu_seqlens = _windowed_flash_serves(query, key, value, attention_mask, sliding_window)
+        if cu_seqlens is not None:
+            return _windowed_flash_attention(query, key, value, cu_seqlens, sliding_window, scale), None
+    # Under the base's own budget matmul attention runs, as it did: the chunked kernel is for the calls past it.
+    chunked_kept = shape_gate_enabled() and mem_efficient_only and _matmul_global_fits(query, key)
     if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+        eligible
+        and not chunked_kept
+        and _chunked_global_serves(query, key, value, attention_mask, sliding_window, is_causal, module)
     ):
+        return _ChunkedGlobalAttention.apply(query, key, value, scale), None
+    if mem_efficient_only and _matmul_global_fits(query, key):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
@@ -535,16 +1006,57 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     return {call for call in attention_calls(model) if _flex_runs(call)}
 
 
+def ffpa_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
+    """The calls FFPA takes: the 512-wide causal global ones, their key and value of the query's own width, no logit
+    softcap."""
+    return {
+        call
+        for call in attention_calls(model)
+        if call.window is None
+        and call.head_dim == _FFPA_HEAD_DIM
+        and call.v_head_dim == call.head_dim
+        and call.softcap is None
+    }
+
+
+def _warm_ffpa(call: AttentionCall, device: torch.device, dtype: torch.dtype) -> None:
+    """One two-document row past a tile, trained and forward only, so the entry point's JIT builds its kernels and loads
+    its library at load rather than inside the first long global step."""
+    span = _TILE
+    seq = 2 * span + 3
+    positions = torch.arange(seq, device=device)
+    document = positions >= span
+    mask = ((positions[None] <= positions[:, None]) & (document[None] == document[:, None]))[None, None]
+    scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
+    shapes = (
+        (1, call.heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.v_head_dim),
+    )
+    for records_grad in (True, False):
+        query, key, value = (
+            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
+        )
+        out = _ffpa_global_attention(query, key, value, mask, scale)
+        if out is None:  # a call this hardware or dtype keeps off FFPA, as the run's own calls will
+            return
+        if records_grad:
+            out.sum().backward()
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, so no rank compiles one mid-run, and record
-    the deterministic mode they compiled under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call, run the windowed flash entry over each of
+    Gemma 4's sliding calls and FFPA over each 512-wide global one, so no rank builds one mid-run, and record the
+    deterministic mode they compiled under. Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
-    if not calls:  # no graph for a later mode to miss
+    ffpa = ffpa_attention_calls(model) if ffpa_attention_enabled() and is_hopper_gpu() else set()
+    windowed = set() if not sliding_flash_enabled() or _window_flash_kernel() is None else windowed_flash_calls(model)
+    if not calls and not windowed and not ffpa:  # no graph for a later mode to miss
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -566,10 +1078,50 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
+    for call in sorted(windowed, key=str):
+        _warm_windowed_flash(call, device, dtype)
+    for call in sorted(ffpa, key=str):
+        _warm_ffpa(call, device, dtype)
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
-        f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
+        f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only), "
+        f"ran the windowed flash entry over {len(windowed)}, and warmed FFPA on {len(ffpa)}"
     )
+
+
+def windowed_flash_calls(model: torch.nn.Module) -> set[AttentionCall]:
+    """A Gemma 4 model's sliding calls whose own geometry the flash limit admits, one warm-up per call; another
+    family's model warms none, keeping the path the base runs."""
+    if not _windowed_flash_is_gemma4_lever(model):
+        return set()
+    return {
+        call
+        for call in attention_calls(model)
+        if call.window
+        and call.softcap is None
+        and call.head_dim == call.v_head_dim
+        and layer_widths_fit_flash(call.head_dim, call.v_head_dim)
+    }
+
+
+def _warm_windowed_flash(call: AttentionCall, device: torch.device, dtype: torch.dtype) -> None:
+    """One two-document row past the window, trained and forward only, the shapes a run's first long call then hits."""
+    span = call.window
+    seq = 2 * span + 3
+    cu_seqlens = torch.tensor([0, span, seq], dtype=torch.int32, device=device)
+    scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
+    shapes = (
+        (1, call.heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.head_dim),
+        (1, call.kv_heads, seq, call.v_head_dim),
+    )
+    for records_grad in (True, False):
+        query, key, value = (
+            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
+        )
+        out = _windowed_flash_attention(query, key, value, cu_seqlens, span, scale)
+        if records_grad:
+            out.sum().backward()
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

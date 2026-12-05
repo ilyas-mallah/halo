@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """The flex-sliding attention (sliding layers on FlexAttention, global layers on matmul attention within a memory
-budget) attends exactly as the SDPA model does on packed rows longer than the window.
+budget) attends exactly as the SDPA model does on packed rows longer than the window. The module keeps those layers on
+FlexAttention with `HALO_SLIDING_FLASH=0`, the switch that hands them to the windowed flash entry; the A/B of the two
+kernels is the GPU row's, timed by `tests/gpu/profiling/benchmark_sliding_flash.py`.
 """
 
 import os
@@ -28,6 +30,9 @@ from tests.common.numerics import fro_rel_err
 
 WINDOW = 32
 PACKINGS = ([100, 7, 45], [150])
+# These checks measure the FlexAttention kernel on the sliding layers, so they keep it: `HALO_SLIDING_FLASH` is the
+# row's own A/B between the two kernels, timed by tests/gpu/profiling/benchmark_sliding_flash.py.
+os.environ.setdefault("HALO_SLIDING_FLASH", "0")
 
 
 def _config(attn: str, global_head_dim: int = 128) -> Gemma4TextConfig:

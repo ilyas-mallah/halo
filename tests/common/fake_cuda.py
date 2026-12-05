@@ -63,6 +63,45 @@ def efficient_attention(
     return out, padded, torch.empty(0), torch.empty(0)
 
 
+def windowed_varlen_flash(
+    query,
+    key,
+    value,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    *,
+    causal=False,
+    window_size=(-1, -1),
+    softmax_scale=None,
+):
+    """``flash_attn_varlen_func`` over packed documents, each query reading the causal band ``window_size`` around itself
+    and nothing of another document. Computed in fp64 and returned in ``value``'s dtype, so a parity check against an
+    fp64 reference reads the window and the document offsets rather than the arithmetic."""
+    query, key, value = (t.as_subclass(torch.Tensor) for t in (query, key, value))
+    bounds = [int(n) for n in cu_seqlens_q.as_subclass(torch.Tensor).tolist()]
+    group = query.shape[1] // key.shape[1]
+    left, right = window_size
+    pieces = []
+    for start, stop in zip(bounds[:-1], bounds[1:], strict=True):
+        rows = torch.arange(stop - start)
+        keys = key[start:stop].double().repeat_interleave(group, dim=1)
+        values = value[start:stop].double().repeat_interleave(group, dim=1)
+        scores = torch.einsum("qhd,khd->hqk", query[start:stop].double(), keys)
+        scores = scores * (query.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale)
+        allowed = torch.ones_like(scores, dtype=torch.bool)
+        if causal:
+            allowed &= rows[None, :] <= rows[:, None]
+        if left >= 0:
+            allowed &= rows[:, None] - rows[None, :] <= left
+        if right >= 0:
+            allowed &= rows[None, :] - rows[:, None] <= right
+        probs = torch.softmax(scores.masked_fill(~allowed, float("-inf")), dim=-1)
+        pieces.append((probs @ values.transpose(0, 1)).transpose(0, 1))
+    return torch.cat(pieces).to(value.dtype)
+
+
 def masked_softmax_backward(scores, allowed, lse, scale, upstream_scores, delta, writes_probs, dtype):
     """``halo.kernels.masked_softmax.masked_softmax_backward``, whose Triton launch has no CPU build, pass by pass."""
     probs = torch.exp(scores * scale - lse[..., None]).masked_fill(~allowed, 0.0)

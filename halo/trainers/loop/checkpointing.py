@@ -6,6 +6,7 @@ import logging
 import os
 from contextlib import contextmanager
 from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy, rotate_checkpoints
@@ -43,10 +44,18 @@ from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
 
+if TYPE_CHECKING:
+    from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+
 logger = logging.getLogger(__name__)
 
 
 class CheckpointingMixin:
+    if TYPE_CHECKING:
+        optimizer: Any
+
+        def _ep_layers(self) -> list[EPMoELayerBase]: ...
+
     # What exports carry where ``processing_class`` has to stay the tokenizer: TRL reads a processor as a vision run, and
     # an engine builds a multimodal class's processor from the export.
     export_processing_class = None
@@ -195,6 +204,8 @@ class CheckpointingMixin:
         self._sum_input_tokens()
         checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
         output_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
+        if self._placed_ep_layers() and not self.args.save_only_model and not self._optimizer_store().writes_shards:
+            raise ValueError("A training checkpoint with placed experts requires per-rank optimizer shards.")
         prepare_checkpoint_rewrite(output_dir)
         # Do not force save_only_model for EP/CP here: it drops scheduler.pt and RNG.
         guard = DeferredRankFailure(f"checkpoint write to step {self.state.global_step}")
@@ -226,9 +237,30 @@ class CheckpointingMixin:
             save_lr_scheduler(self.lr_scheduler, output_dir)
         self._persist_trainer_sidecars(output_dir)
         if store is not None and store.writes_shards:
-            with self._optimizer_state_materialization():
+            with self._optimizer_state_materialization(), self._canonical_expert_optimizer():
                 store.save(output_dir)
         self._publish_checkpoint(output_dir, trial)
+
+    def _placed_ep_layers(self) -> "list[EPMoELayerBase]":
+        """The EP layers whose experts sit in a placement; none before the model exists."""
+        if getattr(self, "model", None) is None:
+            return []
+        return [layer for layer in self._ep_layers() if layer._placement is not None]
+
+    @contextmanager
+    def _canonical_expert_optimizer(self):
+        """Hold each placed layer's optimizer rows in the contiguous layout, as the exported weights are, while a shard
+        is written; they return to their slots after."""
+        moved = []
+        try:
+            for layer in self._placed_ep_layers():
+                placement = layer._placement
+                layer.redistribute_expert_rows(placement.inverse(), self.optimizer, move_weights=False)
+                moved.append((layer, placement))
+            yield
+        finally:
+            for layer, placement in moved:
+                layer.redistribute_expert_rows(placement, self.optimizer, move_weights=False)
 
     def _save_optimizer_and_scheduler(self, output_dir: str) -> None:
         """Skip the base save where the optimizer state is per-rank shards: ``optimizer.pt`` would be rank 0's own
