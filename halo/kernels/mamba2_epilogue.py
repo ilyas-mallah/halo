@@ -9,7 +9,6 @@ import triton
 import triton.language as tl
 
 from halo.kernels.mamba2_scan import CHUNK, chunk_group, chunk_output
-from halo.kernels.triton_launch import install_cached_launch
 
 
 @triton.jit
@@ -22,7 +21,6 @@ def _gated(y, gate_ptr, tokens, valid, head, stride_g, P: tl.constexpr):
     return gate, sig, y * gate * sig
 
 
-@install_cached_launch
 @triton.jit
 def _forward_kernel(
     x_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, gate_ptr, weight_ptr, out_ptr, chunk_start, chunk_len,
@@ -55,7 +53,6 @@ def _forward_kernel(
         )
 
 
-@install_cached_launch
 @triton.jit
 def _backward_kernel(
     x_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, gate_ptr, weight_ptr, grad_ptr, dy_ptr, d_gate_ptr,
