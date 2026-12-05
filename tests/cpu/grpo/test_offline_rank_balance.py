@@ -16,7 +16,7 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN, OfflineGRPODataCollatorWithPadding
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
-from halo.trainers.grpo.objective.offline_loss import offline_loss_normalizer
+from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_loss_normalizer
 from halo.trainers.grpo.offline.rank_balance import (
     RANK_BALANCE_ENV,
     SPREAD_AFTER_KEY,
@@ -37,6 +37,12 @@ from tests.common.gloo import run_gloo_ranks
 VOCAB = 64
 ROWS_PER_RANK = 4
 GROUP = 4
+# The chunked scorer (the unpadded step's head) runs in fp32 whatever the model's dtype, so a float64 model's gradients
+# agree with themselves only to about 3e-7 of the largest one (test_offline_grpo_unpadded.py allows 2e-6 across paths).
+FP64_MODEL_RTOL = 2e-6
+FP32_MODEL_RTOL = 1e-4
+# The reduction itself, with no model in the way, is exact to float64 rounding.
+REDUCTION_RTOL = 1e-12
 
 
 def _features(rank: int, nprocs: int, *, with_reference: bool = False, seed: int = 5) -> list[dict]:
@@ -265,12 +271,78 @@ def _objective_worker(rank: int, world: int, dtype_name: str, loss_type: str, rt
 @pytest.mark.parametrize("loss_type", ["dapo", "grpo", "dr_grpo"])
 @pytest.mark.parametrize("nprocs", [2, 4])
 def test_the_dealt_step_has_the_sampler_rows_loss_and_gradient_in_float64(nprocs, loss_type):
-    run_gloo_ranks(_objective_worker, nprocs, nprocs, "float64", loss_type, 1e-10)
+    run_gloo_ranks(_objective_worker, nprocs, nprocs, "float64", loss_type, FP64_MODEL_RTOL)
 
 
 @pytest.mark.parametrize("loss_type", ["dapo", "grpo"])
 def test_the_dealt_step_has_the_sampler_rows_loss_and_gradient_in_float32(loss_type):
-    run_gloo_ranks(_objective_worker, 4, 4, "float32", loss_type, 1e-4)
+    run_gloo_ranks(_objective_worker, 4, 4, "float32", loss_type, FP32_MODEL_RTOL)
+
+
+def _reduction_step(features, rank: int, world: int, loss_type: str, theta: torch.Tensor, balance_rows):
+    """The step's reduction on a float64 function of the rows' tokens alone, so nothing but the reduction is compared:
+    per-token objective ``-theta[token] * advantage``, the step's denominator the mean over ranks of the sampler's
+    batches', the rank's loss from :func:`offline_loss`, gradients and logged loss averaged over ranks."""
+    batch = _collate(features)
+    maximum = 64
+    normalizer = offline_loss_normalizer(
+        batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32),
+        batch["group_size"],
+        loss_type=loss_type,
+        max_completion_length=maximum,
+    )
+    dist.all_reduce(normalizer)
+    normalizer = normalizer / world
+    if balance_rows:
+        batch = deal_rows_across_ranks(batch, pad_token_id=0).batch
+    param = theta.clone().requires_grad_(True)
+    per_token = -(param[batch["completion_input_ids"]] * batch["advantage"].double().unsqueeze(1))
+    loss = offline_loss(
+        per_token,
+        batch["completion_attention_mask"],
+        batch["group_size"],
+        loss_type=loss_type,
+        max_completion_length=maximum,
+        normalizer=normalizer,
+    )
+    loss.backward()
+    grad = param.grad.clone()
+    dist.all_reduce(grad)
+    logged = loss.detach().clone()
+    dist.all_reduce(logged)
+    return (logged / world).item(), grad / world
+
+
+def _reduction_worker(rank: int, world: int, loss_type: str) -> None:
+    features = _features(rank, world)
+    theta = torch.randn(VOCAB, dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+    plain_loss, plain_grad = _reduction_step(features, rank, world, loss_type, theta, balance_rows=False)
+    loss, grad = _reduction_step(features, rank, world, loss_type, theta, balance_rows=True)
+    assert abs(plain_loss) > 1e-3 and plain_grad.abs().max() > 1e-3, "a vanishing loss compares nothing"
+    assert loss == pytest.approx(plain_loss, rel=REDUCTION_RTOL)
+    assert (grad - plain_grad).abs().max() <= REDUCTION_RTOL * plain_grad.abs().max()
+    # And it is the global token-weighted objective: every row's weight is its own ``1/group_size`` over the step's
+    # denominator, whichever rank trains it.
+    rows = [f for fs in _gathered(features) for f in fs]
+    weights = [1.0 / f["group_size"] for f in rows]
+    numerator = sum(
+        -w * f["advantage"] * theta[torch.tensor(f["completion_input_ids"])].sum().item()
+        for w, f in zip(weights, rows, strict=True)
+    )
+    if loss_type == "dapo":
+        denominator = sum(w * len(f["completion_input_ids"]) for w, f in zip(weights, rows, strict=True))
+    elif loss_type == "dr_grpo":
+        denominator = sum(weights) * 64
+    else:
+        return  # grpo averages each row over its own tokens first, which the dapo form below does not state
+    # The step's denominator is an fp32 tensor (the loss's own), so the closed form agrees to fp32 rounding.
+    assert loss == pytest.approx(numerator / denominator, rel=1e-5)
+
+
+@pytest.mark.parametrize("loss_type", ["dapo", "grpo", "dr_grpo"])
+@pytest.mark.parametrize("nprocs", [2, 3, 4])
+def test_the_reduction_of_the_dealt_step_is_the_sampler_steps_to_float64_rounding(nprocs, loss_type):
+    run_gloo_ranks(_reduction_worker, nprocs, nprocs, loss_type)
 
 
 # ----- the deal and its refusals -----
@@ -313,30 +385,24 @@ def test_a_batch_that_carries_a_tensor_the_deal_does_not_move_is_named():
     assert unbalanceable_keys(batch | {"note": "text", "scalar": torch.tensor(1.0)}) == []
 
 
+_PLAIN = {"is_pp_mode": False, "is_cp_mode": False, "is_tp_mode": False, "is_expert_tp_mode": False}
+_EIGHT = {"pp": False, "data_parallel_ranks": 8, "world_size": 8}
+
+
 @pytest.mark.parametrize(
     ("config", "kwargs", "match"),
     [
-        (dict(), dict(world_size=1), "one rank"),
-        (dict(), dict(pp=True), "pipeline"),
-        (dict(is_cp_mode=True), dict(), "context"),
-        (dict(is_tp_mode=True), dict(), "tensor-parallel"),
-        (dict(is_expert_tp_mode=True), dict(), "tensor-parallel"),
-        (dict(), dict(data_parallel_ranks=4), "share rows"),
+        ({}, {"world_size": 1}, "one rank"),
+        ({}, {"pp": True}, "pipeline"),
+        ({"is_cp_mode": True}, {}, "context"),
+        ({"is_tp_mode": True}, {}, "tensor-parallel"),
+        ({"is_expert_tp_mode": True}, {}, "tensor-parallel"),
+        ({}, {"data_parallel_ranks": 4}, "share rows"),
     ],
 )
 def test_a_setup_where_ranks_share_rows_or_run_another_schedule_keeps_the_samplers_rows(config, kwargs, match):
-    flags = dict(is_pp_mode=False, is_cp_mode=False, is_tp_mode=False, is_expert_tp_mode=False) | config
-    settings = dict(pp=False, data_parallel_ranks=8, world_size=8) | kwargs
-    assert match in rank_balance_refusal(SimpleNamespace(**flags), **settings)
-    assert (
-        rank_balance_refusal(
-            SimpleNamespace(is_pp_mode=False, is_cp_mode=False, is_tp_mode=False, is_expert_tp_mode=False),
-            pp=False,
-            data_parallel_ranks=8,
-            world_size=8,
-        )
-        is None
-    )
+    assert match in rank_balance_refusal(SimpleNamespace(**(_PLAIN | config)), **(_EIGHT | kwargs))
+    assert rank_balance_refusal(SimpleNamespace(**_PLAIN), **_EIGHT) is None
 
 
 def _single(monkeypatch, *, rows: int = ROWS_PER_RANK, env: str = "1"):
