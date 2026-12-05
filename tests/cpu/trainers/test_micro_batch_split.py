@@ -20,7 +20,12 @@ from halo.callbacks.gradient_checkpointing_plan import (
     micro_batch_rows,
     planned_micro_batch_rows,
 )
-from halo.env import DEFAULT_MICRO_BATCH_TOKENS, micro_batch_tokens
+from halo.env import (
+    DEFAULT_MICRO_BATCH_MIN_ROW_TOKENS,
+    DEFAULT_MICRO_BATCH_ROWS,
+    micro_batch_min_row_tokens,
+    micro_batch_split_rows,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import candidate_call_policies, predict_call_peak
@@ -33,7 +38,8 @@ from tests.common.offline_grpo import OFFLINE_VOCAB, make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-BUDGET_ENV = "HALO_MICRO_BATCH_TOKENS"
+ROWS_ENV = "HALO_MICRO_BATCH_ROWS"
+MIN_ROW_ENV = "HALO_MICRO_BATCH_MIN_ROW_TOKENS"
 SEQ = 16
 # Documents per row: unequal lengths, a row that ends in padding, and a row that is all padding. The looped family's
 # batched and one-row attention paths differ in loss by about 1e-3 on a row of several documents, so its rows hold one.
@@ -43,6 +49,12 @@ PROMPT = 2  # leading tokens of each document that carry no loss
 CALLS = 16
 GRAD_TOLERANCE = 1e-4
 LOOP = "inkling2_loop"
+
+
+def _split_env(monkeypatch, rows, min_row_tokens: int = SEQ) -> None:
+    """Rows a micro-batch holds and the shortest row that splits; the tiny rows are SEQ tokens long."""
+    monkeypatch.setenv(ROWS_ENV, str(rows))
+    monkeypatch.setenv(MIN_ROW_ENV, str(min_row_tokens))
 
 
 def _model(family: str):
@@ -166,13 +178,13 @@ def test_split_step_is_the_unsplit_step_with_unequal_documents_padding_and_an_al
 ):
     """Five rows over 1, 2, 3 and 4 rows a micro-batch: five slices, [2, 2, 1], [3, 2] and [4, 1]. The looped family
     takes its rows from the call plan's context; the dense one, which has no call plan, is handed them."""
-    monkeypatch.setenv(BUDGET_ENV, "0")
+    _split_env(monkeypatch, 0)
     whole = _trainer(tmp_path / "whole", family)
     batch = _batch(whole)
     loss, grads = _step(whole, batch)
     assert len(inner_calls) == 1
 
-    monkeypatch.setenv(BUDGET_ENV, str(micro_rows * SEQ))
+    _split_env(monkeypatch, micro_rows)
     split = _trainer(tmp_path / "split", family)
     if family == LOOP:
         assert split._micro_batch_rows == micro_rows
@@ -192,7 +204,7 @@ def test_split_step_is_the_unsplit_step_with_unequal_documents_padding_and_an_al
 def test_a_mean_of_micro_batch_means_would_move_the_loss_far_past_the_tolerance(tmp_path, monkeypatch, family):
     """The token-weighted split holds only because every slice divides by the step's count: dividing each by its own
     count moves the loss by far more than the tolerance above."""
-    monkeypatch.setenv(BUDGET_ENV, "0")
+    _split_env(monkeypatch, 0)
     trainer = _trainer(tmp_path, family)
     batch = _batch(trainer)
     loss, _ = _step(trainer, batch)
@@ -201,15 +213,18 @@ def test_a_mean_of_micro_batch_means_would_move_the_loss_far_past_the_tolerance(
     assert abs(sum(own_means) / len(own_means) - loss) > 1e-3 * abs(loss)
 
 
-@pytest.mark.parametrize("budget_rows", [1, ROWS])
-def test_a_one_row_step_and_a_step_inside_the_budget_reach_the_base_step_as_the_same_object(
-    tmp_path, monkeypatch, inner_calls, budget_rows
+@pytest.mark.parametrize(
+    "batch_rows, split_rows, min_row_tokens",
+    [(1, 1, SEQ), (ROWS, ROWS, SEQ), (ROWS, 1, SEQ + 1), (ROWS, 0, SEQ)],
+    ids=["one row batch", "slices as wide as the batch", "rows below the minimum", "off"],
+)
+def test_a_step_that_needs_no_split_reaches_the_base_step_as_the_same_object(
+    tmp_path, monkeypatch, inner_calls, batch_rows, split_rows, min_row_tokens
 ):
-    """Batch 1 with a plan that splits, and a batch the budget holds whole, run the base step as they did before."""
-    monkeypatch.setenv(BUDGET_ENV, str(budget_rows * SEQ))
-    trainer = _trainer(tmp_path, batch_rows=ROWS if budget_rows == ROWS else 1)
-    rows = trainer.args.per_device_train_batch_size
-    batch = {name: value[:rows] for name, value in _batch(trainer).items()}
+    """Batch 1, a slice as wide as the batch and rows too short to split run the base step as they did before."""
+    _split_env(monkeypatch, split_rows, min_row_tokens)
+    trainer = _trainer(tmp_path, batch_rows=batch_rows)
+    batch = {name: value[:batch_rows] for name, value in _batch(trainer).items()}
     monkeypatch.setattr(
         "halo.trainers.distributed_trainer.split_batch_rows",
         lambda *args, **kwargs: pytest.fail("a step that needs no split was sliced"),
@@ -220,53 +235,56 @@ def test_a_one_row_step_and_a_step_inside_the_budget_reach_the_base_step_as_the_
 
 
 def test_a_dense_run_without_a_call_plan_never_splits(tmp_path, monkeypatch, inner_calls):
-    monkeypatch.setenv(BUDGET_ENV, str(SEQ))
+    _split_env(monkeypatch, 1)
     trainer = _trainer(tmp_path, "qwen3")
     batch = _batch(_model("qwen3").config)
     trainer.training_step(trainer.model, batch, _count(batch))
     assert trainer._micro_batch_rows == 0 and len(inner_calls) == 1 and inner_calls[0] is batch
 
 
-@pytest.mark.parametrize("setting", ["0", "off", "False", "no", "abc", "-5", "4k", "true"])
-def test_the_off_switch_and_a_malformed_budget_split_nothing(tmp_path, monkeypatch, inner_calls, caplog, setting):
-    monkeypatch.setenv(BUDGET_ENV, setting)
+@pytest.mark.parametrize("setting", ["0", "off", "False", "no", "abc", "-5", "1k", "true"])
+def test_the_off_switch_and_a_malformed_row_count_split_nothing(tmp_path, monkeypatch, inner_calls, caplog, setting):
+    _split_env(monkeypatch, setting)
     with caplog.at_level(logging.WARNING, logger="halo.env"):
-        assert micro_batch_tokens() == 0
-    assert ("Ignoring invalid" in caplog.text) == (setting in {"abc", "-5", "4k", "true"})
+        assert micro_batch_split_rows() == 0
+    assert ("Ignoring invalid" in caplog.text) == (setting in {"abc", "-5", "1k", "true"})
     trainer = _trainer(tmp_path)
     batch = _batch(trainer)
     trainer.training_step(trainer.model, batch, _count(batch))
     assert trainer._micro_batch_rows == 0 and len(inner_calls) == 1 and inner_calls[0] is batch
 
 
-def test_an_unset_budget_is_the_default_and_a_set_one_is_read(monkeypatch):
-    monkeypatch.delenv(BUDGET_ENV, raising=False)
-    assert micro_batch_tokens() == DEFAULT_MICRO_BATCH_TOKENS == 4096
-    monkeypatch.setenv(BUDGET_ENV, " 8192 ")
-    assert micro_batch_tokens() == 8192
-    monkeypatch.setenv(BUDGET_ENV, "")
-    assert micro_batch_tokens() == DEFAULT_MICRO_BATCH_TOKENS
+def test_unset_knobs_are_the_defaults_and_set_ones_are_read(monkeypatch):
+    monkeypatch.delenv(ROWS_ENV, raising=False)
+    monkeypatch.delenv(MIN_ROW_ENV, raising=False)
+    assert micro_batch_split_rows() == DEFAULT_MICRO_BATCH_ROWS == 1
+    assert micro_batch_min_row_tokens() == DEFAULT_MICRO_BATCH_MIN_ROW_TOKENS == 4096
+    monkeypatch.setenv(ROWS_ENV, " 2 ")
+    monkeypatch.setenv(MIN_ROW_ENV, " 2048 ")
+    assert micro_batch_split_rows() == 2 and micro_batch_min_row_tokens() == 2048
+    monkeypatch.setenv(ROWS_ENV, "")
+    monkeypatch.setenv(MIN_ROW_ENV, "x")
+    assert micro_batch_split_rows() == 1 and micro_batch_min_row_tokens() == 4096
 
 
 @pytest.mark.parametrize(
-    "rows, row_tokens, budget, expected",
+    "batch_rows, row_tokens, split_rows, min_row_tokens, expected",
     [
-        (16, 1024, 4096, 4),  # 1024x16
-        (8, 2048, 4096, 2),  # 2048x8
-        (5, 4096, 4096, 1),  # 4096x5
-        (2, 8192, 4096, 1),  # 8192x2: one row is the least a micro-batch holds
-        (5, 4096, 8192, 2),
-        (2, 8192, 8192, 1),
-        (1, 16384, 4096, 1),  # batch 1
-        (2, 1024, 4096, 2),  # the rows fit: no split
-        (5, 4096, 0, 5),  # off
-        (5, 0, 4096, 5),
+        (16, 1024, 1, 4096, 16),  # 1024x16 stays whole
+        (8, 2048, 1, 4096, 8),  # 2048x8 stays whole
+        (5, 4096, 1, 4096, 1),  # 4096x5 in five micro-batches
+        (2, 8192, 1, 4096, 1),  # 8192x2 in two
+        (5, 4096, 2, 4096, 2),
+        (5, 4096, 9, 4096, 5),  # a slice as wide as the batch
+        (1, 16384, 1, 4096, 1),  # batch 1
+        (5, 4095, 1, 4096, 5),  # one token under the minimum
+        (5, 4096, 0, 4096, 5),  # off
     ],
 )
-def test_rows_of_a_micro_batch_are_the_whole_rows_the_budget_holds_and_never_below_one(
-    rows, row_tokens, budget, expected
+def test_rows_of_a_micro_batch_are_the_split_rows_from_the_minimum_row_length_on(
+    batch_rows, row_tokens, split_rows, min_row_tokens, expected
 ):
-    assert micro_batch_rows(rows, row_tokens, budget) == expected
+    assert micro_batch_rows(batch_rows, row_tokens, split_rows, min_row_tokens) == expected
 
 
 def test_slices_are_consecutive_row_views_and_the_last_takes_the_rest():
@@ -290,7 +308,7 @@ def test_an_entry_that_does_not_slice_by_row_is_refused(extra):
 def test_a_step_that_cannot_split_runs_whole_and_turns_the_split_off_for_the_run(
     tmp_path, monkeypatch, inner_calls, caplog
 ):
-    monkeypatch.setenv(BUDGET_ENV, str(SEQ))
+    _split_env(monkeypatch, 1)
     trainer = _trainer(tmp_path)
     batch = _batch(trainer)
 
@@ -306,7 +324,7 @@ def test_a_step_that_cannot_split_runs_whole_and_turns_the_split_off_for_the_run
 
 
 def test_a_step_without_a_token_count_runs_whole_and_says_so(tmp_path, monkeypatch, inner_calls, caplog):
-    monkeypatch.setenv(BUDGET_ENV, str(SEQ))
+    _split_env(monkeypatch, 1)
     trainer = _trainer(tmp_path)
     batch = _batch(trainer)
     trainer.current_gradient_accumulation_steps = 1
@@ -325,7 +343,7 @@ def test_a_step_without_a_token_count_runs_whole_and_says_so(tmp_path, monkeypat
 def test_a_run_the_split_cannot_serve_logs_why_and_runs_whole(
     tmp_path, monkeypatch, inner_calls, caplog, config, word
 ):
-    monkeypatch.setenv(BUDGET_ENV, str(SEQ))
+    _split_env(monkeypatch, 1)
     with caplog.at_level(logging.WARNING, logger="halo.trainers.distributed_trainer"):
         trainer = _trainer(tmp_path, **config)
     assert word in caplog.text and trainer._micro_batch_rows == 0
@@ -350,24 +368,35 @@ def _config(rows=16, length=1024, **fields):
     )
 
 
-def test_the_planned_rows_follow_the_budget_and_the_refusals(monkeypatch):
+def test_the_planned_rows_follow_the_knobs_and_the_refusals(monkeypatch):
     plain = make_parallelism_config(world_size=1, gpus_per_node=1)
-    monkeypatch.delenv(BUDGET_ENV, raising=False)
+    monkeypatch.delenv(ROWS_ENV, raising=False)
+    monkeypatch.delenv(MIN_ROW_ENV, raising=False)
     assert micro_batch_refusals(_config(), plain, _SplittingTrainer) == []
-    assert planned_micro_batch_rows(_config(), plain, _SplittingTrainer) == 4
-    assert planned_micro_batch_rows(_config(rows=8, length=2048), plain, _SplittingTrainer) == 2
-    assert planned_micro_batch_rows(_config(rows=5, length=4096), plain, _SplittingTrainer) == 1
-    assert planned_micro_batch_rows(_config(rows=1, length=16384), plain, _SplittingTrainer) == 1
-    monkeypatch.setenv(BUDGET_ENV, "8192")
-    assert planned_micro_batch_rows(_config(rows=5, length=4096), plain, _SplittingTrainer) == 2
-    monkeypatch.setenv(BUDGET_ENV, "off")
     assert planned_micro_batch_rows(_config(), plain, _SplittingTrainer) == 16
-    monkeypatch.delenv(BUDGET_ENV)
+    assert planned_micro_batch_rows(_config(rows=8, length=2048), plain, _SplittingTrainer) == 8
+    assert planned_micro_batch_rows(_config(rows=5, length=4096), plain, _SplittingTrainer) == 1
+    assert planned_micro_batch_rows(_config(rows=2, length=8192), plain, _SplittingTrainer) == 1
+    assert planned_micro_batch_rows(_config(rows=1, length=16384), plain, _SplittingTrainer) == 1
+    monkeypatch.setenv(ROWS_ENV, "2")
+    assert planned_micro_batch_rows(_config(rows=5, length=4096), plain, _SplittingTrainer) == 2
+    monkeypatch.setenv(MIN_ROW_ENV, "8192")
+    assert planned_micro_batch_rows(_config(rows=5, length=4096), plain, _SplittingTrainer) == 5
+    monkeypatch.setenv(MIN_ROW_ENV, "1024")
+    assert planned_micro_batch_rows(_config(), plain, _SplittingTrainer) == 2
+    monkeypatch.setenv(ROWS_ENV, "off")
+    assert planned_micro_batch_rows(_config(rows=5, length=4096), plain, _SplittingTrainer) == 5
+    monkeypatch.delenv(ROWS_ENV)
+    monkeypatch.delenv(MIN_ROW_ENV)
     expert_parallel = make_parallelism_config(world_size=2, gpus_per_node=2, ep_size=2)
     refused = {
-        "does not normalize": (_config(), plain, _PlainTrainer),
-        "gradient_accumulation_steps": (_config(gradient_accumulation_steps=2), plain, _SplittingTrainer),
-        "parallel axis": (_config(), expert_parallel, _SplittingTrainer),
+        "does not normalize": (_config(rows=5, length=4096), plain, _PlainTrainer),
+        "gradient_accumulation_steps": (
+            _config(rows=5, length=4096, gradient_accumulation_steps=2),
+            plain,
+            _SplittingTrainer,
+        ),
+        "parallel axis": (_config(rows=5, length=4096), expert_parallel, _SplittingTrainer),
     }
     for word, args in refused.items():
         reasons = micro_batch_refusals(*args)
@@ -375,12 +404,12 @@ def test_the_planned_rows_follow_the_budget_and_the_refusals(monkeypatch):
         assert planned_micro_batch_rows(*args) == args[0].per_device_train_batch_size
 
 
-def test_a_record_made_for_another_micro_batch_floors_nothing(monkeypatch):
+def test_a_record_made_for_another_split_floors_nothing(monkeypatch):
     model = _model(LOOP)
     parallelism = make_parallelism_config(world_size=1, gpus_per_node=1)
 
-    def fingerprint(budget: str) -> dict:
-        monkeypatch.setenv(BUDGET_ENV, budget)
+    def fingerprint(rows: str) -> dict:
+        _split_env(monkeypatch, rows)
         args = _config(rows=ROWS, length=SEQ)
         context = build_plan_context(
             args, model, parallelism, _SplittingTrainer, packed_rows=False, multimodal_rows=False
@@ -395,8 +424,8 @@ def test_a_record_made_for_another_micro_batch_floors_nothing(monkeypatch):
         )
 
     assert fingerprint("0")["max_step_tokens"] == ROWS * SEQ
-    assert fingerprint(str(2 * SEQ))["max_step_tokens"] == 2 * SEQ
-    assert fingerprint("0") != fingerprint(str(2 * SEQ))
+    assert fingerprint("2")["max_step_tokens"] == 2 * SEQ
+    assert fingerprint("0") != fingerprint("2")
 
 
 def _drive(trainer, tracker, batch, steps=3) -> GradientCheckpointingPlanCallback:
@@ -426,10 +455,10 @@ def _looped_trainer(tmp_path, tracker, total_device_bytes: int):
     return trainer
 
 
-def _unchecked_calls(tmp_path, monkeypatch, budget: str, total_device_bytes: int) -> int:
-    monkeypatch.setenv(BUDGET_ENV, budget)
+def _unchecked_calls(tmp_path, monkeypatch, split_rows: int, total_device_bytes: int) -> int:
+    _split_env(monkeypatch, split_rows)
     tracker = LiveBytes()
-    trainer = _looped_trainer(tmp_path / f"budget{budget}", tracker, total_device_bytes)
+    trainer = _looped_trainer(tmp_path / f"rows{split_rows}", tracker, total_device_bytes)
     return _drive(trainer, tracker, _batch(trainer)).plan.unchecked_calls
 
 
@@ -437,7 +466,7 @@ def test_the_call_plan_prices_the_micro_batch_the_split_runs_and_leaves_more_cal
     """The plan context bounds a micro-batch at the split's rows, so the measured micro-batch is not short of it and a
     plan is made (a context at the whole batch's tokens would keep every call checkpointed). A device budget between
     the whole batch's fully checkpointed and unchecked peaks then fits more calls in a one-row micro-batch."""
-    monkeypatch.setenv(BUDGET_ENV, "0")
+    _split_env(monkeypatch, 0)
     tracker = LiveBytes()
     trainer = _looped_trainer(tmp_path / "reading", tracker, 2**40)
     batch = _batch(trainer)
@@ -456,8 +485,8 @@ def test_the_call_plan_prices_the_micro_batch_the_split_runs_and_leaves_more_cal
     half = (predict_call_peak(reading, 0) + predict_call_peak(reading, CALLS)) // 2
     total_device_bytes = int(half / 0.85)
 
-    whole = _unchecked_calls(tmp_path, monkeypatch, "0", total_device_bytes)
-    split = _unchecked_calls(tmp_path, monkeypatch, str(SEQ), total_device_bytes)
+    whole = _unchecked_calls(tmp_path, monkeypatch, 0, total_device_bytes)
+    split = _unchecked_calls(tmp_path, monkeypatch, 1, total_device_bytes)
     ladder = candidate_call_policies(CALLS)
     assert whole in ladder and split in ladder
     assert split > whole
