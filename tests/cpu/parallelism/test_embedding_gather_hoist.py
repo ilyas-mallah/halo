@@ -6,6 +6,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import os
 import types
 from unittest.mock import patch
 
@@ -137,12 +138,14 @@ def _worker(rank: int, out: str) -> None:
 
 
 def _install_case() -> dict:
-    """The trainer's install is gated on the flag and registers one hook however often it is reached."""
+    """The trainer's install is off unless the flag asks, and registers one hook however often it is reached."""
     installed = {}
-    for flag in ("on", "off"):
+    for flag in ("on", "off", "unset"):
         model, _groups, optimizer = _build()
         trainer = types.SimpleNamespace(model=model, optimizer=optimizer)
         with patch.dict("os.environ", {EMBEDDING_GATHER_HOIST: "1" if flag == "on" else "0"}):
+            if flag == "unset":
+                os.environ.pop(EMBEDDING_GATHER_HOIST)
             DistributedTrainerMixin._install_embedding_gather_hoist(trainer)
             DistributedTrainerMixin._install_embedding_gather_hoist(trainer)
         installed[flag] = len(optimizer._optimizer_step_post_hooks)
@@ -187,9 +190,9 @@ def test_the_hoist_changes_no_loss_and_no_parameter(runs):
         assert rank["hoisted"]["weights"] == rank["plain"]["weights"]
 
 
-def test_the_flag_holds_both_arms_and_the_install_runs_once(runs):
+def test_the_hoist_is_off_unset_and_the_install_runs_once(runs):
     for rank in runs:
-        assert rank["install"] == {"on": 1, "off": 0}
+        assert rank["install"] == {"on": 1, "off": 0, "unset": 0}
 
 
 if __name__ == "__main__":

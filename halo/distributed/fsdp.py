@@ -46,8 +46,8 @@ logger = logging.getLogger(__name__)
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
 
-# Moves a step's head embedding gathers onto the tail of the step before it (``hoist_embedding_gathers``); ``0`` keeps
-# them at the forward's first use, so one environment holds both arms of a pair.
+# Moves a step's head embedding gathers onto the tail of the step before it (``hoist_embedding_gathers``). Off unless
+# ``1``, so a launch's environment picks the arm of a pair.
 EMBEDDING_GATHER_HOIST = "HALO_EMBED_GATHER_HOIST"
 
 
@@ -643,16 +643,6 @@ def hoist_embedding_gathers(model: nn.Module, optimizer: torch.optim.Optimizer) 
     the step's host work runs (logging, the next batch's hand-off), and the forward's own pre-forward hook then only
     waits for it (``FSDPParamGroup.wait_for_unshard``) instead of issuing it. The arithmetic is untouched: the gather
     reads the shards the step it follows has already written, and it fills the copy-out buffers the run holds anyway."""
-    groups = head_embedding_param_groups(model)
-    if not groups:
-        return 0
-
-    def hoist_after_step(*_unused: object) -> None:
-        for group in groups:
-            group.unshard()
-
-    optimizer.register_step_post_hook(hoist_after_step)
-    return len(groups)
     groups = head_embedding_param_groups(model)
     if not groups:
         return 0

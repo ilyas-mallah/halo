@@ -696,11 +696,11 @@ class DistributedTrainerMixin(
     def _install_embedding_gather_hoist(self) -> None:
         """Issue the head embedding tables' all-gathers on every optimizer step's tail (:func:`hoist_embedding_gathers`),
         so the transfer runs under the step's host work rather than in front of the next forward's first kernel.
-        Installed once, and gated on ``HALO_EMBED_GATHER_HOIST`` so one environment holds both arms of a pair."""
+        Installed once, and off unless ``HALO_EMBED_GATHER_HOIST`` is on, so a launch's environment picks the arm of a pair."""
         if getattr(self, "_embedding_gather_hoist_installed", False):
             return
         self._embedding_gather_hoist_installed = True
-        if not env_flag(EMBEDDING_GATHER_HOIST, True):
+        if not env_flag(EMBEDDING_GATHER_HOIST, False):
             return
         hoisted = hoist_embedding_gathers(self.model, _stepped_optimizer(self.optimizer))
         if hoisted and is_global_main_process():
