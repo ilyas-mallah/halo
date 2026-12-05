@@ -50,7 +50,7 @@ restores Liger), so this head's own step time is TODO: the block. The 3 repeat r
 ## How to reproduce
 
 ```bash
-HALO_DATASET_NUM_PROC=8 python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-grpo-ep8 --point 6144x8
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-grpo-ep8 --point 6144x8
 ```
 
 8 GPUs, measured on B300, 11 minutes for the slower base side of one execution. The 30 minutes count the test only, per
