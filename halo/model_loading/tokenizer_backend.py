@@ -7,6 +7,8 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from transformers import PreTrainedTokenizer
 
 try:
@@ -77,6 +79,42 @@ class GigatokenTokenizerProxy:
 
     def __reduce__(self):
         return (_rebuild_proxy, (self._wrapped,))
+
+
+class DeferredTokenizer:
+    """A tokenizer that loads at its first use and is that tokenizer from then on, so a map over saved tables can
+    start its workers before the load. Only ``type()`` sees it unloaded: ``isinstance``, a pickle and every
+    attribute load it first."""
+
+    def __init__(self, load: Callable[[], PreTrainedTokenizer]) -> None:
+        self.__dict__.update(_load=load, _tokenizer=None)
+
+    def _load_once(self) -> PreTrainedTokenizer:
+        if self.__dict__["_tokenizer"] is None:
+            self.__dict__["_tokenizer"] = self.__dict__["_load"]()
+        return self.__dict__["_tokenizer"]
+
+    def _loaded(self) -> PreTrainedTokenizer:
+        tokenizer = self._load_once()
+        self.__dict__ = tokenizer.__dict__
+        object.__dict__["__class__"].__set__(self, type(tokenizer))
+        return self
+
+    @property
+    def __class__(self) -> type:  # isinstance asks here, and the type must not change under its question
+        return type(self._load_once())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loaded(), name)
+
+    def __reduce_ex__(self, protocol: int) -> Any:
+        return self._loaded().__reduce_ex__(protocol)
+
+    def __len__(self) -> int:
+        return len(self._loaded())
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._loaded()(*args, **kwargs)
 
 
 def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:

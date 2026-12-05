@@ -3,6 +3,7 @@
 import functools
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -22,13 +23,21 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    PACK_BATCH_ROWS,
+    coordinated_filter,
+    coordinated_map,
+    pack_whole_windows,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.map_cache_key import serialized_text, tokenizer_identity
-from halo.data.pipeline.native_bpe import SEMANTICS
+from halo.data.pipeline.native_bpe import SEMANTICS, save_encoder_facts, saved_encoder
+from halo.data.pipeline.parquet_pages import ParquetPages
 from halo.data.pipeline.rejected_rows import has_only_valid_rows, is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
     build_text_batch_processor,
+    text_encoder_facts,
     text_render_kwargs,
     tokenize_text_arrow,
 )
@@ -44,7 +53,11 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    DeferredTokenizer,
+    install_processor_backend,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -178,6 +191,8 @@ def _tokenize_map(
     tokenizer: PreTrainedTokenizer,
     eos_token_ids: frozenset[int] | None,
     serialized: str | None = None,
+    saved: tuple | None = None,
+    refuse_rejected: bool = False,
 ) -> Callable:
     """The map callable. A raw-text map runs batched, one Rust call per batch, and a packed artifact leaves the
     overflow to the strategy. A packed artifact carries no mask column either, since the pack drops it: the map
@@ -191,6 +206,8 @@ def _tokenize_map(
             truncate=not config.pack_sequences,
             with_mask=not config.pack_sequences,
             serialized=serialized,
+            saved=saved,
+            refuse_rejected=refuse_rejected,
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -247,7 +264,8 @@ def _tokenize_arrow_dataset(
 ) -> Dataset | None:
     # Indexed or formatted rows and distributed cache transport go through the coordinated map.
     if (
-        config.mode != "text"
+        isinstance(dataset, ParquetPages)
+        or config.mode != "text"
         or launcher_global_world_size() != 1
         or dataset._indices is not None
         or dataset.format["type"] is not None
@@ -282,6 +300,78 @@ def _tokenize_arrow_dataset(
     return Dataset(table, split=dataset.split, fingerprint=fingerprint)
 
 
+def _tokenizer_source(config: PreprocessingConfig) -> tuple[Path, tuple]:
+    """The tokenizer file and load overrides the saved encoder facts are named by."""
+    overrides = (config.pad_token or None, config.eos_token or None, config.bos_token or None)
+    return Path(config.model_name_or_path, "tokenizer.json"), (*overrides, bool(config.trust_remote_code))
+
+
+def _map_beside_load(
+    dataset, tokenizer, config: PreprocessingConfig, desc: str, refuse_rejected: bool = False, **page_map
+) -> Dataset | None:
+    """A local Parquet text map run on the encoder an earlier load of this tokenizer saved, while the tokenizer loads
+    in this process beside the workers. Its rows are kept only when the loaded tokenizer gives the saved facts (table
+    file and EOS id), else None: the map then runs again with the tokenizer."""
+    source, overrides = _tokenizer_source(config)
+    ready = config.mode == "text" and type(tokenizer) is DeferredTokenizer and isinstance(dataset, ParquetPages)
+    saved = saved_encoder(source, overrides) if ready and source.is_file() else None
+    if saved is None:
+        return None
+    encoder, facts = saved
+    return dataset.tokenize(
+        _tokenize_map(config, None, None, None, (encoder, facts["eos"]), refuse_rejected),
+        config.text_field,
+        desc=desc,
+        num_proc=resolve_map_num_proc(config.num_proc),
+        cache_key_extras={"tokenizer": facts, "encoder": SEMANTICS},
+        beside=lambda: text_encoder_facts(tokenizer, serialized_text(tokenizer)) == facts,
+        **page_map,
+    )
+
+
+def _map_split(
+    dataset, tokenizer, config: PreprocessingConfig, eos_token_ids, desc: str, refuse_rejected=False, **page_map
+) -> Dataset | None:
+    """The map of one split: on a saved encoder beside the tokenizer's load, else after that load."""
+    tokenized = _map_beside_load(dataset, tokenizer, config, desc, refuse_rejected, **page_map)
+    if tokenized is None:
+        serialized = serialized_text(tokenizer) if config.mode == "text" else None
+        process = _tokenize_map(config, tokenizer, eos_token_ids, serialized, None, refuse_rejected)
+        if serialized is not None:
+            source, overrides = _tokenizer_source(config)
+            save_encoder_facts(source, text_encoder_facts(tokenizer, serialized), overrides)
+        tokenized = _map_tokenized(dataset, process, config, tokenizer, serialized, desc, **page_map)
+    return tokenized
+
+
+def _map_tokenized(
+    dataset, process, config: PreprocessingConfig, tokenizer, serialized, desc: str, **page_map
+) -> Dataset | None:
+    """Dispatch a local Parquet text map or use the stock map. With ``page_map`` arguments only the page map can
+    give the rows, and None says it did not."""
+    num_proc = resolve_map_num_proc(config.num_proc)
+    # The encoder closure hides the tokenizer and the encoder, so key the map from the serialization and the sources.
+    identity = tokenizer_identity(tokenizer, serialized) or tokenizer
+    extras = {"tokenizer": identity, "encoder": SEMANTICS} if config.mode == "text" else None
+    if isinstance(dataset, ParquetPages):
+        if extras is not None:
+            tokenized = dataset.tokenize(
+                process, config.text_field, desc=desc, num_proc=num_proc, cache_key_extras=extras, **page_map
+            )
+            if tokenized is not None or page_map:
+                return tokenized
+        dataset = dataset.stock(f"a {config.mode} mode map")
+    return coordinated_map(
+        dataset,
+        process,
+        desc=desc,
+        num_proc=num_proc,
+        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+        remove_columns=list(dataset.column_names),
+        **({"batched": True, "cache_key_extras": extras} if extras is not None else {}),
+    )
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -299,34 +389,42 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    workers = resolve_map_num_proc(config.num_proc)
-    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, workers)
+    tokenized = _tokenize_arrow_dataset(dataset, tokenizer, config, resolve_map_num_proc(config.num_proc))
     cause = (
         "a wrong field name (check conversation_field / text_field) or an "
         "assistant_message_template that does not match the rendered assistant turn"
     )
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
-    if tokenized is None:
-        serialized = serialized_text(tokenizer) if config.mode == "text" else None
-        process = _tokenize_map(config, tokenizer, eos_token_ids, serialized)
-        # The encoder closure hides the tokenizer and encoder, so key the map from the serialization and sources.
-        key = {"tokenizer": tokenizer_identity(tokenizer, serialized) or tokenizer, "encoder": SEMANTICS}
-        tokenized = coordinated_map(
-            dataset,
-            process,
-            desc=f"tokenizing {split_name}",
-            num_proc=workers,
-            remove_columns=list(dataset.column_names),
-            **({"batched": True, "cache_key_extras": key} if config.mode == "text" else {}),
-        )
+    if tokenized is not None:
+        _check_rejected_rows(len(dataset), len(tokenized), config, split_name, "tokenization", cause, context)
+    else:
+        tokenized = _map_split(dataset, tokenizer, config, eos_token_ids, f"tokenizing {split_name}")
         tokenized = _drop_rejected_rows(
             tokenized, config, split_name, stage="tokenization", cause=cause, context=context
         )
-    else:
-        _check_rejected_rows(len(dataset), len(tokenized), config, split_name, "tokenization", cause, context)
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def tokenize_packed(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str = "train"
+) -> Dataset | None:
+    """The packed rows of a raw text split read by pages, each map worker packing the whole pack windows it holds: the
+    rows the tokenize and pack stages give in turn. None leaves the split to those stages: another input or mode, or
+    a rejected row, which moves every later window."""
+    plain_text = config.mode == "text" and not (config.is_vlm or config.train_on_completions_only)
+    if not (config.pack_sequences and plain_text and isinstance(dataset, ParquetPages)):
+        return None
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    finish = functools.partial(pack_whole_windows, seq_length=config.max_length, strategy=config.packing_strategy)
+    desc = f"tokenizing and packing {split_name}"
+    packed = _map_split(
+        dataset, tokenizer, config, None, desc, refuse_rejected=True, window=PACK_BATCH_ROWS, finish=finish
+    )
+    # The pack stage's own format: the columns named, as its restore of the input's format leaves them.
+    return None if packed is None else packed.with_format(columns=packed.column_names)
 
 
 def _vision_columns(result: Any) -> dict[str, Any]:

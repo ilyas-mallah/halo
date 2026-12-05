@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
@@ -22,8 +23,8 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
-from halo.data.pipeline.native_bpe import NativeBpe, build_native_bpe
-from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.data.pipeline.native_bpe import NativeBpe, build_native_bpe, encoder_facts
+from halo.data.pipeline.rejected_rows import RejectedRows, build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -185,6 +186,11 @@ def _default_backend(tokenizer: PreTrainedTokenizer):
     return backend if default_settings else None
 
 
+def text_encoder_facts(tokenizer: PreTrainedTokenizer, serialized: str | None) -> dict | None:
+    """The facts ``native_bpe.saved_encoder`` saves for ``tokenizer``, None when it encodes the stock way."""
+    return encoder_facts(_default_backend(tokenizer), serialized, tokenizer.eos_token_id)
+
+
 def _build_token_columns(rows: list[list[int]], usable: list[bool], *, with_mask: bool = True) -> pa.Table:
     """``input_ids`` of ``rows`` as an Arrow list from one flat array. The ids keep the 32 bit width the base's row
     dicts stored, and a vocabulary that needs the wide type keeps it."""
@@ -205,14 +211,23 @@ def _token_columns(lengths: np.ndarray, ids: np.ndarray, usable: list[bool], wit
 
 
 def _native_text_encoder(
-    tokenizer: PreTrainedTokenizer, max_length: int, append_eos: bool, serialized: str | None
+    tokenizer: PreTrainedTokenizer | None,
+    max_length: int,
+    append_eos: bool,
+    serialized: str | None,
+    saved: tuple[NativeBpe, int | None] | None = None,
 ) -> tuple[NativeBpe | None, int, int | None]:
-    eos = tokenizer.eos_token_id if append_eos and isinstance(tokenizer.eos_token_id, int) else None
+    """The encoder, token cap and EOS id of a text map: built from ``tokenizer``, or ``saved`` (encoder and EOS id)."""
+    native, eos_id = saved or (None, tokenizer.eos_token_id)
+    eos = eos_id if append_eos and isinstance(eos_id, int) else None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - (eos is not None)
-    backend = _default_backend(tokenizer)
+    backend = None if saved else _default_backend(tokenizer)
     source = getattr(tokenizer, "name_or_path", None)  # tables a build ahead read from its file, checked on use
-    native = build_native_bpe(backend, text=serialized, source=source) if backend is not None and cap >= 0 else None
+    if cap < 0:
+        native = None
+    elif backend is not None:
+        native = build_native_bpe(backend, text=serialized, source=source)
     return native, cap, eos
 
 
@@ -241,7 +256,9 @@ def build_text_batch_processor(
     truncate: bool = True,
     with_mask: bool = True,
     serialized: str | None = None,
-) -> Callable[[dict[str, list]], pa.Table]:
+    saved: tuple | None = None,
+    refuse_rejected: bool = False,
+) -> Callable[[dict[str, list | pa.Array]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
     typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it). The table it returns replaces the row and holds no other column, so a
@@ -250,19 +267,30 @@ def build_text_batch_processor(
     ``with_mask=False`` builds no ``attention_mask`` column, for a caller that packs the rows and drops that column
     anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
     tokenizer found nothing in, and every other row of a usable document holds at least its EOS. ``serialized``
-    is the backend's ``to_str()`` when the caller has it already."""
-    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized)
-    encode = build_text_encoder(tokenizer)
+    is the backend's ``to_str()`` when the caller has it already. ``saved`` is the encoder and EOS id of
+    ``native_bpe.saved_encoder``: no tokenizer is read then, and a batch that encoder does not take raises.
+    ``refuse_rejected`` raises :class:`RejectedRows` on a batch with a rejected text, before it is encoded."""
+    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized, saved)
+    encode = None if saved else build_text_encoder(tokenizer)
     rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
     limits = cap if truncate else None, eos, rejection_ids[0] if rejection_ids else None
 
-    def process_batch(batch: dict[str, list]) -> pa.Table:
+    def process_batch(batch: dict[str, list | pa.Array]) -> pa.Table:
+        # A missing text column rejects every row of the batch, which the bake reports by naming the field setting.
         texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
-        usable = [isinstance(text, str) and bool(text) for text in texts]
+        texts = pc.if_else(pc.equal(texts, ""), None, texts) if (arrow := hasattr(texts, "to_pylist")) else texts
+        usable = texts.is_valid().to_pylist() if arrow else [isinstance(t, str) and bool(t) for t in texts]
+        if refuse_rejected and not all(usable):
+            raise RejectedRows("a null or empty text is rejected before the pack")
         if native is not None:
-            encoded = native.encode([t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits)
+            encoded = native.encode(
+                texts if arrow else [t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits
+            )
             if encoded is not None:
                 return _token_columns(*encoded, usable, with_mask)
+        if encode is None:
+            raise ValueError("a batch the saved encoder does not take: the map runs again with the tokenizer")
+        texts = texts.to_pylist() if arrow else texts
         encoded = iter(encode([text for text, keep in zip(texts, usable, strict=True) if keep]))
         rows = []
         for keep in usable:

@@ -25,6 +25,7 @@ from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.pipeline.native_bpe import build_ahead
+from halo.data.pipeline.parquet_pages import open_parquet_pages
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -34,6 +35,7 @@ from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.env import env_flag
 from halo.hardware import available_cpu_count
+from halo.model_loading.tokenizer_backend import DeferredTokenizer
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -156,9 +158,14 @@ def _collector_paused() -> Iterator[None]:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    """The tokenizer of ``config``, loaded at its first use: a text map over saved tables starts before it."""
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     if config.mode == "text":  # overlap the library build and the encoder tables with loading the tokenizer
         build_ahead(config.model_name_or_path)
+    return DeferredTokenizer(lambda: _load_tokenizer(config))
+
+
+def _load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     with _collector_paused():
         tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, **_tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code)
@@ -190,7 +197,8 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    # A local Parquet file is read inside its text map, page by page; a test split takes the stock read.
+    dataset = (None if args.test_size else open_parquet_pages(args.input)) or load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
