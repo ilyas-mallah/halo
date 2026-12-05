@@ -11,11 +11,12 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from multiprocessing import get_context
 from pathlib import Path
-from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired, run
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 
 from halo.env import env_str
 
@@ -25,14 +26,20 @@ _POLL_S = 0.02  # how often a build looks for a helper that failed
 _IDLE_S = 0.002  # how often it looks at the compilers when it has no helper to watch
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 _groups: list[int] = []  # the compiler process groups a build in this process runs, so a stop ends them
+_works: list[Path] = []  # the scratch folders a build in this process fills, removed by a stop
+_before: list = []  # the SIGTERM disposition a running build replaced, given back when it ends
 
 
 def _stop(signum, frame) -> None:
-    """A SIGTERM while a build runs kills its compilers, in their own groups, then dies the default way."""
-    for group in _groups:
+    """A SIGTERM while a build runs kills its compilers, in their own groups, then goes on to what the process had."""
+    for group in _groups:  # a compiler or linker is its own group; the helper is one process
         with contextlib.suppress(ProcessLookupError):
             os.killpg(group, signal.SIGKILL)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(group, signal.SIGKILL)
+    for work in _works:
+        shutil.rmtree(work, ignore_errors=True)
+    signal.signal(signal.SIGTERM, _before.pop() if _before else signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -101,10 +108,12 @@ def build_library(
             raise ValueError("the scratch directory must be outside the repo tree")
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
+        _works.append(work)
         cc = Path(os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "cc")
         objects = {path: work / f"{path.stem}.o" for path in sources}
         deadline = time.monotonic() + _BUILD_S
-        signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compilers this build runs, in their own groups
+        if threading.current_thread() is threading.main_thread():  # only the main thread takes a handler
+            _before.append(signal.signal(signal.SIGTERM, _stop))  # a stop reaches the compilers this build runs
         for path, target in objects.items():  # each in its own process group, so a stop also reaches cc1 and as
             command = [cc, *compile_flags, "-c", "-o", target, path]
             running[path] = process = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
@@ -116,6 +125,7 @@ def build_library(
                 arguments = (send, extras, work / library.name)
                 helper = context.Process(target=_run_extras, args=arguments)  # not a daemon: it forks shards
                 helper.start()
+                _groups.append(helper.pid)
                 send.close()
             except Exception:  # a process that may start no other makes them itself, while the compilers run
                 helper = receive = None
@@ -164,6 +174,9 @@ def build_library(
             process.wait()
             process.stderr.close()
         _groups.clear()
+        _works.clear()
+        if _before:  # the application's own SIGTERM handler comes back once the compilers are gone
+            signal.signal(signal.SIGTERM, _before.pop())
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
@@ -191,9 +204,17 @@ def _shipped(key: str, shipped: tuple[Path, Callable[[], bool]], name: str, earl
 
 def _link(cc: Path, flags: tuple, target: Path, objects: list[Path], deadline: float) -> None:
     wait = max(1.0, deadline - time.monotonic())
-    done = run([cc, *flags, "-o", target, *objects], capture_output=True, text=True, timeout=wait)
-    if done.returncode:
-        raise OSError(f"{cc.name} exited {done.returncode}: {' '.join(done.stderr.split())[-300:]}")
+    process = Popen(
+        [cc, *flags, "-o", target, *objects], stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True
+    )
+    _groups.append(process.pid)  # a stop ends the linker too
+    try:
+        error = process.communicate(timeout=wait)[1]
+    except TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        raise
+    if process.returncode:
+        raise OSError(f"{cc.name} exited {process.returncode}: {' '.join(error.split())[-300:]}")
 
 
 def _publish(work: Path, root: Path, files: list[Path]) -> None:
