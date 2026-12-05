@@ -88,6 +88,11 @@ def shared_message_read(module, block_states, partial_block_states) -> torch.Ten
     """The pass's normed stack as a layer's checkpoint input, through a tap that carries the gradient back."""
     key = id(module.config)
     if (known := _message_modules.get(key)) is None or known() is not module:
+        if known is not None and known() is not None:
+            raise RuntimeError(
+                "Two live Inkling-2-Mini models share one config object, and a layer finds its message queries by "
+                "that config. Build each model from its own config, or set HALO_INKLING2_SHARED_MESSAGE_READ=0."
+            )
         _message_modules[key] = weakref.ref(module, lambda _ref: _message_modules.pop(key, None))
     normed = _pass_normed_stack(module, block_states, partial_block_states)
     return _NormedStackTap.apply(block_states, partial_block_states, normed, module.norm)

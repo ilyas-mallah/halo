@@ -93,6 +93,18 @@ def test_a_pass_hands_every_layer_one_storage_and_the_next_step_keeps_none(monke
     assert model.model.message_input.__dict__.get("_shared_read") is None
 
 
+def test_two_live_models_on_one_config_object_are_refused(monkeypatch):
+    monkeypatch.setattr(message_read, "_SHARED_MESSAGE_READ", True)
+    first, second = _model(), _model()
+    second.model.message_input.config = first.model.message_input.config
+    ids = torch.randint(
+        0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (BATCH, SEQ), generator=torch.Generator().manual_seed(1)
+    )
+    first(input_ids=ids)
+    with pytest.raises(RuntimeError, match="share one config object"):
+        second(input_ids=ids)
+
+
 def test_a_stack_of_four_blocks_stays_on_the_eager_read(monkeypatch):
     monkeypatch.setattr(message_read, "_SHARED_MESSAGE_READ", True)
     assert message_read.shares_the_read(torch.zeros(1, 5, 2, 8))
