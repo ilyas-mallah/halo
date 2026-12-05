@@ -13,7 +13,6 @@ from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
-from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -30,9 +29,6 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
-
-# ``1`` leaves the entropy and the argmax accuracy of a full logits plane unrecorded; a fused head's own counts still are.
-SKIP_PLANE_METRICS_ENV = "HALO_SFT_SKIP_PLANE_METRICS"
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -79,7 +75,7 @@ def _record_loss_metrics(
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
-    logits = None if env_flag(SKIP_PLANE_METRICS_ENV, False) else getattr(outputs, "logits", None)
+    logits = getattr(outputs, "logits", None)
     if labels is not None and logits is not None:
         if cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
