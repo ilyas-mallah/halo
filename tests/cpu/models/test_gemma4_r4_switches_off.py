@@ -1,21 +1,18 @@
-"""The levers stacked on the Gemma entry (KH1, the fused norm and add chain and the dense MLP overlap)
-are each behind a switch that is off unless a launch sets it, and with all four off the model load leaves transformers'
-Gemma 4 layer, the kernel warm-up registry, the module graph, the logits and the allocator conf
+"""The levers stacked on the Gemma entry (the fused norm and add chain and the dense MLP overlap)
+are each behind a switch that is off unless a launch sets it, and with all three off the model load leaves transformers'
+Gemma 4 layer, the kernel warm-up registry, the module graph, the logits and the CUDA connection count
 as they were. The load's own entry point runs in a fresh interpreter because a patch replaces a class's forward for
 every instance in the process.
 """
 
 import ast
-import os
 
 import pytest
 
-from halo.env import ALLOCATOR_CONF_NAMES, ALLOCATOR_GUARD_ENV, apply_expandable_segments
 from halo.models.families import gemma4
 from tests.common.repo import REPO_ROOT, probe_findings
 
 SWITCHES = (
-    ALLOCATOR_GUARD_ENV,
     "HALO_GEMMA4_FUSED_CHAINS",
     "HALO_EP_SHARED_OVERLAP",
     "HALO_CUDA_MAX_CONNECTIONS",
@@ -25,8 +22,6 @@ _MARKER = "GEMMA4_R4_OFF_FINDINGS:"
 _PROBE = f"""
 import os
 for name in {SWITCHES!r}:
-    os.environ.pop(name, None)
-for name in {tuple(ALLOCATOR_CONF_NAMES)!r}:
     os.environ.pop(name, None)
 connections = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS")
 import torch
@@ -39,8 +34,6 @@ findings = []
 layer = modeling_gemma4.Gemma4TextDecoderLayer
 forward = layer.forward
 warmups = list(_warmups)
-if "PYTORCH_CUDA_ALLOC_CONF" in os.environ:
-    findings.append("importing halo wrote an allocator conf")
 if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != connections:
     findings.append("importing halo wrote the CUDA connection count")
 
@@ -92,13 +85,6 @@ def test_every_switch_defaults_off(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     assert not gemma4.uses_fused_chains()
     assert not gemma4.uses_dense_mlp_overlap()
-
-
-def test_the_allocator_guard_writes_nothing_with_its_switch_off(monkeypatch):
-    for name in (*ALLOCATOR_CONF_NAMES, ALLOCATOR_GUARD_ENV):
-        monkeypatch.delenv(name, raising=False)
-    assert apply_expandable_segments() is False
-    assert not any(name in os.environ for name in ALLOCATOR_CONF_NAMES)
 
 
 def test_the_model_load_reaches_the_gemma_levers_through_one_entry_point():
