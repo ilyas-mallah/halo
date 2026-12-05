@@ -142,14 +142,14 @@ class _Composite(nn.Module):
         self.multi_modal_projector = nn.Linear(2, 2)
 
 
-def test_the_switch_needs_the_env_and_the_text_only_mark(monkeypatch, caplog):
+def test_the_switch_is_on_unless_zero_and_needs_the_text_only_mark(monkeypatch, caplog):
     model = _Composite()
-    monkeypatch.delenv(SKIP_PRESENCE_AGREEMENT_ENV, raising=False)
+    monkeypatch.setenv(SKIP_PRESENCE_AGREEMENT_ENV, "0")
     mark_text_only_run(model)
     assert getattr(model, TEXT_ONLY_RUN_ATTR) is True
     with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
         assert fsdp._presence_skip_media(model) is None and not caplog.records
-    monkeypatch.setenv(SKIP_PRESENCE_AGREEMENT_ENV, "1")
+    monkeypatch.delenv(SKIP_PRESENCE_AGREEMENT_ENV)
     with caplog.at_level(logging.WARNING, logger=fsdp.logger.name):
         media = fsdp._presence_skip_media(model)
     expected = {id(p) for name in ("vision_tower", "multi_modal_projector") for p in getattr(model, name).parameters()}

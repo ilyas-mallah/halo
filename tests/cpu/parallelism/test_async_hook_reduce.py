@@ -58,12 +58,9 @@ class _Trunk(nn.Module):
         return [*self.up.parameters(), *self.down.parameters(), *self.router.parameters()]
 
 
-def _arm(rank: int, switch: str | None, fp32: bool, backwards: int):
+def _arm(rank: int, switch: str, fp32: bool, backwards: int):
     """Train one step of the trunk with the hooks of ``switch`` and return the model and the in-flight count."""
-    if switch is None:
-        os.environ.pop(SWITCH, None)
-    else:
-        os.environ[SWITCH] = switch
+    os.environ[SWITCH] = switch
     model = _Trunk()
     hook = build_dp_average_grad_hook(_ep(fp32))
     guard = switch == "1"
@@ -88,7 +85,7 @@ def _worker(rank: int, tmp: str) -> None:
     with patch(f"{_LAYER_GS}.should_sync_gradients", return_value=True):
         for fp32 in (False, True):
             for backwards in (1, 2):
-                stock, stock_inflight = _arm(rank, None, fp32, backwards)
+                stock, stock_inflight = _arm(rank, "0", fp32, backwards)
                 fast, fast_inflight = _arm(rank, "1", fp32, backwards)
                 tag = f"fp32={fp32} backwards={backwards}"
                 if stock_inflight != 0:
@@ -226,7 +223,7 @@ def test_the_accumulate_guard_finishes_only_a_gradient_in_flight(stub_collective
     assert not grad_reduce._pending
 
 
-def test_the_switch_picks_the_hook_path_and_defaults_off(monkeypatch, caplog):
+def test_the_switch_picks_the_hook_path_and_defaults_on(monkeypatch, caplog):
     calls: list[str] = []
     param = nn.Parameter(torch.zeros(2))
     param.grad = torch.ones(2)
@@ -237,15 +234,15 @@ def test_the_switch_picks_the_hook_path_and_defaults_off(monkeypatch, caplog):
         patch(f"{_LAYER_GS}.reduce_grad_async", lambda grad, **kwargs: calls.append("async")),
         caplog.at_level(logging.WARNING, logger=grad_reduce.logger.name),
     ):
-        monkeypatch.delenv(SWITCH, raising=False)
-        build_dp_average_grad_hook(_ep())(param)
         monkeypatch.setenv(SWITCH, "0")
+        build_dp_average_grad_hook(_ep())(param)
         build_dp_average_grad_hook(_ep())(param)
         assert calls == ["blocking", "blocking"]
         assert not [r for r in caplog.records if f"{SWITCH}=1" in r.getMessage()]
 
-        monkeypatch.setenv(SWITCH, "1")
+        monkeypatch.delenv(SWITCH, raising=False)
         build_dp_average_grad_hook(_ep())(param)
+        monkeypatch.setenv(SWITCH, "1")
         build_dp_average_grad_hook(_ep())(param)
     assert calls[2:] == ["async", "async"]
     assert len([r for r in caplog.records if f"{SWITCH}=1" in r.getMessage()]) == 1, "one warning a process"
@@ -273,18 +270,18 @@ def test_a_launch_that_raises_is_loud_once_and_reduces_eagerly(monkeypatch, capl
     assert len([r for r in caplog.records if "failed to launch" in r.getMessage()]) == 1
 
 
-def test_hooks_register_the_guard_only_when_the_switch_is_on(monkeypatch):
+def test_hooks_register_the_guard_unless_the_switch_is_zero(monkeypatch):
     layer = SimpleNamespace(
         ep_config=SimpleNamespace(**{**vars(_ep()), "uses_backward_grad_hooks": True, "has_grad_sync_peers": True}),
         _grad_sync_hooks=[],
         _dp_averaged_named_params=lambda: [("weight", nn.Parameter(torch.zeros(2)))],
     )
     layer._hook_dp_averaged_params = MethodType(EPGradSyncMixin._hook_dp_averaged_params, layer)
-    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.setenv(SWITCH, "0")
     assert layer._hook_dp_averaged_params() == 1 and len(layer._grad_sync_hooks) == 1
 
     layer._grad_sync_hooks.clear()
-    monkeypatch.setenv(SWITCH, "1")
+    monkeypatch.delenv(SWITCH, raising=False)
     assert layer._hook_dp_averaged_params() == 1 and len(layer._grad_sync_hooks) == 2
 
 
@@ -309,7 +306,7 @@ def test_the_sweep_finishes_the_reduces_before_it_reads_the_expert_config():
 
 def test_nothing_is_in_flight_with_the_switch_off(monkeypatch):
     monkeypatch.setattr(grad_reduce, "_pending", {})
-    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.setenv(SWITCH, "0")
     assert not grad_reduce.async_hook_reduce_enabled()
     assert finish_async_grad_reduces() == 0
 

@@ -79,22 +79,27 @@ def _lists(trainer: _Trainer):
     return trainer._classify_deferred_params(trainer._ep_config)
 
 
-def test_the_default_walks_the_model_every_step(monkeypatch):
-    monkeypatch.delenv(MEMO_GRAD_SWEEP_ENV, raising=False)
+@pytest.mark.parametrize("value", [None, "", "1"], ids=["unset", "blank", "one"])
+def test_the_default_walks_the_model_once(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(MEMO_GRAD_SWEEP_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MEMO_GRAD_SWEEP_ENV, value)
+    trainer = _Trainer()
+    for seed in range(3):
+        trainer.step(seed)
+    assert trainer.walks == 1
+    assert any(key.startswith("deferred") for key in trainer._param_id_caches)
+
+
+@pytest.mark.parametrize("value", ["0", "off", "false"])
+def test_a_false_spelling_walks_the_model_every_step(monkeypatch, value):
+    monkeypatch.setenv(MEMO_GRAD_SWEEP_ENV, value)
     trainer = _Trainer()
     for seed in range(3):
         trainer.step(seed)
     assert trainer.walks == 3
     assert not any(key.startswith("deferred") for key in trainer._param_id_caches)
-
-
-@pytest.mark.parametrize("value", ["0", "off", ""])
-def test_a_false_spelling_is_the_default(monkeypatch, value):
-    monkeypatch.setenv(MEMO_GRAD_SWEEP_ENV, value)
-    trainer = _Trainer()
-    for seed in range(2):
-        trainer.step(seed)
-    assert trainer.walks == 2
 
 
 def test_the_memo_walks_once_and_every_grad_is_bit_equal_to_the_walk_each_step(monkeypatch):

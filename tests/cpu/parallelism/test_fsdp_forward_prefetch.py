@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """The forward-prefetch schedule ``apply_fsdp2_per_layer`` installs under ``HALO_FSDP_FORWARD_PREFETCH=1``: each trunk
 unit names one target, the next unit's representative, in forward execution order; the MTP head, a looped model or a
-run that leaves the switch off schedules nothing. On real FSDP2 units over gloo ranks the schedule is installed and
+run that sets the switch to 0 schedules nothing. On real FSDP2 units over gloo ranks the schedule is installed and
 the weights, gradients and loss are bit equal to the unscheduled wrap."""
 
 import datetime
@@ -80,14 +80,18 @@ def test_a_looped_model_schedules_nothing(monkeypatch):
     assert _wrap(model) == {index: [] for index in range(6)}
 
 
-@pytest.mark.parametrize("value", [None, "0", "false"])
-def test_the_switch_is_off_by_default_and_by_zero(monkeypatch, value):
-    if value is None:
-        monkeypatch.delenv(SWITCH)
-    else:
-        monkeypatch.setenv(SWITCH, value)
+@pytest.mark.parametrize("value", ["0", "false"])
+def test_the_switch_is_off_by_zero(monkeypatch, value):
+    monkeypatch.setenv(SWITCH, value)
 
     assert _wrap(_Model(6)) == {index: [] for index in range(6)}
+
+
+def test_the_switch_is_on_when_unset(monkeypatch):
+    monkeypatch.delenv(SWITCH)
+    model = _Model(6)
+
+    assert _wrap(model) == {0: [[model.layers[2]]], 1: [], 2: [[model.layers[4]]], 3: [], 4: [], 5: []}
 
 
 def test_on_is_loud_once_with_the_unit_count(caplog):
