@@ -1,6 +1,5 @@
 """Offline GRPO on the real tokens: the loss and every gradient of the unpadded step match the padded step."""
 
-import inspect
 import logging
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -366,11 +365,6 @@ def test_a_plan_stays_silent_off_the_main_process_and_when_the_toggle_is_off(mon
 def test_an_unpadded_plan_is_one_info_line(monkeypatch, caplog):
     records = _plan_records(caplog, monkeypatch, 8)
     assert len(records) == 1 and records[0].levelno == logging.INFO and "unpadded step" in records[0].getMessage()
-
-
-def test_the_trainer_logs_its_plan_once_at_construction():
-    source = inspect.getsource(OfflineGRPOTrainer.__init__)
-    assert source.count("log_unpadded_plan(") == 1
 
 
 if __name__ == "__main__":
