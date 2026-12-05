@@ -64,6 +64,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss_normalizer,
     offline_token_objective,
 )
+from halo.trainers.grpo.offline.checkpoint_relief import install_checkpoint_relief
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
@@ -230,6 +231,10 @@ class OfflineGRPOTrainer(
             optimizer_cls_and_kwargs,
             preprocess_logits_for_metrics,
             **dist_kwargs,
+        )
+        # The unpadded step and a batch of one both leave HBM idle, so layers that fit stop recomputing in backward.
+        self._checkpoint_relief = install_checkpoint_relief(
+            args, self.model, parallelism_config=self.parallelism_config, peft=peft_config is not None
         )
         self._finish_offline_init(train_dataset, eval_dataset)
 
