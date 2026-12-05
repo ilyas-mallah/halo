@@ -1,6 +1,6 @@
-"""The FP8 projections at every row count the hidden points may take: a row count off a multiple of 16 declines in the
-forward and the backward and runs the BF16 linear, an eligible one runs the scaled matmuls and agrees with BF16, a
-cuBLAS refusal falls back, and a module that sees armed and declined row counts in turn trains on."""
+"""The FP8 projections at every row count the hidden points may take: the gate (called without the projection's row
+padding) declines a row count off a multiple of 16 under an FP8 backward, the projection pads it and runs the scaled
+matmuls, a cuBLAS refusal falls back, and a module that sees armed and declined row counts in turn trains on."""
 
 import pytest
 import torch
@@ -75,7 +75,7 @@ def test_the_gate_declines_an_empty_batch(card):
 
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("fp8_backward", [True, False])
-def test_a_projection_runs_fp8_where_it_is_eligible_and_bf16_everywhere_else(card, monkeypatch, rows, fp8_backward):
+def test_a_projection_runs_fp8_at_every_row_count_padding_an_unaligned_one(card, monkeypatch, rows, fp8_backward):
     monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
     linear = _projection(64, 96, fp8_backward=fp8_backward)
     x = _batch(rows, 64).as_subclass(CudaLike).requires_grad_(True)
@@ -84,18 +84,12 @@ def test_a_projection_runs_fp8_where_it_is_eligible_and_bf16_everywhere_else(car
     reference = F.linear(reference_x, linear.weight)
     dx, dw = _grads(output.as_subclass(torch.Tensor), x, linear.weight)
     reference_dx, reference_dw = _grads(reference, reference_x, linear.weight)
-    armed = not (fp8_backward and rows % 16)
     assert output.shape == (rows, 96)
-    if armed:
-        assert len(card) == (3 if fp8_backward else 1)
-        for actual, expected in ((output, reference), (dx, reference_dx), (dw, reference_dw)):
-            assert torch.isfinite(actual.float()).all()
-            assert _relative_error(actual, expected) < FP8_ERROR
-    else:
-        assert card == []
-        torch.testing.assert_close(output.as_subclass(torch.Tensor), reference, rtol=0, atol=0)
-        torch.testing.assert_close(dx.as_subclass(torch.Tensor), reference_dx, rtol=0, atol=0)
-        torch.testing.assert_close(dw, reference_dw, rtol=0, atol=0)
+    # An unaligned token count pads its GEMMs to 16 and drops the tail, so every row count is armed.
+    assert len(card) == (3 if fp8_backward else 1)
+    for actual, expected in ((output, reference), (dx, reference_dx), (dw, reference_dw)):
+        assert torch.isfinite(actual.float()).all()
+        assert _relative_error(actual, expected) < FP8_ERROR
 
 
 @pytest.mark.parametrize("rows", [16, 100, 3072])

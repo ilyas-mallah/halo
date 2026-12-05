@@ -59,7 +59,8 @@ def _ce_case(rows: int, vocab: int, supervised: list[int]) -> list[str]:
     targets[supervised] = torch.randint(0, vocab, (len(supervised),), generator=generator)
     num_items = max(len(supervised), 1)
     plane = logits.clone().requires_grad_(True)
-    loss = bf16_cross_entropy_sum(plane, targets, num_items)
+    # The count is a device tensor, and a window with no label hands the op 0, which it clamps to 1.
+    loss = bf16_cross_entropy_sum(plane, targets, torch.tensor(len(supervised)))
     (gradient,) = torch.autograd.grad(loss, plane)
     findings = []
     reference = F.cross_entropy(logits.float(), targets, ignore_index=LABEL_IGNORE_INDEX, reduction="sum") / num_items

@@ -76,6 +76,41 @@ def _unsupported(error: RuntimeError) -> bool:
     return isinstance(error, NotImplementedError) or any(marker in text for marker in _UNSUPPORTED_MARKERS)
 
 
+# The causes a decline has been logged for, and the shapes whose cause was already worked out, so a run logs each cause once
+# and a declined shape costs one set lookup per call after its first.
+_LOGGED_DECLINES: set[str] = set()
+_DECLINED_SHAPES: set[tuple] = set()
+
+
+def _log_decline(cause: str, shape: tuple, *, loud: bool = True) -> None:
+    """Say once per cause that a projection runs BF16 instead of FP8: a warning for a shape or layout the scaled matmul
+    cannot take or a cuBLAS refusal, an info line for the cost model's verdict."""
+    if cause in _LOGGED_DECLINES:
+        return
+    _LOGGED_DECLINES.add(cause)
+    (logger.warning if loud else logger.info)(
+        "FP8 declined for (rows, contraction, cols) %s: %s. Using BF16 for these projections; logged once per cause.",
+        shape,
+        cause,
+    )
+
+
+def _decline_cause(
+    rows: int, contraction: int, cols: int, like: torch.Tensor, weight: torch.Tensor, fp8_backward: bool
+) -> tuple[str, bool]:
+    """Why :meth:`FP8Linear.forward` declined this call, and whether the cause is a shape the scaled matmul cannot take
+    (loud) or the cost model's verdict (quiet)."""
+    if not weight.is_contiguous():
+        return "the weight is not contiguous", True
+    if rows <= 0:
+        return "the batch holds no rows", True
+    if contraction % _ALIGNMENT or cols % _ALIGNMENT:
+        return f"a projection width is not a multiple of {_ALIGNMENT}", True
+    if not _supports_scaled_mm(rows, contraction, cols, like, backward=fp8_backward, pad_rows=True):
+        return "this device has no fused FP8 casts", True
+    return "the cost model prices BF16 below FP8 at this shape", False
+
+
 def _padded_rows(rows: int) -> int:
     """The token count a cast and a GEMM take: ``rows`` rounded up to the scaled matmul's operand alignment.
 
@@ -667,12 +702,7 @@ class _FP8LinearFunction(torch.autograd.Function):
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
-            logger.warning(
-                "FP8 scaled matmul rejected for (%d, %d, %d). Using BF16 for this projection.",
-                rows,
-                weight.shape[0],
-                weight.shape[1],
-            )
+            _log_decline("cuBLAS rejected the scaled matmul in the forward", (rows, weight.shape[1], weight.shape[0]))
             del x8, w8
             w8t = None
             out = flat @ weight.t()
@@ -758,7 +788,7 @@ class _FP8LinearFunction(torch.autograd.Function):
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
-            logger.warning("FP8 scaled matmul rejected in backward. Using BF16 for this projection.")
+            _log_decline("cuBLAS rejected a scaled matmul in the backward", (rows, weight.shape[1], weight.shape[0]))
             return _bf16_grads(needs, ctx.input_shape, flat, weight, grad)[: len(ctx.needs_input_grad)]
         grads = (
             (grad_x[:rows].reshape(ctx.input_shape) if grad_x is not None else None),
@@ -825,11 +855,8 @@ class _FP8OperandLinearFunction(torch.autograd.Function):
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
-            logger.warning(
-                "FP8 scaled matmul rejected for the emitted operand (%d, %d, %d). Dequantizing for this projection.",
-                row8.shape[0],
-                weight.shape[1],
-                weight.shape[0],
+            _log_decline(
+                "cuBLAS rejected the scaled matmul on an emitted operand", (row8.shape[0], weight.shape[1], weight.shape[0])
             )
             state.emit_failed = True
             del w8
@@ -875,7 +902,7 @@ class _FP8OperandLinearFunction(torch.autograd.Function):
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
-            logger.warning("FP8 scaled matmul rejected in the operand backward. Dequantizing for this projection.")
+            _log_decline("cuBLAS rejected a scaled matmul in the emitted operand's backward", tuple(row8.shape))
             dq = (row8.float() * deq).to(torch.bfloat16)
             dx = (grad2 @ weight).reshape(row8.shape) if needs_edge else None
             grad_weight = grad2.t() @ dq if needs_weight else None
@@ -926,6 +953,11 @@ class FP8Linear(nn.Linear):
             outlier_delayed=self.outlier_delayed,
             pad_rows=True,
         ):
+            shape = (rows, contraction, cols, self.fp8_backward, bool(self.outlier_share))
+            if shape not in _DECLINED_SHAPES:
+                _DECLINED_SHAPES.add(shape)
+                cause, loud = _decline_cause(rows, contraction, cols, flat, weight, self.fp8_backward)
+                _log_decline(cause, shape[:3], loud=loud)
             return F.linear(x, weight, self.bias)
         padded = _padded_rows(rows) if self.fp8_backward else rows
         if not _workspace_fits(
@@ -1067,7 +1099,7 @@ class _FP8WeightGradFunction(torch.autograd.Function):
         except RuntimeError as error:
             if not _unsupported(error):
                 raise
-            logger.warning("FP8 scaled matmul rejected for the weight gradient. Using BF16 for this projection.")
+            _log_decline("cuBLAS rejected the weight gradient's scaled matmul", tuple(flat.shape))
             del g8t, x8t
             grad_weight = grad.t() @ flat
         return grad_x, grad_weight
