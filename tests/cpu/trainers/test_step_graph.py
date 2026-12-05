@@ -2,11 +2,14 @@
 """The step graph: what makes a step unreplayable, the capture, and a replayed step's host work against an eager one."""
 
 import contextlib
+import logging
 import types
 
 import pytest
 import torch
+from peft import LoraConfig, TaskType, get_peft_model
 from torch import nn
+from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.lowp import fp8_linear
@@ -494,6 +497,88 @@ def test_a_failed_capture_runs_the_step_eager_and_keeps_the_metrics(cuda, monkey
 def test_the_sft_trainer_declares_the_step_graph_on_its_own_class():
     """``unreplayable_reason`` reads the class's own dict, so a merge that drops the line turns every SFT run eager."""
     assert vars(DistributedSFTTrainer).get("SUPPORTS_STEP_GRAPH") is True
+
+
+# The row recipe's adapter targets (examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml).
+_ROW_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def _tiny_qwen3(attention_dropout=0.0) -> Qwen3ForCausalLM:
+    config = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        attention_dropout=attention_dropout,
+    )
+    return Qwen3ForCausalLM(config)
+
+
+def _peft_qwen3(lora_dropout):
+    config = LoraConfig(
+        r=4, lora_alpha=8, lora_dropout=lora_dropout, target_modules=_ROW_TARGETS, task_type=TaskType.CAUSAL_LM
+    )
+    return get_peft_model(_tiny_qwen3(), config)
+
+
+def _with_model(trainer, model, checkpointing):
+    trainer.model = trainer.model_wrapped = model
+    trainer.args = types.SimpleNamespace(gradient_accumulation_steps=1, gradient_checkpointing=checkpointing)
+    return trainer
+
+
+@pytest.mark.parametrize("checkpointing", [True, False], ids=["checkpointed", "plain"])
+def test_a_peft_model_with_lora_dropout_is_not_captured(cuda, checkpointing):
+    """The row's adapters drop at 0.05: the capture is declined, naming the cause, with or without checkpointing."""
+    trainer, _ = cuda
+    _with_model(trainer, _peft_qwen3(0.05), checkpointing)
+    reason = unreplayable_reason(trainer)
+    assert reason is not None and "PEFT model with lora_dropout above 0" in reason, reason
+
+
+@pytest.mark.parametrize("checkpointing", [True, False], ids=["checkpointed", "plain"])
+def test_a_peft_model_without_lora_dropout_is_captured(cuda, checkpointing):
+    trainer, _ = cuda
+    _with_model(trainer, _peft_qwen3(0.0), checkpointing)
+    assert unreplayable_reason(trainer) is None
+
+
+def test_the_full_parameter_row_drops_nothing_and_keeps_its_capture(cuda):
+    """Qwen3 holds no dropout module and its attention dropout is 0.0, so a checkpointed full row is still captured."""
+    trainer, _ = cuda
+    model = _tiny_qwen3()
+    assert model.config.attention_dropout == 0.0
+    assert not [m for m in model.modules() if isinstance(m, nn.modules.dropout._DropoutNd)]
+    _with_model(trainer, model, True)
+    assert unreplayable_reason(trainer) is None
+
+
+def test_checkpointing_over_live_dropout_is_not_captured(cuda):
+    trainer, _ = cuda
+    _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), True)
+    reason = unreplayable_reason(trainer)
+    assert reason is not None and "gradient checkpointing recomputes" in reason, reason
+    _with_model(trainer, _tiny_qwen3(attention_dropout=0.1), False)
+    assert unreplayable_reason(trainer) is None
+    enabled = _tiny_qwen3(attention_dropout=0.1)
+    enabled.gradient_checkpointing_enable()
+    _with_model(trainer, enabled, False)
+    assert "gradient checkpointing recomputes" in unreplayable_reason(trainer)
+
+
+def test_the_dropout_decline_is_one_log_line_and_an_eager_run(cuda, caplog):
+    trainer, calls = cuda
+    _with_model(trainer, _peft_qwen3(0.05), True)
+    with caplog.at_level(logging.INFO, logger=step_graph.__name__):
+        trainer._install_step_graph()
+    lines = [r.getMessage() for r in caplog.records if "Step graph" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith("Step graph off: a PEFT model with lora_dropout"), lines
+    trainer.state.global_step = EAGER_STEPS
+    trainer.training_step(nn.Linear(2, 1), _batch(), torch.tensor(3.0))
+    assert trainer._step_graph is None and ("capture", "thread_local") not in calls and "settle" not in calls
 
 
 if __name__ == "__main__":

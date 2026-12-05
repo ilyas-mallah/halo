@@ -9,7 +9,9 @@ import types
 from typing import ClassVar
 
 import torch
+from accelerate.utils import is_peft_model
 from torch import nn
+from torch.nn.modules.dropout import _DropoutNd
 
 from halo.kernels.lowp.fp8_linear import set_launch_free
 from halo.model_loading.liger.sync_free_cross_entropy import configure_sync_free_cross_entropy
@@ -41,6 +43,33 @@ def _captures_step_graph(optimizer) -> bool:
     return bool(getattr(optimizer, "CAPTURES_STEP_GRAPH", False))
 
 
+def _dropout_reason(trainer) -> str | None:
+    """Why live dropout keeps the step out of a graph: a captured recompute under checkpointing is not shown to draw the
+    forward's masks, and a PEFT adapter's dropout is the same draw. None where the model drops nothing, or neither
+    case applies. A capture that replays the eager masks (RNG state registered with the graph's generator) lifts this."""
+    model = trainer.model
+    dropouts = {name: m.p for name, m in model.named_modules() if isinstance(m, _DropoutNd) and m.p > 0}
+    attention = getattr(getattr(model, "config", None), "attention_dropout", 0.0) or 0.0
+    if attention > 0:
+        dropouts["config.attention_dropout"] = attention
+    if not dropouts:
+        return None
+    name, rate = next(iter(dropouts.items()))
+    if is_peft_model(model) and any("lora_dropout" in key for key in dropouts):
+        return (
+            f"a PEFT model with lora_dropout above 0 ({name} p={rate}) draws masks the graph is not shown to repeat "
+            f"in a recompute"
+        )
+    if getattr(trainer.args, "gradient_checkpointing", False) or any(
+        getattr(m, "gradient_checkpointing", False) is True for m in model.modules()
+    ):
+        return (
+            f"gradient checkpointing recomputes the forward over live dropout ({name} p={rate}), whose masks the graph "
+            f"is not shown to repeat"
+        )
+    return None
+
+
 def unreplayable_reason(trainer) -> str | None:
     """Why this trainer's step cannot run as a replayed CUDA graph; None where it can."""
     if not vars(type(trainer)).get("SUPPORTS_STEP_GRAPH", False):
@@ -57,6 +86,8 @@ def unreplayable_reason(trainer) -> str | None:
         return "a pipeline or expert-parallel step runs over stages and buffers a graph cannot hold"
     if trainer._device_mesh is not None or trainer._fsdp_wrapped or trainer.parallelism_config.cp_size > 1:
         return "a sharded or context-parallel step reduces across ranks inside its backward"
+    if (reason := _dropout_reason(trainer)) is not None:
+        return reason
     if not _captures_step_graph(optimizer):
         return None
     mixed = [p.dtype for group in optimizer.param_groups for p in group["params"] if p.dtype != torch.bfloat16]
