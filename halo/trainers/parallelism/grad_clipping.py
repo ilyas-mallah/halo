@@ -12,7 +12,10 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.grad_norm import fused_grad_norm_buckets
+from halo.optimizers.compact_expert_grad import compact_expert_gradient
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -45,12 +48,16 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
-def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
+def local_grad_norm_sq(shards: list[torch.Tensor], *, device, divisor: int = 1) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
+    if divisor == 1:
+        norms = torch._foreach_norm(shards, dtype=torch.float32)
+    else:
+        # Apply the EP divide before squaring, including for large bf16 values whose raw squares overflow fp32.
+        norms = [torch.linalg.vector_norm(shard.to(dtype=torch.float32, copy=True).div_(divisor)) for shard in shards]
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
 
@@ -141,6 +148,10 @@ class GradientClippingMixin:
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
+                if any(
+                    (storage := compact_expert_gradient(p)) is not None and storage.grad is not None for p in params
+                ):
+                    raise RuntimeError("Compact expert gradients require deferred AdamWBF16 clipping.")
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
@@ -154,18 +165,39 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
-        clipped = {id(p) for p in params if p.grad is not None}
-        stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
+
+        def has_grad(p):
+            storage = compact_expert_gradient(p)
+            return p.grad is not None or (storage is not None and storage.grad is not None)
+
+        clipped = {id(p) for p in params if has_grad(p)}
+        stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if has_grad(p)}
         return optimizer if clipped == stepped else None
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
+        buckets = self._bucket_grad_shards(params)
+        ep_cfg = self._ep_config
+        divisors = {}
+        if ep_cfg is not None:
+            compact_shards = []
+            for p in params:
+                storage = compact_expert_gradient(p)
+                if storage is not None and storage.grad is not None:
+                    compact_shards.append(storage.grad)
+            if compact_shards:
+                buckets["compact_expert"] = compact_shards
+                divisors["compact_expert"] = ep_cfg.stage_world_size
+        norm_sq = (
+            fused_grad_norm_buckets(buckets, device=device, divisors=divisors)
+            if env_flag("HALO_FUSED_CLIP_NORM")
+            else {}
+        )
+        for name, shards in buckets.items():
+            if name not in norm_sq:
+                norm_sq[name] = local_grad_norm_sq(shards, device=device, divisor=divisors.get(name, 1))
         total_norm_sq = norm_sq["other"]
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
@@ -188,9 +220,10 @@ class GradientClippingMixin:
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            if "compact_expert" in norm_sq:
+                expert_norm_sq = expert_norm_sq + norm_sq["compact_expert"]
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

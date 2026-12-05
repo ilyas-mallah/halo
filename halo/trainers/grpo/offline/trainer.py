@@ -43,13 +43,18 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPODataCollatorWithPadding,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
+from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.mistral4_query_scale import install_query_scale_skip
 from halo.models.introspection.context_window import is_bounded_length
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.compact_expert_grad import compact_expert_gradient
+from halo.optimizers.remainder_master import REMAINDER_MASTER_ENV, remainder_master_enabled
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns, uses_evaluation
@@ -97,6 +102,7 @@ class OfflineGRPOTrainer(
 
     _tag_names = ["trl", "offline-grpo"]
     _pack_mistral_rows = False
+    _compact_expert_params: tuple[nn.Parameter, ...] = ()
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
     # is scored by the shared reference sweep before training.
@@ -338,6 +344,55 @@ class OfflineGRPOTrainer(
             return loss_token_counts_per_row(batch["labels"]).float()
         return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
 
+    def create_optimizer(self, model=None):
+        if env_flag("HALO_MISTRAL_BF16_EXPERT_GRADS") and remainder_master_enabled():
+            raise ValueError(
+                f"HALO_MISTRAL_BF16_EXPERT_GRADS=1 and {REMAINDER_MASTER_ENV}=1 are both set: refused. The remainder "
+                f"master already stores the expert gradients in bf16 (the grouped GEMM's own weight gradient) beside "
+                f"bf16 expert parameters, and the compact gradient path needs fp32 expert parameters. Unset "
+                f"HALO_MISTRAL_BF16_EXPERT_GRADS; the retention gate (HALO_MISTRAL_SPLIT_CHECKPOINT_MIB) runs with "
+                f"the remainder master without it."
+            )
+        optimizer = super().create_optimizer(model)
+        if not env_flag("HALO_MISTRAL_BF16_EXPERT_GRADS") or self._compact_expert_params:
+            return optimizer
+        ep = self._ep_config
+        layers = self._ep_layers()
+        if (
+            not self._pack_mistral_rows
+            or not getattr(self.model, "is_gradient_checkpointing", False)
+            or not self.args.bf16
+            or self.args.fp16
+            or self.args.gradient_accumulation_steps != 1
+            or self.args.max_grad_norm != 1.0
+            or not isinstance(optimizer, AdamWBF16)
+            or ep is None
+            or ep.ep_size != ep.stage_world_size
+            or ep.expert_tp_size != 1
+            or ep.experts_fsdp_managed
+            or ep.sweep_reduces_across_replicas
+            or not layers
+            or any(
+                not isinstance(layer, EPMistral4MoELayer)
+                or not layer.fp32_experts
+                or not layer._use_grouped_mm
+                or not layer._stores_fused_glu
+                or layer._expert_lora_attrs
+                or layer._lowp is not None
+                for layer in layers
+            )
+        ):
+            raise ValueError(
+                "Compact expert gradients require packed bf16 Mistral4 offline GRPO, "
+                "one EP group, one backward per step, max_grad_norm=1 and AdamWBF16."
+            )
+        params = tuple(p for layer in layers for _, p in layer.expert_named_params() if p.requires_grad)
+        optimizer.store_compact_expert_gradients(params, ep.stage_world_size)
+        self._compact_expert_params = params
+        if is_global_main_process():
+            logger.info("Mistral4 expert gradients use bf16 storage with fp32 AdamW parameters and moments")
+        return optimizer
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
         if num_items_in_batch is None and self._pp_runner is None:
@@ -346,7 +401,15 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
-        return super().training_step(model, inputs, num_items_in_batch)
+        for param in self._compact_expert_params:
+            storage = compact_expert_gradient(param)
+            assert storage is not None
+            storage.grad = None
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        if self._retention_gate is not None:
+            # After backward and before the optimizer: the peak this step's activations and gradients reached.
+            self._retention_gate.observe_backward_end()
+        return loss
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:

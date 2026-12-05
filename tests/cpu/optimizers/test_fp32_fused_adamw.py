@@ -10,6 +10,7 @@ from triton.backends.compiler import GPUTarget
 
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update
+from halo.optimizers.compact_expert_grad import compact_expert_gradient
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
 from tests.common.repo import probe_findings
 from tests.cpu.optimizers.test_adamw_bf16_fused_launch import _compiled_asm, _CudaParameter
@@ -131,8 +132,29 @@ def test_fp32_launches_only_matching_contiguous_shards(monkeypatch, guarded):
     assert all(torch.all(p < 1) for p in (strided, mixed))
 
 
+def test_compact_gradient_is_dispatched_with_fp32_clipping(monkeypatch):
+    launches = []
+
+    def step(updates, scale, skip):
+        launches.append((updates[0].tensors[1].dtype, scale.item(), skip))
+
+    monkeypatch.setattr(adamw_bf16, "_fused_adam_bf16_step", step)
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
+    param = _CudaParameter(torch.ones(1025))
+    optimizer = AdamWBF16([("w", param)])
+    optimizer.store_compact_expert_gradients([param], 8)
+    storage = compact_expert_gradient(param)
+    assert storage is not None
+    storage.grad = torch.full((1025,), 2, dtype=torch.bfloat16)
+    optimizer.defer_grad_scale(torch.tensor(0.5))
+    optimizer.step()
+    assert launches == [(torch.bfloat16, 0.0625, None)]
+    assert storage.grad is None
+
+
+@pytest.mark.parametrize("grad_type", ["*fp32", "*bf16"])
 @pytest.mark.parametrize(("arch", "width", "aligned"), [(90, 1, False), (103, 256, True)])
-def test_fp32_kernel_compiles_offline(arch, width, aligned):
+def test_fp32_kernel_compiles_offline(arch, width, aligned, grad_type):
     flags = dict.fromkeys(adamw_bf16._DIVISIBILITY_FLAGS, aligned)
     constants = {
         **flags,
@@ -143,7 +165,8 @@ def test_fp32_kernel_compiles_offline(arch, width, aligned):
         "BLOCK_SIZE": SR_BLOCK_SIZE,
     }
     signature = {
-        **dict.fromkeys(("p_base", "grad_base", "ea_base", "easq_base", "hparam_table", "grad_scale_ptr"), "*fp32"),
+        **dict.fromkeys(("p_base", "ea_base", "easq_base", "hparam_table", "grad_scale_ptr"), "*fp32"),
+        "grad_base": grad_type,
         "index_table": "*i64",
         "num_tensors": "i32",
         "skip_ptr": "*i1",
