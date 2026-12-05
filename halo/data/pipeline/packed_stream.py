@@ -4,6 +4,7 @@ threads to their place in the file, the stream's record batches cut at the stock
 packed rows, the last one shorter), so that the file equals the stock one byte for byte."""
 
 import functools
+import mmap
 import os
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -116,6 +117,18 @@ def _write_at(fd: int, data, offset: int) -> None:
         view, offset = view[written:], offset + written
 
 
+def _map(fd: int, size: int) -> list | None:
+    """The first ``size`` bytes of the file as a shared mapping, its blocks reserved first so that a full disk is an error
+    here and not a fault later; None, to write the file with ``pwrite``, where the file system or the call refuses."""
+    try:
+        os.posix_fallocate(fd, 0, size)
+        mapping = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    except (OSError, ValueError, AttributeError):
+        return None
+    view = np.frombuffer(mapping, dtype=np.uint8)
+    return [mapping, view.ctypes.data, view]  # the mapping, its address and the array that holds its buffer
+
+
 def write(
     column: pa.ChunkedArray, seq_length: int, strategy: str, fd: int, offset: int, window_rows: int, workers: int
 ) -> int | None:
@@ -189,17 +202,30 @@ def write(
         bin_pos = ids_at[batch_of_row] + (token_first[:-1] - token_first[row_cut[batch_of_row]]) * 4
         bin_first = np.concatenate(([0], np.cumsum(bins, dtype=np.int64)))
 
+        mapping = _map(fd, position)  # the file's pages, filled by the threads: no write call, no staging buffer
+
         def gather(index: int) -> int:
             first, end = window(index)
             if first == end:
                 return 0
             low, high = int(bin_first[index]), int(bin_first[index + 1])
+            if mapping is not None:
+                lib.native_pack_copy(
+                    mapping[1], unit_starts.ctypes.data + 8 * first, unit_lengths.ctypes.data + 4 * first,
+                    orders[index].ctypes.data, bin_units[low:high].ctypes.data, high - low, bin_pos[low:high].ctypes.data,
+                )  # fmt: skip
+                return 0
             return lib.native_pack_write(
                 fd, unit_starts.ctypes.data + 8 * first, unit_lengths.ctypes.data + 4 * first, orders[index].ctypes.data,
                 bin_units[low:high].ctypes.data, high - low, bin_pos[low:high].ctypes.data,
                 int(token_first[high] - token_first[low]),
             )  # fmt: skip
 
-        if any(code != 0 for code in pool.map(gather, range(windows))):
-            return None
+        try:
+            if any(code != 0 for code in pool.map(gather, range(windows))):
+                return None
+        finally:
+            if mapping is not None:
+                del mapping[2]  # the array that holds the mapping's buffer, so that it can be closed
+                mapping[0].close()
     return position
