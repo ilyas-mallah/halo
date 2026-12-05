@@ -39,11 +39,13 @@ _COMMON_KERNELS = {
     "read_3",
 }
 _LOOP_KERNELS = _COMMON_KERNELS | {"gate", "gate_input"}
-# The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel, and
-# the message read no longer enters a fused kernel, so naming either of the two turns nothing off.
+# The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel, the
+# far attention is CUDA only, and the message read no longer enters a fused kernel, so naming one of them turns nothing
+# off on CPU.
 _UNFUSED_REACH = {
     "block_residual": {"read_3"},
     "dynamic_short_convolution": set(),
+    "far_attention": set(),
     "gate_input": {"gate_input"},
     "gate_lerp": {"gate"},
     "gated_output": {"gated_output"},
