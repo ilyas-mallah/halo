@@ -11,58 +11,176 @@ import shutil
 import signal
 import sys
 import tempfile
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
+from multiprocessing import get_context
 from pathlib import Path
-from subprocess import DEVNULL, PIPE, Popen
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired, run
 
 from halo.env import env_str
 
 _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
+_POLL_S = 0.02  # how often a build looks for a helper that failed
+_IDLE_S = 0.002  # how often it looks at the compilers when it has no helper to watch
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 
 
+def _run_extras(send, extras: Callable[[Path], list[Path]], library: Path) -> None:
+    """The helper process: ``extras``' files, or the error that stopped it, sent back whole."""
+    try:
+        send.send((True, extras(library)))
+    except BaseException as error:  # the build that started this helper reports it
+        send.send((False, f"{type(error).__name__}: {error}"))
+    finally:
+        send.close()
+
+
+def _received(receive) -> list[Path]:
+    """What the helper sent: its files, or an OSError naming what stopped it."""
+    made, written = receive.recv()
+    if not made:
+        raise OSError(written)
+    return written
+
+
+def library_name(sources: Sequence[Path], flags: tuple, depends: Sequence[Path] = ()) -> str:
+    """The folder a build of these sources and flags is published under, and the name of its committed copy."""
+    texts = b"".join(path.read_bytes() for path in (*sources, *depends))
+    digest = hashlib.sha256(texts + " ".join((*flags[0], "|", *flags[1])).encode()).hexdigest()
+    return f"{sources[0].stem}-{digest[:16]}"
+
+
 def build_library(
-    source: Path, flags: tuple, scratch: Path | None = None, extras: Callable[[Path], list[Path]] | None = None
+    sources: Sequence[Path],
+    flags: tuple,
+    scratch: Path | None = None,
+    extras: Callable[[Path], list[Path]] | None = None,
+    early: tuple[Path, Callable[[Path], None]] | None = None,
+    depends: Sequence[Path] = (),
+    shipped: tuple[Path, Callable[[], bool]] | None = None,
 ) -> Path | None:
-    """``source`` built once per source and flags into ``scratch``, else an absolute ``HALO_SCRATCH``, else the temp dir,
-    load tested and published with the files ``extras`` writes. None, announced, means the stock path."""
-    key, named = source.stem, source.read_bytes() + " ".join(flags).encode()
+    """``sources`` built once per source and flags (``(compile flags, link flags)``) into ``scratch``, else an
+    absolute ``HALO_SCRATCH``, else the temp dir, load tested and published with the files ``extras`` writes. None,
+    announced, means the stock path. The library is named after the first source.
+
+    Every unit compiles in a process of its own and ``extras`` runs in a forked helper, all at once. ``early`` is one
+    of the ``sources`` and a function: the moment that unit's object is done it is linked alone and the function gets
+    that small library, in the build's own process beside the compilers still running (only for a library built in
+    this call; an error in it is left to its caller). ``depends`` are the headers the units include. ``shipped`` is a
+    folder and a check: a library committed there under the name this build would publish (same sources and flags) is
+    loaded instead of built when the check, which says whether its companion files are in place, passes. One that does
+    not load (another architecture or C library) is said so on stderr and the build runs here as without it."""
+    compile_flags, link_flags = flags
+    key = sources[0].stem
+    name = library_name(sources, flags, depends)
     configured = Path(env_str("HALO_SCRATCH") or "")
     chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
-    root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
+    root = chosen.resolve() / name
     library, work = root / f"{key}.so", root.with_name(f"{root.name}.work-{os.getpid()}")
+    running: dict[Path, Popen] = {}
+    helper = receive = None
     try:
         if _complete(root):
             load_library(library)
             announce(key, {"mode": "compiled", "reason": "reused", "artifact": str(library)})
             return library
+        if shipped is not None and (found := _shipped(key, shipped, root.name, early)) is not None:
+            return found
         if _REPO in (root, *root.parents):
             raise ValueError("the scratch directory must be outside the repo tree")
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
-        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        command = [cc or "cc", *flags, "-o", work / library.name, source]
-        # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
-        with Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as built:
+        cc = Path(os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "cc")
+        objects = {path: work / f"{path.stem}.o" for path in sources}
+        deadline = time.monotonic() + _BUILD_S
+        for path, target in objects.items():  # each in its own process group, so a stop also reaches cc1 and as
+            command = [cc, *compile_flags, "-c", "-o", target, path]
+            running[path] = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
+        written, made = [], None
+        if extras:  # made beside the compilers
             try:
-                written = extras(work / library.name) if extras else []  # made while the compiler runs
-                errors = built.communicate(timeout=_BUILD_S)[1]
-            except BaseException:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(built.pid, signal.SIGKILL)
-                raise
-        if built.returncode:
-            raise OSError(f"{Path(cc or 'cc').name} exited {built.returncode}: {' '.join(errors.split())[-300:]}")
+                receive, send = (context := get_context("fork")).Pipe(duplex=False)
+                arguments = (send, extras, work / library.name)
+                helper = context.Process(target=_run_extras, args=arguments)  # not a daemon: it forks shards
+                helper.start()
+                send.close()
+            except Exception:  # a process that may start no other makes them itself, while the compilers run
+                helper = receive = None
+                written = extras(work / library.name)
+        waiting, errors = dict(running), {}
+        while waiting:  # a helper that fails ends the compilers at once
+            for path, process in list(waiting.items()):
+                if process.poll() is None:
+                    continue
+                del waiting[path]
+                errors[path] = process.stderr.read()
+                if process.returncode:
+                    raise OSError(f"{cc.name} exited {process.returncode}: {' '.join(errors[path].split())[-300:]}")
+                if early is not None and path == early[0]:
+                    alone = work / f"{path.stem}-alone.so"
+                    _link(cc, link_flags, alone, [objects[path]], deadline)
+                    early[1](alone)
+            if waiting:
+                if time.monotonic() > deadline:
+                    raise TimeoutExpired(cc.name, _BUILD_S)
+                if receive is not None and made is None:
+                    if receive.poll(_POLL_S):
+                        made = _received(receive)
+                else:
+                    time.sleep(_IDLE_S)  # nothing else to watch: do not spin a core while the compilers run
+        _link(cc, link_flags, work / library.name, list(objects.values()), deadline)
         load_library(work / library.name)
+        if helper is not None:
+            if made is None:
+                if not receive.poll(max(0.0, deadline - time.monotonic())):
+                    raise TimeoutError(f"the files built beside {library.name} took over {_BUILD_S} seconds")
+                made = _received(receive)
+            helper.join()
+            written = made
         _publish(work, root, [work / library.name, *written])
     except Exception as error:  # anything at all ends in the stock path
+        for process in running.values():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        if helper is not None:
+            helper.terminate()
         report_unavailable(key, f"{type(error).__name__}: {error}")
         return None
     finally:
+        for process in running.values():
+            process.wait()
+            process.stderr.close()
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
+
+
+def _shipped(key: str, shipped: tuple[Path, Callable[[], bool]], name: str, early) -> Path | None:
+    """The committed library named ``name`` when it loads and its companions are in place, else None, said loudly."""
+    folder, ready = shipped
+    library = folder / f"{name}.so"
+    if not library.is_file():
+        return None
+    try:
+        load_library(library)
+        if not ready():
+            raise OSError("its class table is not committed for this tokenizers and Unicode data version")
+    except Exception as error:
+        sys.stderr.write(f"WARNING {key} does not use the committed {library.name} ({error}); builds in this run\n")
+        return None
+    announce(key, {"mode": "compiled", "reason": "committed", "artifact": str(library)})
+    if early is not None:
+        with contextlib.suppress(Exception):  # an error in the hook leaves the encoder to read the tables itself
+            early[1](library)
+    return library
+
+
+def _link(cc: Path, flags: tuple, target: Path, objects: list[Path], deadline: float) -> None:
+    wait = max(1.0, deadline - time.monotonic())
+    done = run([cc, *flags, "-o", target, *objects], capture_output=True, text=True, timeout=wait)
+    if done.returncode:
+        raise OSError(f"{cc.name} exited {done.returncode}: {' '.join(done.stderr.split())[-300:]}")
 
 
 def _publish(work: Path, root: Path, files: list[Path]) -> None:

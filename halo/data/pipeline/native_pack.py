@@ -17,14 +17,14 @@ from halo.env import env_str
 LIBRARY_ENV = "HALO_NATIVE_PACK_LIBRARY"  # a built library to use; 0 packs the stock way
 _SOURCE = Path(__file__).with_suffix(".c")
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
-_FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
+_FLAGS = (("-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"), ("-shared", "-Wl,-z,defs"))  # compile, then link
 _STRATEGIES = ("bfd", "bfd_split")
 _IDS = pa.list_(pa.int32())
 _MAX_BYTES = 1 << 30  # a larger corpus stays in memory-mapped cache files
 
 
 def build_native_pack_library(scratch: Path | None = None) -> Path | None:
-    return build_library(_SOURCE, _FLAGS, scratch)
+    return build_library((_SOURCE,), _FLAGS, scratch)
 
 
 @functools.lru_cache(maxsize=1)

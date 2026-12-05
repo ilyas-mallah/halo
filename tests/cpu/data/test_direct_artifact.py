@@ -69,17 +69,7 @@ def _sidecars(directory) -> dict:
 
 
 @pytest.fixture(autouse=True)
-def _environment_restored():
-    """The process environment as it was before the test, put back after the monkeypatch fixture is torn down (this
-    fixture is requested before it): a bake of these tests must leave no ``HALO_*`` setting for the next file."""
-    before = dict(os.environ)
-    yield
-    os.environ.clear()
-    os.environ.update(before)
-
-
-@pytest.fixture(autouse=True)
-def _isolated_cache(_environment_restored, tmp_path, monkeypatch):
+def _isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets-cache"))
     monkeypatch.setattr(coordinated_map, "_scratch_cache_dir", None)
 

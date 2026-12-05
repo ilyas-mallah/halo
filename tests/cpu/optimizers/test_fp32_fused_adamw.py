@@ -1,0 +1,213 @@
+"""The fp32 update arithmetic and launch selection."""
+
+import re
+
+import pytest
+import torch
+from torch import Tensor, nn
+from triton.backends.compiler import GPUTarget
+
+from halo.optimizers import adamw_bf16
+from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update
+from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
+from tests.common.repo import probe_findings
+from tests.cpu.optimizers.test_adamw_bf16_fused_launch import _compiled_asm, _CudaParameter
+
+
+def _fma(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
+    return (a.double() * b.double() + c.double()).float()
+
+
+def _fp32_reference(p, grad, ea, easq, hparams, scale):
+    beta1, beta2, lr, inv_bc2, eps, wd, alpha1, alpha2 = torch.tensor(hparams, dtype=torch.float32)
+    grad = grad if scale is None else grad * scale
+    ea = _fma(alpha1, grad, beta1 * ea)
+    easq = _fma(grad, grad, beta2 * easq) if alpha2 == 1 else _fma(alpha2, grad * grad, beta2 * easq)
+    denom = easq.sqrt() * inv_bc2 + eps
+    return _fma(-lr, ea / denom, p * wd), ea, easq
+
+
+def _record_fp32_launches(monkeypatch) -> list:
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(_, __, ___, ____, index, *args, **kwargs):
+                launches.append((grid, index.tolist()[adamw_bf16._ROW_NUMEL.value], kwargs))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", Kernel())
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
+    monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
+    return launches
+
+
+@pytest.mark.parametrize("weight_decay", [0.0, 0.125])
+@pytest.mark.parametrize("scale", [None, torch.tensor(0.5)])
+@pytest.mark.parametrize("exact", [True, False], ids=["exact", "general"])
+def test_fp32_reference_against_eager(weight_decay, scale, exact):
+    rng = torch.Generator().manual_seed(7)
+    params = [nn.Parameter(torch.randn(n, generator=rng).round()) for n in (0, 1024, 1025, 2049)]
+    optimizer = AdamWBF16(
+        [(f"w{i}", p) for i, p in enumerate(params)],
+        lr=0.125 if exact else 1e-3,
+        betas=(0.0, 0.0) if exact else (0.9, 0.999),
+        eps=0.0 if exact else 1e-8,
+        weight_decay=weight_decay,
+    )
+
+    double_params = [nn.Parameter(p.detach().double()) for p in params]
+    double_opt = torch.optim.AdamW(
+        double_params,
+        lr=optimizer.param_groups[0]["lr"],
+        betas=optimizer.param_groups[0]["betas"],
+        eps=optimizer.param_groups[0]["eps"],
+        weight_decay=weight_decay,
+        foreach=False,
+    )
+    for _ in range(6):
+        refs = []
+        for i, p in enumerate(params):
+            state = optimizer.state[p]
+            grad = torch.randn(p.shape, generator=rng)
+            p.grad = torch.where(grad < 0, -0.5, 2.0) if exact else grad
+            ea, easq = (state.get(key, torch.zeros_like(p)) for key in ("exp_avg", "exp_avg_sq"))
+            next_state = {"step": state.get("step", 0) + 1, "exp_avg": ea, "exp_avg_sq": easq}
+            hparams = _fused_update(p, f"w{i}", next_state, optimizer.param_groups[0]).hparams
+            refs.append(_fp32_reference(p.detach(), p.grad, ea, easq, hparams, scale))
+        if scale is not None:
+            optimizer.defer_grad_scale(scale)
+        for p, double_p in zip(params, double_params, strict=True):
+            assert p.grad is not None
+            double_p.grad = (p.grad if scale is None else p.grad * scale).double()
+        double_opt.step()
+        optimizer.step()
+
+        for p, double_p, expected in zip(params, double_params, refs, strict=True):
+            state = optimizer.state[p]
+            actual = p, state["exp_avg"], state["exp_avg_sq"]
+            for observed, reference in zip(actual, expected, strict=True):
+                if exact:
+                    assert torch.equal(observed, reference)
+                else:
+                    # CUDA ATen contracts operations that CPU ATen can round separately.
+                    torch.testing.assert_close(observed, reference, rtol=3e-7, atol=2e-8)
+            double_state = double_opt.state[double_p]
+            double_actual = double_p, double_state["exp_avg"], double_state["exp_avg_sq"]
+            for observed, reference in zip(actual, double_actual, strict=True):
+                torch.testing.assert_close(observed.detach().double(), reference, rtol=8e-7, atol=3e-7)
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_fp32_launches_only_matching_contiguous_shards(monkeypatch, guarded):
+    launches = _record_fp32_launches(monkeypatch)
+    packed = [_CudaParameter(torch.ones(n)) for n in (1025, 2049, 0)]
+    strided = _CudaParameter(torch.ones(3, 5).t())
+    mixed = _CudaParameter(torch.ones(1027))
+    params = [*packed, strided, mixed]
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)])
+    optimizer.state[mixed].update(
+        step=0, exp_avg=torch.zeros_like(mixed, dtype=torch.float64), exp_avg_sq=torch.zeros_like(mixed)
+    )
+    for p in params:
+        p.grad = torch.ones_like(p)
+    versions = [p._version for p in packed]
+    if guarded:
+        optimizer.skip_next_step_if(torch.tensor(False))
+    optimizer.step()
+    if guarded:
+        optimizer.settle_step(skipped=False)
+
+    ((grid, sizes, options),) = launches
+    assert grid == (2,)
+    assert sizes == [1025, 2049]
+    assert options["HAS_SKIP"] is guarded
+    assert options["enable_fp_fusion"] is False
+    assert [p._version for p in packed] == [v + 1 for v in versions]
+    assert all(torch.all(p < 1) for p in (strided, mixed))
+
+
+@pytest.mark.parametrize(("arch", "width", "aligned"), [(90, 1, False), (103, 256, True)])
+def test_fp32_kernel_compiles_offline(arch, width, aligned):
+    flags = dict.fromkeys(adamw_bf16._DIVISIBILITY_FLAGS, aligned)
+    constants = {
+        **flags,
+        "HAS_GRAD_SCALE": True,
+        "HAS_SKIP": True,
+        "TABLE_SIZE": width,
+        "BLOCKS_PER_PROGRAM": adamw_bf16._BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": SR_BLOCK_SIZE,
+    }
+    signature = {
+        **dict.fromkeys(("p_base", "grad_base", "ea_base", "easq_base", "hparam_table", "grad_scale_ptr"), "*fp32"),
+        "index_table": "*i64",
+        "num_tensors": "i32",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(constants, "constexpr"),
+    }
+    asm = _compiled_asm(
+        adamw_bf16._adam_fp32_kernel,
+        GPUTarget("cuda", arch, 32),
+        signature,
+        constants,
+        (),
+        enable_fp_fusion=False,
+        maxnreg=adamw_bf16._ADAM_MAX_REGISTERS,
+    )
+    assert "sqrt.rn.f32" in asm["ptx"]
+    assert "div.rn.f32" in asm["ptx"]
+    # An unqualified mul or add is one ptxas may contract into an fma the eager CUDA update does not take.
+    arithmetic = re.findall(r"^\s*(?:mul|add|sub)\.(?:[a-z]+\.)*f32\b", asm["ptx"], re.M)
+    assert arithmetic and all(".rn." in op for op in arithmetic), arithmetic
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_switch_selects_the_fp32_step(monkeypatch, switch):
+    monkeypatch.setenv("HALO_FUSED_FP32_ADAMW", switch)
+    launches = _record_fp32_launches(monkeypatch)
+    p = _CudaParameter(torch.ones(1025))
+    p.grad = torch.ones_like(p)
+    AdamWBF16([("w", p)], lr=0.125).step()
+
+    assert [sizes for _, sizes, _ in launches] == ([[1025]] if switch == "1" else [])
+    # The mocked launch writes nothing, so only the eager update moves the weight.
+    assert bool(torch.all(p < 1)) == (switch == "0")
+
+
+def test_fp32_kernel_interpreted_with_device_skip():
+    script = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+
+import torch
+from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update, _launch_fused, _launch_tables
+
+p = torch.nn.Parameter(torch.ones(1025))
+p.grad = torch.full_like(p, 2.0)
+eager = AdamWBF16([("w", p)], lr=0.125, betas=(0.0, 0.0), eps=0.0, weight_decay=0.0)
+p2 = torch.nn.Parameter(p.detach().clone())
+p2.grad = p.grad.clone()
+state = {"step": 1, "exp_avg": torch.zeros_like(p2), "exp_avg_sq": torch.zeros_like(p2)}
+updates = [_fused_update(p2, "w", state, eager.param_groups[0])]
+index, hparams, programs = _launch_tables(updates)
+scale = torch.tensor(0.5)
+eager.defer_grad_scale(scale)
+eager.step()
+errors = []
+for skipped in (True, False):
+    _launch_fused(updates, index, hparams, programs, scale, torch.tensor(skipped), 1)
+    expected = (
+        (torch.ones_like(p), torch.zeros_like(p), torch.zeros_like(p))
+        if skipped else (p, eager.state[p]["exp_avg"], eager.state[p]["exp_avg_sq"])
+    )
+    for name, actual, reference in zip(("param", "exp_avg", "exp_avg_sq"), (p2, state["exp_avg"], state["exp_avg_sq"]), expected):
+        if not torch.equal(actual, reference):
+            errors.append(f"{skipped=} {name=}")
+print("FP32_ADAMW_ERRORS:" + "|".join(errors))
+"""
+    assert probe_findings(script, "FP32_ADAMW_ERRORS:") == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

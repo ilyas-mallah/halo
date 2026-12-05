@@ -45,7 +45,7 @@ The compiled FMA association of an element depends on its register, so a launch 
 
 `defer_grad_scale(coef)` hands the step a device scalar that the kernel multiplies into each gradient as it reads it. The EP clip uses it in place of a `_foreach_mul_` over every gradient, whose fp32-scalar-on-bf16 form runs one unvectorized kernel per parameter. It does so whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the clipped ones. The gradients stay unscaled until the step, and `zero_grad` drops a scale no step consumed. So a `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way.
 
-`skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The fp32 path carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
+`skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The fused fp32 kernel steps no block either. The eager fp32 path carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
 
 The host bookkeeping (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back, and `settle_step` drops the copy of the old state either way. With the flag unset, the step writes what a step without the flag does, bit for bit. The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) skips this way, so it never waits for its verdict.
 
@@ -95,7 +95,7 @@ To build it directly, call `AdamWBF16(model.named_parameters(), lr=1e-4, betas=(
 
 ## Master-weight and grad-reduce options
 
-AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and fp32 parameters take standard in-place AdamW (DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
+AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and contiguous fp32 CUDA shards take a fused AdamW update that reads each weight, gradient and moment once and allocates no gradient copy. It follows the rounding of the CUDA ATen kernels the eager update runs: the same fused multiply-adds, a correctly rounded square root and division, and the bias correction applied as a host-rounded reciprocal. Other fp32 layouts use the eager update, and so does every fp32 shard under `HALO_FUSED_FP32_ADAMW=0` ([Environment variables](../reference/configuration-reference.md#environment-variables)). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
 
 `fp32_non_ep_params: true` moves the non-expert parameters to fp32 storage (12 B/param) for exact updates, while experts stay bf16 with SR. Use it for headroom on a large-vocabulary `lm_head` and embeddings. On a MoE at `ep_size: 1` it needs `fsdp_shard_ep1_experts: false`; otherwise the FSDP-managed experts would stay bf16 inside an fp32 shard group, and the loader's `reject_unsupported_model` refuses the pair ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
 
@@ -151,7 +151,7 @@ torchrun --nproc_per_node=8 \
 CUDA_VISIBLE_DEVICES=0 python tests/gpu/optimizers/bench_adamw_bf16.py
 ```
 
-`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, and that every shipped optimizer advances `param._version` across a step (the low-precision weight cache keys on it).
+`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, that AdamWBF16 and Muon advance `param._version` in their step, and that after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW the low-precision weight cache serves the stepped weight. [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path) lists the weight caches' own tests.
 
 `test_bf16_optimizer_ep.py` runs full + LoRA training under EP=8 and asserts the two distributed SR claims: `exp_avg_sq` on a local expert shard tracks an fp32 reference (de-bias), and the SR-rounded weight is bit-identical across the EP replicate group.
 
