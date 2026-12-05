@@ -1,5 +1,5 @@
-"""The flat arrays the native encoder is opened from, built from a tokenizer.json of a split grammar it covers,
-and their copy saved beside the library."""
+"""The flat arrays the native encoder is opened from, built from a tokenizer.json of the Tekken split grammar (Mistral,
+Nemotron), and their copy saved beside the library."""
 
 import contextlib
 import hashlib
@@ -19,30 +19,29 @@ ADDED_BUCKETS = 65537  # one offset per first two bytes, and the end
 UPPERS = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]"
 LOWERS = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
 _LEAD = r"[^\r\n\p{L}\p{N}]?"
-# The one split grammar the scanner implements, the exact pattern of Tekken: no contractions, a digit run of one.
-TEKKEN = (
-    f"{_LEAD}{UPPERS}*{LOWERS}+|{_LEAD}{UPPERS}+{LOWERS}*|\\p{{N}}|"
-    r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-)
+_TAIL = r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+# The one split grammar the scanner implements, matched against the exact pattern: no contractions, single digits.
+GRAMMAR = f"{_LEAD}{UPPERS}*{LOWERS}+|{_LEAD}{UPPERS}+{LOWERS}*|\\p{{N}}|{_TAIL}"
 
 
-def grammar(spec: dict) -> bool:
-    """Whether the tokenizer is a byte level BPE with the Tekken split and no normalizer."""
+def covered(spec: dict) -> bool:
+    """Whether the scanner implements this tokenizer's split, normalizer, model and post processor exactly."""
     model, pre = spec.get("model") or {}, spec.get("pre_tokenizer") or {}
-    added = spec.get("added_tokens", ())
+    added, normalizer = spec.get("added_tokens", ()), spec.get("normalizer")
     post: dict = spec.get("post_processor") or {"type": "ByteLevel"}
     processors: list[dict] = post["processors"] if post["type"] == "Sequence" else [post]
     split, byte_level = pre["pretokenizers"] if len(pre.get("pretokenizers", ())) == 2 else ({}, {})
-    refused = (
+    return not (
         any(t["single_word"] or t["lstrip"] or t["rstrip"] or t["normalized"] or not t["content"] for t in added)
         or model.get("type") != "BPE"
         or model.get("dropout") is not None
         or model.get("unk_token") is not None
         or any(map(model.get, ("continuing_subword_prefix", "end_of_word_suffix", "byte_fallback")))
-        or spec.get("normalizer") is not None
+        or normalizer is not None
         or pre.get("type") != "Sequence"
         or split.get("type") != "Split"
         or (split.get("behavior"), split.get("invert", False)) not in (("Isolated", False), ("Removed", True))
+        or (split.get("pattern") or {}).get("Regex", "") != GRAMMAR
         or byte_level.get("type") != "ByteLevel"
         or byte_level.get("use_regex")
         or byte_level.get("add_prefix_space")
@@ -55,7 +54,6 @@ def grammar(spec: dict) -> bool:
             for p in processors
         )
     )
-    return not refused and (split.get("pattern") or {}).get("Regex", "") == TEKKEN
 
 
 def _byte_alphabet() -> list[str]:
@@ -120,7 +118,7 @@ def _added_tables(tokens) -> tuple:
 
 
 def _tables(spec: dict) -> dict | None:
-    if not grammar(spec):
+    if not covered(spec):
         return None
     model, added, vocab = spec["model"], spec.get("added_tokens", ()), spec["model"]["vocab"]
     ids = vocab.ids.tolist() if isinstance(vocab, ParsedVocab) else vocab.values()
@@ -128,12 +126,10 @@ def _tables(spec: dict) -> dict | None:
         return None
     no_words = (np.zeros(0, np.uint8), np.zeros(1, np.uint32), np.zeros(0, np.int32))
     alphabet = _byte_alphabet()
-    byte_ids = np.array([vocab[ch] for ch in alphabet], dtype=np.int32)
-    chars = _word_table(vocab, alphabet) if model.get("ignore_merges") else no_words
     arrays = (
-        byte_ids,
+        np.array([vocab[ch] for ch in alphabet], dtype=np.int32),
         _merge_table(vocab, model["merges"]),
-        *chars,
+        *(_word_table(vocab, alphabet) if model.get("ignore_merges") else no_words),
         *_added_tables(added),
     )
     return dict(zip(TABLES, arrays, strict=True))
@@ -142,7 +138,7 @@ def _tables(spec: dict) -> dict | None:
 # The tables native_bpe_open reads, in its order, then its counts.
 TABLES = "byte_ids merges words word_offsets word_ids added_text added_offsets added_ids buckets single".split()  # noqa: SIM905
 COUNTS = ("merges", "word_ids", "added_ids")  # the table lengths
-_TABLES_FORMAT = "native_bpe tables 7\n"  # names the layout below in the saved file's hash
+_TABLES_FORMAT = "native_bpe tables 7 tekken\n"  # names the layout below in the saved file's hash
 
 
 def _checked(tables: dict) -> dict:

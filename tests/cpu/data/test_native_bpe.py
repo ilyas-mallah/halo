@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The compiled byte level encoder gives the stock tokenizer's ids on the Tekken split grammar, with and without the
-whole word lookup, around added tokens, and leaves every other configuration to the stock path."""
+"""The compiled byte level encoder gives the stock tokenizer's ids on the Tekken split grammar it covers, with and
+without the whole word lookup, around added tokens, and leaves every other configuration to the stock path."""
 
 import ctypes
 import json
@@ -61,7 +61,7 @@ _TEXTS = [
     "日" * 300 + "\n" * 60,
     "\U0010ffff￿\U000e0001͸\x00\x7f",
 ]
-_TEKKEN = native_bpe_tables.TEKKEN
+_TEKKEN = native_bpe_tables.GRAMMAR
 
 
 def _tokenizer(pattern: str, ignore_merges: bool, normalizer=None, corpus=_CORPUS) -> Tokenizer:
@@ -93,7 +93,7 @@ def library(tmp_path_factory):
 
 @pytest.mark.parametrize("ignore_merges", [True, False])
 def test_native_ids_match_the_stock_tokenizer(library, ignore_merges):
-    """The native path keeps stock ids."""
+    """The native path keeps stock ids with and without the whole word lookup."""
     backend = _tokenizer(_TEKKEN, ignore_merges)
     native = native_bpe.build_native_bpe(backend, str(library))
     assert native is not None
@@ -101,6 +101,38 @@ def test_native_ids_match_the_stock_tokenizer(library, ignore_merges):
     stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
     assert lengths.tolist() == [len(row) for row in stock]
     assert ids.tolist() == [token for row in stock for token in row]
+
+
+@pytest.mark.parametrize(
+    ("behavior", "invert", "add_bos"),
+    [("Isolated", False, True), ("Isolated", False, False), ("Removed", True, False)],
+    ids=["isolated", "isolated with a bos template", "removed and inverted"],
+)
+def test_split_behaviors_and_a_bos_template(library, behavior, invert, add_bos):
+    digits = ["123456789" * 150, "٣٤٥٦٧٨٩" * 150]
+    backend = _tokenizer(_TEKKEN, False, corpus=[*_CORPUS, *digits])
+    spec = json.loads(backend.to_str())
+    spec["pre_tokenizer"]["pretokenizers"][0].update(behavior=behavior, invert=invert)
+    backend = Tokenizer.from_str(json.dumps(spec))
+    if not invert:
+        post: list[processors.PostProcessor] = [processors.ByteLevel()]
+        if add_bos:
+            bos = "<|start|>"
+            bos_id = backend.token_to_id(bos)
+            assert bos_id is not None
+            post.append(processors.TemplateProcessing(single=f"{bos} $A", special_tokens=[(bos, bos_id)]))
+        backend.post_processor = processors.Sequence(post)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native is not None
+    texts = [*_TEXTS, *digits, "<|start|>123456789<|end|>"]
+    encoded = native.encode(texts, cap=None, eos=None, rejection=None)
+    assert encoded is not None
+    lengths, ids = encoded
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    assert lengths.tolist() == [len(row) for row in stock]
+    assert ids.tolist() == [token for row in stock for token in row]
+    if add_bos:
+        assert native.encode(texts, cap=None, eos=None, rejection=None, special=True) is None
 
 
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch, capsys):
@@ -398,6 +430,7 @@ def test_a_piece_past_the_scratch_cap_encodes_only_that_row_the_stock_way(librar
         return stock_rows(lengths, ids, texts, rows, cap, eos)
 
     monkeypatch.setattr(native, "_stock_rows", check_stock_rows)
+    caplog.clear()  # the logger may be at INFO already (test_vlm_preprocessing sets the root level on import)
     with caplog.at_level("INFO", logger=native_bpe.__name__):
         lengths, ids = native.encode(batch, None, None, None)
     assert caplog.messages.count("The stock tokenizer encodes 1 of this batch's rows") == 1

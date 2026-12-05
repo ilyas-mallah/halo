@@ -1,4 +1,4 @@
-"""Builds a native byte level BPE encoder from the active tokenizer configuration."""
+"""Builds a native byte level BPE encoder for the Tekken split grammar from the active tokenizer configuration."""
 
 import atexit
 import contextlib

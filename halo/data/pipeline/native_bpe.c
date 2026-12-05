@@ -443,8 +443,7 @@ static void *encode_ranges(void *arg) {
             if (start == end || !is_valid(range->valid, row))
                 continue;
             const uint8_t *text = range->text;
-            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos,
-                                        range->out + total);
+            int32_t length = encode_row(work->model, scratch, text + start, text + end, work->cap, work->eos, range->out + total);
             if (length < 0) {
                 range->refused[range->n_refused++] = (RefusedRow){(int32_t)i, (int32_t)range->kept};
             } else if (length > 0) {
