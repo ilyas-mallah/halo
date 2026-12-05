@@ -172,6 +172,23 @@ def test_the_hugging_face_load_takes_the_header_and_ends_as_the_stock_load_does(
     assert tokenizer(_TEXTS)["input_ids"] == reference(_TEXTS)["input_ids"]
 
 
+def test_everything_else_a_tokenizer_answers_is_the_stock_answer(stock, tmp_path):
+    folder = _folder(stock, tmp_path)
+    reference, tokenizer = _load(folder, lazy=False), _load(folder)
+    texts = [t for t in _TEXTS if t][:8]
+    for name in ("vocab_size", "all_special_ids", "all_special_tokens", "special_tokens_map", "pad_token_id"):
+        assert getattr(tokenizer, name) == getattr(reference, name), name
+    assert tokenizer.added_tokens_decoder == reference.added_tokens_decoder
+    assert tokenizer.get_vocab() == reference.get_vocab()
+    call = {"padding": True, "truncation": True, "max_length": 7}
+    assert tokenizer(texts, **call) == reference(texts, **call)
+    assert tokenizer(texts) == reference(texts)  # a call without them sets the same state on both
+    ids = reference(texts)["input_ids"]
+    assert tokenizer.batch_decode(ids) == reference.batch_decode(ids)
+    assert tokenizer.convert_ids_to_tokens(ids[0]) == reference.convert_ids_to_tokens(ids[0])
+    assert tokenizer.backend_tokenizer.to_str() == reference.backend_tokenizer.to_str()
+
+
 def test_a_lazy_backend_is_not_read_for_a_class_that_loads_more_than_the_file(stock, tmp_path, monkeypatch):
     folder = _folder(stock, tmp_path)
     config = json.loads((folder / "tokenizer_config.json").read_text())
@@ -184,6 +201,7 @@ def test_a_lazy_backend_is_not_read_for_a_class_that_loads_more_than_the_file(st
     monkeypatch.setenv("HALO_TOK_LAZY_BACKEND", "0")
     assert native_bpe.lazy_tokenizer_object(str(folder)) is None
     monkeypatch.delenv("HALO_TOK_LAZY_BACKEND")
+    assert native_bpe.lazy_tokenizer_object(str(folder)) is not None, "on unless turned off"
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     assert native_bpe.lazy_tokenizer_object(str(folder)) is None, "no encoder, nothing to spare the parse of"
     assert native_bpe.lazy_tokenizer_object(str(tmp_path / "absent")) is None
