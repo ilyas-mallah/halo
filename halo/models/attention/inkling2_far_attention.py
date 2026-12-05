@@ -1,25 +1,6 @@
 """Far keys of Inkling 2's full attention layers, run on a plain causal flash kernel beside the FlexAttention call.
 
-A full layer's relative logits reach ``rel_extent`` keys back and are zero past it. Every key at a distance of
-``rel_extent`` or more therefore scores ``scale * q.k`` with no bias, which a causal flash kernel computes with no
-``score_mod`` and no captured tensor. The layer splits in two:
-
-* the **near** keys (distance below ``rel_extent``) stay on the FlexAttention call, whose block mask now carries the
-  window the sliding layers already use, and which returns its output and its softmax normalizer;
-* the **far** keys form one causal triangle after a shift of ``rel_extent``: query ``i`` of ``q[rel_extent:]`` sees keys
-  ``j <= i`` of ``k[:-rel_extent]``, which is key ``j`` at distance ``rel_extent + i - j`` of the original query.
-
-The two parts and the sink (one extra logit per query, value zero) meet in three normalizers. With ``near`` and ``far``
-the log-sum-exps of the two parts and ``z`` the sink logit, ``total = logaddexp(near, far, z)`` and the output is
-``exp(near - total) * near_out + exp(far - total) * far_out``; the sink takes the rest.
-
-The backward needs no output of the far part. A flash backward computes ``P = exp(S - lse)`` and ``D = rowsum(dO * O)``,
-so handed the merged output and the merged normalizer it produces the gradients of the far scores under the softmax of
-all three groups, exactly. The near part gets ``exp(near - total) * dO`` and the normalizer gradient
-``exp(near - total) * (dO.near_out - D)``; the sink logit gets ``-exp(z - total) * D``.
-
-Only rows that are one document with no padding take this path (`far_split_plan`): a packed row would need a varlen
-kernel per document. Anything else keeps the whole triangle on FlexAttention, and says so once.
+The far keys run on a plain causal flash kernel; the near keys stay on FlexAttention; ``_NearFarMerge`` joins them.
 """
 
 from __future__ import annotations
@@ -166,9 +147,32 @@ def far_split_plan(
 
 
 class _NearFarMerge(torch.autograd.Function):
-    """``near_out``/``near_lse`` from FlexAttention over the near keys, ``query``/``key``/``value`` ``[batch, heads,
-    length, head_dim]``, ``sinks`` ``[batch, heads, length, 1]``. Returns the merged attention ``[batch, length, heads,
-    head_dim]``, token-major, as the attention interface hands it on."""
+    """A full layer's relative logits reach ``rel_extent`` keys back and are zero past it. Every key at a distance of
+    ``rel_extent`` or more therefore scores ``scale * q.k`` with no bias, which a causal flash kernel computes with
+    no ``score_mod`` and no captured tensor. The layer splits in two:
+
+    * the **near** keys (distance below ``rel_extent``) stay on the FlexAttention call, whose block mask now carries
+      the window the sliding layers already use, and which returns its output and its softmax normalizer;
+    * the **far** keys form one causal triangle after a shift of ``rel_extent``: query ``i`` of ``q[rel_extent:]``
+      sees keys ``j <= i`` of ``k[:-rel_extent]``, which is key ``j`` at distance ``rel_extent + i - j`` of the
+      original query.
+
+    The two parts and the sink (one extra logit per query, value zero) meet in three normalizers. With ``near`` and
+    ``far`` the log-sum-exps of the two parts and ``z`` the sink logit, ``total = logaddexp(near, far, z)`` and the
+    output is ``exp(near - total) * near_out + exp(far - total) * far_out``; the sink takes the rest.
+
+    The backward needs no output of the far part. A flash backward computes ``P = exp(S - lse)`` and
+    ``D = rowsum(dO * O)``, so handed the merged output and the merged normalizer it produces the gradients of the far
+    scores under the softmax of all three groups, exactly. The near part gets ``exp(near - total) * dO`` and the normalizer
+    gradient ``exp(near - total) * (dO.near_out - D)``; the sink logit gets ``-exp(z - total) * D``.
+
+    Only rows that are one document with no padding take this path (`far_split_plan`): a packed row would need a
+    varlen kernel per document. Anything else keeps the whole triangle on FlexAttention, and says so once.
+
+    ``near_out``/``near_lse`` from FlexAttention over the near keys, ``query``/``key``/``value`` ``[batch, heads,
+    length, head_dim]``, ``sinks`` ``[batch, heads, length, 1]``. Returns the merged attention ``[batch, length,
+    heads, head_dim]``, token-major, as the attention interface hands it on.
+    """
 
     @staticmethod
     def forward(ctx, near_out, near_lse, query, key, value, sinks, scale, extent, kernel):

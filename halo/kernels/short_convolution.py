@@ -1,13 +1,7 @@
 """Inkling 2's short convolutions as one kernel each, from the padding mask to the residual: the causal window of
-width ``K`` summed in fp32 with each tap zeroed where it reaches into an earlier document, the unmasked input's
-residual added, the output scale applied and the cast back to the run dtype, with its own backward. The chain they
-replace pads, transposes, upcasts, convolves, removes the leaked taps after the fact and downcasts, and the dynamic
-variant materializes a ``[batch, length, heads, head_dim, K]`` window plane first.
-
-One kernel serves a packed row and a row holding one document: a tap at lag ``l`` reaches into an earlier document
-exactly where the output token's position is below ``l``, so a single-document row's positions, its own index, keep
-every tap inside the window.
-"""
+width ``K`` summed in fp32 with each tap zeroed where it reaches into an earlier document, the residual added, the
+output scale applied and the cast back, with its own backward. One kernel serves a packed row and a one document
+row: see ``fused_short_convolution`` for the tap rule."""
 
 from __future__ import annotations
 
@@ -481,7 +475,9 @@ def fused_short_convolution(
     """``((causal_conv1d_fn(masked states, weight) + states.float()) / math.sqrt(K + 1)).to(states.dtype)`` as one
     kernel: ``states`` ``[1, length, width]``, ``weight`` ``[width, K]`` indexed by lag, ``positions`` one document
     position per token and ``padding`` one keep flag per token or None. Each tap is dropped where it reaches into the
-    previous document."""
+    previous document: a tap at lag ``l`` reaches into an earlier document exactly where the output token's position is
+    below ``l``, so a one document row's positions, its own index, keep every tap inside the window. The chain this
+    replaces pads, transposes, upcasts, convolves, removes the leaked taps after the fact and downcasts."""
     _require_states(states, positions, padding)
     if weight.dim() != 2 or weight.shape[0] != states.shape[2]:
         raise ValueError(
