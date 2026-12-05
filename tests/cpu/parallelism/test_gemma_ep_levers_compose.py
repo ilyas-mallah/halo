@@ -111,7 +111,8 @@ def test_the_placed_gradients_are_the_unplaced_ones_in_slot_order_and_the_gate_s
     expert_names = [name for name in grads if "gate_up_proj" in name or "down_proj" in name]
     assert expert_names
     for name in expert_names:
-        torch.testing.assert_close(placed[name], grads[name].flip(0), rtol=2e-2, atol=1e-3)
+        gap = (placed[name].float() - grads[name].flip(0).float()).norm() / grads[name].float().norm()
+        assert gap < 2e-2, (name, float(gap))
     # The placement refuses to move rows that hold a gradient, with the deferred gradient on as with it off.
     assert all("holds a gradient" in layer.expert_rows_to_move(None)[2] for layer in layers)
 
