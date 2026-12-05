@@ -31,7 +31,8 @@ def _inputs(batch=2, prompt_len=3, completion_len=4):
 
 def _trainer_and_wrapped(*, scheduled_on_module):
     """``self.model`` is the unwrapped module the callback writes to; the DDP-style wrapper has no ``min_log_prob``."""
-    unwrapped = types.SimpleNamespace()
+    # Eval-shaped: the step reads the unpadded row spans of a training model only, so this stays padded.
+    unwrapped = types.SimpleNamespace(training=False)
     wrapped = types.SimpleNamespace(module=unwrapped)
     me = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
     me.model = unwrapped
