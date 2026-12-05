@@ -51,7 +51,8 @@ description: >-
   HALO_EP_RECOMPUTE_EXPERT_ACT=auto (the default) saves the expert GLU's two halves and not its output for
   backward, which runs the GLU kernel again where the down projection's weight gradient reads it. The placement
   step turns it on, on every layer, only where the gate would otherwise refuse the point or hold under 5 GiB of
-  room, and logs the decision and why. Outputs and gradients are bit for bit the stock ones.
+  room, and logs the decision and why. Outputs and gradients are bitwise equal to the stock ones on the CPU tests; the
+  GPU equality is not tested, and two GPU launches of one tree differ in the 4th digit of the printed loss.
 
   gpt-oss scores its loss inside Liger's own training forward, so the supervised row gather is bound there:
   halo/model_loading/liger/cross_entropy.py wraps the delegated loss and hands it only the rows that carry a
@@ -62,13 +63,15 @@ description: >-
   copy.
 
   On Hopper, AdamWBF16 steps up to 256 tensors a launch instead of one (HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0
-  turns it off), bit for bit the per tensor launches; a launch that fails logs a warning and steps single from
-  then on. The expert bias fold (HALO_EP_FOLD_EXPERT_BIAS) and the expert layout selector (HALO_EP_LAYOUT) are in
-  the code and off by default. The data path carries the compiled raw text encoder carved to the o200k grammar
+  turns it off), equal to the per tensor launches on the CPU tests and on two H200 cases; a launch that fails logs a warning and steps single from
+  then on. The expert bias fold (HALO_EP_FOLD_EXPERT_BIAS), the expert layout selector (HALO_EP_LAYOUT) and a
+  quack varlen GEMM hybrid for the expert FFN (HALO_EP_QUACK_GEMM) are in the code and off by default; the quack
+  hybrid is not used. The data path carries the compiled raw text encoder carved to the o200k grammar
   with its in process packer, which the SFT row does not reach.
 
-  The command below sets only HALO_EP_PLACEMENT_WARMUP, because the code reads 0 (placement off) when it is
-  unset. Every other lever above is on by default and has its own env to switch it off.
+  The command below sets HALO_EP_PLACEMENT_WARMUP, because the code reads 0 (placement off) when it is unset, and
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, a launch setting of the allocator that lowers reserved memory
+  at 4096x5 (see the notes). Every other lever above is on by default and has its own env to switch it off.
 
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
@@ -89,7 +92,7 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "HALO_EP_PLACEMENT_WARMUP=4 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2"  # ONE command that reproduces your result; the window is needed because the code default is 0
+  command: "HALO_EP_PLACEMENT_WARMUP=4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2"  # ONE command that reproduces your result; the window is needed because the code default is 0, the allocator setting reaches both sides
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep8.yaml"
   gpus: 8           # the row's EP8 layout: one node, one GPU per rank
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -214,13 +217,24 @@ notes: >-          # free form: anything else the judges should know
   and recompute 0.405 GiB per 1,024 tokens a rank, 80 percent of the measured savings), HALO_EP_RECOMPUTE_EXPERT_ACT=auto,
   the Hopper AdamW many tensor launch, the fused linear cross entropy and the supervised row gather. Off by default and
   in the code: the expert layout selector HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383), the
-  expert bias fold HALO_EP_FOLD_EXPERT_BIAS, the ZeRO-2 shard group HALO_FSDP2_LAYERS_PER_UNIT and the slot table cache.
+  expert bias fold HALO_EP_FOLD_EXPERT_BIAS, the quack hybrid HALO_EP_QUACK_GEMM (it fell back to the stock kernels on
+  the Modal image), the ZeRO-2 shard group HALO_FSDP2_LAYERS_PER_UNIT and the slot table cache.
   Placement stays off until HALO_EP_PLACEMENT_WARMUP names a window, which the command sets to 4.
 
+  Allocator setting in the run line: the command sets PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. The compare
+  driver passes its own process environment to every launch of both sides, so the base side runs under it too, and it
+  is a difference in how the run is launched, not a change of any file or config key of the base. Measured on Modal 8x
+  H200 at 4096x5, one launch each, LPT plus the recompute: 14,003.47 tokens/s/GPU and 117.7 GiB reserved without it,
+  14,008.96 tokens/s/GPU and 102.2 GiB reserved with it (peak allocated 98.1 GiB in both). No base launch under it has
+  been measured.
+
   Not bit identical to the base: the placement (the grouped GEMM and the combine sum a different row set per expert
-  slot), the fused linear cross entropy and the row gather (the loss values move). Bit for bit the stock step: the
-  expert activation recompute, the Hopper AdamW launch and the expert bias fold. The full list of differences is in
-  competition/SUBMISSION.md. The quack kernels are not used.
+  slot), the fused linear cross entropy and the row gather (the loss values move). Bitwise equal to the stock step on
+  the CPU tests: the expert activation recompute and the Hopper AdamW launch; the GPU equality of the recompute is not
+  tested, and two GPU launches of one tree differ in the 4th digit of the printed loss. The expert bias fold (off by
+  default) passed its GPU parity test, 6 of 6 equal checks on one H200. The full list of differences is in
+  competition/SUBMISSION.md. The quack kernels are present in the code, off by default (HALO_EP_QUACK_GEMM=off) and not
+  used; quack-kernels is Apache-2.0 if it is ever turned on.
 
   Provenance: the diff against base_commit also carries the entry's compiled encoder carved to the o200k grammar, its
   in process packer and one pass artifact write, and the data source changes behind them. The SFT row bakes its data
@@ -232,10 +246,11 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   so it admits a point it prices under 95 percent of the card, about 21,300 tokens a rank on the H200 with the LPT
   credit and 23,600 with the recompute too, and a second model or a different card needs its own numbers rather than a
   new table. The four warm-up steps it counts cost launch time that sits outside the measured window. The recompute
-  costs one extra GLU pass a layer, about 0.6 percent of a step by estimate, not measured. The credits come from one
-  launch at 8192x2, and 4096x5 was measured only with LPT and the recompute together. The bias fold has no device
-  number and its GPU parity test has not been run. The data path changes are measured on the CPU rows only. Measured
-  on H200 at 8 GPUs only.
+  costs one extra GLU pass a layer, 0.62 percent of a step at 8192x2 on one launch each (13,300.01 against 13,383.18
+  tokens/s/GPU), inside the spread of two launches of one arm. The credits come from one
+  launch at 8192x2, and 4096x5 was measured only with LPT and the recompute together. The bias fold is off by default
+  and has no step rate on a device; its GPU parity test passed 6 of 6 on one H200. The data path changes are measured on the CPU rows only. The allocator
+  setting was measured with the head only, never with the base side. Measured on H200 at 8 GPUs only.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
