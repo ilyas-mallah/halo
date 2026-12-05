@@ -94,12 +94,13 @@ def _worker(rank: int, out_dir: str, stack: bool) -> None:
 
     model = _tiny_model()
     ep.finalize_expert_assignment(model.config.num_local_experts)
-    with patch.object(grad_sync, "reduce_grad_async", counting_async):
-        for layer in model.model.layers:
-            wrapped = EPMistral4MoELayer(layer.mlp, ep)
-            layer.add_module("mlp", wrapped)
-            wrapped._use_grouped_mm = True
-            wrapped._expert_kernels_warmed = True
+    # The hook looks the launcher up when it fires, so the count stays on for the whole run.
+    patch.object(grad_sync, "reduce_grad_async", counting_async).start()
+    for layer in model.model.layers:
+        wrapped = EPMistral4MoELayer(layer.mlp, ep)
+        layer.add_module("mlp", wrapped)
+        wrapped._use_grouped_mm = True
+        wrapped._expert_kernels_warmed = True
     experts = [p for layer in model.model.layers for _, p in layer.mlp.expert_named_params()]
     marked = mark_ep_expert_masters(model)
     if stack:
