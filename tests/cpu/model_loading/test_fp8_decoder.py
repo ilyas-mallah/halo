@@ -216,6 +216,18 @@ def test_naming_every_role_splits_every_converted_projection_and_an_empty_list_s
     assert _split_names(model) == [set(), set()]
 
 
+def test_the_delayed_choice_reaches_every_converted_projection_and_is_off_by_default():
+    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.0016, outlier_delayed=True)
+    attention, mlp = model.model.layers[1].self_attn, model.model.layers[1].mlp
+    assert all(getattr(owner, name).outlier_delayed for owner, name in ((attention, "q_proj"), (mlp, "gate_proj")))
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.0016)
+    assert not model.model.layers[1].self_attn.q_proj.outlier_delayed
+    assert SFTScriptArguments.__dataclass_fields__["sft_fp8_outlier_delayed"].default is False
+
+
 def test_roles_apply_to_the_kv_projections_selected_by_name():
     config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)

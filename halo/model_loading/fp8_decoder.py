@@ -45,13 +45,15 @@ def install_fp8_linears(
     share_activation_cast: bool = False,
     outlier_share: float = 0.0,
     outlier_roles: Sequence[str] = OUTLIER_SPLIT_PROJECTIONS,
+    outlier_delayed: bool = False,
     exact_projections: Sequence[str] = (),
 ) -> int:
     """Retype the requested projections and return their count. The first and last blocks are opt-in.
 
     ``outlier_share`` is the share of each projection's contraction whose channels multiply in BF16 inside an FP8
-    call, for the projections ``outlier_roles`` names; the others convert without a split. ``exact_projections``
-    names projections that stay BF16 in every block.
+    call, for the projections ``outlier_roles`` names; the others convert without a split. ``outlier_delayed`` has a
+    split call after a projection's first choose its channels from the previous call's column abs-maxes.
+    ``exact_projections`` names projections that stay BF16 in every block.
     """
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
@@ -124,6 +126,7 @@ def install_fp8_linears(
             use_kv_cost=use_kv_cost,
             shared_activation=shared.get(linear),
             outlier_share=outlier_share if linear in split else 0.0,
+            outlier_delayed=outlier_delayed,
         )
     return len(projections)
 

@@ -18,13 +18,18 @@ _CAST_SIGNATURE = {
     "deq_ptr": "*fp32",
     "used_amax_ptr": "*fp32",
     "keep_ptr": "*fp32",
+    "slot_ptr": "*i32",
+    "colmax_ptr": "*fp32",
+    "compact_ptr": "*bf16",
     "rows": "i32",
     "cols": "i32",
+    "kslots": "i32",
     "TRACK": "constexpr",
     "WRITE_ROW": "constexpr",
     "WRITE_T": "constexpr",
     "SAVE_AMAX": "constexpr",
     "MASKED": "constexpr",
+    "SLOTS": "constexpr",
     "BR": "constexpr",
     "BC": "constexpr",
 }
@@ -35,16 +40,17 @@ def _state(tensor):
 
 
 @pytest.mark.parametrize(
-    ("track", "write_row", "write_t", "save_amax", "masked"),
+    ("track", "write_row", "write_t", "save_amax", "masked", "slots"),
     [
-        (True, True, True, False, False),
-        (True, True, False, True, False),
-        (False, True, False, False, False),
-        (False, False, True, False, False),
-        (False, True, False, False, True),
+        (True, True, True, False, False, False),
+        (True, True, False, True, False, False),
+        (False, True, False, False, False, False),
+        (False, False, True, False, False, False),
+        (False, True, False, False, True, False),
+        (False, True, False, False, False, True),
     ],
 )
-def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_amax, masked):
+def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_amax, masked, slots):
     source = ASTSource(
         fp8_cast._cast_kernel,
         _CAST_SIGNATURE,
@@ -54,6 +60,7 @@ def test_the_cast_kernel_compiles_without_a_gpu(track, write_row, write_t, save_
             "WRITE_T": write_t,
             "SAVE_AMAX": save_amax,
             "MASKED": masked,
+            "SLOTS": slots,
             "BR": fp8_cast.BLOCK_ROWS,
             "BC": fp8_cast.BLOCK_COLS,
         },
@@ -69,6 +76,24 @@ def test_the_abs_max_kernel_compiles_without_a_gpu():
         {"BLOCK": fp8_cast.AMAX_CHUNK},
     )
     assert triton.compile(source, target=_TARGET).asm["ptx"]
+
+
+@pytest.mark.parametrize("block", [16, 4096, 16384])
+def test_the_choice_kernel_compiles_without_a_gpu(block):
+    source = ASTSource(
+        fp8_cast._choose_kernel,
+        {
+            "cols_ptr": "*fp32",
+            "slot_ptr": "*i32",
+            "index_ptr": "*i64",
+            "rest_ptr": "*fp32",
+            "width": "i32",
+            "count": "i32",
+            "BLOCK": "constexpr",
+        },
+        {"BLOCK": block},
+    )
+    assert triton.compile(source, target=_TARGET).asm["ptx"].count(".visible .entry") == 1
 
 
 def test_the_column_abs_max_kernel_compiles_without_a_gpu():
@@ -232,6 +257,70 @@ def test_the_eager_masked_cast_zeroes_a_kept_out_column_even_where_it_is_not_fin
     x = torch.tensor([[1.0, float("inf")], [2.0, float("nan")]], dtype=torch.bfloat16)
     row, _, _ = fp8_cast.cast(x, torch.tensor(2.0), keep=torch.tensor([1.0, 0.0]))
     assert torch.equal(row[:, 1].float(), torch.zeros(2))
+
+
+def _columns(width=12, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.rand(2, width, generator=generator) + 0.01
+
+
+def test_the_choice_takes_the_largest_products_in_slot_order_and_clears_what_it_read():
+    columns = _columns()
+    columns[0, 3], columns[1, 3] = 50.0, 2.0
+    columns[0, 9], columns[1, 9] = 3.0, 20.0
+    before = columns.clone()
+    slots, index, rest = fp8_cast.take_outliers(columns, 2, fused=False)
+    assert index.tolist() == [3, 9] and index.dtype == torch.int64
+    assert slots.tolist() == [-1, -1, -1, 0, -1, -1, -1, -1, -1, 1, -1, -1] and slots.dtype == torch.int32
+    left = torch.tensor([c for c in range(12) if c not in (3, 9)])
+    assert torch.equal(rest, torch.stack([before[0, left].max(), before[1, left].max()]))
+    assert not columns.any()
+
+
+def test_equal_scores_choose_the_lowest_channel_first_so_the_choice_is_the_same_on_every_device():
+    columns = torch.ones(2, 10)
+    slots, index, rest = fp8_cast.take_outliers(columns, 3, fused=False)
+    assert index.tolist() == [0, 1, 2] and slots[:4].tolist() == [0, 1, 2, -1]
+    assert rest.tolist() == [1.0, 1.0]
+
+
+def test_a_choice_of_all_but_one_channel_leaves_that_channels_abs_max_as_the_rest():
+    columns = _columns(width=5)
+    _, index, rest = fp8_cast.take_outliers(columns.clone(), 4, fused=False)
+    (left,) = sorted(set(range(5)) - set(index.tolist()))
+    assert rest.tolist() == pytest.approx([float(columns[0, left]), float(columns[1, left])])
+
+
+def test_the_split_cast_copies_the_chosen_channels_exactly_zeroes_them_and_measures_every_column():
+    generator = torch.Generator().manual_seed(2)
+    x = (torch.randn(20, 12, generator=generator) * 3).bfloat16()
+    index = torch.tensor([7, 2], dtype=torch.int64)
+    slots = torch.full((12,), -1, dtype=torch.int32)
+    slots[index] = torch.arange(2, dtype=torch.int32)
+    colmax = torch.full((12,), 0.5)
+    amax = torch.tensor(float(x.abs().amax()))
+    row, deq, compact = fp8_cast.cast_split(x, amax, slots, index, colmax)
+    assert torch.equal(compact, x[:, index]) and compact.dtype == torch.bfloat16
+    assert not row[:, index].float().any() and row.dtype == fp8_cast.FP8_DTYPE
+    plain, _, plain_deq = fp8_cast.cast(x, amax, extended=False)
+    keep = torch.ones(12, dtype=torch.bool).index_fill_(0, index, False)
+    assert torch.equal(row[:, keep].float(), plain[:, keep].float()) and torch.equal(deq, plain_deq)
+    assert torch.equal(colmax, torch.maximum(torch.full((12,), 0.5), x.abs().amax(dim=0).float()))
+
+
+_DELAYED_MARKER = "FP8_DELAYED_FINDINGS:"
+_DELAYED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.fp8_split_reference import delayed_findings
+print({_DELAYED_MARKER!r} + "|".join(delayed_findings()))
+"""
+
+
+def test_the_choice_and_the_split_cast_launches_agree_with_their_eager_twins_under_the_interpreter():
+    """The one launch that chooses and clears, and the cast that measures and copies, against the torch code a CPU run
+    takes, in a fresh process."""
+    assert probe_findings(_DELAYED_PROBE, _DELAYED_MARKER) == []
 
 
 if __name__ == "__main__":
