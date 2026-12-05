@@ -32,6 +32,7 @@ typedef struct {
     const uint8_t *classes;
     Merge *merges;
     size_t merge_mask;
+    int merge_shift; /* 64 - log2 of the merge table's size: the table slot is the top bits of one multiply */
     Word *words; /* whole piece lookup, only when the model skips merges for known words */
     size_t word_mask;
     const uint8_t *spellings;
@@ -64,6 +65,9 @@ static size_t mix(uint64_t key) {
     key ^= key >> 31;
     key *= UINT64_C(0x9e3779b97f4a7c15);
     return (size_t)(key ^ key >> 29);
+}
+static size_t merge_slot(const Model *model, uint64_t key) {
+    return (size_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> model->merge_shift);
 }
 static uint64_t load64(const uint8_t *at) {
     uint64_t value;
@@ -144,6 +148,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
     }
     size_t merge_size = table_size((size_t)n[MERGE_COUNT]);
     model->merge_mask = merge_size - 1;
+    model->merge_shift = 64 - __builtin_ctzll(merge_size);
     model->merges = malloc(merge_size * sizeof(Merge));
     if (!model->merges)
         goto fail;
@@ -163,7 +168,7 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
     memset(model->merges, -1, merge_size * sizeof(Merge)); /* rank -1 marks a free slot */
     for (int64_t rank = 0; rank < n[MERGE_COUNT]; ++rank) {
         uint64_t key = pair_key(merges[3 * rank], merges[3 * rank + 1]);
-        size_t slot = mix(key) & model->merge_mask;
+        size_t slot = merge_slot(model, key);
         while (model->merges[slot].rank >= 0 && model->merges[slot].key != key)
             slot = (slot + 1) & model->merge_mask;
         model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]}; /* a repeated pair: its last rank */
@@ -223,7 +228,7 @@ static void link(const Model *model, Symbol *symbol, const Symbol *symbols) {
     if (symbol->next < 0)
         return;
     uint64_t key = pair_key(symbol->id, symbols[symbol->next].id);
-    for (size_t slot = mix(key) & model->merge_mask;; slot = (slot + 1) & model->merge_mask) {
+    for (size_t slot = merge_slot(model, key);; slot = (slot + 1) & model->merge_mask) {
         const Merge *merge = &model->merges[slot];
         if (merge->rank < 0)
             return;
