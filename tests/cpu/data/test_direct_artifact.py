@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 
 import numpy as np
 import pyarrow as pa
@@ -147,8 +148,6 @@ def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path)
 def test_a_worker_two_forks_down_waits_out_a_slow_window_before_it(tmp_path):
     """A worker that is not the root's child (the workers are a tree of forks) waits past a thousand spins for the window
     before it without taking the root's absence for the root's death."""
-    import threading
-
     shared = direct_artifact._Shared(3)
     threading.Timer(0.5, lambda: shared.ends.__setitem__(2, 77)).start()
     try:
