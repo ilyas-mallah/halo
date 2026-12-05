@@ -21,11 +21,6 @@ from tests.cpu.data.test_native_bpe import _O200K, _TEXTS, _tokenizer
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
 
-@pytest.fixture(autouse=True)
-def lazy_on(monkeypatch):
-    monkeypatch.setenv("HALO_TOK_LAZY_BACKEND", "1")
-
-
 @pytest.fixture(scope="module")
 def stock():
     backend = _tokenizer(_O200K, True)
@@ -206,8 +201,7 @@ def test_a_lazy_backend_is_not_read_for_a_class_that_loads_more_than_the_file(st
     monkeypatch.setenv("HALO_TOK_LAZY_BACKEND", "0")
     assert native_bpe.lazy_tokenizer_object(str(folder)) is None
     monkeypatch.delenv("HALO_TOK_LAZY_BACKEND")
-    assert native_bpe.lazy_tokenizer_object(str(folder)) is None, "off unless asked for"
-    monkeypatch.setenv("HALO_TOK_LAZY_BACKEND", "1")
+    assert native_bpe.lazy_tokenizer_object(str(folder)) is not None, "on unless turned off"
     monkeypatch.setenv(native_bpe.LIBRARY_ENV, "0")
     assert native_bpe.lazy_tokenizer_object(str(folder)) is None, "no encoder, nothing to spare the parse of"
     assert native_bpe.lazy_tokenizer_object(str(tmp_path / "absent")) is None
