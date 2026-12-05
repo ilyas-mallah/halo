@@ -64,6 +64,7 @@ from halo.kernels.softcapped_swiglu import (
 )
 from halo.kernels.unfused_kernels import FusedKernel, is_kernel_fused, resolve_unfused_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_message_read import form_messages_in_call, shared_message_read, shares_the_read
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -434,6 +435,14 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     return weights.transpose(-1, -2) @ stacked_states
 
 
+def _message_read_forward(self, block_states, partial_block_states, loop_layer_idx):
+    """:func:`_message_attention_residual_forward`, or under the shared read the pass's normed stack, which each looped
+    layer forms its own messages from inside its checkpoint (see ``inkling2_message_read``)."""
+    if shares_the_read(block_states):
+        return shared_message_read(self, block_states, partial_block_states)
+    return _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx)
+
+
 def _relative_distance_forward(upstream):
     """Without a cache, every layer's distance is ``arange(q)[:, None] - arange(q)[None, :]``, which the model builds
     as two dense int64 ``[q_len, q_len]`` matrices held through the decoder loop (16 GiB at 32,768 tokens) while
@@ -504,6 +513,7 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
+            args, kwargs = form_messages_in_call(self, args, kwargs)
             body = _DECODER_BODIES.get(type(self).__name__, lambda self, *a, **k: upstream(self, *a, **k))
             return body(self, *args, **kwargs)
         finally:
@@ -603,8 +613,10 @@ def _dynamic_short_convolution_forward(upstream):
         if cache is None and kwargs.get("seq_idx") is None and is_kernel_fused("dynamic_short_convolution"):
             # ``static_weight`` is stored by lag and the projection writes its taps by lag too, so the kernel reads
             # both planes as they are laid out. The eager chain below reuses the plane rather than projecting again.
-            plane = self.weight_proj(dynamic_input).float().view(
-                hidden_states.shape[0], hidden_states.shape[1], self.num_heads, self.conv_kernel_size
+            plane = (
+                self.weight_proj(dynamic_input)
+                .float()
+                .view(hidden_states.shape[0], hidden_states.shape[1], self.num_heads, self.conv_kernel_size)
             )
             if supports_fused_dynamic_short_convolution(hidden_states, self.static_weight.t(), plane[0]):
                 return fused_dynamic_short_convolution(
@@ -630,9 +642,7 @@ def _dynamic_short_convolution_forward(upstream):
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
         if plane is None:
-            plane = self.weight_proj(dynamic_input).float().view(
-                batch_size, seq_len, self.num_heads, kernel_size
-            )
+            plane = self.weight_proj(dynamic_input).float().view(batch_size, seq_len, self.num_heads, kernel_size)
         dynamic_weights = plane.unsqueeze(3)
         weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
         # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
@@ -914,7 +924,7 @@ def apply_inkling2_patches() -> None:
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
-    if message_residual.forward is not _message_attention_residual_forward:
+    if message_residual.forward is not _message_read_forward:
         verify_upstream_parameters(
             message_residual.forward,
             ("self", "block_states", "partial_block_states", "loop_layer_idx"),
@@ -926,8 +936,8 @@ def apply_inkling2_patches() -> None:
         "Inkling2Loop",
         ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
     )
-    if message_residual.forward is not _message_attention_residual_forward:
-        patch_layer_forward(message_residual, _message_attention_residual_forward)
+    if message_residual.forward is not _message_read_forward:
+        patch_layer_forward(message_residual, _message_read_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
