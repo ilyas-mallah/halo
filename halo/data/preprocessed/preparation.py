@@ -152,9 +152,10 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize_packed(split_data, tokenizer_or_processor, config, split)
+        rows = tokenize_packed(split_data, tokenizer_or_processor, config, split, direct_output_dir)
         if rows is not None:  # packed inside its map, the two stages below have run
             tokenized[split] = rows
+            written = direct_output_dir is not None and direct_artifact.holds(direct_output_dir, split)
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:

@@ -87,7 +87,7 @@ the default.
   `python -m halo.data.pipeline.native_bpe REPO@REVISION` and `python -m halo.data.pipeline.parquet_pages` are optional
   tools that fill one ahead of a run. `HALO_NATIVE_BPE_LIBRARY=0` and `HALO_PARQUET_PAGES=0` turn each off.
 - **Packed artifact write:** a packed text bake writes its Arrow file from the pack workers themselves, with no
-  cache files to join and no copy by `save_to_disk`. `HALO_DIRECT_ARTIFACT=0` packs and saves the stock way.
+  shard files to join and no copy by `save_to_disk`. `HALO_DIRECT_ARTIFACT=0` packs and saves the stock way.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.

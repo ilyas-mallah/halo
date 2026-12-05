@@ -15,11 +15,12 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 from collections.abc import Callable
 
 import numpy as np
 import pyarrow as pa
-from datasets import Dataset, Features
+from datasets import Dataset, DatasetInfo, Features
 from datasets.arrow_writer import ArrowWriter
 from datasets.fingerprint import Hasher
 from datasets.table import MemoryMappedTable
@@ -37,7 +38,7 @@ _STATE_KEYS = ("_fingerprint", "_format_columns", "_format_kwargs", "_format_typ
 # What ``pa.RecordBatchStreamWriter.close`` ends a stream with: the continuation marker and a zero metadata length.
 _END_OF_STREAM = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 _PROBE_ROWS = 8
-_SLOT_WORDS = 3  # the next window to claim, the abort flag, the workers done
+_SLOT_WORDS = 4  # the next window to claim, the abort flag, the workers done, the checksum of the schema
 
 
 class DirectArtifactRefused(Exception):
@@ -139,12 +140,13 @@ def _worker(
 
 class _Pool:
     """The workers as a tree of forks. Forking from a process that holds a bake's memory copies its page tables, about
-    30 ms each on a 1.7 GB heap, so sixteen forks in a row would put the last worker 0.5 s into a half second pack. Each
-    worker forks its share of the others before it packs: a process of ``share`` workers forks one of half its share
-    and keeps the rest, and so on down, so that the last starts after about log2 of the count in forks."""
+    30 ms each on a 1.7 GB heap, so sixteen forks in a row would put the last worker 0.5 s into the stage. Each worker
+    forks its share of the others before it works: a process of ``share`` workers forks one of half its share and keeps
+    the rest, and so on down, so that the last starts after about log2 of the count in forks. ``work(index)`` is run
+    once in each worker, the indices 0 to ``workers - 1`` each given to one."""
 
-    def __init__(self, shared: _Shared, windows: int, pack_window, schema: pa.Schema, fd: int) -> None:
-        self.shared, self.windows, self.pack_window, self.schema, self.fd = shared, windows, pack_window, schema, fd
+    def __init__(self, shared: _Shared, work: Callable[[int], None]) -> None:
+        self.shared, self.work = shared, work
         self.children: list[int] = []
         self.claim = multiprocessing.get_context("fork").Lock()
         self.root = os.getpid()
@@ -153,20 +155,20 @@ class _Pool:
         """The root's children, whose shares add to ``workers``: half of it, half of the rest, down to one."""
         sys.stdout.flush()
         sys.stderr.flush()
-        rest = workers
+        first, rest = 0, workers
         while rest:
             share = (rest + 1) // 2
-            self.children.append(self._fork(share))
-            rest -= share
+            self.children.append(self._fork(share, first))
+            first, rest = first + share, rest - share
 
-    def _fork(self, share: int) -> int:
+    def _fork(self, share: int, first: int) -> int:
         pid = os.fork()
         if pid == 0:
-            self._run(share)
+            self._run(share, first)
         return pid
 
-    def _run(self, share: int) -> None:
-        """In a forked child, never returns: forks its share, packs, then waits for the processes it forked."""
+    def _run(self, share: int, first: int) -> None:
+        """In a forked child, never returns: forks its share, works, then waits for the processes it forked."""
         status, children = 0, []
         try:
             with contextlib.suppress(Exception):  # the kernel stops the tree whatever happens to its root
@@ -174,9 +176,9 @@ class _Pool:
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             while share > 1:
                 half = share // 2
-                children.append(self._fork(half))
+                children.append(self._fork(half, first + share - half))
                 share -= half
-            _worker(self.shared, self.claim, self.windows, self.pack_window, self.schema, self.fd, self.root)
+            self.work(first)
             with self.claim:
                 self.shared.control[2] += 1
         except DirectArtifactRefused:
@@ -190,6 +192,21 @@ class _Pool:
         with contextlib.suppress(Exception):
             sys.stderr.flush()
         os._exit(status)
+
+    def await_done(self, workers: int) -> bool:
+        """True once ``workers`` have counted themselves done, False when one failed or a child was killed."""
+        shared = self.shared
+        while not shared.control[1]:
+            if shared.control[2] >= workers:
+                return True
+            for pid in list(self.children):
+                done, code = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    self.children.remove(pid)
+                    if code:  # killed from outside, so it stopped nothing itself
+                        shared.control[1] = 1
+            time.sleep(0.0005)
+        return False
 
     def wait(self, children: list[int]) -> int:
         """Waits for ``children``, each by its own pid (the process that builds the encoder ahead is not ours to reap);
@@ -218,23 +235,17 @@ def _reap(children: list[int]) -> None:
 def _run_workers(workers: int, windows: int, pack_window, schema: pa.Schema, fd: int, shared: _Shared) -> None:
     """Returns when every worker has written its last window, not when the last has exited: a process that held two
     gigabytes takes tens of milliseconds to unmap them, which a thread reaps behind the caller."""
-    pool = _Pool(shared, windows, pack_window, schema, fd)
+    pool = _Pool(shared, lambda _: _worker(shared, pool.claim, windows, pack_window, schema, fd, pool.root))
+    _run_pool(pool, workers)
+
+
+def _run_pool(pool: _Pool, workers: int) -> None:
     complete = False
     try:
         pool.start(workers)
-        while not shared.control[1]:
-            if shared.control[2] >= workers:
-                complete = True
-                break
-            for pid in list(pool.children):
-                done, code = os.waitpid(pid, os.WNOHANG)
-                if done:
-                    pool.children.remove(pid)
-                    if code:  # killed from outside, so it stopped nothing itself
-                        shared.control[1] = 1
-            time.sleep(0.0005)
+        complete = pool.await_done(workers)
     except BaseException:
-        shared.control[1] = 1
+        pool.shared.control[1] = 1
         raise
     finally:
         if complete:
@@ -336,6 +347,117 @@ def pack_into_artifact(
         output_all_columns=source_format["output_all_columns"],
         **source_format["format_kwargs"],
     )
+    _save_sidecars(split_dir, packed)
+    with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
+        json.dump({"splits": [split]}, handle)
+    logger.info(f"{label} completed")
+    return packed
+
+
+def holds(output_dir: str, split: str) -> bool:
+    """Whether :func:`pages_into_artifact` or :func:`pack_into_artifact` left ``split`` complete in ``output_dir``."""
+    return os.path.isfile(os.path.join(output_dir, split, "state.json")) and os.path.isfile(
+        os.path.join(output_dir, "dataset_dict.json")
+    )
+
+
+def pages_into_artifact(
+    run: Callable[[dict], pa.Table],
+    works: list[dict],
+    beside: Callable[[], bool] | None,
+    output_dir: str,
+    *,
+    split: str,
+    key: str,
+    operation: str,
+) -> Dataset:
+    """The page map's rows, written as ``DatasetDict({split: rows}).save_to_disk(output_dir)`` would: each of the
+    ``works`` runs ``run`` in a forked worker, as the page map's shard writers do, and writes its table at the end of
+    the one before it in the artifact's Arrow stream. No shard file, no join and no ``save_to_disk`` copy are left.
+    The workers are forked by a child that holds the tree's root, so that ``beside`` runs here while they work; False
+    from it, or a failed worker, removes the output and raises :class:`DirectArtifactRefused`."""
+    count = len(works)
+    split_dir = os.path.join(output_dir, split)
+    data_path = os.path.join(split_dir, DATA_FILE)
+    label = f"[{operation}] Main (rank {get_global_rank()})"
+    logger.info(f"{label}...")
+    os.makedirs(split_dir)
+    fd = os.open(data_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    shared = _Shared(count)
+    pid = -1
+    try:
+
+        def work(index: int) -> None:
+            table = run({name: [value] for name, value in works[index].items()})
+            features = Features.from_arrow_schema(table.schema)
+            if not features.arrow_schema.equals(table.schema):
+                raise DirectArtifactRefused(
+                    f"the rows' schema {table.schema} does not round trip through the features"
+                )
+            checksum = zlib.crc32(table.schema.remove_metadata().serialize().to_pybytes()) + 1
+            messages = _serialize(table, table.schema)
+            size = sum(message.size for message in messages)
+            if index == 0:
+                head = _stream_head(features)
+                _write_all(fd, head, 0)
+                shared.control[3] = checksum
+                start = len(head)
+            else:
+                start = _await_end(shared, index, pool.root)
+                if shared.control[3] != checksum:
+                    raise DirectArtifactRefused("the workers' tables have different schemas")
+            shared.ends[index + 1] = start + size + 1
+            for message in messages:
+                _write_all(fd, message, start)
+                start += message.size
+
+        pool = _Pool(shared, work)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if not (pid := os.fork()):
+            status = 1
+            try:
+                pool.root = os.getpid()
+                with contextlib.suppress(Exception):
+                    ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+                pool.start(count)
+                status = 0 if pool.await_done(count) else 1
+            except BaseException:
+                traceback.print_exc()
+            finally:  # the workers are done, or stopped by the kernel with their root
+                os._exit(status)
+        try:
+            kept = beside is None or beside()
+        except BaseException:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pid = -1
+            raise
+        if not kept:
+            os.kill(pid, signal.SIGKILL)
+        failed = os.waitpid(pid, 0)[1]
+        pid = -1
+        if failed or not kept:
+            raise DirectArtifactRefused(
+                "a page worker failed" if kept else "the check that ran beside the map refused it"
+            )
+        _write_all(fd, _END_OF_STREAM, int(shared.ends[count]) - 1)
+        os.close(fd)
+        fd = -1
+        table = MemoryMappedTable.from_file(data_path)
+        if not table.num_rows:
+            raise DirectArtifactRefused("the pages gave no row")
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        shutil.rmtree(split_dir, ignore_errors=True)
+        raise
+    finally:
+        shared.close()
+    features = Features.from_arrow_schema(table.schema)
+    packed = Dataset(
+        table, info=DatasetInfo(features=features), fingerprint=Hasher.hash((key, split, "direct-pages-1"))
+    ).with_format(columns=table.column_names)
     _save_sidecars(split_dir, packed)
     with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
         json.dump({"splits": [split]}, handle)
