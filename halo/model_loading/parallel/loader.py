@@ -243,7 +243,7 @@ def _dispatch_model_loading(
         if is_global_main_process():
             logger.info(f"Model loaded with EP+CP (ep={pc.ep_size}, cp={pc.cp_size})")
         return model
-    if pc.has_ep_group:
+    if pc.has_ep_group or (pc.ep1_lazy_load and wraps_experts):
         model = load_ep_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
         if is_global_main_process():
             logger.info(
