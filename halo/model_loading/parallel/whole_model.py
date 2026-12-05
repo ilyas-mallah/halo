@@ -19,6 +19,7 @@ from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.model_loading.liger.fused_modules import warm_liger_role_kernels
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
 from halo.model_loading.parallel.keyed_init import build_keyed_model
@@ -194,14 +195,15 @@ def _warm_frozen_bank_kernels(model: torch.nn.Module) -> None:
 
 
 def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> None:
-    """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels and the fused dequant of frozen expert
-    banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
-    join and raises on every rank."""
+    """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels, the Liger role kernels and the fused dequant
+    of frozen expert banks, joined. A failed FA4 or Liger warm-up only warns, and that rank compiles at first use; any
+    other failure reaches the join and raises on every rank."""
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),
         partial(warm_inkling2_relative_flex_kernels, model, dtype=dtype),
         partial(warm_masked_matmul_kernels, model, dtype=dtype),
+        partial(warm_liger_role_kernels, model, dtype=dtype),
         partial(_warm_frozen_bank_kernels, model),
     )
 

@@ -1,14 +1,19 @@
-"""Role class factories and forwards a Liger family spec swaps in, applied to a modeling module or a built model."""
+"""Role class factories and forwards a Liger family spec swaps in, applied to a modeling module or a built model, and
+the load-time launch of the kernels those roles run."""
 
 from __future__ import annotations
 
 import functools
+import logging
+import math
+import sys
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
 import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
+from liger_kernel.ops import LigerRMSNormFunction
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
@@ -16,6 +21,9 @@ from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -27,6 +35,11 @@ _GLU_MUL_ATTR = "_halo_glu_mul"
 # Liger's two spellings of the gated-MLP flag; a non-delegating spec offers the first, a delegating one
 # whichever upstream declares. The kernel follows the module's own activation, not the spelling.
 GLU_FLAGS = ("swiglu", "geglu")
+
+# Triton keys a launch on whether each integer argument is a multiple of 16, and the norm and rotary kernels take a token
+# count, so the warm-up runs one count of each kind. The GLU kernel takes none.
+_WARM_TOKEN_COUNTS = (2048, 2049)
+_WARM_GLU_ROWS = 16
 
 # The gates `fla`'s fused gated norm implements. Its kernel dispatches on the string with no else
 # branch, so a value it does not know applies no gate at all.
@@ -262,3 +275,107 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
         model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+
+
+def _norm_backward_row_counts(sm_count: int) -> list[int]:
+    """One token count per way the norm backward's two integer arguments, the count and the rows each of the
+    ``sm_count`` programs loops over, can be a multiple of 16 or not."""
+    found: dict[tuple[bool, bool], int] = {}
+    for rows in range(2, 32 * sm_count):
+        found.setdefault((rows % 16 == 0, math.ceil(rows / sm_count) % 16 == 0), rows)
+    return sorted(found.values())
+
+
+def _launch_norm(device, width, offset, casting_mode, in_place, row_mode, eps, dtype, weight_dtype) -> None:
+    for rows in _norm_backward_row_counts(torch.cuda.get_device_properties(device).multi_processor_count):
+        x = torch.randn(rows, width, device=device, dtype=dtype, requires_grad=True)
+        weight = torch.zeros(width, device=device, dtype=weight_dtype, requires_grad=True)
+        out = LigerRMSNormFunction.apply(x, weight, eps, offset, casting_mode, in_place, row_mode)
+        out.backward(torch.ones_like(out))
+
+
+def _launch_glu(device, width, combine, dtype) -> None:
+    gate = torch.randn(_WARM_GLU_ROWS, width, device=device, dtype=dtype, requires_grad=True)
+    up = torch.randn(_WARM_GLU_ROWS, width, device=device, dtype=dtype, requires_grad=True)
+    out = combine(gate, up)
+    out.backward(torch.ones_like(out))
+
+
+def _launch_rope(device, heads, kv_heads, head_dim, dtype) -> None:
+    """On the layout the attention hands the kernel, a transposed view of ``[1, tokens, heads, head_dim]``."""
+    for tokens in _WARM_TOKEN_COUNTS:
+        q_base = torch.randn(1, tokens, heads, head_dim, device=device, dtype=dtype, requires_grad=True)
+        k_base = torch.randn(1, tokens, kv_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
+        cos, sin = (torch.randn(1, tokens, head_dim, device=device, dtype=dtype) for _ in range(2))
+        q, k = liger_rotary_pos_emb((q_base * 1.0).transpose(1, 2), (k_base * 1.0).transpose(1, 2), cos, sin)
+        torch.autograd.backward([q, k], [torch.ones_like(q), torch.ones_like(k)])
+
+
+def _runs_on_cuda(device: torch.device) -> bool:
+    return device.type == "cuda"
+
+
+def _liger_launch_layouts(model: nn.Module) -> dict[str, dict[tuple, tuple]]:
+    """Per kernel, the distinct launch layouts of the roles ``model`` carries (the key), each with what a launch also
+    takes: ``{"norm": ..., "glu": ..., "rope": ...}``."""
+    layouts: dict[str, dict[tuple, tuple]] = {"norm": {}, "glu": {}, "rope": {}}
+    for module in model.modules():
+        if getattr(type(module), _PATCHED_MARKER, None) == "rms_norm" and hasattr(module, "casting_mode"):
+            weight = module.weight
+            key = (
+                weight.device,
+                weight.shape[-1],
+                module.offset,
+                module.casting_mode,
+                module.in_place,
+                module.row_mode,
+            )
+            layouts["norm"].setdefault(key, (module.variance_epsilon, set()))[1].add(weight.dtype)
+        elif getattr(module, _GLU_MUL_ATTR, None) is not None and hasattr(module, "gate_proj"):
+            layouts["glu"].setdefault(
+                (module.gate_proj.weight.device, module.gate_proj.out_features, getattr(module, _GLU_MUL_ATTR)), ()
+            )
+        elif getattr(sys.modules.get(type(module).__module__), "apply_rotary_pos_emb", None) is liger_rotary_pos_emb:
+            config = getattr(module, "config", None)
+            heads, kv_heads = (
+                getattr(config, "num_attention_heads", None),
+                getattr(config, "num_key_value_heads", None),
+            )
+            if hasattr(module, "q_proj") and hasattr(module, "head_dim") and heads and kv_heads:
+                layouts["rope"].setdefault((module.q_proj.weight.device, heads, kv_heads, module.head_dim), ())
+    return layouts
+
+
+def warm_liger_role_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
+    """Launch, forward and backward, each Liger role kernel ``model`` runs once per layout, with the run's activation
+    ``dtype``, so no step compiles one. Rank-local; the caller fences it. A model on no GPU is warned about and left to
+    stock, and a launch that fails warns and compiles at first use."""
+    layouts = _liger_launch_layouts(model)
+    devices = {key[0] for kernel in layouts.values() for key in kernel}
+    if not devices:
+        return
+    off_gpu = sorted(str(device) for device in devices if not _runs_on_cuda(device))
+    if off_gpu and is_global_main_process():
+        logger.warning(f"Liger role kernels are not warmed on {', '.join(off_gpu)}: they launch on CUDA only.")
+    launches: list[Callable[[], None]] = []
+    for (device, *norm_key), (eps, weight_dtypes) in layouts["norm"].items():
+        launches += [
+            functools.partial(_launch_norm, device, *norm_key, eps, dtype, weight_dtype)
+            for weight_dtype in sorted({dtype, *weight_dtypes}, key=str)
+            if _runs_on_cuda(device)
+        ]
+    launches += [
+        functools.partial(_launch_glu, device, width, combine, dtype)
+        for device, width, combine in layouts["glu"]
+        if _runs_on_cuda(device)
+    ]
+    launches += [functools.partial(_launch_rope, *key, dtype) for key in layouts["rope"] if _runs_on_cuda(key[0])]
+    with torch.inference_mode(False), torch.enable_grad():
+        for launch in launches:
+            try:
+                launch()
+            except Exception as error:  # noqa: BLE001 - a failed warm-up costs the compile at first use, not the run
+                if is_global_main_process():
+                    logger.warning(
+                        f"Liger kernel warm-up {launch.func.__name__} failed ({error}); it compiles at first use."
+                    )
