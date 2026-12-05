@@ -58,11 +58,13 @@ _RECOMPUTE_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (83.4 - 75.3) / 16
 
 
 def _head_reserved_bytes(
-    tokens: int, total: int, fused_head: bool, *, lpt: bool = False, recompute: bool = False
+    tokens: int, total: int, fused_head: bool, *, lpt: bool = False, recompute: bool = False, held_bytes: int = 0
 ) -> int:
     """The head reserved peak a point holding ``tokens`` per rank is held to, in bytes: the line above for its
     allocated peak (less the fused head's saving when the run scores through it, the LPT table's when ``lpt`` and the
-    expert activation recompute's when ``recompute``), plus the allocator's share of ``total`` above it. Every shape at
+    expert activation recompute's when ``recompute``), plus ``held_bytes`` the layers keep that the line never held
+    (the quack hybrid path's interleaved weights, priced whole with no safety credit), plus the allocator's share of
+    ``total`` above it. Every shape at
     the same tokens per rank gets the same number, which is what makes the fit a function of the point rather than a
     lookup of the judged one."""
     per_1k = _HEAD_GIB_PER_1K_TOKENS - (_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS if fused_head else 0.0)
@@ -70,7 +72,7 @@ def _head_reserved_bytes(
     per_1k -= _RECOMPUTE_SAVED_GIB_PER_1K_TOKENS if recompute else 0.0
     per_1k -= max(0.0, float(os.environ.get(ENV_GATE_CREDIT, "0")))
     allocated = (_HEAD_FIXED_GIB + per_1k * tokens / 1024) * _GIB
-    return int(allocated) + total * _RESERVE_SHARE_PERCENT // 100
+    return int(allocated) + max(0, held_bytes) + total * _RESERVE_SHARE_PERCENT // 100
 
 
 def placement_memory_plan(
@@ -84,10 +86,12 @@ def placement_memory_plan(
     fused_head: bool = False,
     lpt: bool = False,
     recompute: bool = False,
+    held_bytes: int = 0,
 ) -> tuple[bool, int, int]:
     """Return admission, predicted device pressure and its limit in bytes for GPT-OSS 20B EP8. ``fused_head`` says
-    the run scores through Liger's fused linear cross entropy, ``lpt`` that the table is fitted by ``place_lpt`` and
-    ``recompute`` that the layers recompute the expert GLU output in backward."""
+    the run scores through Liger's fused linear cross entropy, ``lpt`` that the table is fitted by ``place_lpt``,
+    ``recompute`` that the layers recompute the expert GLU output in backward and ``held_bytes`` what the active quack
+    hybrid layers hold for backward on top of the head (:meth:`EPGptOssMoELayer.expert_quack_saved_bytes`)."""
     limit = total * 95 // 100
     if min(width, rows, total) <= 0:
         return False, 0, limit
@@ -95,7 +99,7 @@ def placement_memory_plan(
     # below; reserve slack reached 22.3 GiB. A point the line prices at or over the 95 percent limit refuses, which on
     # the 8x H200 row with the fused head is every point past about 19,000 tokens a rank, 4096x5 and 32768x1 among them. A refusal keeps
     # the contiguous layout, so it costs the placement's gain and never the launch.
-    bound = _head_reserved_bytes(width * rows, total, fused_head, lpt=lpt, recompute=recompute)
+    bound = _head_reserved_bytes(width * rows, total, fused_head, lpt=lpt, recompute=recompute, held_bytes=held_bytes)
     predicted = max(bound, peak_reserved) + external + exchange
     return predicted < limit, predicted, limit
 

@@ -23,6 +23,7 @@ Each variable's row in the [configuration reference](../reference/configuration-
 | `HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR` | unset, `0`, `1` | unset (many tensors a launch on sm_90) | many tensors per AdamW launch on Hopper | `0` for the control |
 | `HALO_ADAMW_BF16_MULTI_TENSOR` | unset, `0` | unset | `0` steps one tensor per launch on every GPU, Blackwell too | not used by an arm |
 | `HALO_EP_SLOT_TABLE_CACHE` | unset, `0`, `1` | unset (copy on every `slot_ids` call, the head) | copy the placement slot table to each device once | `1` |
+| `HALO_EP_QUACK_GEMM` | `off`, `hybrid`, `auto` | `off` | expert FFN on quack 0.6.4 varlen GEMMs, gate and up bias, clamp and GLU fused in the forward epilogue | `hybrid` on the quack arm |
 | `HALO_EP_FOLD_EXPERT_BIAS` | `0`, `1` | off (in the head) | expert bias folded into the packed GLU and the unpermute | `1` |
 | `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True` | unset | allocator setting on both sides, no code | the allocator arm only |
 
@@ -34,12 +35,13 @@ Notes on the rows.
 - `HALO_EP_LAYOUT=ep1` and `ep1z3` run without placement: placement skips a layer at `ep_size` 1, so `HALO_EP_PLACEMENT_WARMUP=4` stays on the run line for every side as in the layout report.
 - Hopper AdamW: `(9, 0)` is in the capability set and the lift is on. A many tensor launch that raises logs a warning and steps single from then on.
 - `HALO_EP_SLOT_TABLE_CACHE` and the layer graph decision function come from `gptoss-host-bound`. The layer graph module (`halo/runtime/layer_graphs.py`) is not wired into any layer and has no switch.
+- `HALO_EP_QUACK_GEMM=hybrid` and the recompute: the recompute takes precedence. Where it is on (`HALO_EP_RECOMPUTE_EXPERT_ACT=1` at build, or `auto` turning it on at the placement step) the hybrid path stays off on every rank and rank 0 logs a WARNING naming the rule. The hybrid layer holds its own interleaved weight copy (132.7 MB a layer, 3.19 GB over 24 layers): the placement gate adds it whole to its head line while the path is active and adds nothing when it is off, so a point that needs the recompute's credit runs the recompute without quack.
+- `HALO_EP_QUACK_GEMM=hybrid` needs a warm quack at the first forward of each layer (the first rank of a node compiles, the others load the cache, three agreed rounds). A missing quack or a failed compile on any rank logs one ERROR from rank 0 and every rank keeps `F.grouped_mm`.
 - `HALO_LOSS_ROWS_GATHER=auto` is the head's behaviour plus one log line per call site.
 
 ## Not in this branch
 
 | Branch | Why |
 | --- | --- |
-| `gptoss-quack-hybrid` | local only (worktree `/gptoss-quack2`), not on origin, no push result |
 | `gptoss-hopper-adamw` 497447a2 | the same patch as `5cb6a208` on `gptoss-host-bound`, taken through that merge |
 | `gptoss-ep8-copies`, `kh1-gptoss`, `gptoss-producer-pad` | not asked for |

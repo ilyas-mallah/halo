@@ -129,6 +129,12 @@ def _recomputes_expert_act(layer: object) -> bool:
     return bool(getattr(layer, "_recompute_expert_act", False)) and layer.expert_act_recompute_blocker() is None  # type: ignore[attr-defined]
 
 
+def _quack_saved_bytes(layer: object) -> int:
+    """What ``layer``'s active quack hybrid path holds for backward beyond the default path, 0 when it is off."""
+    saved = getattr(layer, "expert_quack_saved_bytes", None)
+    return 0 if saved is None else saved()
+
+
 def _can_recompute_expert_act(layer: object) -> bool:
     """Whether ``layer`` has the expert activation recompute to turn on and nothing in its way."""
     blocker = getattr(layer, "expert_act_recompute_blocker", None)
@@ -734,6 +740,7 @@ class DistributedTrainerMixin(
             fused_head=fused_loss_applied(self.model.config),
             lpt=placement_fit() == "lpt",
             recompute=bool(layers) and all(_recomputes_expert_act(layer) for layer in layers),
+            held_bytes=sum(_quack_saved_bytes(layer) for layer in layers),
         )
 
     def _finish_expert_placement_warmup(self, ep_config: EPConfig) -> None:
@@ -760,6 +767,14 @@ class DistributedTrainerMixin(
                 os.environ.get(ENV_RECOMPUTE_EXPERT_ACT, "unset, auto"),
                 recompute,
             )
+            quack_bytes = sum(_quack_saved_bytes(layer) for layer in layers)
+            if quack_bytes or any(getattr(layer, "_quack_gemm_mode", "off") != "off" for layer in layers):
+                logger.warning(
+                    "Quack hybrid expert GEMMs: %s, %.2f GiB of interleaved weights held for backward, added to the "
+                    "placement gate's head line",
+                    "ACTIVE" if quack_bytes else "off (the recompute took precedence or a rank could not run it)",
+                    quack_bytes / _GIB,
+                )
         if predicted and torch.cuda.is_available():
             self._ep_placement_peak_plan = predicted, limit
         if engage:

@@ -46,6 +46,13 @@ def _announce_once(key: str, message: str) -> None:
 # Quack outcomes already logged: every layer reaches the same one, so one line per run says it.
 _logged_quack_outcomes: set[str] = set()
 
+# The rule between the two memory levers: the hybrid layer saves the GLU output itself (the down GEMM's input, written
+# by the gate and up epilogue), so it has nothing to recompute. Where the recompute is on, it keeps the layer and the
+# hybrid path stays off.
+_QUACK_SUPERSEDED = (
+    "HALO_EP_RECOMPUTE_EXPERT_ACT is on, and the expert activation recompute takes precedence over quack"
+)
+
 
 class EPGptOssMoELayer(EPMoELayerBase):
     HF_MODULE_NAMES = ("GptOssMLP",)
@@ -60,6 +67,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
     # ``HALO_EP_QUACK_GEMM`` read when the layer is built; active once the first warm-up agreed on every rank.
     _quack_gemm_mode = "off"
     _quack_active = False
+    _quack_active_before_recompute = False
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
@@ -229,13 +237,19 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return None
 
     def enable_expert_act_recompute(self) -> None:
-        """Turn the recompute on for the next forward, which warms the expert kernels again through the new path."""
+        """Turn the recompute on for the next forward, which warms the expert kernels again through the new path. It
+        takes precedence over the quack hybrid path: that path is off from here (its re-warm agrees on every rank and
+        logs why), which is also what the placement gate prices when it credits the recompute."""
         self._recompute_expert_act = True
+        self._quack_active_before_recompute = self._quack_active
+        self._quack_active = False
         self._expert_kernels_warmed = False
 
     def disable_expert_act_recompute(self) -> None:
-        """Undo :meth:`enable_expert_act_recompute` before any forward has used it."""
+        """Undo :meth:`enable_expert_act_recompute` before any forward has used it. The kernels warm again at the next
+        forward, which agrees on the quack hybrid path again."""
         self._recompute_expert_act = False
+        self._quack_active = self._quack_active_before_recompute
 
     def _recompute_expert_act_applies(self) -> bool:
         """Whether this layer runs the recompute, with one rank 0 line saying so or why it does not."""
@@ -303,6 +317,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Why this layer cannot take the quack path (a fact of its configuration, alike on every rank), or None."""
         if self.expert_tp_size > 1 or not hasattr(self, "gate_proj_gmm"):
             return "it needs the grouped layout at expert_tp_size 1"
+        if self._recompute_expert_act and self.expert_act_recompute_blocker() is None:
+            return _QUACK_SUPERSEDED
         lowp = getattr(self, "_lowp", None)
         if lowp is not None and lowp.enabled:
             return "expert low precision is on"
@@ -320,6 +336,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if reason is None and self._quack_gemm_mode == "auto":
             reason = validated_environment(device)
         return reason
+
+    def expert_quack_saved_bytes(self) -> int:
+        """What the active hybrid path holds for backward on top of the default path: this layer's interleaved weight
+        copy ``[E, hidden, 2 x width]``, kept to the backward (132.7 MB a layer, 3.19 GB over 24 at 4 experts a rank).
+        0 while the path is off, since the weight is then never built. The placement gate adds it to its head line."""
+        if not self._quack_active:
+            return 0
+        gate = self.gate_proj_gmm
+        return 2 * gate.numel() * gate.element_size()
 
     def _prepare_expert_backend(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
         """COLLECTIVE (a few all-reduces, once per layer) when ``HALO_EP_QUACK_GEMM`` is not ``off``. The first rank of
@@ -353,7 +378,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if active:
             level = logging.WARNING
             outcome = f"{mode}: expert GEMMs run on quack (fused gate+up epilogue, plain varlen backward)"
-        elif self._quack_gemm_mode == "auto" and reason is not None:
+        elif reason == _QUACK_SUPERSEDED or (self._quack_gemm_mode == "auto" and reason is not None):
             level, outcome = logging.WARNING, f"{mode} keeps the default expert GEMMs: {reason}"
         else:
             why = reason or "a quack kernel failed on at least one rank, see that rank's log"
