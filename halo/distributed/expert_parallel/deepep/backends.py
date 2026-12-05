@@ -33,6 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.log import warn_once
+from halo.models.startup_warm import BackgroundWarm, deep_ep_import_enabled, start_background_warm
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
 
@@ -53,6 +54,16 @@ def deep_ep() -> ModuleType:
     import deep_ep  # noqa: PLC0415 — optional native extension; importing it runs cuInit
 
     return deep_ep
+
+
+def prefetch_deep_ep() -> BackgroundWarm | None:
+    """Imports DeepEP on a background thread, so the import runs beside the tokenizer and config work that precede the
+    model build, where the first dispatcher imports it in line. DeepEP's nvcc JIT does not run at import: it builds
+    each kernel at its first dispatch, for the arena's capacity. A failed import warns here and raises again, with
+    the install note, at the dispatcher's own call. ``HALO_STARTUP_DEEPEP_IMPORT=0`` skips it."""
+    if not deep_ep_import_enabled():
+        return None
+    return start_background_warm("DeepEP import", [("import deep_ep", lambda: deep_ep())])
 
 
 def deep_ep_available() -> bool:
