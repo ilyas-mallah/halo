@@ -163,3 +163,18 @@ int64_t native_pack_write(int fd, const int32_t *const *units, const int32_t *le
     free(stage);
     return rc;
 }
+
+/* The documents of the bins of one plan copied in the plan's order straight into a shared file mapping: bin b's ids go to byte
+ * `bin_pos[b]` from `dest`, the mapping's start. The pages are the file's own, so no write call and no staging buffer. */
+void native_pack_copy(char *dest, const int32_t *const *units, const int32_t *lengths, const int32_t *order,
+                      const int32_t *bin_units, int64_t bins, const int64_t *bin_pos) {
+    int64_t k = 0;
+    for (int64_t bin = 0; bin < bins; ++bin) {
+        int32_t *out = (int32_t *)(dest + bin_pos[bin]);
+        for (int32_t u = 0; u < bin_units[bin]; ++u, ++k) {
+            int32_t unit = order[k];
+            memcpy(out, units[unit], (size_t)lengths[unit] * sizeof(int32_t));
+            out += lengths[unit];
+        }
+    }
+}
