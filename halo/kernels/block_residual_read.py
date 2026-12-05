@@ -33,7 +33,7 @@ _UNROLL = 3
 # stages one ``[queries, hidden]`` row per group instead of per token.
 _FORWARD_TOKENS = 1
 _BACKWARD_TOKENS = 2
-_NUM_WARPS = 8
+_NUM_WARPS = 4
 
 
 @functools.cache
