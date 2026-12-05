@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Offline GRPO's selective checkpoint runs on a step whose retained set the allocator can hold, the stock layer
-checkpoint on every other, and every rank takes the same one. The prediction is the last stock step's peak scaled by
-tokens plus ``retained_bytes_per_token`` for every layer and token; a micro-batch that runs padded, a reentrant checkpoint
+checkpoint on every other, and every rank takes the same one. The prediction is the last stock step's peak (its
+activation part scaled by tokens) plus ``retained_bytes_per_token`` for every layer and token; a micro-batch that runs padded, a reentrant checkpoint
 and a run the unpadded step does not serve keep the stock function."""
 
 import contextlib
@@ -31,8 +31,8 @@ from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 LAYERS = 52
 PER_TOKEN = 132_224
 DEVICE = int(139.81 * GIB)
-# The head's stock step at 4096x8: 88.8 GiB peak over 40 GiB of weights and optimizer state, 92 GiB reserved.
-STOCK = StockStep(tokens=5000, persistent=40 * GIB, peak=int(88.8 * GIB), reserved_peak=92 * GIB, non_torch=GIB)
+# The head's stock step at 4096x8: 88.8 GiB peak over 40 GiB of weights and optimizer state, 15 GiB of them gradients.
+STOCK = StockStep(tokens=5000, persistent=40 * GIB, floor=55 * GIB, peak=int(88.8 * GIB), non_torch=GIB)
 
 
 class _Allocator:
@@ -83,7 +83,7 @@ def _no_collective(monkeypatch, peers_unfit=0, peers_tokens=0):
 
     def rank_max(values):
         seen.append(list(values))
-        return [max(values[0], peers_unfit), max(values[1], peers_tokens)]
+        return [max(values[0], peers_unfit), max(values[1], peers_tokens), values[2]]
 
     monkeypatch.setattr(budget_module, "rank_max", rank_max)
     return seen
@@ -97,17 +97,18 @@ def test_a_step_fits_when_the_scaled_stock_peak_and_the_retained_set_are_inside_
     predicted, limit = budget.predicted_peak(5000)
     # The step's own 88.8 GiB with the 32.0 GiB its 52 layers keep (132,224 B a token a layer, 5,000 tokens).
     assert predicted == pytest.approx(STOCK.peak + LAYERS * PER_TOKEN * 5000, rel=1e-6)
-    assert limit == (int(DEVICE * BUDGET_FRACTION) - STOCK.non_torch) * STOCK.peak // STOCK.reserved_peak
+    assert limit == int(DEVICE * BUDGET_FRACTION) - STOCK.non_torch, "no reserved-to-allocated scaling"
     assert not budget.fits(8000)[0], "51 GiB of retained set on top of the stock peak is past the card"
 
 
 def test_the_stock_activation_peak_scales_with_the_tokens_up_but_never_down():
     budget = _budget()
-    stock_activation = STOCK.peak - STOCK.persistent
+    gradients, activations = STOCK.floor - STOCK.persistent, STOCK.peak - STOCK.floor
+    held = budget.reader.allocated() + gradients
     bigger, _ = budget.predicted_peak(6000)
-    assert bigger == budget.reader.allocated() + int(stock_activation * 1.2) + LAYERS * PER_TOKEN * 6000
+    assert bigger == held + int(activations * 1.2) + LAYERS * PER_TOKEN * 6000
     smaller, _ = budget.predicted_peak(2000)
-    assert smaller == budget.reader.allocated() + stock_activation + LAYERS * PER_TOKEN * 2000
+    assert smaller == held + activations + LAYERS * PER_TOKEN * 2000
 
 
 def test_a_forced_low_budget_falls_back_to_the_stock_checkpoint(monkeypatch):
@@ -116,7 +117,7 @@ def test_a_forced_low_budget_falls_back_to_the_stock_checkpoint(monkeypatch):
     assert roomy.choose(2584) and roomy.selective
     tight = _budget(total=int(100 * GIB))
     assert not tight.choose(2584) and not tight.selective
-    assert seen == [[0, 2584], [1, 2584]], "one all-reduce a step, of the verdict and the tokens"
+    assert seen == [[0, 2584, 0], [1, 2584, 0]], "one all-reduce a step, of the verdict, the tokens and the fault flag"
 
 
 def test_the_first_step_runs_stock_and_a_measured_bound_lets_it_run_selectively(monkeypatch):
@@ -124,6 +125,21 @@ def test_the_first_step_runs_stock_and_a_measured_bound_lets_it_run_selectively(
     assert not _budget(stock=None).choose(2584), "no stock step to read yet"
     bounded = _budget(stock=None, total=None, max_tokens=4000)
     assert bounded.choose(4000) and not bounded.choose(4001)
+
+
+def test_a_missing_stock_reading_cannot_hold_the_gate_on_stock_past_the_second_step(monkeypatch):
+    """Step 1 has no reading by construction and step 2 reads step 1's. A rank that still has none at step 3 raises on every
+    rank, through the one all-reduce, as the whole run would otherwise stay stock with one line in the log."""
+    seen = _no_collective(monkeypatch)
+    budget = _budget(stock=None)
+    assert not budget.choose(2584) and not budget.choose(2584)
+    assert [values[2] for values in seen] == [0, 0]
+    monkeypatch.setattr(budget_module, "rank_max", lambda values: [values[0], values[1], values[2]])
+    with pytest.raises(RuntimeError, match="no stock step has been read by step 3"):
+        budget.choose(2584)
+    bounded = _budget(stock=None, total=None, max_tokens=4000)
+    for _ in range(4):
+        assert bounded.choose(4000), "a hand-set bound needs no reading"
 
 
 def test_a_step_with_no_count_takes_the_stock_checkpoint_without_a_collective(monkeypatch):
@@ -139,7 +155,7 @@ def test_every_rank_takes_the_choice_of_the_one_that_does_not_fit(monkeypatch):
     assert verdicts == [0, 1]
     chosen = []
     for rank, verdict in zip(ranks, verdicts, strict=True):
-        monkeypatch.setattr(budget_module, "rank_max", lambda values: [max(verdicts), max(values[1], 2900)])
+        monkeypatch.setattr(budget_module, "rank_max", lambda values: [max(verdicts), max(values[1], 2900), 0])
         chosen.append(rank.choose(2584))
     assert chosen == [False, False]
     assert ranks[0].selective == ranks[1].selective
@@ -203,22 +219,38 @@ def test_a_reentrant_checkpoint_keeps_the_stock_function_and_the_run_says_so(mon
 
 def test_the_callback_reads_the_allocator_around_a_step_and_keeps_the_last_stock_step(monkeypatch):
     _no_collective(monkeypatch)
-    allocator = _Allocator(allocated=40 * GIB, peak=70 * GIB, reserved_peak=75 * GIB, non_torch=2 * GIB)
+    allocator = _Allocator(allocated=40 * GIB, peak=70 * GIB, non_torch=2 * GIB)
     budget = _budget(stock=None, allocator=allocator)
     budget.on_step_begin(None, None, None)
     assert allocator.resets == 1
     budget.choose(3000)  # no stock step read yet: this step runs stock
+    allocator.values["allocated"] = 55 * GIB  # the gradients are held when the backward ends
     budget.on_pre_optimizer_step(None, None, None)
-    assert budget.stock == StockStep(3000, 40 * GIB, 70 * GIB, 75 * GIB, 2 * GIB)
+    budget.on_step_end(None, None, None)
+    assert budget.stock == StockStep(3000, 40 * GIB, 55 * GIB, 70 * GIB, 2 * GIB)
 
     allocator.values.update(allocated=44 * GIB, peak=90 * GIB)
     budget.on_step_begin(None, None, None)
     assert budget.choose(3000), (
-        "the 30 GiB activation peak read, 44 GiB held now and 19 GiB retained fit a 139.81 GiB card"
+        "the 15 GiB activation peak read, 44 GiB held now, 15 GiB of gradients and 19 GiB retained fit a 139.81 GiB card"
     )
     allocator.values["peak"] = 95 * GIB
     budget.on_pre_optimizer_step(None, None, None)
-    assert budget.stock == StockStep(3000, 40 * GIB, 70 * GIB, 75 * GIB, 2 * GIB), "a selective step is no reference"
+    budget.on_step_end(None, None, None)
+    assert budget.stock == StockStep(3000, 40 * GIB, 55 * GIB, 70 * GIB, 2 * GIB), "a selective step is no reference"
+    assert budget.history == [(False, "no stock reading yet"), (True, "fits")]
+    assert "1 of 2 steps ran selectively (50%)" in budget.summary()
+
+
+def test_a_step_whose_pre_optimizer_event_never_came_is_read_at_its_end_and_says_so(caplog):
+    allocator = _Allocator(allocated=40 * GIB, peak=80 * GIB, non_torch=2 * GIB)
+    budget = _budget(stock=None, allocator=allocator)
+    budget.on_step_begin(None, None, None)
+    budget._local_tokens = 3000
+    with caplog.at_level(logging.WARNING, logger=budget_module.logger.name):
+        budget.on_step_end(None, None, None)
+    assert budget.stock == StockStep(3000, 40 * GIB, 40 * GIB, 80 * GIB, 2 * GIB)
+    assert "missed the pre-optimizer event" in caplog.text
 
 
 def test_the_step_counts_the_tokens_the_backbone_gets_and_is_chosen_before_the_first_micro_batch(monkeypatch):
