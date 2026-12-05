@@ -11,6 +11,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, Popen
@@ -21,10 +22,12 @@ _REPO = Path(__file__).resolve().parents[3]
 _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 _groups: list[int] = []  # the compiler process groups a build in this process runs, so a stop ends them
+_stopped: list[bool] = []  # a stop that came before the group was known
 
 
 def _stop(signum, frame) -> None:
     """A SIGTERM while a build runs kills its compilers, in their own groups, then dies the default way."""
+    _stopped.append(True)
     for group in _groups:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(group, signal.SIGKILL)
@@ -42,6 +45,7 @@ def build_library(
     chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
     root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
     library, work = root / f"{key}.so", root.with_name(f"{root.name}.work-{os.getpid()}")
+    previous = None
     try:
         if _complete(root):
             load_library(library)
@@ -54,10 +58,13 @@ def build_library(
         cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         command = [cc or "cc", *flags, "-o", work / library.name, source]
         # Its own process group, so a timeout also stops the compiler's children (cc1, as, ld).
-        signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compiler this build runs, in its own group
+        if threading.current_thread() is threading.main_thread():  # handlers can only be set there
+            previous = signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compiler this build runs
         with Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True) as built:
             _groups.append(built.pid)
             try:
+                if _stopped:  # a stop that came between the start and the group
+                    os.killpg(built.pid, signal.SIGKILL)
                 written = extras(work / library.name) if extras else []  # made while the compiler runs
                 errors = built.communicate(timeout=_BUILD_S)[1]
             except BaseException:
@@ -73,6 +80,8 @@ def build_library(
         return None
     finally:
         _groups.clear()
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
