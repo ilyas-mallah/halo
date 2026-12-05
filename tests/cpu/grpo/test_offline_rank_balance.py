@@ -319,7 +319,7 @@ def _reduction_worker(rank: int, world: int, loss_type: str) -> None:
     plain_loss, plain_grad = _reduction_step(features, rank, world, loss_type, theta, balance_rows=False)
     loss, grad = _reduction_step(features, rank, world, loss_type, theta, balance_rows=True)
     assert abs(plain_loss) > 1e-3 and plain_grad.abs().max() > 1e-3, "a vanishing loss compares nothing"
-    assert loss == pytest.approx(plain_loss, rel=REDUCTION_RTOL)
+    assert loss == pytest.approx(plain_loss, rel=REDUCTION_RTOL), (rank, loss, plain_loss, loss - plain_loss)
     assert (grad - plain_grad).abs().max() <= REDUCTION_RTOL * plain_grad.abs().max()
     # And it is the global token-weighted objective: every row's weight is its own ``1/group_size`` over the step's
     # denominator, whichever rank trains it.
