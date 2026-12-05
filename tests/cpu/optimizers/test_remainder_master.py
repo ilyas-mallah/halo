@@ -289,12 +289,12 @@ def test_mark_refuses_a_non_bf16_parameter():
 
 
 @pytest.mark.parametrize("switch", [None, "0", "1"])
-def test_switch_is_off_by_default_and_selects_the_loader_and_the_layer(monkeypatch, switch):
+def test_switch_is_on_by_default_and_selects_the_loader_and_the_layer(monkeypatch, switch):
     if switch is None:
         monkeypatch.delenv(remainder_master.REMAINDER_MASTER_ENV, raising=False)
     else:
         monkeypatch.setenv(remainder_master.REMAINDER_MASTER_ENV, switch)
-    on = switch == "1"
+    on = switch != "0"
     assert remainder_master_enabled() is on
     config = types.SimpleNamespace(fp32_experts=True, experts_fsdp_managed=False)
     assert EPConfig.keeps_fp32_experts.fget(config) is (not on)

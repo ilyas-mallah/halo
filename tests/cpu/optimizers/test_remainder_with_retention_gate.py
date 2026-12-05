@@ -10,16 +10,25 @@ from halo.optimizers.remainder_master import REMAINDER_MASTER_ENV, mark_remainde
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
-def test_the_trainer_refuses_both_switches_before_it_builds_an_optimizer(monkeypatch):
+@pytest.mark.parametrize("remainder", ["1", None], ids=["remainder-explicit", "remainder-default"])
+def test_the_trainer_refuses_both_switches_before_it_builds_an_optimizer(monkeypatch, remainder):
     monkeypatch.setenv("HALO_MISTRAL_BF16_EXPERT_GRADS", "1")
-    monkeypatch.setenv(REMAINDER_MASTER_ENV, "1")
+    if remainder is None:
+        monkeypatch.delenv(REMAINDER_MASTER_ENV, raising=False)
+    else:
+        monkeypatch.setenv(REMAINDER_MASTER_ENV, remainder)
     with pytest.raises(
-        ValueError, match=r"HALO_MISTRAL_BF16_EXPERT_GRADS=1 and HALO_BF16_REMAINDER_MASTER=1.*refused"
+        ValueError,
+        match=r"HALO_MISTRAL_BF16_EXPERT_GRADS=1 with the remainder master on.*refused.*HALO_BF16_REMAINDER_MASTER=0",
     ):
         OfflineGRPOTrainer.create_optimizer(types.SimpleNamespace(), None)
 
 
-@pytest.mark.parametrize("env", [{}, {REMAINDER_MASTER_ENV: "1"}, {"HALO_MISTRAL_BF16_EXPERT_GRADS": "1"}])
+@pytest.mark.parametrize(
+    "env",
+    [{}, {REMAINDER_MASTER_ENV: "1"}, {"HALO_MISTRAL_BF16_EXPERT_GRADS": "1", REMAINDER_MASTER_ENV: "0"}],
+    ids=["defaults", "remainder-alone", "compact-grads-with-remainder-off"],
+)
 def test_either_switch_alone_is_not_refused_by_the_check(monkeypatch, env):
     monkeypatch.delenv("HALO_MISTRAL_BF16_EXPERT_GRADS", raising=False)
     monkeypatch.delenv(REMAINDER_MASTER_ENV, raising=False)
