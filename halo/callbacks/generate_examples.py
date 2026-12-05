@@ -8,10 +8,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import torch
 import torch.distributed as dist
-import wandb
-from clearml import Task
 from datasets import Dataset
-from tabulate import tabulate
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 from transformers import (
@@ -40,6 +37,8 @@ _MAX_PRINTED_PROMPT_CHARS = 200
 
 
 def _pretty_print_dataframe(df):
+    from tabulate import tabulate  # noqa: PLC0415 — only a run that logs generations pays for it
+
     formatted_df = df.copy()
     formatted_df["Prompt"] = formatted_df["Prompt"].apply(
         lambda x: ("..." + x[-_MAX_PRINTED_PROMPT_CHARS:]) if len(x) > _MAX_PRINTED_PROMPT_CHARS else x
@@ -243,7 +242,10 @@ class GenerateExamplesCallback(TrainerCallback):
         return record
 
     def _log_results(self, df: pd.DataFrame, state: TrainerState):
+        # The trackers import where their table is logged: a run that samples no generations never loads them.
         if self.logger_backend == "clearml":
+            from clearml import Task  # noqa: PLC0415
+
             task = Task.current_task()
             if task:
                 task_logger = task.get_logger()
@@ -254,4 +256,6 @@ class GenerateExamplesCallback(TrainerCallback):
                     table_plot=df,
                 )
         elif self.logger_backend == "wandb":
+            import wandb  # noqa: PLC0415
+
             wandb.log({f"eval/generated_text_{state.global_step}": wandb.Table(dataframe=df)})
