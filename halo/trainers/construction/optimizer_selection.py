@@ -87,9 +87,10 @@ def build_optimizer(
 ):
     """The toolkit's optimizer for this run, or ``None`` where the base Trainer's stock build applies."""
     optim = optim_name(args.optim)
-    if remainder_master_enabled():
-        if has_ep_layers:
-            mark_ep_expert_masters(model)
+    # Only EP expert layers hold remainder masters, so a run without them (dense, or no EP layer) never reaches the
+    # switch, which is on by default.
+    if has_ep_layers and remainder_master_enabled():
+        mark_ep_expert_masters(model)
         reject_unsupported_run(model, args, bf16_optimizer=bf16_optimizer)
     if bf16_optimizer:
         return adamw_bf16_optimizer_from_args(model, args, decay_parameters)
