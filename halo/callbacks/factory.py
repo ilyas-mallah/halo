@@ -46,19 +46,6 @@ def build_run_callbacks(
     if generate_callback is not None:
         callbacks.append(generate_callback)
 
-    if args.enable_efficiency_metrics:
-        # After TrainingArguments.__post_init__, so the bool is never coerced into the tri-state.
-        training_config.include_num_input_tokens_seen = "all"
-        callbacks.append(
-            EfficiencyCallback(
-                parallelism_config=parallelism_config,
-                num_full_model_params=args.num_full_model_params,
-                report_mfu_diagnostics=args.report_mfu_diagnostics,
-                max_seq_len=max_seq_len,
-                script_args=args,
-            )
-        )
-
     # MoEMetricsCallback needs outputs.router_logits, which neither the bias modes' EP layers nor a
     # PP stage's bare-tensor forward populate; BalancingBiasCallback emits moe/* there instead.
     if args.enable_moe_metrics and routing.routes_between_experts and balancing_mode not in BIAS_UPDATE_MODES:
@@ -87,6 +74,21 @@ def build_run_callbacks(
                 exclude_last_slot=routing.exclude_last_slot,
                 top_k=routing.top_k,
                 log_every_n_steps=_metric_log_period(training_config),
+            )
+        )
+
+    # After the callbacks that only launch work, since its step end reads the token sum back and that read waits for
+    # every kernel queued before it: the launches of those callbacks overlap the optimizer step instead of following it.
+    if args.enable_efficiency_metrics:
+        # After TrainingArguments.__post_init__, so the bool is never coerced into the tri-state.
+        training_config.include_num_input_tokens_seen = "all"
+        callbacks.append(
+            EfficiencyCallback(
+                parallelism_config=parallelism_config,
+                num_full_model_params=args.num_full_model_params,
+                report_mfu_diagnostics=args.report_mfu_diagnostics,
+                max_seq_len=max_seq_len,
+                script_args=args,
             )
         )
 

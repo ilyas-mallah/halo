@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import Sequence
 from functools import partial
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -35,12 +36,28 @@ logger = logging.getLogger(__name__)
 RUN_COUNTS_FORMAT = 1
 
 
-def compute_moe_load_metrics(
-    counts: torch.Tensor,
-    exclude_last_slot: bool = False,
-) -> dict[str, float]:
+class MoELoadSummary(NamedTuple):
+    """The summary's scalars on their device. :meth:`read` is the one device-to-host sync, taken where it is called."""
+
+    values: torch.Tensor
+    num_layers: int
+
+    def read(self) -> dict[str, float]:
+        load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = self.values.tolist()
+        return {
+            "moe/load_max": load_max,
+            "moe/load_min": load_min,
+            "moe/load_cv": load_cv,
+            "moe/dead_frac": dead_frac,
+            "moe/load_max_first": load_max_first,
+            "moe/load_max_last": load_max_last,
+            "moe/num_layers": float(self.num_layers),
+        }
+
+
+def summarize_moe_load(counts: torch.Tensor, exclude_last_slot: bool = False) -> MoELoadSummary:
     """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
-    drops a router's trailing discard slot (Zaya)."""
+    drops a router's trailing discard slot (Zaya). Launches device work only."""
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
@@ -57,8 +74,7 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
+    values = torch.stack(
         (
             per_layer_max.mean(),
             per_layer_min.mean(),
@@ -67,17 +83,13 @@ def compute_moe_load_metrics(
             per_layer_max[0],
             per_layer_max[-1],
         )
-    ).tolist()
+    )
+    return MoELoadSummary(values, counts.shape[0])
 
-    return {
-        "moe/load_max": load_max,
-        "moe/load_min": load_min,
-        "moe/load_cv": load_cv,
-        "moe/dead_frac": dead_frac,
-        "moe/load_max_first": load_max_first,
-        "moe/load_max_last": load_max_last,
-        "moe/num_layers": float(counts.shape[0]),
-    }
+
+def compute_moe_load_metrics(counts: torch.Tensor, exclude_last_slot: bool = False) -> dict[str, float]:
+    """:func:`summarize_moe_load` read back on the host, in one sync."""
+    return summarize_moe_load(counts, exclude_last_slot).read()
 
 
 def _extract_router_logits(output) -> tuple[torch.Tensor, ...] | None:
@@ -157,9 +169,9 @@ def read_run_counts(path: str) -> dict:
 
 
 class MoELoadMetricsBase(TrainerCallback):
-    """Base for callbacks deriving ``moe/*`` from per-expert load counters; a summary waits in ``_pending`` until the
-    next ``on_log``. ``reduce_group`` (``None`` = world) narrows to the stage under PP, where a world reduce would
-    blend stages holding different routers.
+    """Base for callbacks deriving ``moe/*`` from per-expert load counters; a summary waits in ``_pending``, on its
+    device, until the next ``on_log`` reads it. ``reduce_group`` (``None`` = world) narrows to the stage under PP,
+    where a world reduce would blend stages holding different routers.
 
     Every step's counts also add into this rank's running int64 totals before the counters are zeroed, logged step or
     not. Those are reduced only when read (:meth:`run_counts_record`), which the trainer does at each checkpoint."""
@@ -172,7 +184,7 @@ class MoELoadMetricsBase(TrainerCallback):
         self.top_k = top_k
         self.reduce_group: dist.ProcessGroup | None = None
         self._first_log = True
-        self._pending: dict[str, float] = {}
+        self._pending: MoELoadSummary | None = None
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
         self._first_counted_step: int | None = None
@@ -188,9 +200,9 @@ class MoELoadMetricsBase(TrainerCallback):
         self._layer_passes = passes if any(count > 1 for count in passes) else None
 
     def on_log(self, args, state, control, logs=None, **kwargs):
-        if logs is not None and self._pending:
-            logs.update(self._pending)
-            self._pending = {}
+        if logs is not None and self._pending is not None:
+            logs.update(self._pending.read())
+            self._pending = None
 
     def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:
         """Add a step's counts into the running totals. Local and int64: a step adds no collective, and a long run's
@@ -377,10 +389,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
-        self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+        self._pending = summarize_moe_load(stacked, exclude_last_slot=self.exclude_last_slot)
 
         if self._first_log and is_global_main_process():
-            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
+            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending.read()}")
         self._first_log = False
         self._reset_counters()
 

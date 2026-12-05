@@ -39,6 +39,8 @@ def _every_callback_args() -> SimpleNamespace:
         profiler_active=1,
         profiler_ranks="0",
         profiler_record_memory_snapshot=False,
+        profiler_with_stack=False,
+        profiler_profile_memory=False,
     )
 
 
@@ -67,8 +69,8 @@ def test_the_roster_order(balancing_mode, balancing_callback):
     assert _roster(balancing_mode) == [
         "ParameterStatsCallback",
         "_GenerateStandIn",
-        "EfficiencyCallback",
         balancing_callback,
+        "EfficiencyCallback",
         "TorchProfilerCallback",
     ]
 

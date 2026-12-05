@@ -12,10 +12,13 @@ import triton
 import triton.language as tl
 from transformers.activations import ReLUSquaredActivation
 
+from halo.kernels.triton_launch import install_cached_launch
+
 # Eight warps per 1024 elements reach the HBM copy rate on H100, four warps run at 0.4 of it.
 _WARPS = 8
 
 
+@install_cached_launch
 @triton.jit(do_not_specialize=["n"])
 def _relu_squared_kernel(
     x_ptr,

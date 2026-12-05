@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.triton_launch import install_cached_launch
+
 _TOKENS = 64
 _CHANNELS = 128
 _WARPS = 4
@@ -64,6 +66,7 @@ def _pre_activation(
     return acc
 
 
+@install_cached_launch
 @triton.jit
 def _forward_kernel(
     x_ptr,
@@ -96,6 +99,7 @@ def _forward_kernel(
     )
 
 
+@install_cached_launch
 @triton.jit
 def _pre_gradient_kernel(
     dy_ptr,
@@ -140,6 +144,7 @@ def _pre_gradient_kernel(
     tl.store(db_ptr + block * n_channels + channels, tl.sum(d_pre, axis=0), mask=cmask)
 
 
+@install_cached_launch
 @triton.jit
 def _input_gradient_kernel(
     d_pre_ptr,

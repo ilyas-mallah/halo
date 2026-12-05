@@ -14,6 +14,7 @@ from halo.callbacks.moe_metrics import (
     MoEMetricsCallback,
     _extract_router_logits,
     compute_moe_load_metrics,
+    summarize_moe_load,
 )
 
 
@@ -135,6 +136,60 @@ def test_metric_keys_stable() -> None:
     assert set(m.keys()) == expected, sorted(m.keys())
 
 
+def _eager_reference(counts: torch.Tensor, exclude_last_slot: bool) -> dict[str, float]:
+    """The summary written out as one function with its host read at the end."""
+    if exclude_last_slot and counts.shape[-1] > 1:
+        counts = counts[:, :-1]
+    counts = counts.to(torch.float32)
+    fractions = counts / counts.sum(dim=-1, keepdim=True).clamp(min=1.0)
+    uniform = 1.0 / max(fractions.shape[-1], 1)
+    peak = fractions.max(dim=-1).values / uniform
+    mean = fractions.mean(dim=-1)
+    scalars = torch.stack(
+        (
+            peak.mean(),
+            (fractions.min(dim=-1).values / uniform).mean(),
+            (fractions.std(dim=-1, unbiased=False) / mean.clamp(min=1e-9)).mean(),
+            (counts == 0).float().mean(dim=-1).mean(),
+            peak[0],
+            peak[-1],
+        )
+    ).tolist()
+    keys = ("load_max", "load_min", "load_cv", "dead_frac", "load_max_first", "load_max_last")
+    return {
+        **{f"moe/{key}": value for key, value in zip(keys, scalars, strict=True)},
+        "moe/num_layers": float(counts.shape[0]),
+    }
+
+
+@pytest.mark.parametrize("exclude_last_slot", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+def test_the_summary_read_later_equals_the_eager_metrics_bit_for_bit(dtype, exclude_last_slot) -> None:
+    generator = torch.Generator().manual_seed(7)
+    for layers, experts in ((1, 2), (4, 8), (23, 129), (23, 5)):
+        counts = (torch.rand(layers, experts, generator=generator) * 1000).round().to(dtype)
+        counts[0, 0] = 0
+        summary = summarize_moe_load(counts, exclude_last_slot=exclude_last_slot)
+        counts += (
+            1  # a later change of the totals must not reach a summary already built, whose inputs the callback reuses
+        )
+        assert summary.read() == _eager_reference(counts - 1, exclude_last_slot)
+        assert compute_moe_load_metrics(counts - 1, exclude_last_slot) == summary.read()
+
+
+def test_building_a_summary_reads_nothing_back_and_reading_it_syncs_once(monkeypatch) -> None:
+    reads = []
+    for name in ("tolist", "item"):
+        original = getattr(torch.Tensor, name)
+        monkeypatch.setattr(
+            torch.Tensor, name, lambda self, *a, _o=original, _n=name, **k: (reads.append(_n), _o(self, *a, **k))[1]
+        )
+    summary = summarize_moe_load(torch.ones(3, 4))
+    assert reads == []
+    summary.read()
+    assert reads == ["tolist"]
+
+
 def test_extract_router_logits_tuple() -> None:
     class _Out:
         router_logits = (torch.randn(8, 4), torch.randn(8, 4))
@@ -254,7 +309,7 @@ def test_callback_log_every_n_resets_without_emit() -> None:
 
     cb._model_output_hook(_Mod(), None, _make_output((torch.tensor([[9.0, 0.0]] * 3),)))
     cb.on_step_end(args=None, state=_State(global_step=2), control=None)
-    assert cb._pending == {}
+    assert cb._pending is None
     assert (cb._counters[0] == 0).all()
 
 
@@ -295,7 +350,7 @@ def test_callback_warns_once_when_no_router_logits() -> None:
     assert len(calls) == 1, f"expected exactly one warning, got {len(calls)}"
     assert "captured no routing" in calls[0]
     assert "moe_balancing=bias_update" in calls[0]
-    assert cb._pending == {}
+    assert cb._pending is None
 
 
 def test_on_train_begin_enables_router_logits_when_permitted() -> None:

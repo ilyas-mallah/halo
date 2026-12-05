@@ -12,6 +12,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from halo.kernels.mamba2_einsum import checked_offsets, mamba2_einsum_scan
+from halo.kernels.triton_launch import install_cached_launch
 
 CHUNK = 64
 _STATE_TILE = 64
@@ -43,6 +44,7 @@ def _step_and_slope(raw, bias, low, high, SOFTPLUS: tl.constexpr):
     return tl.minimum(tl.maximum(step, low), high), slope
 
 
+@install_cached_launch
 @triton.jit
 def _steps_kernel(
     raw_ptr, bias_ptr, step_ptr, tokens, stride_raw, low, high, heads, SOFTPLUS: tl.constexpr, BH: tl.constexpr,
@@ -58,6 +60,7 @@ def _steps_kernel(
     tl.store(step_ptr + rows[:, None] * heads + lanes[None, :], step, mask=valid)
 
 
+@install_cached_launch
 @triton.jit
 def _group_scores_kernel(
     c_ptr, b_ptr, scores_ptr, chunk_start, chunk_len, stride_t, stride_g, groups, BQ: tl.constexpr, N: tl.constexpr
@@ -75,6 +78,7 @@ def _group_scores_kernel(
     )
 
 
+@install_cached_launch
 @triton.jit
 def _state_forward_kernel(
     x_ptr, dt_ptr, a_ptr, b_ptr, initial_ptr, states_ptr, final_ptr, chunk_start, chunk_len, doc_first, doc_chunks,
@@ -166,6 +170,7 @@ def chunk_group_rebuilt(
     return tokens, valid, _dot(c, tl.trans(b)), c
 
 
+@install_cached_launch
 @triton.jit
 def _scan_forward_kernel(
     x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, scores_ptr, states_ptr, y_ptr, chunk_start, chunk_len,
@@ -201,6 +206,7 @@ def _scan_forward_kernel(
     tl.store(y_ptr + tokens[:, None] * heads * P + head * P + ps[None, :], y, mask=valid[:, None])
 
 
+@install_cached_launch
 @triton.jit
 def _state_backward_kernel(
     dy_ptr, c_ptr, dt_ptr, a_ptr, dfinal_ptr, states_ptr, grads_ptr, edges_ptr, dinitial_ptr, chunk_start, chunk_len, doc_first, doc_chunks,
@@ -239,6 +245,7 @@ def _state_backward_kernel(
         tl.store(dinitial_ptr + doc_offsets, grad)
 
 
+@install_cached_launch
 @triton.jit
 def _head_backward_kernel(
     x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, d_ptr, dy_ptr, scores_ptr, states_ptr, grads_ptr, edges_ptr, dx_ptr, draw_ptr,
@@ -307,6 +314,7 @@ def _head_backward_kernel(
     tl.store(per_token + 2 * tokens_total * heads, d_raw, mask=valid)
 
 
+@install_cached_launch
 @triton.jit
 def _group_backward_kernel(
     x_ptr, b_ptr, c_ptr, dt_ptr, a_ptr, dy_ptr, states_ptr, grads_ptr, db_ptr, dc_ptr,
