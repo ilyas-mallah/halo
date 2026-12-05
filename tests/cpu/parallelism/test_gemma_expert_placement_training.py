@@ -90,6 +90,7 @@ class _Backward:
 class _Trainer(DistributedTrainerMixin, _Backward):
     def __init__(self, layer, *, card_gib=141, dtype=torch.float32):
         self.layer = layer
+        self.model = layer
         self._ep_config = layer.ep_config
         self.optimizer = AdamWBF16(
             [{"params": list(layer.parameters()), "param_names": list(dict(layer.named_parameters()))}],
