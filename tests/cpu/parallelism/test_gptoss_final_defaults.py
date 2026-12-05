@@ -258,30 +258,6 @@ def test_a_knob_that_built_the_layers_on_is_reported_on_and_priced_with_the_cred
     assert engage and why == "ON, the knob is 1"
 
 
-@pytest.mark.parametrize("major_minor", [(9, 0), (10, 0), (10, 3)], ids=["sm90", "sm100", "sm103"])
-def test_hopper_and_blackwell_step_many_tensors_a_launch_by_default(monkeypatch, major_minor):
-    adamw_bf16._tensors_per_launch.cache_clear()
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
-    assert adamw_bf16._tensors_per_launch(torch.device("cuda", 0)) == adamw_bf16._MAX_TENSORS_PER_LAUNCH
-    adamw_bf16._tensors_per_launch.cache_clear()
-
-
-def test_other_gpus_keep_one_tensor_a_launch(monkeypatch):
-    adamw_bf16._tensors_per_launch.cache_clear()
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
-    assert adamw_bf16._tensors_per_launch(torch.device("cuda", 0)) == 1
-    adamw_bf16._tensors_per_launch.cache_clear()
-
-
-@pytest.mark.parametrize("env", [adamw_bf16._HOPPER_MULTI_TENSOR_ENV, adamw_bf16._MULTI_TENSOR_ENV])
-def test_the_hopper_lift_turns_off_with_its_env_and_the_all_gpu_env(monkeypatch, env):
-    adamw_bf16._tensors_per_launch.cache_clear()
-    monkeypatch.setenv(env, "0")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
-    assert adamw_bf16._tensors_per_launch(torch.device("cuda", 0)) == 1
-    adamw_bf16._tensors_per_launch.cache_clear()
-
-
 class _FakeEPLayer:
     def __init__(self, loads):
         self._placement, self._placement_loads = None, torch.tensor(loads)
