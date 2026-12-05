@@ -36,7 +36,7 @@ HIDDEN, WIDTH = 24, 16  # unequal, so a saved ``[rows, width]`` tensor is the GL
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in (ENV_RECOMPUTE_EXPERT_ACT, ENV_RECOMPUTE_AUTO_MARGIN, ENV_QR, placement_module.ENV_GATE_CREDIT):
+    for name in (ENV_RECOMPUTE_EXPERT_ACT, ENV_RECOMPUTE_AUTO_MARGIN, ENV_QR):
         monkeypatch.delenv(name, raising=False)
 
 

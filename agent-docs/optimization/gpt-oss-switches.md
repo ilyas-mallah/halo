@@ -15,7 +15,6 @@ Each variable's row in the [configuration reference](../reference/configuration-
 | --- | --- | --- | --- | --- |
 | `HALO_EP_PLACEMENT_WARMUP` | `0` or a step count | `0` (off) | expert placement, shipped in the head | `4` on every placement arm, the manifest run line |
 | `HALO_EP_PLACEMENT_FIT` | `greedy`, `lpt` | `lpt` | LPT with the rank load carried across layers | `greedy` for the control |
-| `HALO_EP_PLACEMENT_GATE_CREDIT_GIB_PER_1K` | float, GiB per 1,024 tokens a rank | `0` (extra, on top of the measured credits) | lets the placement memory gate admit a point once a lever freed memory it cannot price | a probe arm only |
 | `HALO_EP_RECOMPUTE_EXPERT_ACT` | `auto`, `0`, `1` | `auto` (on at the placement step where the gate needs the credit, off elsewhere) | GLU plus down projection as one autograd Function, saves the two GLU halves | `1` or `0` for a control |
 | `HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB` | float, GiB | `5` | the room `auto` asks of the gate before it leaves the recompute off | `0` for the literal refusal rule |
 | `HALO_EP_LAYOUT` | `ep8`, `auto`, `ep1`, `ep1z3` | `ep8` (the config's layout) | expert layout chosen per point, experts FSDP sharded at EP1 | `ep1`, `ep1z3`, `auto` |

@@ -65,7 +65,6 @@ def _env(monkeypatch):
         ENV_QR,
         ENV_RECOMPUTE,
         placement_module.ENV_RECOMPUTE_AUTO_MARGIN,
-        placement_module.ENV_GATE_CREDIT,
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(gpt_oss_layer, "_logged_quack_outcomes", set())

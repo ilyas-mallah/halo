@@ -10,7 +10,6 @@ from typing import cast
 import pytest
 import torch
 
-from halo.distributed.expert_parallel import placement as placement_module
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.placement import (
@@ -38,7 +37,6 @@ def _no_recompute_env(monkeypatch):
     monkeypatch.setenv("HALO_EP_QUACK_RECOMPUTE", "0")
     monkeypatch.delenv(ENV_RECOMPUTE_EXPERT_ACT, raising=False)
     monkeypatch.delenv(ENV_RECOMPUTE_AUTO_MARGIN, raising=False)
-    monkeypatch.delenv(placement_module.ENV_GATE_CREDIT, raising=False)
 
 
 def test_an_explicit_recompute_keeps_the_layer_and_the_hybrid_path_says_why_at_warning(monkeypatch, caplog, quack):  # noqa: F811

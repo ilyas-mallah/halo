@@ -14,8 +14,6 @@ ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
 # Which fit lays the table: "lpt" (default, ``place_lpt`` with the rank load carried through the layers) or "greedy" (the
 # per layer ``place_greedily`` the earlier head shipped), so one tree runs both arms of an A/B.
 ENV_FIT = "HALO_EP_PLACEMENT_FIT"
-# Extra GiB per 1,024 tokens subtracted from the gate's head line on top of the measured credits below (0 unless set).
-ENV_GATE_CREDIT = "HALO_EP_PLACEMENT_GATE_CREDIT_GIB_PER_1K"
 # ``HALO_EP_RECOMPUTE_EXPERT_ACT``: "auto" (default) turns the expert activation recompute on at the placement step only
 # where the gate would otherwise refuse or hold a thin margin, "1" always, "0" never.
 ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
@@ -68,7 +66,6 @@ def _head_reserved_bytes(
     per_1k = _HEAD_GIB_PER_1K_TOKENS - (_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS if fused_head else 0.0)
     per_1k -= _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS if lpt else 0.0
     per_1k -= _RECOMPUTE_SAVED_GIB_PER_1K_TOKENS if recompute else 0.0
-    per_1k -= max(0.0, float(os.environ.get(ENV_GATE_CREDIT, "0")))
     allocated = (_HEAD_FIXED_GIB + per_1k * tokens / 1024) * _GIB
     return int(allocated) + max(0, held_bytes) + total * _RESERVE_SHARE_PERCENT // 100
 

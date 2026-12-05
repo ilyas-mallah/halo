@@ -234,15 +234,5 @@ def test_the_gate_without_lpt_is_the_heads_line():
     assert admitted(8192, 2) and not admitted(4096, 5) and not admitted(32768, 1)
 
 
-def test_the_gate_credit_env_lowers_the_head_line_and_unset_leaves_it(monkeypatch):
-    total = 141 * 1024**3
-    monkeypatch.delenv(placement_module.ENV_GATE_CREDIT, raising=False)
-    plain = placement_module._head_reserved_bytes(8192, total, True)
-    monkeypatch.setenv(placement_module.ENV_GATE_CREDIT, "0")
-    assert placement_module._head_reserved_bytes(8192, total, True) == plain
-    monkeypatch.setenv(placement_module.ENV_GATE_CREDIT, "0.5")
-    assert plain - placement_module._head_reserved_bytes(8192, total, True) == int(0.5 * 8 * 1024**3)
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

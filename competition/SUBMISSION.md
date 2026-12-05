@@ -42,7 +42,7 @@ the allocator option `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, which t
 | --- | --- | --- |
 | Expert placement fitted from warm-up steps, moved once | No, sums run in another slot order | off until `HALO_EP_PLACEMENT_WARMUP` names a window; the run line sets 4 |
 | LPT fit with the load carried through the layers | No, as above | `HALO_EP_PLACEMENT_FIT=lpt`, `greedy` is the earlier fit |
-| Memory gate priced with the LPT and recompute credits (0.51 and 0.405 GiB per 1,024 tokens a rank) | Decides the placement only | active with placement; `HALO_EP_PLACEMENT_GATE_CREDIT_GIB_PER_1K` adds a credit |
+| Memory gate priced with the LPT and recompute credits (0.51 and 0.405 GiB per 1,024 tokens a rank) | Decides the placement only | active with placement |
 | Expert activation recompute | Bitwise equal on CPU tests; GPU equality not tested (two GPU launches of one tree differ in the 4th digit of the printed loss) | `HALO_EP_RECOMPUTE_EXPERT_ACT=auto`, `0` never, `1` always; margin `HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB` |
 | Fused linear cross entropy as the gpt-oss default | No, the loss values move | on, `liger_kernel_config` keys win |
 | Supervised rows gathered before the fused head | No, checked in fp64 on CPU only | on with the fused head, `HALO_LOSS_ROWS_GATHER=0` |
