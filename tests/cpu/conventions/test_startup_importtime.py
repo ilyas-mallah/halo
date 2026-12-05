@@ -15,7 +15,8 @@ _HALO_SELF_SECONDS = 2.0
 _STARTUP_MODULES_SECONDS = 1.0
 # Three times the measured cold import, as in test_startup_imports.
 _ENTRY_SECONDS = 60.0
-# Top-level packages the row never runs and Halo's closure must not load at module scope (wandb is not here: trl's base trainer loads it).
+# Top-level packages the row never runs and Halo's closure must not load at module scope. Not wandb: trl's base
+# trainer loads it.
 _DEFERRED_PACKAGES = ("fla", "clearml")
 _STARTUP_MODULES = ("halo.runtime.startup_phases", "halo.model_loading.checkpoint_readahead")
 
