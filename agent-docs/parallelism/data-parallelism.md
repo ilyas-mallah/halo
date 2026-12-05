@@ -93,11 +93,6 @@ The throughput change of units of two against one-layer groups on 8× B300 at se
 three rounds) is gpt-oss-20b ep1 +11.3%, Qwen3-8B CP2 +8.2%, gpt-oss-20b ep4 × etp2 +3.2%, Qwen3-8B TP2 +2.1%,
 gpt-oss-20b ep2 +1.4%, Qwen3-8B FSDP2 +0.8%, gpt-oss-20b ep8 −0.5%.
 
-`HALO_FSDP2_LAYERS_PER_UNIT` sets the ZeRO-2 unit size, and a value at or past the layer count makes the trunk one
-group. Such a group issues one all-gather and one reduce-scatter a step, but its reduce-scatter starts only after the
-whole backward, where units of two overlap theirs with the layers still running backward. The unit size is
-rank-uniform, refused at startup when ranks differ.
-
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
 gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and
 gathered parameters, which a one-layer group would have reduced and freed. Its reduce-scatter buffer, in the

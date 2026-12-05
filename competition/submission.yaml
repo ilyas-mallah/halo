@@ -223,8 +223,7 @@ notes: >-          # free form: anything else the judges should know
   and recompute 0.405 GiB per 1,024 tokens a rank, 80 percent of the measured savings), HALO_EP_RECOMPUTE_EXPERT_ACT=auto,
   the Hopper AdamW many tensor launch, the fused linear cross entropy, the supervised row gather and the quack GEMMs
   (HALO_EP_QUACK_GEMM=auto, HALO_EP_QUACK_RECOMPUTE=1). Off by default and in the code: the expert layout selector
-  HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383), the ZeRO-2 shard group
-  HALO_FSDP2_LAYERS_PER_UNIT.
+  HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383).
 
   Quack GEMMs, single launch diagnostics, not a result: HF Jobs h200x8 job  on gptoss-final-c6
   8adf0ca0 with HALO_EP_QUACK_GEMM=hybrid beside the twin with it off (the code path auto takes on Hopper), one launch a

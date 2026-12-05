@@ -24,7 +24,6 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_positive_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -219,14 +218,8 @@ def _layer_units(
     return units
 
 
-def zero2_layers_per_unit() -> int:
-    """``HALO_FSDP2_LAYERS_PER_UNIT``, else :data:`LAYERS_PER_UNIT`; a value at or past the layer count makes the
-    trunk one group, whose reduce-scatter then runs after the whole backward instead of under it."""
-    return env_positive_int("HALO_FSDP2_LAYERS_PER_UNIT", LAYERS_PER_UNIT)
-
-
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else zero2_layers_per_unit()
+    return 1 if reshard_after_forward else LAYERS_PER_UNIT
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
