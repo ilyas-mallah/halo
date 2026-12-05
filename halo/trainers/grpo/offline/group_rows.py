@@ -9,6 +9,7 @@ from datasets import DatasetDict
 from halo.data.pipeline.coordinated_map import (
     coordinated_dataset_transform,
     resolve_map_num_proc,
+    staged_map,
 )
 from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
 from halo.data.turn_markers import resolve_eos_token_ids
@@ -126,8 +127,9 @@ def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class,
 
 
 def _tokenize_split(dataset, name: str, *, num_proc: int, tokenize_kwargs: dict):
-    """One split's expansion, mapped plainly: the prepared copy is published, so this runs on the load rank alone."""
-    return dataset.map(
+    """One split's expansion, mapped plainly (:func:`staged_map`): the prepared copy is published, so this runs on the load rank alone."""
+    return staged_map(
+        dataset,
         tokenize_offline_grpo_rows,
         num_proc=num_proc if num_proc > 1 else None,
         remove_columns=dataset.column_names,
