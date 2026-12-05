@@ -1,6 +1,6 @@
 """The routing of Inkling 2's one query block residual to the one-program-per-token kernel
-(``halo/kernels/block_residual_read.py``): off unless ``HALO_INKLING2_ONE_QUERY_READ`` is on, then taken only where the
-kernel takes the tensors, and falling back to the eager chain with a warning, once per reason, where it cannot. The
+(``halo/kernels/block_residual_read.py``): on unless ``HALO_INKLING2_ONE_QUERY_READ`` is a false value, taken only where
+the kernel takes the tensors, and falling back to the eager chain with a warning, once per reason, where it cannot. The
 kernel's own numbers are proven under Triton's interpreter (``tests/cpu/kernels/test_inkling2_block_residual_read.py``)
 and on GPU (``tests/gpu/kernels/test_inkling2_block_residual_read.py``)."""
 
@@ -55,14 +55,17 @@ def _states():
     return torch.randn(2, 5, 3, _HIDDEN), torch.randn(2, 5, _HIDDEN)
 
 
-def test_the_switch_is_off_unless_the_environment_names_it(monkeypatch):
-    monkeypatch.delenv("HALO_INKLING2_ONE_QUERY_READ", raising=False)
+@pytest.mark.parametrize(("value", "expected"), [(None, True), ("1", True), ("0", False), ("false", False)])
+def test_the_switch_is_on_unless_the_environment_turns_it_off(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("HALO_INKLING2_ONE_QUERY_READ", raising=False)
+    else:
+        monkeypatch.setenv("HALO_INKLING2_ONE_QUERY_READ", value)
     block_residual_read.one_query_read_enabled.cache_clear()
-    assert block_residual_read.one_query_read_enabled() is False
-    monkeypatch.setenv("HALO_INKLING2_ONE_QUERY_READ", "1")
-    block_residual_read.one_query_read_enabled.cache_clear()
-    assert block_residual_read.one_query_read_enabled() is True
-    block_residual_read.one_query_read_enabled.cache_clear()
+    try:
+        assert block_residual_read.one_query_read_enabled() is expected
+    finally:
+        block_residual_read.one_query_read_enabled.cache_clear()
 
 
 def test_a_one_query_read_stays_eager_with_the_switch_off(monkeypatch):

@@ -949,7 +949,7 @@ _BLOCK_RESIDUAL_CLASSES = (
 
 def _block_residual_read_layouts(model) -> set[tuple]:
     """``(device, x dtype, hidden, num_queries)`` of each read ``HALO_INKLING2_ONE_QUERY_READ`` sends to the one-program
-    kernel: a one-query block residual. Empty with the switch off, so the default run compiles nothing extra."""
+    kernel: a one-query block residual. Empty with the switch off (``HALO_INKLING2_ONE_QUERY_READ=0``)."""
     if not one_query_read_enabled():
         return set()
     layouts = set()

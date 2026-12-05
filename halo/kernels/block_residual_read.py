@@ -2,7 +2,7 @@
 The forward reads a token's stacked states in two passes (norm sums and query dots, then the weighted output) and keeps
 three fp32 scalars per slot. The closed form backward reads them in two passes (gradient dots, then every gradient
 written once) and takes the query gradient from the same read, with no fp32 stack. ``HALO_INKLING2_ONE_QUERY_READ``
-turns it on, off by default; the eager chain stays the fallback."""
+turns it off with a false value, on by default; the eager chain stays the fallback."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ _DEFERRED_REDUCTION = False
 @functools.cache
 def one_query_read_enabled() -> bool:
     """Whether ``HALO_INKLING2_ONE_QUERY_READ`` routes one query block reads to this kernel."""
-    return env_flag("HALO_INKLING2_ONE_QUERY_READ", False)
+    return env_flag("HALO_INKLING2_ONE_QUERY_READ", True)
 
 
 def read_shape_message(block_states: torch.Tensor, partial: torch.Tensor, query: torch.Tensor) -> str | None:

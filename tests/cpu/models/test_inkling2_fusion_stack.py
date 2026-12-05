@@ -196,6 +196,7 @@ def test_warmup_routes_only_cuda_layouts(monkeypatch):
         ("dynamic_short_convolution", (torch.bfloat16, 1024, 8, 4)),
     )
     reached = []
+    monkeypatch.setattr(family, "_block_residual_read_layouts", lambda model: set())
     for name, args in warmups:
         kernel = "softcapped_swiglu" if name == "swiglu" else name
         monkeypatch.setattr(family, f"_{name}_layouts", lambda model, a=args: {(cuda, *a), (cpu, *a)})
