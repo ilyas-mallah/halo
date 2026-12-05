@@ -19,11 +19,15 @@ def test_the_selftest_prints_one_case_per_arm_and_row_and_a_json_selftest_line()
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     lines = [line for line in proc.stdout.splitlines() if line.startswith(MARK)]
     cases = [json.loads(line[len(MARK + "CASE ") :]) for line in lines if line.startswith(MARK + "CASE ")]
-    assert [(case["arm"], case["rows"]) for case in cases] == [(arm, rows) for arm in ARMS for rows in ROWS]
+    model_cases = [case for case in cases if case["arm"] in ARMS]
+    assert [(case["arm"], case["rows"]) for case in model_cases] == [(arm, rows) for arm in ARMS for rows in ROWS]
+    # the loss fork's own cases: no label, one label and every label at each row count, at each window count
+    assert {case["rows"] for case in cases if case["arm"] == "h1"} == set(ROWS)
+    assert {case["labels"] for case in cases if case["arm"] == "h1"} == {"none", "one", "all"}
     assert all(case["finite"] and case["error"] is None for case in cases)
     selftest = [line for line in lines if line.startswith(MARK + "SELFTEST ")]
     assert len(selftest) == 1
-    assert json.loads(selftest[0][len(MARK + "SELFTEST ") :]) == {"ok": True, "cases": len(ARMS) * len(ROWS)}
+    assert json.loads(selftest[0][len(MARK + "SELFTEST ") :]) == {"ok": True, "cases": len(cases)}
 
 
 if __name__ == "__main__":

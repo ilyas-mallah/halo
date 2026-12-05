@@ -96,6 +96,38 @@ def _loss(model: Qwen3ForCausalLM, ids: torch.Tensor, *, head: bool) -> torch.Te
     return F.cross_entropy(logits.float(), targets, reduction="sum") / max(count, 1)
 
 
+def h1_cases(device: torch.device, vocab: int) -> list[dict]:
+    """The bf16 loss fork's own kernel at each row count with no label, one label and every label, against a window count of
+    0 (clamped to 1), the supervised count, and a larger one as an accumulation window holds: loss and gradient against
+    torch's fp32 cross-entropy, and a zero loss and gradient where no label counts."""
+    from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
+    from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+
+    cases = []
+    for rows in ROWS:
+        generator = torch.Generator().manual_seed(SEED + rows)
+        logits = (torch.randn((rows, vocab), generator=generator) * 4).to(torch.bfloat16).to(device)
+        for name, supervised in (("none", []), ("one", [rows - 1]), ("all", list(range(rows)))):
+            targets = torch.full((rows,), LABEL_IGNORE_INDEX)
+            targets[supervised] = torch.randint(0, vocab, (len(supervised),), generator=generator)
+            targets = targets.to(device)
+            for window in sorted({0, len(supervised), len(supervised) + 5}):
+                plane = logits.clone().requires_grad_(True)
+                loss = bf16_cross_entropy_sum(plane, targets, torch.tensor(window, device=device))
+                (gradient,) = torch.autograd.grad(loss, plane)
+                reference = F.cross_entropy(
+                    logits.float(), targets, ignore_index=LABEL_IGNORE_INDEX, reduction="sum"
+                ) / max(window, 1)
+                finite = bool(torch.isfinite(loss)) and bool(torch.isfinite(gradient.float()).all())
+                gap = abs(float(loss) - float(reference)) / max(1.0, abs(float(reference)))
+                zero = not supervised and float(loss) == 0.0 and not bool((gradient != 0).any())
+                cases.append(
+                    {"arm": "h1", "rows": rows, "labels": name, "window": window, "finite": finite, "gap": gap,
+                     "zero_ok": zero if not supervised else None, "error": None}
+                )  # fmt: skip
+    return cases
+
+
 def run_arm(model, rows: int, *, head: bool, vocab: int, optimizer) -> dict:
     """``STEPS`` forward, backward, clip and optimizer steps on one row of ``rows`` tokens: the losses, the gradient norms
     and whether every gradient and parameter stayed finite."""
@@ -180,10 +212,23 @@ def main_run(tiny: bool) -> dict:
             del model, optimizer
             if device.type == "cuda":
                 torch.cuda.empty_cache()
+    for case in h1_cases(device, cfg.vocab_size):
+        emit("CASE", case)
+        cases.append(case)
+        problems = []
+        if not case["finite"]:
+            problems.append("the loss or its gradient is not finite")
+        if case["gap"] > 1e-4:
+            problems.append(f"the loss is {case['gap']:.2e} from torch's")
+        if case["zero_ok"] is False:
+            problems.append("a window with no label must score 0 with a zero gradient")
+        if problems:
+            failures.append({"arm": "h1", "rows": case["rows"], "labels": case["labels"], "window": case["window"],
+                             "problems": problems})  # fmt: skip
     return {
         "ok": not failures, "cases": len(cases), "failures": failures, "seconds": round(time.time() - started, 1),
         "device": torch.cuda.get_device_name() if not tiny else "cpu",
-        "armed_cases": sum(1 for case in cases if case["scaled_matmuls"] > 0),
+        "armed_cases": sum(1 for case in cases if case.get("scaled_matmuls", 0) > 0),
     }  # fmt: skip
 
 
