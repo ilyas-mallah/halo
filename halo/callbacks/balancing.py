@@ -344,6 +344,8 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             raise ValueError(f"update_rate must be > 0, got {update_rate}")
         super().__init__(exclude_last_slot=exclude_last_slot, log_every_n_steps=log_every_n_steps, top_k=top_k)
         self.update_rate = float(update_rate)
+        self._discard_layout: list[tuple[torch.dtype, torch.device]] | None = None
+        self._discard_values: list[torch.Tensor] = []
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
@@ -380,6 +382,16 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 f"BalancingBiasCallback active: {len(routers)} routers, "
                 f"update_rate={self.update_rate}, exclude_last_slot={self.exclude_last_slot}"
             )
+
+    def _discard_rows(self, biases: list[torch.Tensor]) -> list[torch.Tensor]:
+        """The discard slot's bias, one row per router at its bias's dtype and device, built once."""
+        layout = [(bias.dtype, bias.device) for bias in biases]
+        if self._discard_layout != layout:
+            self._discard_layout = layout
+            self._discard_values = [
+                torch.full((1,), _DISCARD_SLOT_BIAS, dtype=dtype, device=device) for dtype, device in layout
+            ]
+        return self._discard_values
 
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
@@ -418,14 +430,15 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
-            if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+        # One launch per op for every router. ``update`` has a row per router, so a router list that changed under the
+        # callback is refused by the foreach's equal-length check instead of leaving the tail on a frozen bias.
+        biases = [router.balancing_biases for router in routers]
+        if self.exclude_last_slot:
+            torch._foreach_add_([bias[:-1] for bias in biases], update.unbind(0))
+            torch._foreach_copy_([bias[-1:] for bias in biases], self._discard_rows(biases))
+        else:
+            torch._foreach_add_(biases, update.unbind(0))
+        torch._foreach_zero_([router.expert_load_counter for router in routers])
 
         if self._first_log:
             if is_global_main_process():
