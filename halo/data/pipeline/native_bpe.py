@@ -33,6 +33,8 @@ from halo.data.pipeline.native_bpe_tables import (
     saved_tables,
     tables_name,
 )
+from halo.data.pipeline.parquet_pages import ENABLE_ENV as PAGES_ENV
+from halo.data.pipeline.parquet_pages import build_parquet_pages_library
 from halo.env import env_str
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,18 @@ def build_ahead(source: str | None = None) -> None:
 
 
 def _build_and_read(file: str | None, tables: Path) -> None:
+    # The Parquet page reader's library builds beside the encoder's, so that the map finds it built.
+    pages = None if env_str(PAGES_ENV) == "0" else threading.Thread(target=build_parquet_pages_library)
+    if pages is not None:
+        pages.start()
+    try:
+        _read_beside(file, tables)
+    finally:
+        if pages is not None:
+            pages.join()
+
+
+def _read_beside(file: str | None, tables: Path) -> None:
     library = _library()
     if library is not None and file is not None:
         read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load(str(library))))
