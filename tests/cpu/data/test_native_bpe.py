@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -343,7 +344,7 @@ def test_a_cold_build_gives_the_applications_sigterm_handler_back(tmp_path):
 
 
 def test_a_replacement_model_that_cannot_be_opened_leaves_the_working_one(library):
-    backend = _tokenizer(_TEKKEN, True)
+    backend = _tokenizer()
     native = native_bpe.build_native_bpe(backend, str(library))
     working, real = native.model, native.lib
     native.lib = types.SimpleNamespace(native_bpe_open=lambda *_: None, native_bpe_free=real.native_bpe_free)
