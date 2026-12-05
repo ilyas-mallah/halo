@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from collections.abc import Callable
 from multiprocessing import connection, get_context
 from pathlib import Path
 
@@ -38,17 +39,20 @@ _ahead: list = []  # the build this process started ahead of its loads
 _read_ahead: dict[str, Path] = {}  # a tokenizer.json that build reads, and where it leaves the tables
 
 
-def build_native_bpe_library(scratch: Path | None = None) -> Path | None:
-    """The encoder built into the shared scratch with its class table (``compiled_library.build_library``)."""
-    return build_library(_SOURCE, _FLAGS, scratch, save_classes)
+def build_native_bpe_library(
+    scratch: Path | None = None, on_built: Callable[[Path], None] | None = None
+) -> Path | None:
+    """The encoder built into the shared scratch with its class table (``compiled_library.build_library``). The class
+    table builds in a process of its own beside the compiler, so ``on_built`` has the library while it builds."""
+    return build_library(_SOURCE, _FLAGS, scratch, save_classes, on_built)
 
 
-def _library(named: str | None = None) -> Path | None:
+def _library(named: str | None = None, on_built: Callable[[Path], None] | None = None) -> Path | None:
     """The library ``named``, else the one ``HALO_NATIVE_BPE_LIBRARY`` names, else the shared build; None when off."""
     configured = named or env_str(LIBRARY_ENV)
     if not named and configured == "0":
         return None
-    return Path(configured) if configured else build_native_bpe_library()
+    return Path(configured) if configured else build_native_bpe_library(on_built=on_built)
 
 
 def _tokenizer_file(source: str | None) -> str | None:
@@ -75,11 +79,25 @@ def build_ahead(source: str | None = None) -> None:
 
 
 def _build_and_read(file: str | None, tables: Path) -> None:
-    library = _library()
-    if library is not None and file is not None:
-        read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load(str(library))))
-        if read is not None:
-            save_tables(read, tables)
+    """Builds the library and reads ``file`` into ``tables``. The read starts on the library the compiler has just
+    written, beside the class table that still builds, and starts here when the library was not built in this call."""
+    read = None if file is None else functools.partial(_read_into, file, tables)
+    started = []
+
+    def on_built(library: Path) -> None:
+        started.append(library)
+        with contextlib.suppress(Exception):  # a read that fails leaves the encoder to read the tables itself
+            read(library)
+
+    library = _library(on_built=on_built if read else None)
+    if library is not None and read is not None and not started:
+        read(library)
+
+
+def _read_into(file: str, tables: Path, library: Path) -> None:
+    read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load(str(library))))
+    if read is not None:
+        save_tables(read, tables)
 
 
 class _ArrowRange(ctypes.Structure):

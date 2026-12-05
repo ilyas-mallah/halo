@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -411,6 +412,40 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
             break
         time.sleep(0.1)
     assert not _running(child)
+
+
+def test_the_library_is_handed_on_while_the_class_table_still_builds(monkeypatch, tmp_path):
+    marker, real = tmp_path / "handed-on", native_bpe.save_classes
+
+    def slow_classes(library):  # holds the class table until the library has been handed on
+        for _ in range(300):
+            if marker.exists():
+                break
+            time.sleep(0.1)
+        return real(library)
+
+    def hand_on(library):
+        assert library.is_file() and library.parent.name.endswith(f".work-{os.getpid()}"), "the work copy"
+        assert native_bpe._load(str(library)).native_bpe_open, "a library that loads"
+        marker.write_text("1")
+
+    monkeypatch.setattr(native_bpe, "save_classes", slow_classes)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s", on_built=hand_on)
+    assert built is not None and marker.exists() and native_bpe_classes.classes_file(built).is_file()
+    marker.unlink()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s", on_built=hand_on) == built
+    assert not marker.exists(), "a library that is reused is not handed on"
+
+
+def test_a_library_built_in_a_process_that_may_start_none_makes_its_class_table_itself(monkeypatch, tmp_path):
+    class Refused:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("daemonic processes are not allowed to have children")
+
+    refusing = types.SimpleNamespace(Pipe=lambda duplex: (1, 2), Process=Refused)
+    monkeypatch.setattr(compiled_library, "get_context", lambda method: refusing)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s")
+    assert built is not None and native_bpe_classes.classes_file(built).is_file()
 
 
 def test_a_failed_class_table_stops_the_compiler(monkeypatch, tmp_path):
