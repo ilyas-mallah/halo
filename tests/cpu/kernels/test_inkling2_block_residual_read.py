@@ -21,6 +21,7 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 from halo.kernels import block_residual_read
 block_residual_read._DEFERRED_REDUCTION = {defer}
+block_residual_read._BACKWARD_TOKENS = {tokens}
 from tests.common.block_residual_read_reference import {check}
 print({marker!r} + "|".join({check}({args})))
 """
@@ -41,8 +42,11 @@ _POINTERS = {
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 
 
-def _findings(check: str, args: str = "", defer: bool = False) -> list[str]:
-    return probe_findings(_PROBE.format(check=check, marker=_MARKER, args=args, defer=defer), _MARKER)
+def _findings(
+    check: str, args: str = "", defer: bool = False, tokens: int = block_residual_read._BACKWARD_TOKENS
+) -> list[str]:
+    probe = _PROBE.format(check=check, marker=_MARKER, args=args, defer=defer, tokens=tokens)
+    return probe_findings(probe, _MARKER)
 
 
 @pytest.mark.parametrize(("positions", "blocks", "hidden", "queries"), SHAPES, ids=_IDS)
@@ -68,6 +72,17 @@ def test_the_deferred_reduction_matches_the_eager_chain(positions, blocks, hidde
     args = f"{positions}, {blocks}, {hidden}, {queries}"
     assert _findings("forward_findings", args, defer=True) == []
     assert _findings("gradient_findings", args, defer=True) == []
+
+
+@pytest.mark.parametrize(("positions", "blocks", "hidden", "queries"), [(5, 4, 64, 1), (7, 8, 128, 1), (5, 3, 64, 3)])
+def test_two_tokens_in_one_backward_program_match_the_eager_chain(positions, blocks, hidden, queries):
+    """The setting the sweep also reads: a backward program holding two tokens, at counts that fill no group."""
+    args = f"{positions}, {blocks}, {hidden}, {queries}"
+    assert _findings("gradient_findings", args, tokens=2) == []
+
+
+def test_two_tokens_in_one_backward_program_stay_inside_their_buffers():
+    assert _findings("tail_findings", tokens=2) == []
 
 
 def test_bf16_and_mixed_dtype_states_keep_the_bounds_and_the_leaf_dtypes():

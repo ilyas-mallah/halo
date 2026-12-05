@@ -32,8 +32,8 @@ _UNROLL = 3
 # The forward runs one program per token. The backward holds this many tokens in one program, so the query gradient
 # stages one ``[queries, hidden]`` row per group instead of per token.
 _FORWARD_TOKENS = 1
-_BACKWARD_TOKENS = 2
-_NUM_WARPS = 4
+_BACKWARD_TOKENS = 1
+_NUM_WARPS = 2
 # One query reads reduce over the features once per program rather than once per tile; off until a probe shows it faster.
 _DEFERRED_REDUCTION = False
 
