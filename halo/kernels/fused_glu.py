@@ -144,6 +144,7 @@ def _glu_fwd_kernel(
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    COL_STRIDE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -154,8 +155,8 @@ def _glu_fwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        gate = tl.load(gate_ptr + row * stride_gate + cols * COL_STRIDE, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + row * stride_up + cols * COL_STRIDE, mask=mask).to(tl.float32)
         if HAS_BIAS:
             gate, up = _add_row_biases(gate, up, gate_bias_ptr, up_bias_ptr, expert_ids_ptr, row, n_rows, width, cols)
         if ACTIVATION == 0:
@@ -191,6 +192,7 @@ def _glu_bwd_kernel(
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    COL_STRIDE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -200,8 +202,8 @@ def _glu_bwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        gate = tl.load(gate_ptr + row * stride_gate + cols * COL_STRIDE, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + row * stride_up + cols * COL_STRIDE, mask=mask).to(tl.float32)
         if HAS_BIAS:
             gate, up = _add_row_biases(gate, up, gate_bias_ptr, up_bias_ptr, expert_ids_ptr, row, n_rows, width, cols)
         dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
@@ -224,8 +226,8 @@ def _glu_bwd_kernel(
             gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
-        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+        tl.store(dgate_ptr + row * stride_dgate + cols * COL_STRIDE, dgate, mask=mask)
+        tl.store(dup_ptr + row * stride_dup + cols * COL_STRIDE, dup, mask=mask)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -260,7 +262,7 @@ def _bias_args(gate: torch.Tensor, expert_bias: tuple[torch.Tensor, ...]) -> tup
 
 
 def _glu_forward(
-    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, *expert_bias: torch.Tensor
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, *expert_bias: torch.Tensor, col_stride: int = 1
 ) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
@@ -276,6 +278,7 @@ def _glu_forward(
         up.stride(0),
         **_kernel_args(combine),
         HAS_BIAS=bool(expert_bias),
+        COL_STRIDE=col_stride,
         **tile,
     )
     return out
@@ -289,6 +292,7 @@ def _glu_backward(
     dup: torch.Tensor,
     combine: GluCombine,
     *expert_bias: torch.Tensor,
+    col_stride: int = 1,
 ) -> None:
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
@@ -307,8 +311,33 @@ def _glu_backward(
         dup.stride(0),
         **_kernel_args(combine),
         HAS_BIAS=bool(expert_bias),
+        COL_STRIDE=col_stride,
         **tile,
     )
+
+
+def interleaved_glu_forward(h: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    """``[rows, 2M]`` interleaved ``[g0, u0, g1, u1, ...]`` to ``[rows, M]``, read in place (column stride 2)."""
+    gate, up = h[:, 0::2], h[:, 1::2]
+    if not (h.is_cuda and fused_glu_enabled()):
+        return combine._eager(gate, up)
+    if h.shape[0] == 0:
+        return torch.empty(gate.shape, device=h.device, dtype=h.dtype)
+    return _glu_forward(gate, up, combine, col_stride=2)
+
+
+def interleaved_glu_backward(h: torch.Tensor, grad_out: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    """The gradient of :func:`interleaved_glu_forward` as one interleaved ``[rows, 2M]`` buffer, the layout the
+    interleaved weight's backward GEMMs read."""
+    if not (h.is_cuda and fused_glu_enabled()):
+        with torch.enable_grad():
+            leaf = h.detach().requires_grad_(True)
+            (grad,) = torch.autograd.grad(combine._eager(leaf[:, 0::2], leaf[:, 1::2]), leaf, grad_out)
+        return grad
+    grad = torch.empty_like(h, memory_format=torch.contiguous_format)
+    if h.shape[0]:
+        _glu_backward(h[:, 0::2], h[:, 1::2], grad_out, grad[:, 0::2], grad[:, 1::2], combine, col_stride=2)
+    return grad
 
 
 class _FusedGLU(torch.autograd.Function):

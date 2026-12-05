@@ -8,6 +8,11 @@ Compares, for one gpt-oss-20b expert layer on one EP8 rank (4 local experts, hid
       varlen_m gemm with the interleaved [gate|up] weight, a forward gated epilogue with the gpt-oss clamp (limit 7.0,
       alpha 1.702, expert bias in the epilogue), quack's own dswiglu_oai_moe_mod backward epilogue (activation
       recomputed, router score and fc1 bias gradients), varlen_k weight gradients.
+  (c) hybrid_fwdepi_plaingemm_bwd: the production path of halo.kernels.quack_expert (HALO_EP_QUACK_GEMM=hybrid): the
+      forward gate+up epilogue GEMM, plain quack varlen GEMMs for the down projection and the whole backward around the
+      head's Triton GLU backward and one hot bias gradient (none of quack's backward epilogue);
+  (d) plain_all: the same Functions with a plain quack GEMM (bias in the epilogue) and the head's Triton GLU forward too.
+Both (c) and (d) include the per call layout cost (interleave the weights, split the weight gradient back).
 Reports ms and TF/s per GEMM role and per layer, errors against an fp32 reference, bitwise equality against the
 current path, first call cost, and whether a new row count triggers a recompile or an autotune.
 One JSON line on stdout (also written to --out). Needs 1 CUDA GPU (H200), torch, halo (this checkout) and quack.
@@ -93,12 +98,15 @@ def main() -> None:
     ap.add_argument("--tuned", default="default", choices=["both", "tuned", "default"],
                     help="default: quack's fixed heuristic config (no autotune, safe under changing row counts); "
                     "tuned: autotune per shape (cold cost of minutes per shape)")
+    ap.add_argument("--variants", default="quack,hybrid_fwdepi_plaingemm_bwd,plain_all",
+                    help="comma list of the quack variants to run next to the current path")
     ap.add_argument("--exposure", action="store_true", help="also run the short input, empty group and churn probes")
     ap.add_argument("--smoke", action="store_true", help="2048 rows, 3 iters: checks every variant compiles and runs")
     ap.add_argument("--dry-run", action="store_true", help="print the shape plan, no GPU, no torch")
     ap.add_argument("--out", default=None, help="also write the JSON here")
     args = ap.parse_args()
 
+    variants = set(args.variants.split(","))
     points = {k: POINTS[k] for k in args.points.split(",")}
     dists = {k: DISTS[k] for k in args.dists.split(",")}
     if args.smoke:
@@ -113,23 +121,24 @@ def main() -> None:
         die(f"torch is not importable ({exc!r}); run on the Hopper image, or use --dry-run")
     if not torch.cuda.is_available():
         die("no CUDA device; this benchmark needs one H200")
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    sys.path.insert(0, repo)
     try:
         import quack
         from quack.epilogue.library import dswiglu_oai_moe_mod
         from quack.gemm_interface import gemm
-        from gptoss_quack_epilogues import swiglu_oai_limit_bias_mod
     except Exception as exc:  # noqa: BLE001
         die(f"quack-kernels 0.6.4 is not importable ({exc!r}). The Hopper image installs it with its last pip step; "
             f"pip install quack-kernels==0.6.4 nvidia-cutlass-dsl==4.6.2 (Apache-2.0).")
-    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    sys.path.insert(0, repo)
     try:
         import torch.nn.functional as F  # noqa: F401
-        from halo.kernels.fused_glu import GluCombine
+        from halo.kernels import quack_expert as qe
+        from halo.kernels.fused_glu import GluCombine, interleaved_glu_backward, interleaved_glu_forward
         from halo.kernels.grouped_mm import grouped_mm
-        from halo.kernels.moe_permute import MoEExpertBiasGather
+        from halo.kernels.moe_permute import MoEExpertBiasGather, expert_bias_grad
     except Exception as exc:  # noqa: BLE001
         die(f"the head's expert kernels are not importable from {repo} ({exc!r}); run inside the  checkout")
+    swiglu_oai_limit_bias_mod = qe.swiglu_oai_limit_bias_mod
 
     dev = torch.device("cuda")
     bf16, f32 = torch.bfloat16, torch.float32
@@ -334,6 +343,87 @@ def main() -> None:
         f, b = statistics.median(fwd), statistics.median(bwd)
         return {"fwd_ms": f, "bwd_ms": b, "total_ms": f + b}
 
+    # ---------------------------------------------------------------- (c), (d) hybrid and plain_all: the production Functions
+    hybrid_variants = {"hybrid_fwdepi_plaingemm_bwd": True, "plain_all": False}  # name -> fused forward epilogue
+    leaf_names = ("x", "Wg", "Wu", "Wd", "bg", "bu", "bd")
+
+    def hybrid_forward(d, leaves, fused, tuned):
+        x, Wg, Wu, Wd, bg, bu, bd = leaves
+        out = qe.quack_expert_ffn(x, Wg, Wu, Wd, bg, bu, d["offs"], d["eids"], glu, fused_epilogue=fused, tuned=tuned)
+        return out + MoEExpertBiasGather.apply(bd, d["eids"])
+
+    def run_hybrid(d, fused, tuned):
+        leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
+        with torch.enable_grad():
+            o = hybrid_forward(d, leaves, fused, tuned)
+        return o, dict(zip(leaf_names, torch.autograd.grad(o, leaves, d["g_out"])))
+
+    def time_hybrid(d, fused, tuned):
+        leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
+        fwd_ms, bwd_ms = [], []
+        for i in range(args.warmup + args.iters):
+            s0, e0, e1 = (torch.cuda.Event(enable_timing=True) for _ in range(3))
+            s0.record()
+            with torch.enable_grad():
+                o = hybrid_forward(d, leaves, fused, tuned)
+            e0.record()
+            torch.autograd.grad(o, leaves, d["g_out"])
+            e1.record()
+            e1.synchronize()
+            if i >= args.warmup:
+                fwd_ms.append(s0.elapsed_time(e0))
+                bwd_ms.append(e0.elapsed_time(e1))
+        f, b = statistics.median(fwd_ms), statistics.median(bwd_ms)
+        return {"fwd_ms": f, "bwd_ms": b, "total_ms": f + b}
+
+    def hybrid_breakdown(d, fused, tuned):
+        """Per kernel ms of one hybrid layer: what the layout, the Triton GLU and each GEMM cost on their own."""
+        x, Wg, Wu, Wd, bg, bu = (d[k] for k in ("x", "Wg", "Wu", "Wd", "bg", "bu"))
+        cu, eids, rows = d["cu"], d["eids"], d["x"].shape[0]
+        w_int, b_int = qe.interleave_gate_up(Wg, Wu), qe.interleave_gate_up(bg, bu)
+        h = qe.varlen_m_gemm(x, w_int, cu, bias=b_int, tuned=tuned)
+        y = interleaved_glu_forward(h, glu)
+        dy = d["g_out"][:, :INTER].contiguous()
+        dh = interleaved_glu_backward(h, dy, glu)
+        dW = qe.varlen_k_gemm(x.transpose(0, 1), dh, cu, tuned=tuned)
+        quick = dict(warmup=3, iters=10, inner=1)
+        pieces = {
+            "layout_interleave_weights": lambda: qe.interleave_gate_up(Wg, Wu),
+            "fwd_gate_up_epilogue" if fused else "fwd_gate_up_plain_bias": (
+                (lambda: qe.gate_up_epilogue(x, w_int, cu, b_int, tuned=tuned))
+                if fused else (lambda: qe.varlen_m_gemm(x, w_int, cu, bias=b_int, tuned=tuned))),
+            "fwd_glu_triton": lambda: interleaved_glu_forward(h, glu),
+            "fwd_down": lambda: qe.varlen_m_gemm(y, Wd, cu, tuned=tuned),
+            "bwd_glu_triton": lambda: interleaved_glu_backward(h, dy, glu),
+            "bwd_dgrad_down": lambda: qe.varlen_m_gemm(d["g_out"], Wd.transpose(-2, -1), cu, tuned=tuned),
+            "bwd_wgrad_down": lambda: qe.varlen_k_gemm(y.transpose(0, 1), d["g_out"], cu, tuned=tuned),
+            "bwd_dgrad_gate_up": lambda: qe.varlen_m_gemm(dh, w_int.transpose(-2, -1), cu, tuned=tuned),
+            "bwd_wgrad_gate_up": lambda: qe.varlen_k_gemm(x.transpose(0, 1), dh, cu, tuned=tuned),
+            "bwd_layout_split_wgrad": lambda: qe.split_interleaved(dW),
+            "bwd_bias_grad_gate_up": lambda: expert_bias_grad(dh, eids, EXPERTS),
+            "bwd_bias_grad_down": lambda: expert_bias_grad(d["g_out"], eids, EXPERTS),
+        }
+        if fused:
+            pieces.pop("fwd_glu_triton")  # inside the epilogue
+        out = {}
+        for name, fn in pieces.items():
+            r = safe(f"breakdown.{name}", lambda fn=fn: bench(fn, **quick), out)
+            if r is not None:
+                out[name] = r["median_ms"]
+        return out
+
+    def layer_churn_probe(runner, tuned):
+        """The WHOLE layer, forward and backward, over seven row counts (odd ones included) after the layer is warm."""
+        lat = []
+        base = 20000
+        for rows in [base, base + 1, base + 13, base + 997, base + 4096, base + 4097, 2 * base - 5]:
+            sizes = group_sizes(rows, [1.3, 1.0, 0.9, 0.8])
+            dd = make_inputs(rows, sizes, seed=2)
+            t, _ = timed_once(lambda: runner(dd, tuned))
+            lat.append({"rows": rows, "first_call_s": t})
+            del dd
+        return {"calls": lat, "max_s": max(c["first_call_s"] for c in lat[1:]), "max_incl_first_s": max(c["first_call_s"] for c in lat)}
+
     # ---------------------------------------------------------------- per role GEMM timings
     def role_table(d, rows, tuned):
         cu, offs = d["cu"], d["offs"]
@@ -466,6 +556,16 @@ def main() -> None:
                 lat.append({"rows": rows, "first_call_s": t})
             res["row_count_churn"] = {"calls": lat, "max_s": max(c["first_call_s"] for c in lat[1:]),
                                       "note": "the first call compiles; a later call above ~0.5 s means a recompile or an autotune per new row count"}
+            layer_runners = {}
+            if "quack" in variants:
+                layer_runners["quack"] = lambda dd, tuned: run_quack(dd, tuned)
+            for vname, fused in hybrid_variants.items():
+                if vname in variants:
+                    layer_runners[vname] = lambda dd, tuned, fused=fused: run_hybrid(dd, fused, tuned)
+            res["layer_row_count_churn"] = {}
+            for vname, runner in layer_runners.items():
+                churn = safe(f"layer_churn.{vname}", lambda runner=runner: layer_churn_probe(runner, tuned), res)
+                res["layer_row_count_churn"][vname] = churn if churn is not None else res.get(f"layer_churn.{vname}")
             out[tag] = res
         return out
 
@@ -494,7 +594,7 @@ def main() -> None:
                 run["current_err_vs_fp32"] = {"o": err(o_c, ref["o"]), **{k: err(g_c[k], ref[k]) for k in g_c}}
             run["current"] = safe("current.time", lambda: time_current(d), run)
             run["quack"] = {}
-            for tuned in tuned_flags:
+            for tuned in tuned_flags if "quack" in variants else ():
                 qt = "tuned" if tuned else "default"
                 q = {}
                 first_s, qres = timed_once(lambda tuned=tuned: safe(f"quack.{qt}.run", lambda: run_quack(d, tuned), q))
@@ -526,6 +626,30 @@ def main() -> None:
                         q["layer"]["plus_layout_ms"] = q["layer"]["total_ms"] + layout_cost["interleave_weights_ms"] + layout_cost["split_wgrad_ms"]
                     q["roles"] = safe(f"quack.{qt}.roles", lambda tuned=tuned: role_table(d, rows, tuned), q)
                 run["quack"][qt] = q
+            run["hybrid"] = {}
+            for tuned in tuned_flags:
+                qt = "tuned" if tuned else "default"
+                run["hybrid"][qt] = {}
+                for vname, fused in hybrid_variants.items():
+                    if vname not in variants:
+                        continue
+                    q = {}
+                    first_s, hres = timed_once(
+                        lambda: safe(f"{vname}.{qt}.run", lambda: run_hybrid(d, fused, tuned), q))
+                    q["first_run_s"] = first_s
+                    if hres is not None:
+                        o_h, g_h = hres
+                        if ref is not None:
+                            q["err_vs_fp32"] = {"o": err(o_h, ref["o"]), **{k: err(g_h[k], ref[k]) for k in g_h}}
+                        if cur is not None:
+                            o_c, g_c = cur
+                            q["vs_current"] = {"o": {**bitwise(o_h, o_c), **err(o_h, o_c)},
+                                               **{k: {**bitwise(g_h[k], g_c[k]), **err(g_h[k], g_c[k])} for k in g_h}}
+                        q["layer"] = safe(f"{vname}.{qt}.time", lambda: time_hybrid(d, fused, tuned), q)
+                        if isinstance(q.get("layer"), dict) and isinstance(run.get("current"), dict) and "total_ms" in run["current"]:
+                            q["layer"]["speedup_vs_current"] = run["current"]["total_ms"] / q["layer"]["total_ms"]
+                        q["breakdown_ms"] = safe(f"{vname}.{qt}.breakdown", lambda: hybrid_breakdown(d, fused, tuned), q)
+                    run["hybrid"][qt][vname] = q
             result["runs"][tag] = run
             del d
             torch.cuda.empty_cache()
@@ -546,6 +670,25 @@ def main() -> None:
                 head[tag][f"quack_{qt}_layer_ms"] = lay["total_ms"]
                 head[tag][f"quack_{qt}_24_layers_ms"] = 24 * lay["total_ms"]
                 head[tag][f"quack_{qt}_saves_24_layers_ms"] = 24 * (cur["total_ms"] - lay["total_ms"])
+        for qt, variants_run in run.get("hybrid", {}).items():
+            for vname, q in variants_run.items():
+                lay = q.get("layer")
+                if isinstance(lay, dict) and "total_ms" in lay:
+                    head[tag][f"{vname}_{qt}_layer_ms"] = lay["total_ms"]
+                    head[tag][f"{vname}_{qt}_saves_24_layers_ms"] = 24 * (cur["total_ms"] - lay["total_ms"])
+    # the go criteria of 2026-12-05-quack-hybrid.md: B speed (A and D are read off the JSON by eye), C whole layer churn
+    go = {}
+    for key in {k[: -len("_saves_24_layers_ms")] for h in head.values() for k in h if k.endswith("_saves_24_layers_ms")}:
+        b_8192 = head.get("8192x2/skew13", {}).get(f"{key}_saves_24_layers_ms")
+        b_4096 = head.get("4096x5/skew13", {}).get(f"{key}_saves_24_layers_ms")
+        go[key] = {"saves_8192x2_skew13_ms": b_8192, "saves_ge_40_ms_at_8192x2": None if b_8192 is None else b_8192 >= 40.0,
+                   "saves_4096x5_skew13_ms": b_4096, "saves_gt_0_ms_at_4096x5": None if b_4096 is None else b_4096 > 0.0}
+    churn = (result.get("exposure") or {}).get("default", {}).get("layer_row_count_churn", {}) if isinstance(result.get("exposure"), dict) else {}
+    for vname, c in churn.items():
+        if isinstance(c, dict) and "max_s" in c:
+            go.setdefault(vname + "_default", {})["layer_churn_max_s"] = c["max_s"]
+            go[vname + "_default"]["layer_churn_lt_0_5_s"] = c["max_s"] < 0.5
+    result["go_criteria"] = go
     result["headline"] = head
     # what a warmed quack compile cache holds (the .o files are what a run would have to compile or ship)
     import tempfile

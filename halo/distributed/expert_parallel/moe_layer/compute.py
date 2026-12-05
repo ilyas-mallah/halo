@@ -211,6 +211,7 @@ class EPExpertComputeMixin:
             # packed tensor, run the recompute mid-forward and replay a dispatch the original pass has not made.
             with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
                 if grouped:
+                    self._prepare_expert_backend(device, dtype, hidden)
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(
@@ -227,6 +228,10 @@ class EPExpertComputeMixin:
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+
+    def _prepare_expert_backend(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        """COLLECTIVE where a family overrides it: choose, on every rank alike, the GEMM backend of the grouped path and
+        compile what it launches before :meth:`_warm_expert_gemm` runs it. The default path has one backend."""
 
     def _expert_intermediate_width(self) -> int:
         """This rank's expert FFN width ``M``: ``down_proj`` is ``[E, M, H]`` on every layout, ETP included."""
