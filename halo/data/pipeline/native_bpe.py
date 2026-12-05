@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import functools
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -21,10 +22,11 @@ from tokenizers import Tokenizer, models
 from transformers import AutoTokenizer
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
+from halo.data.pipeline.lazy_backend import LazyBackend, lazy_backend
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
 from halo.data.pipeline.native_bpe_json import configure_reader, read_spec
 from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, load_tables, read_tables, save_tables, saved_tables
-from halo.env import env_str
+from halo.env import env_flag, env_str
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,28 @@ def _tokenizer_file(source: str | None) -> str | None:
     """The real path of the tokenizer.json in the local tokenizer directory ``source``, else None."""
     file = Path(source) / "tokenizer.json" if source else None
     return os.path.realpath(file) if file is not None and file.is_file() else None
+
+
+# The classes whose own load reads tokenizer.json and nothing else into the backend, so a backend made from that file
+# before the load is the one the load makes.
+_FILE_BACKED_CLASSES = ("TokenizersBackend", "PreTrainedTokenizerFast")
+
+
+def lazy_tokenizer_object(source: str | None) -> LazyBackend | None:
+    """A backend for ``AutoTokenizer.from_pretrained`` to take as ``tokenizer_object``, read from the header of the
+    local tokenizer directory ``source``'s tokenizer.json, or None when the stock load should read it. Whatever of the
+    vocabulary and merges is not read here the build ahead's child reads into tables, and the backend loads whole the
+    first time something else asks for them (``HALO_TOK_LAZY_BACKEND=0`` never reads it lazily)."""
+    file = _tokenizer_file(source)
+    if file is None or not env_flag("HALO_TOK_LAZY_BACKEND", True) or env_str(LIBRARY_ENV) == "0":
+        return None
+    try:
+        with open(Path(source) / "tokenizer_config.json", encoding="utf-8") as handle:
+            if json.load(handle).get("tokenizer_class") not in _FILE_BACKED_CLASSES:
+                return None
+        return lazy_backend(file)
+    except Exception:  # a directory that cannot be read lazily is loaded the stock way
+        return None
 
 
 def build_ahead(source: str | None = None) -> None:
@@ -117,8 +141,9 @@ class _ArrowRange(ctypes.Structure):
 
 class NativeBpe:
     """Holds the C model of one tokenizer. Forked map workers inherit it; pickling rebuilds it from the backend.
-    ``serialized`` is the backend serialization the tables were built from. None marks tables read ahead from the
-    tokenizer's file, which the first encode checks against the backend's own before any id leaves it."""
+    ``serialized`` is the backend serialization the tables were built from; a lazy backend that holds its file's own
+    header gives that header and a hash of the rest of the file. None marks tables read ahead from the tokenizer's
+    file, which the first encode checks against the backend's own before any id leaves it."""
 
     def __init__(self, library: Path, backend: Tokenizer, tables: dict, serialized: str | None):
         self.library, self.backend, self.lib = library, backend, _load(str(library))
@@ -417,6 +442,8 @@ def build_native_bpe(
         file = _tokenizer_file(source) if text is None and library is None else None
         ahead = load_tables(_read_ahead.pop(file)) if file in _read_ahead else None
         if ahead:
+            if isinstance(backend, LazyBackend) and backend.unchanged:  # the file's tables and the file's backend
+                return NativeBpe(path, backend, ahead, backend.header_text() + backend.digest())
             return NativeBpe(path, backend, ahead, None)
         text = backend.to_str() if text is None else text
         read = functools.partial(read_spec, lib=_load(str(path)))

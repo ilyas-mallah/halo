@@ -24,7 +24,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.pipeline.native_bpe import build_ahead
+from halo.data.pipeline.native_bpe import build_ahead, lazy_tokenizer_object
 from halo.data.preprocessed.input_overlap import input_overlap
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -164,12 +164,12 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     if config.mode == "text":  # overlap the library build and the encoder tables with loading the tokenizer
         build_ahead(config.model_name_or_path)
     input_overlap.start()  # a local Parquet input decodes in a child while the tokenizer parses
+    kwargs = _tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code)
     try:
         with _collector_paused():
-            tokenizer = AutoTokenizer.from_pretrained(
-                config.model_name_or_path,
-                **_tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code),
-            )
+            if config.mode == "text" and (lazy := lazy_tokenizer_object(config.model_name_or_path)) is not None:
+                kwargs["tokenizer_object"] = lazy  # a header read at once; the vocabulary loads only if asked
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **kwargs)
         apply_tokenizer_overrides(tokenizer, config)
     except BaseException:
         input_overlap.join()
