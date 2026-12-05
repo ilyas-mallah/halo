@@ -13,7 +13,7 @@ import pytest
 from datasets import Dataset, DatasetDict, load_from_disk
 
 from halo.data.pipeline import coordinated_map, native_pack, packed_stream
-from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
+from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.pipeline.direct_artifact import DATA_FILE, pack_into_artifact
 
 _SEQ_LENGTH = 64
@@ -47,13 +47,18 @@ def _messages(data: bytes) -> list[tuple[int, int]]:
     return [(message.metadata.size, message.body.size if message.body is not None else 0) for message in reader]
 
 
-@pytest.mark.parametrize(("rows", "ids", "lengths"), [(1, 1, 1), (7, 100, 9), (8, 101, 10), (1000, 40_000, 1_700), (999, 3_999_999, 250_000), (22, 91_001, 4_003)])
+@pytest.mark.parametrize(
+    ("rows", "ids", "lengths"),
+    [(1, 1, 1), (7, 100, 9), (8, 101, 10), (1000, 40_000, 1_700), (999, 3_999_999, 250_000), (22, 91_001, 4_003)],
+)
 def test_the_message_header_is_the_one_pyarrow_writes(rows, ids, lengths):
     def column(count: int) -> pa.ListArray:
         offsets = np.linspace(0, count, rows + 1).astype(np.int32)
         return pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.zeros(count, dtype=np.int32)))
 
-    message = pa.RecordBatch.from_arrays([column(ids), column(lengths)], names=["input_ids", "seq_lengths"]).serialize()
+    message = pa.RecordBatch.from_arrays(
+        [column(ids), column(lengths)], names=["input_ids", "seq_lengths"]
+    ).serialize()
     expected = message.to_pybytes()
     header = packed_stream.message_header(rows, ids, lengths)
     assert header is not None and expected.startswith(header)
@@ -81,9 +86,13 @@ def _expected_stream(table: pa.Table, head_stream: bytes, batch_rows: int) -> by
 
 
 @pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
-@pytest.mark.parametrize(("count", "empty_every", "longest"), [(40, None, 90), (1_000, 7, 90), (2_503, 11, 200), (9_000, None, 150)])
+@pytest.mark.parametrize(
+    ("count", "empty_every", "longest"), [(40, None, 90), (1_000, 7, 90), (2_503, 11, 200), (9_000, None, 150)]
+)
 @pytest.mark.parametrize("workers", [1, 5])
-def test_the_file_is_the_stream_of_the_stock_batches(tmp_path, monkeypatch, strategy, count, empty_every, longest, workers):
+def test_the_file_is_the_stream_of_the_stock_batches(
+    tmp_path, monkeypatch, strategy, count, empty_every, longest, workers
+):
     documents = _documents(count, seed=count, empty_every=empty_every, longest=longest)
     monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")
     stock = coordinated_pack(documents, _SEQ_LENGTH, strategy=strategy, split="train", num_proc=1)
@@ -99,7 +108,9 @@ def test_the_file_is_the_stream_of_the_stock_batches(tmp_path, monkeypatch, stra
     assert [b.num_rows for b in pa.ipc.open_stream(pa.BufferReader(ours))] == [
         b.num_rows for b in pa.ipc.open_stream(pa.BufferReader(theirs))
     ]
-    assert load_from_disk(str(tmp_path / "direct"))["train"].data.table.equals(load_from_disk(str(tmp_path / "stock"))["train"].data.table)
+    assert load_from_disk(str(tmp_path / "direct"))["train"].data.table.equals(
+        load_from_disk(str(tmp_path / "stock"))["train"].data.table
+    )
     assert len(written) == len(stock)
     # and the bytes of those batches with exact buffers
     expected = _expected_stream(stock.data.table, ours, 1000)
@@ -110,9 +121,13 @@ def test_the_file_is_the_stream_of_the_stock_batches(tmp_path, monkeypatch, stra
 def test_a_file_that_cannot_be_mapped_is_written_with_pwrite_to_the_same_bytes(tmp_path, monkeypatch):
     """The mapping is an optimisation: where it cannot be made the threads write their runs with pwrite, and the file is the same."""
     documents = _documents(4_000, seed=8, empty_every=9)
-    pack_into_artifact(documents, str(tmp_path / "mapped"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4)
+    pack_into_artifact(
+        documents, str(tmp_path / "mapped"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4
+    )
     monkeypatch.setattr(packed_stream, "_map", lambda fd, size: None)
-    pack_into_artifact(documents, str(tmp_path / "written"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4)
+    pack_into_artifact(
+        documents, str(tmp_path / "written"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4
+    )
     mapped = (tmp_path / "mapped" / "train" / DATA_FILE).read_bytes()
     written = (tmp_path / "written" / "train" / DATA_FILE).read_bytes()
     assert mapped == written
@@ -122,7 +137,9 @@ def test_a_failure_to_write_leaves_the_fork_tree_to_write(tmp_path, monkeypatch)
     """A refusal of the one call write packs with the fork tree to the same artifact."""
     documents = _documents(2_100, seed=3)
     monkeypatch.setattr(packed_stream, "write", lambda *args, **kwargs: None)
-    pack_into_artifact(documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=3)
+    pack_into_artifact(
+        documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=3
+    )
     monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")
     stock = coordinated_pack(documents, _SEQ_LENGTH, strategy="bfd", split="train", num_proc=1)
     assert load_from_disk(str(tmp_path / "direct"))["train"].data.table.equals(stock.data.table)

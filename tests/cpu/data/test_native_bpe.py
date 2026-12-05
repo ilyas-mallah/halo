@@ -134,7 +134,9 @@ def test_builds_started_ahead_leave_their_files_to_the_encoder(monkeypatch, tmp_
     native = native_bpe.build_native_bpe(backend, source=str(folder))
     stock = [t for row in backend.encode_batch(_TEXTS, add_special_tokens=False) for t in row.ids]
     assert native.encode(_TEXTS, None, None, None)[1].tolist() == stock
-    lines = [line for line in capfd.readouterr().err.splitlines() if '"key": "native_bpe"' in line]  # the packer builds beside it
+    lines = [
+        line for line in capfd.readouterr().err.splitlines() if '"key": "native_bpe"' in line
+    ]  # the packer builds beside it
     assert sum('"reason": "built"' in line for line in lines) == 1, "the library is built once, by the build ahead"
     assert sum('"reason": "reused"' in line for line in lines) == 1, "the encoder reuses it"
     assert len(list((tmp_path / "halo-compiled").glob("native_bpe-*/tables-*.npz"))) == 1, "the check saves its own"
@@ -571,7 +573,9 @@ def test_threaded_arrow_tokenization_matches_stock(library, monkeypatch, tmp_pat
         # A bake that packs with bfd asks the encoder to stop at max_length ids (its EOS follows the cut): its rows hold
         # the stock rows' first max_length ids, which the pack cuts to anyway.
         baked = tokenization.tokenize_dataset(dataset, tokenizer, config, stop_at_max_length=True)
-        assert [row[:max_length] for row in baked[:]["input_ids"]] == [row[:max_length] for row in stock[:]["input_ids"]]
+        assert [row[:max_length] for row in baked[:]["input_ids"]] == [
+            row[:max_length] for row in stock[:]["input_ids"]
+        ]
         assert max(len(row) for row in baked[:]["input_ids"]) <= max_length + 1
         assert sum(len(row) for row in baked[:]["input_ids"]) < sum(len(row) for row in stock[:]["input_ids"])
     else:

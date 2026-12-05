@@ -15,7 +15,7 @@ import pyarrow as pa
 import pytest
 from datasets import Dataset, DatasetDict, load_from_disk
 
-from halo.data.pipeline import coordinated_map, direct_artifact
+from halo.data.pipeline import coordinated_map, direct_artifact, packed_stream
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, _TRL_PACKERS, coordinated_pack
 from halo.data.pipeline.direct_artifact import DATA_FILE, DirectArtifactRefused, pack_into_artifact
 from halo.data.preprocessed import preparation
@@ -113,8 +113,6 @@ def test_rows_schema_and_sidecars_equal_the_stock_pack_and_save(tmp_path, strate
 def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, monkeypatch, strategy):
     """Each window packed by the compiled library in the fork tree leaves the bytes of the same artifact packed by TRL
     alone (the one call write, which has the stock layout, is tested against the stock file in test_packed_stream)."""
-    from halo.data.pipeline import packed_stream
-
     monkeypatch.setattr(packed_stream, "write", lambda *args, **kwargs: None)
     documents = _documents(4_321, seed=11)
     files = {}
@@ -131,7 +129,9 @@ def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, m
 
 
 def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path, monkeypatch):
-    monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")  # the workers pack with TRL's packer, one record batch a window
+    monkeypatch.setenv(
+        "HALO_NATIVE_PACK_LIBRARY", "0"
+    )  # the workers pack with TRL's packer, one record batch a window
     documents = _documents(3_333, seed=5)
     pack_into_artifact(
         documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4
@@ -305,7 +305,12 @@ def test_a_bake_asks_for_the_cut_and_the_tokenize_stage_alone_does_not(tmp_path,
     assert native.data.table.equals(stock.data.table)
 
     config = PreprocessingConfig(
-        model_name_or_path=QWEN3_0_6B, mode="text", max_length=64, pack_sequences=True, packing_strategy="bfd", num_proc=3
+        model_name_or_path=QWEN3_0_6B,
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=3,
     )
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     dataset = Dataset.from_dict({"text": texts})
