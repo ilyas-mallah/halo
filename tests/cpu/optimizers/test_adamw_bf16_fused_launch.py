@@ -60,6 +60,81 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import lookup_mismatches
 print({_LOOKUP_MARKER!r} + "|".join(lookup_mismatches()))
 """
+_STEP_WIDTH_MARKER = "ADAMW_STEP_WIDTH_MISMATCHES:"
+# ``AdamWBF16.step`` on sm_90 with the switch off and on, over a LoRA adapter's tensor shapes: one tensor a launch
+# against many, five steps with weight decay, a clip scale deferred at two of them, a device skip flag at one, a
+# gradient missing at one step, a tensor that never gets one and an empty tensor. The interpreter runs the kernel.
+_STEP_WIDTH_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn as nn
+from halo.optimizers import adamw_bf16
+from halo.optimizers.adamw_bf16 import _MULTI_TENSOR_ENV, AdamWBF16
+
+torch.Tensor.pin_memory = lambda self: self
+torch.cuda.get_device_capability = lambda device=None: (9, 0)
+
+
+class Cuda(nn.Parameter):
+    is_cuda = property(lambda self: True)
+
+
+widths = []
+launch = adamw_bf16._launch_fused
+adamw_bf16._launch_fused = lambda updates, *rest: (widths.append(len(updates)), launch(updates, *rest))[1]
+# lora_A (r, in), lora_B (out, r) for q, k, v and o, a bias adapter with an odd width, one empty tensor.
+shapes = [(16, 96), (64, 16), (16, 96), (32, 16), (16, 33), (33, 16), (16, 96), (64, 16), (0,), (16, 31)]
+FROZEN = 3
+
+
+def run(many):
+    os.environ[_MULTI_TENSOR_ENV] = "1" if many else "0"
+    adamw_bf16._tensors_per_launch.cache_clear()
+    widths.clear()
+    generator = torch.Generator().manual_seed(11)
+    params = [Cuda(torch.randn(shape, generator=generator).bfloat16()) for shape in shapes]
+    named = [(f"layers.{{i}}.lora.w", p) for i, p in enumerate(params)]
+    initial = [p.detach().clone() for p in params]
+    optimizer = AdamWBF16(named, lr=3e-3, weight_decay=0.1)
+    for step in range(5):
+        for i, p in enumerate(params):
+            missing = i == FROZEN or (i == 5 and step == 1)
+            p.grad = None if missing else torch.randn(p.shape, generator=generator).bfloat16()
+        if step in (1, 3):
+            optimizer.defer_grad_scale(torch.tensor(0.37 if step == 1 else 0.81))
+        if step == 2:
+            optimizer.skip_next_step_if(torch.tensor(True))
+        optimizer.step()
+        if step == 2:
+            optimizer.settle_step(True)
+    state = [
+        (p.detach().clone(), *(optimizer.state[p][k].clone() for k in ("exp_avg", "exp_avg_sq")),
+         optimizer.state[p]["step"])
+        for p in params
+    ]
+    return state, list(widths), [not torch.equal(p.detach(), p0) for p, p0 in zip(params, initial, strict=True)]
+
+
+off, off_widths, off_moved = run(False)
+on, on_widths, on_moved = run(True)
+findings = []
+if sum(off_moved) < 7 or sum(on_moved) < 7:
+    findings.append("the steps left the weights alone: the comparison is blind")
+if off_moved[FROZEN] or on_moved[FROZEN]:
+    findings.append("a tensor with no gradient moved")
+if max(off_widths) != 1:
+    findings.append(f"the switch off launched {{max(off_widths)}} tensors at once")
+if max(on_widths) <= 1:
+    findings.append("the switch on launched one tensor at a time")
+if len(on_widths) * 3 > len(off_widths):
+    findings.append(f"{{len(on_widths)}} launches with the switch on against {{len(off_widths)}} off")
+for i, (a, b) in enumerate(zip(off, on, strict=True)):
+    for name, x, y in zip(("param", "exp_avg", "exp_avg_sq", "step"), a, b, strict=True):
+        if not (torch.equal(x, y) if isinstance(x, torch.Tensor) else x == y):
+            findings.append(f"{{name}}[{{i}}] differs between one tensor a launch and many")
+print({_STEP_WIDTH_MARKER!r} + "|".join(findings))
+"""
 _FIRST_STEP_MARKER = "ADAMW_FIRST_STEP_MISMATCHES:"
 _CANCELLATION_PROBE = f"""
 import os
@@ -342,20 +417,66 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
+
+
+@pytest.mark.parametrize("major_minor", [(9, 0), (10, 3)], ids=["sm90", "sm103"])
+@pytest.mark.parametrize("value", ["0", "false", "OFF", "no"])
+def test_the_env_switch_steps_one_tensor_per_launch(monkeypatch, capability, major_minor, value):
+    capability(major_minor)
+    monkeypatch.setenv(adamw_bf16._MULTI_TENSOR_ENV, value)
+    assert _tensors_per_launch(torch.device("cuda", 0)) == 1
+
+
+@pytest.mark.parametrize("value", [None, "", "1", "true", "garbage"])
+def test_the_env_switch_leaves_hopper_on_unless_it_reads_false(monkeypatch, capability, value):
+    """A typo cannot turn the launch off."""
+    if value is None:
+        monkeypatch.delenv(adamw_bf16._MULTI_TENSOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(adamw_bf16._MULTI_TENSOR_ENV, value)
+    capability((9, 0))
+    assert _tensors_per_launch(torch.device("cuda", 0)) == _MAX_TENSORS_PER_LAUNCH
+
+
+def test_a_failed_many_tensor_launch_steps_singly_and_says_so(monkeypatch, capability, caplog):
+    """The failing chunk is redone one tensor per launch, the step after it starts single, and the log names it."""
+    capability((9, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setattr(adamw_bf16, "_multi_tensor_failure", None)
+    launches = []
+
+    def launch(updates, index, hparams, num_programs, scale, skip, table_size):
+        if table_size > 1:
+            raise RuntimeError("no kernel image for this device")
+        launches.append(([id(u.param) for u in updates], table_size))
+
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", launch)
+    params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(_MAX_TENSORS_PER_LAUNCH + 3)]
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    for step in (1, 2):
+        for p in params:
+            p.grad = torch.ones_like(p)
+        launches.clear()
+        with caplog.at_level("WARNING", logger=adamw_bf16.logger.name):
+            optimizer.step()
+        assert launches == [([id(p)], 1) for p in params], step
+    (warning,) = [r.getMessage() for r in caplog.records if "many tensor launch failed" in r.getMessage()]
+    assert "no kernel image" in warning and adamw_bf16._MULTI_TENSOR_ENV in warning
+    adamw_bf16._tensors_per_launch.cache_clear()
 
 
 @pytest.mark.parametrize(
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (12, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "off_cuda"],
+    ids=["sm103", "sm120", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -371,7 +492,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (12, 0)], ids=["sm100", "sm90", "sm120"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -407,13 +528,13 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        if major_minor in {(9, 0), (10, 0)}:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0)} else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -435,7 +556,7 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 @pytest.mark.parametrize("deferred", [False, True], ids=["plain", "clip_and_guard"])
 def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(monkeypatch, capability, deferred):
     """An EP rank whose local experts get no tokens holds no gradient, so the count moves per step. Run on sm_103;
-    elsewhere every launch steps one tensor."""
+    sm_90 and sm_100 launch alike, the others step one tensor."""
     capability((10, 3))
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     kernel = adamw_bf16._adam_bf16_sr_kernel
@@ -563,6 +684,12 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+def test_step_with_many_tensors_a_launch_matches_one_a_launch_interpreted():
+    """The whole host path, grouping and tables included, on an adapter's shapes: every weight, moment and step
+    count equal bit for bit with weight decay, a deferred clip scale, a skipped step, missing and empty gradients."""
+    assert probe_findings(_STEP_WIDTH_PROBE, _STEP_WIDTH_MARKER) == []
 
 
 def test_lookup_matches_the_block_scan_interpreted():
