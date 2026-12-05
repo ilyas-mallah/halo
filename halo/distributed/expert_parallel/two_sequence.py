@@ -172,8 +172,8 @@ def _call_extras(input_ids, position_ids, attention_mask, cache, use_cache, kwar
         extras.append("the call passes inputs_embeds, not input_ids")
     if cache is not None or use_cache:
         extras.append("the call asks for a cache")
-    if kwargs:
-        extras.append(f"the call passes {sorted(kwargs)}, which are not cut by row")
+    if tensors := sorted(name for name, value in kwargs.items() if isinstance(value, torch.Tensor)):
+        extras.append(f"the call passes tensors {tensors}, which are not cut by row")
     if isinstance(attention_mask, dict):
         extras.append("the attention masks arrive prebuilt")
     if position_ids is not None and position_ids.shape[0] != 1:
@@ -235,6 +235,7 @@ def _two_sequence_forward(backbone: NemotronHModel, original, **call):
         input_ids,
         attention_mask=attention_mask,
         position_ids=position_ids,
+        layer_kwargs=call.get("kwargs"),
     )
 
 

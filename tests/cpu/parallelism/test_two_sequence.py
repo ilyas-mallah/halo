@@ -131,6 +131,14 @@ def test_a_lane_buffer_is_the_elastic_arena_formula_at_its_headroom():
     assert two_sequence.lane_buffer_bytes(24_576, 8, 2_816, 6) == int(8 * 24_576 * (2 * 2_816 + 24) * 1.5)
 
 
+def test_a_call_with_a_tensor_input_is_refused_and_one_with_flags_is_not():
+    ids = torch.zeros((2, 4), dtype=torch.long)
+    refused = two_sequence._call_extras(ids, None, None, None, False, {"seq_idx": ids})
+    assert len(refused) == 1 and "seq_idx" in refused[0]
+    assert two_sequence._call_extras(ids, None, None, None, False, {"output_router_logits": False, "scale": 2.0}) == ()
+    assert two_sequence._call_extras(ids, None, None, None, True, {})[0].startswith("the call asks for a cache")
+
+
 def test_the_lane_scope_selects_the_lane_and_leaves_it():
     assert current_lane() == 0
     with lane_scope(1):

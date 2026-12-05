@@ -194,10 +194,12 @@ def forward_row_groups(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.LongTensor | None = None,
+    layer_kwargs: dict | None = None,
 ) -> MoeModelOutputWithPast:
     """``NemotronHModel.forward`` with the rows cut into groups of ``row_counts`` whose layers run interleaved: group 0's
     layer ``i``, then group 1's, and so on, each inside ``schedule.lane``. Rows never meet before the head, so the hidden
-    state is the one a single batch gives, up to kernel summation order. No cache and no extra inputs."""
+    state is the one a single batch gives, up to kernel summation order. No cache; ``layer_kwargs`` (flags and numbers,
+    nothing cut by row) reach every layer as the stock forward passes them."""
     embeds = backbone.embeddings(input_ids)
     if position_ids is None:
         position_ids = torch.arange(embeds.shape[1], device=embeds.device).unsqueeze(0)
@@ -230,6 +232,7 @@ def forward_row_groups(
                     position_ids=position_ids,
                     cache=None,
                     use_cache=False,
+                    **(layer_kwargs or {}),
                 )
     hidden = schedule.end(hidden)
     return MoeModelOutputWithPast(last_hidden_state=backbone.norm_f(torch.cat(hidden)), cache=None)
