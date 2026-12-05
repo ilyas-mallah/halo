@@ -76,20 +76,27 @@ static uint32_t load32(const uint8_t *at) {
     return value;
 }
 
-/* A piece of 1 to 16 bytes as two words, from loads that stay inside it: the first and the last eight bytes, four, or
-   one to three bytes. Two pieces of one length have equal words exactly when they are equal. */
+/* A piece of 1 to 16 bytes as two words. Under eight bytes it is the bytes themselves in the low end of the first word, the
+   second word zero: one masked load when room, the bytes readable from text on, is eight or more, a byte copy when not.
+   From eight bytes it is the first and the last eight bytes, two loads that stay inside the piece. Two pieces of one length
+   have equal words exactly when they are equal. */
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "native_bpe.c reads pieces as little endian words"
+#endif
 enum { SHORT_PIECE = 16 };
-static void short_key(const uint8_t *text, size_t n, uint64_t key[2]) {
+static void short_key(const uint8_t *text, size_t n, size_t room, uint64_t key[2]) {
     if (n >= 8) {
         key[0] = load64(text);
         key[1] = load64(text + n - 8);
-    } else if (n >= 4) {
-        key[0] = load32(text) | (uint64_t)load32(text + n - 4) << 32;
-        key[1] = 0;
-    } else {
-        key[0] = n ? (uint64_t)text[0] | (uint64_t)text[n >> 1] << 8 | (uint64_t)text[n - 1] << 16 : 0;
-        key[1] = 0;
+        return;
     }
+    uint64_t word = 0;
+    if (room >= 8)
+        word = load64(text) & (~UINT64_C(0) >> (64 - 8 * n));
+    else
+        memcpy(&word, text, n);
+    key[0] = word;
+    key[1] = 0;
 }
 static uint64_t key_hash(const uint64_t key[2], size_t n) {
     return mix(key[0] ^ (key[1] + n) * UINT64_C(0x9e3779b97f4a7c15));
@@ -107,7 +114,7 @@ static uint64_t piece_hash(const uint8_t *text, size_t n) {
     if (n > SHORT_PIECE)
         return long_hash(text, n);
     uint64_t key[2];
-    short_key(text, n, key);
+    short_key(text, n, 0, key);
     return key_hash(key, n);
 }
 
@@ -194,7 +201,7 @@ static int32_t whole_word(const Model *model, const uint8_t *text, size_t length
         const uint8_t *spelling = model->spellings + word->offset;
         if (key) {
             uint64_t own[2];
-            short_key(spelling, length, own);
+            short_key(spelling, length, 0, own);
             if (own[0] == key[0] && own[1] == key[1])
                 return word->id;
         } else if (!memcmp(spelling, text, length)) {
@@ -207,7 +214,7 @@ static int32_t whole_word_of(const Model *model, const uint8_t *text, size_t len
     uint64_t key[2];
     if (length > SHORT_PIECE)
         return whole_word(model, text, length, long_hash(text, length), NULL);
-    short_key(text, length, key);
+    short_key(text, length, 0, key);
     return whole_word(model, text, length, key_hash(key, length), key);
 }
 
@@ -308,7 +315,7 @@ static int sentencepiece_piece(const Model *model, Symbol *symbols, const uint8_
 
 /* A worker's own state: the merge symbols and a two way cache of short pieces and their ids. A slot holds the piece's
    bytes, zero padded, and its length, compared whole, so a hit returns what the merge returned; a collision evicts. */
-enum { CACHE_SETS = 1 << 15, CACHE_BYTES = 16, CACHE_IDS = 3 };
+enum { CACHE_SET_BITS = 15, CACHE_SETS = 1 << CACHE_SET_BITS, CACHE_BYTES = 16, CACHE_IDS = 3 };
 typedef struct {
     uint64_t text[2];
     uint8_t length, count; /* length 0 marks an empty slot */
@@ -319,20 +326,25 @@ typedef struct {
     CacheSlot cache[2 * CACHE_SETS];
 } Scratch;
 
-static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text, size_t n, int32_t *out) {
+/* The set of the cache a piece falls in, from the top bits of one multiplicative hash of its words. */
+static size_t cache_set(const uint64_t key[2]) {
+    return (size_t)(((key[0] ^ key[1] * UINT64_C(0x9e3779b97f4a7c15)) * UINT64_C(0xff51afd7ed558ccd)) >> (64 - CACHE_SET_BITS));
+}
+
+/* room is the number of bytes readable from text on, the rest of the row. */
+static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *text, size_t n, size_t room, int32_t *out) {
     if (n == 1 && model->style != SENTENCEPIECE) {
         out[0] = model->byte_ids[text[0]];
         return 1;
     }
     CacheSlot *set = NULL;
-    uint64_t key[2] = {0, 0}, hash = 0;
+    uint64_t key[2] = {0, 0};
     if (n <= CACHE_BYTES) {
-        short_key(text, n, key);
-        hash = key_hash(key, n);
-        set = &scratch->cache[2 * (hash & (CACHE_SETS - 1))];
+        short_key(text, n, room, key);
+        set = &scratch->cache[2 * cache_set(key)];
         for (int way = 0; way < 2; ++way) {
             CacheSlot *slot = &set[way];
-            if (slot->length == n && slot->text[0] == key[0] && slot->text[1] == key[1]) {
+            if (slot->text[0] == key[0] && slot->text[1] == key[1] && slot->length == n) {
                 int count = slot->count;
                 memcpy(out, slot->ids, (size_t)count * sizeof(int32_t));
                 if (way) { /* the latest hit leads its set */
@@ -348,7 +360,7 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
     if (model->style == SENTENCEPIECE)
         count = sentencepiece_piece(model, scratch->symbols, text, n, out);
     else if (!model->words ||
-             (out[0] = n <= CACHE_BYTES ? whole_word(model, text, n, hash, key) : whole_word_of(model, text, n)) < 0)
+             (out[0] = n <= CACHE_BYTES ? whole_word(model, text, n, key_hash(key, n), key) : whole_word_of(model, text, n)) < 0)
         count = merge_piece(model, scratch->symbols, text, n, out);
     if (set && count > 0 && count <= CACHE_IDS) {
         set[1] = set[0];
@@ -581,7 +593,7 @@ static int32_t encode_row(const Model *model, Scratch *scratch, const uint8_t *a
         const uint8_t *until = next_added(model, at, end, &stop, &id);
         while (at < until && length < cap) {
             const uint8_t *next = piece_end(model, at, until);
-            int n = encode_piece(model, scratch, at, (size_t)(next - at), out + length);
+            int n = encode_piece(model, scratch, at, (size_t)(next - at), (size_t)(end - at), out + length);
             if (n < 0)
                 return -1;
             length += n;
