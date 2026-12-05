@@ -162,3 +162,7 @@ def test_a_forward_without_grad_plans_nothing():
     with torch.no_grad():
         model(input_ids=input_ids, position_ids=position_ids, use_cache=False)
     assert gate.step == 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
