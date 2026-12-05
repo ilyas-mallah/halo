@@ -4,10 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from datasets import Dataset
 from transformers import LlamaConfig, LlamaForCausalLM
 
+from halo.callbacks.gradient_checkpointing_plan import install_token_bound_guard
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
+from halo.trainers.grpo.offline.checkpointing_plan import offline_row_token_bound
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.offline.unpadded_rows import (
     MIN_SHARE_ENV,
@@ -170,6 +173,36 @@ def test_a_run_the_unpadded_step_may_take_loads_a_flash_kernel_in_place_of_sdpa(
     assert unpadded_attn_default(None, unpinned, rows8, plain) is None
     monkeypatch.setenv(UNPADDED_ENV, "0")
     assert unpadded_attn_default("sdpa", unpinned, rows8, plain) == "sdpa"
+
+
+def test_the_checkpointing_plans_real_bound_is_the_token_count_the_guard_reads_on_the_unpadded_step(monkeypatch):
+    """With every batch unpadded the bound is the rows' real tokens, which the planner's guard at decoder layer 0 sees
+    exactly: the guard passes the batch at the bound and raises one token below it."""
+    monkeypatch.setenv(UNPADDED_ENV, "1")
+    monkeypatch.setenv(MIN_SHARE_ENV, "0")
+    model = _model(torch.float32)
+    trainer = _trainer(model, "dapo")
+    dataset = Dataset.from_dict(
+        {
+            "prompt_input_ids": [[7] * prompt for prompt, _ in ROWS],
+            "completion_input_ids": [[8] * completion for _, completion in ROWS],
+        }
+    )
+    plain = SimpleNamespace(is_cp_mode=False, is_pp_mode=False)
+    args = SimpleNamespace(per_device_train_batch_size=len(ROWS))
+    bound = offline_row_token_bound(args, plain, dataset, unpadded_share=trainer.unpadded_step_share())
+    real = sum(prompt + completion for prompt, completion in ROWS)
+    assert bound == real < offline_row_token_bound(args, plain, dataset)
+    for limit, passes in ((bound, True), (bound - 1, False)):
+        handle = install_token_bound_guard(model, limit)
+        try:
+            if passes:
+                trainer._compute_loss_inner(model, _batch(), normalizer=None)
+            else:
+                with pytest.raises(RuntimeError, match=f"{real} tokens, past the {limit}"):
+                    trainer._compute_loss_inner(model, _batch(), normalizer=None)
+        finally:
+            handle.remove()
 
 
 if __name__ == "__main__":

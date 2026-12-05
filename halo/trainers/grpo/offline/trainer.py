@@ -391,14 +391,22 @@ class OfflineGRPOTrainer(
         """The policy's log-probs over the completion window. A training batch whose pads reach the share
         ``unpadded_batch`` takes runs its backbone on the real tokens alone; every other batch, and any model the packed
         call would change, takes the padded path."""
-        min_share = unpadded_min_share() if self._use_chunked_grpo_logprobs and self.model.training else None
-        if min_share is None or self._pp_runner is not None or self._unpadded_refusal() is not None:
+        min_share = self.unpadded_step_share() if self.model.training else None
+        if min_share is None:
             return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
         batch = unpadded_batch(attention_mask, logits_to_keep, min_share)
         if batch is None:
             return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
         with self._scoring_unpadded(batch.spans):
             return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+
+    def unpadded_step_share(self) -> float | None:
+        """The padded share a training batch must reach to take the unpadded step, or ``None`` when this run takes none
+        (the toggle off, a scorer or model that keeps the padded path). The checkpointing plan reads the same gate."""
+        min_share = unpadded_min_share() if self._use_chunked_grpo_logprobs else None
+        if min_share is None or self._pp_runner is not None or self._unpadded_refusal() is not None:
+            return None
+        return min_share
 
     def _unpadded_refusal(self) -> str | None:
         """Decided once per run from the model and batch size, and logged on the main process when it refuses."""
