@@ -291,5 +291,67 @@ def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, scale_calls
     assert not flash_calls
 
 
+# Rows the pack path never ran: row 1 is prompt-only, its empty completion replaced by one masked pad token (a
+# one-token span, which the span reader widens by a neighbour so the next-token shift leaves it a position), and row 2
+# completes in a single token.
+ODD_ROWS = ((40, 8), (1, 0), (12, 1), (32, 6), (37, 5), (11, 3), (25, 4), (6, 4))
+
+
+@pytest.mark.parametrize("rows", (2, 3, 5, 8))
+def test_packed_scoring_matches_the_dense_rows_at_every_micro_batch_size(tmp_path, flash_calls, rows):
+    """The hidden 6144x1..8 space: one packed varlen call scores the rows the dense per-row forwards do, thin and
+    prompt-only rows included, at every micro-batch size the pack gate arms."""
+    torch.manual_seed(0)
+    tokenizer = make_offline_tokenizer()
+    family, overrides, _, _ = ROW_POSITION_FAMILIES["mistral4"]
+    model = tiny_family_model(family, tokenizer, overrides=overrides | {"v_head_dim": 16}).to(torch.float64)
+    model.config.get_text_config()._attn_implementation = FA4
+    model.set_experts_implementation("eager")
+    args = offline_grpo_config(
+        str(tmp_path),
+        steps=1,
+        save_steps=1,
+        seed=0,
+        kl_beta=0,
+        evaluate=False,
+        save=False,
+        use_cpu=True,
+        bf16=False,
+        per_device_train_batch_size=rows,
+        loss_type="dapo",
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+    )
+    trainer = OfflineGRPOTrainer(
+        model=model,
+        args=args,
+        train_dataset=mixed_length_groups(8),
+        processing_class=tokenizer,
+        parallelism_config=ParallelismConfig(use_grouped_gemm=False),
+        moe_balancing="none",
+        resume_checkpoint=None,
+    )
+    assert trainer._pack_mistral_rows, "the premise: the gate packs above one row per micro-batch"
+    model.train()
+    batch = _batch(tokenizer, ODD_ROWS[:rows])
+    input_ids, attention_mask, keep = trainer._joined_rows(batch)
+    lengths = tuple(prompt + completion for prompt, completion in ODD_ROWS[:rows])
+    # A one-token row forwards two, its widened span, so its scored position sits inside it and not on its neighbour.
+    segments = tuple(max(length, 2) for length in lengths)
+    layers = model.config.get_text_config().num_hidden_layers
+
+    def score(packed: bool) -> torch.Tensor:
+        flash_calls.clear()
+        if packed:
+            return trainer._chunked_completion_logps(model, input_ids, attention_mask, keep, pack_fa4_rows=True)[0]
+        return trainer._get_per_token_logps(model, input_ids, attention_mask, keep)
+
+    with torch.no_grad():
+        packed_logps = score(True).detach()
+        assert flash_calls == [segments] * layers, "one varlen call of one segment per row, in every layer"
+        dense_logps = score(False).detach()
+    assert flash_calls == [(length,) for length in segments for _ in range(layers)]
+    torch.testing.assert_close(packed_logps, dense_logps, rtol=0, atol=2e-6)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
