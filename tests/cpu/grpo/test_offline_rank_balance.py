@@ -14,10 +14,10 @@ import torch
 import torch.distributed as dist
 from transformers import LlamaConfig, LlamaForCausalLM
 
+import halo.trainers.grpo.offline.rank_balance as rank_balance_module
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN, OfflineGRPODataCollatorWithPadding
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_loss_normalizer
-import halo.trainers.grpo.offline.rank_balance as rank_balance_module
 from halo.trainers.grpo.offline.rank_balance import (
     RANK_BALANCE_ENV,
     SPREAD_AFTER_KEY,
