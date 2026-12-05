@@ -28,13 +28,20 @@ from halo.checkpoint.parallel.ep import _rank_shard
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
-from halo.distributed.expert_parallel.placement import MemoryReading, place_greedily
+from halo.distributed.expert_parallel.placement import MemoryReading
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.collectives import all_gather_cat
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import E, H, K, _gemma4_experts
 
 WORLD = 2
+
+
+def _reversed_row(loads, ep_size) -> tuple[int, ...]:
+    """The ids in reverse: a fit that keeps no expert's local row, the negative control the row keeping claim needs."""
+    return tuple(reversed(range(len(loads))))
+
+
 WARMUP = 4
 TOKENS = 6
 GIB = 1024**3
@@ -497,12 +504,12 @@ def _probe_agrees_bf16(_directory):
 
 def _bf16_first_placed_update(_directory):
     """K4, the stochastic rounding noise the move carries: one bf16 ``AdamWBF16`` step on CPU, contiguous against
-    the keeping rows fit and against the greedy fit as the negative control. After the move both trainers step on
+    the keeping rows fit and against the reversed fit as the negative control. After the move both trainers step on
     the same canonical gradients, so only the layout differs: the keeping rows fit keeps every expert's noise key
     (the element's offset in its local shard) and moves the optimizer rows with it, so the first placed update is
-    the contiguous run's bit for bit; the greedy fit moves the noise, so its weights differ, within the learning
+    the contiguous run's bit for bit; the reversed fit moves the noise, so its weights differ, within the learning
     rate and a few percent of the distance the warm-up moved the weights."""
-    for fit_name, fitter in (("keeping rows", layer_module.place_keeping_rows), ("greedy", place_greedily)):
+    for fit_name, fitter in (("keeping rows", layer_module.place_keeping_rows), ("reversed", _reversed_row)):
         base, placed = _pair(torch.bfloat16)
         start = [p.detach().clone() for _, p in base.layer.expert_named_params()]
         for step in range(WARMUP):
@@ -548,9 +555,9 @@ def _bf16_first_placed_update(_directory):
         if fitter is layer_module.place_keeping_rows:
             assert bit_equal, "the keeping rows fit moved the rounding noise or an optimizer row"
         else:
-            assert not bit_equal, "the greedy fit kept every noise key: the negative control is vacuous"
+            assert not bit_equal, "the reversed fit kept every noise key: the negative control is vacuous"
             assert worst <= lr, "a moved noise key changed an element by more than one learning rate step"
-            assert (gap / moved) ** 0.5 < 0.25, "the greedy arm's gap is not the known by design size"
+            assert (gap / moved) ** 0.5 < 0.25, "the reversed arm's gap is not the known by design size"
 
 
 def _off_means_off(_directory):

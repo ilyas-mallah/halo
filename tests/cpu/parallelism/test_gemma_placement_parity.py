@@ -5,9 +5,9 @@ A transport that keeps DeepEP's shape (a token goes once to each rank holding on
 experts' outputs, the ranks' partial sums are added) changes the grouping of a token's expert sum when experts move
 (``rank``). A transport that returns every route on its own and adds them in route order does not (``route``), so there a
 placement must change nothing at all. ``AdamWBF16`` rounds a bf16 weight stochastically with noise keyed by the element's
-offset in its local shard; the fit that keeps every expert in its own local row keeps that noise, the fit that does not
-(``greedy``) moves it. Each run is a few steps of the same model, data and optimizer, and every comparison is against
-the contiguous run, per step, in the loss, the gradients (experts in id order) and the weights.
+offset in its local shard; the fit that keeps every expert in its own local row keeps that noise, a fit that does not
+(``reversed``, the ids in reverse order) moves it. Each run is a few steps of the same model, data and optimizer, and
+every comparison is against the contiguous run, per step, in the loss, the gradients (experts in id order) and the weights.
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ from halo.distributed.expert_parallel.moe_layer.layer import apply_expert_placem
 from halo.distributed.expert_parallel.placement import (
     block_totals,
     match_blocks_to_ranks,
-    place_greedily,
     place_keeping_rows,
 )
 from halo.optimizers import adamw_bf16
@@ -162,6 +161,11 @@ class _Model(nn.Module):
         return (hidden @ self.emb.t()).float()
 
 
+def _reversed_row(loads, ep_size) -> tuple[int, ...]:
+    """The ids in reverse: a fit that keeps no expert's local row, the control the row keeping claim needs."""
+    return tuple(reversed(range(len(loads))))
+
+
 def _canonical(layer, tensor, world):
     gathered = _gather(tensor, world)
     return gathered if layer._placement is None else gathered[layer._placement.canonical_order()]
@@ -171,7 +175,7 @@ def _run(world, transport, dtype, fit, sr_shift, place, steps, seed=0):
     """One training run on every rank, with the transport, fit and rounding key patched for its whole length. The
     data draw follows ``seed``; 0 is the draw every other test reads."""
     transport_class = {"rank": _RankTransport, "route": _RouteTransport}[transport]
-    fitter = {"rows": layer_module.place_keeping_rows, "greedy": place_greedily}[fit]
+    fitter = {"rows": layer_module.place_keeping_rows, "reversed": _reversed_row}[fit]
     with contextlib.ExitStack() as stack:
         stack.enter_context(
             patch("halo.distributed.expert_parallel.moe_layer.layer.DeepEPDispatcher", transport_class)
@@ -281,7 +285,7 @@ def _worker(rank, rendezvous, world, spec, out):
             reference, first = _run(world, transport, dtype, "rows", 0, False, steps)
             arms = {
                 "rows": ("rows", 0, True),
-                "greedy": ("greedy", 0, True),
+                "reversed": ("reversed", 0, True),
                 "other_noise": ("rows", 1, False),
             }
             results[transport] = {}
@@ -301,7 +305,7 @@ def parity(
     dtype: str = "bf16",
     steps: int = 8,
     transports=("route", "rank"),
-    arms=("rows", "greedy", "other_noise"),
+    arms=("rows", "reversed", "other_noise"),
 ):
     """The per step table of every arm against the contiguous run, for each transport."""
     out = tmp_path / "parity.json"
@@ -331,7 +335,7 @@ def test_a_placement_that_keeps_every_row_changes_nothing_when_the_sum_does_not_
 def test_without_the_row_keeping_fit_the_rounding_noise_moves(tmp_path):
     """The same run with the fit that does not keep rows: nothing but the stochastic rounding differs, so the first placed
     step's loss and gradients still equal the contiguous run's (the noise acts at the update), and the weights then do not."""
-    table = parity(tmp_path, 2, "bf16", 7, transports=("route",), arms=("greedy",))["route"]["greedy"]
+    table = parity(tmp_path, 2, "bf16", 7, transports=("route",), arms=("reversed",))["route"]["reversed"]
     first_placed = table[WARMUP]
     assert first_placed["loss_rel"] == 0 and first_placed["expert_grad_rel"] == 0, first_placed
     assert table[-1]["weight_gap_over_move"] > 0, table[-1]

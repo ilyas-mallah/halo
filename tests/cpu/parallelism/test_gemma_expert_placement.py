@@ -27,7 +27,6 @@ from halo.distributed.expert_parallel.placement import (
     MemoryReading,
     block_totals,
     match_blocks_to_ranks,
-    place_greedily,
     place_keeping_rows,
     placement_memory_plan,
     placement_warmup_steps,
@@ -114,42 +113,24 @@ def _load(position: str):
     return (torch.rand(128, generator=generator) ** 4 * 1000).tolist()
 
 
-def test_place_greedily_is_a_permutation_and_balances_the_heavy_cluster():
-    """The busiest expert goes to the lightest rank: [8,7,1,1 | 1,1,1,1] (17 against 4) becomes 11 against 10."""
-    loads = [8, 7, 1, 1, 1, 1, 1, 1]
-    row = place_greedily(loads, 2)
-    assert row == (0, 3, 5, 7, 1, 2, 4, 6)
-    assert block_totals(row, loads, 2) == [11, 10]
-    assert block_totals(range(8), loads, 2) == [17, 4]
-
-
-def test_place_greedily_refuses_an_expert_count_the_ranks_do_not_divide():
-    with pytest.raises(ValueError, match="must divide"):
-        place_greedily([1, 1, 1], 2)
-
-
-@pytest.mark.parametrize("loads", [[0.0] * E, [1.0, 1.0, 1.0, 1000.0, 1.0, 1.0, 1.0, 1.0]])
-def test_degenerate_loads_still_place_each_expert_once(loads):
-    assert sorted(place_greedily(loads, 2)) == list(range(E))
-
-
 def test_matching_blocks_keeps_each_layers_busiest_rank_and_levels_the_sum_over_layers():
-    """Gemma's census: the fit alone leaves rank 0 the busiest in most layers (1.14 of the mean over 30 layers against
-    1.10 contiguous); handing each layer's blocks to ranks by the load carried flattens the sum at no cost to a layer."""
+    """The blocks each layer's fit hands out, ordered by the load carried from the earlier layers: a layer's busiest
+    rank and its block totals never change, and the sum over layers flattens where a fixed order of blocks would
+    pile the busy ones on one rank."""
     ep, layers = 8, 30
-    carried, greedy_total, matched_total = [0.0] * ep, [0.0] * ep, [0.0] * ep
+    carried, fit_total, matched_total = [0.0] * ep, [0.0] * ep, [0.0] * ep
     for layer in range(layers):
         counts = _load("a") if layer % 2 else _load("b")
         counts = [value * (1 + 0.1 * ((layer * 7 + expert) % 5)) for expert, value in enumerate(counts)]
-        row = place_greedily(counts, ep)
+        row = place_keeping_rows(counts, ep)
         matched = match_blocks_to_ranks(row, counts, carried)
         assert sorted(matched) == list(range(128))
-        greedy_blocks, matched_blocks = block_totals(row, counts, ep), block_totals(matched, counts, ep)
-        assert max(matched_blocks) == pytest.approx(max(greedy_blocks)), "a layer's busiest rank must not move"
-        assert sorted(matched_blocks) == pytest.approx(sorted(greedy_blocks))
-        greedy_total = [a + b for a, b in zip(greedy_total, greedy_blocks, strict=True)]
+        fit_blocks, matched_blocks = block_totals(row, counts, ep), block_totals(matched, counts, ep)
+        assert max(matched_blocks) == pytest.approx(max(fit_blocks)), "a layer's busiest rank must not move"
+        assert sorted(matched_blocks) == pytest.approx(sorted(fit_blocks))
+        fit_total = [a + b for a, b in zip(fit_total, fit_blocks, strict=True)]
         matched_total = [a + b for a, b in zip(matched_total, matched_blocks, strict=True)]
-    assert max(matched_total) / (sum(matched_total) / ep) < max(greedy_total) / (sum(greedy_total) / ep)
+    assert max(matched_total) / (sum(matched_total) / ep) < max(fit_total) / (sum(fit_total) / ep)
     assert max(matched_total) / (sum(matched_total) / ep) < 1.02
     assert carried == pytest.approx(matched_total)
 
@@ -173,7 +154,7 @@ def test_place_keeping_rows_balances_the_heavy_cluster_and_is_deterministic():
     assert [row[rank * 4 + local] % 4 for rank in range(2) for local in range(4)] == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
-def test_place_keeping_rows_matches_or_beats_the_greedy_fit_on_a_skewed_layer():
+def test_place_keeping_rows_balances_a_skewed_layer_beyond_contiguous():
     generator = torch.Generator().manual_seed(3)
     loads = (torch.rand(128, generator=generator) ** 4 * 1000).tolist()
 
@@ -181,7 +162,6 @@ def test_place_keeping_rows_matches_or_beats_the_greedy_fit_on_a_skewed_layer():
         totals = block_totals(row, loads, 8)
         return max(totals) / (sum(totals) / 8)
 
-    assert busiest(place_keeping_rows(loads, 8)) <= busiest(place_greedily(loads, 8)) * 1.1
     assert busiest(place_keeping_rows(loads, 8)) < busiest(tuple(range(128)))
 
 
@@ -199,7 +179,7 @@ def test_matching_blocks_keeps_every_experts_local_row():
 
 def test_matching_blocks_is_deterministic_and_ties_go_to_the_lower_rank():
     counts = [1.0] * 16
-    row = place_greedily(counts, 4)
+    row = place_keeping_rows(counts, 4)
     first, second = match_blocks_to_ranks(row, counts, [0.0] * 4), match_blocks_to_ranks(row, counts, [0.0] * 4)
     assert first == second == row
 
@@ -309,12 +289,12 @@ def test_the_plan_admits_the_8192x1_head_with_room_to_spare():
 
 
 def test_the_plan_prices_the_load_a_rank_gains_by_the_activations():
-    """The greedy fit alone moves rank 0 from 1.00 to 1.138 of the mean total: +13.8 percent of the load proportional
-    activation, 83.2 GiB here, 11.5 GiB. The matched fit stays within 3 percent."""
+    """A fit that moves rank 0 from 1.00 to 1.138 of the mean total: +13.8 percent of the load proportional
+    activation, 83.2 GiB here, 11.5 GiB. A matched fit staying within 3 percent."""
     flat = placement_memory_plan(_reading(), 100.0, 100.0)[1]
-    greedy = placement_memory_plan(_reading(), 100.0, 113.8)[1]
+    gained = placement_memory_plan(_reading(), 100.0, 113.8)[1]
     matched = placement_memory_plan(_reading(), 100.0, 102.7)[1]
-    assert greedy - flat == pytest.approx(0.138 * (107.197 * GIB - 24 * GIB), rel=1e-3)
+    assert gained - flat == pytest.approx(0.138 * (107.197 * GIB - 24 * GIB), rel=1e-3)
     assert matched - flat == pytest.approx(0.027 * (107.197 * GIB - 24 * GIB), rel=1e-3)
     assert placement_memory_plan(_reading(), 100.0, 90.0)[1] == flat, "a rank that sheds load predicts no saving"
 
