@@ -191,15 +191,14 @@ class NativeBpe:
         self._open(tables)
 
     def _open(self, tables: dict) -> None:
-        if self.model:
-            self.lib.native_bpe_free(self.model)
-            self.model = None
-        self.tables = tables
         pointers = np.array([tables[name].ctypes.data for name in TABLES], dtype=np.uintp)
         counts = np.array([len(tables[name]) for name in COUNTS], dtype=np.int64)
-        self.model = self.lib.native_bpe_open(pointers.ctypes.data, counts.ctypes.data)
-        if not self.model:
+        model = self.lib.native_bpe_open(pointers.ctypes.data, counts.ctypes.data)
+        if not model:  # the working model and its tables stay as they were
             raise MemoryError("the native BPE tables could not be allocated")
+        old, self.model, self.tables = self.model, model, tables
+        if old:
+            self.lib.native_bpe_free(old)
 
     def __del__(self):
         if getattr(self, "model", None):
