@@ -5,6 +5,7 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
@@ -56,9 +57,11 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# Hopper, B200 and B300. Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone tensor's
+# per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
+# Set to 0 to step one tensor per launch on every GPU.
+_MULTI_TENSOR_ENV = "HALO_ADAMW_BF16_MULTI_TENSOR"
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -322,21 +325,49 @@ def _launch_fused(
     )
 
 
+_multi_tensor_failure: Exception | None = None
+
+
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
+    if _multi_tensor_failure is not None or os.environ.get(_MULTI_TENSOR_ENV) == "0":
+        return 1
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 
 
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
+    """Step non-empty ``updates`` sharing a group key, at most :func:`_tensors_per_launch` per kernel launch. A many
+    tensor launch that fails is logged, then steps its tensors one per launch here and in every later step."""
+    global _multi_tensor_failure
+    device = updates[0].tensors[0].device
+    width = _tensors_per_launch(device)
+    for start in range(0, len(updates), width):
+        chunk = updates[start : start + width]
+        try:
+            _launch_chunk(chunk, grad_scale, skip, width)
+        except Exception as error:
+            if width == 1:
+                raise
+            logger.warning(
+                f"AdamWBF16 many tensor launch failed ({type(error).__name__}: {error}); stepping one tensor per "
+                f"launch from now on ({_MULTI_TENSOR_ENV}=0 selects it from the start)",
+                exc_info=True,
+            )
+            _multi_tensor_failure = error
+            _tensors_per_launch.cache_clear()
+            for update in chunk:
+                _launch_chunk([update], grad_scale, skip, 1)
+
+
+def _launch_chunk(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None, width: int) -> None:
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
     index = index.pin_memory().to(device, non_blocking=True)
     hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, width)
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -387,7 +418,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_90/100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -456,7 +487,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    if len(launch) >= _tensors_per_launch(update.tensors[0].device):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
