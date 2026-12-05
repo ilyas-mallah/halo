@@ -14,6 +14,17 @@ The pipeline loads the input from S3, the HuggingFace Hub or a local path and to
 processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
 to S3, the Hub or a local path.
 
+A local `.parquet` input is decoded by a forked child that `load_tokenizer` starts after the library build's fork,
+beside the tokenizer's parse (`tokenizers` holds the GIL for the whole parse, so a thread would wait for it). The child
+builds the native page decoder (`halo/data/sources/native_parquet.c`, from source with the system C compiler like the
+encoder) and decodes the file's pages on every allowed CPU into an arena shared with the parent, one Arrow string chunk
+per page; `load_input_dataset` joins the child, maps the arena back as a zero copy table and `load_parquet_file` returns
+it as an in memory Dataset, so no stream cache is written. A file the decoder does not read (a column that is not a flat
+string or binary one, a codec other than Snappy or none, a null, a data page v2, a build that failed) is decoded the
+page group way into the Arrow stream cache, which the input load maps; `HALO_NATIVE_PARQUET=0` takes that way for every
+file. A child that fails or cannot start leaves the load, and its error, to that call. A tokenizer load that fails joins
+the child. Any other input loads after the tokenizer (`halo/data/preprocessed/input_overlap.py`).
+
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
 >
