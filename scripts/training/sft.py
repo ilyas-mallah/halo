@@ -506,7 +506,6 @@ def main():
             retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
             include_boundary_blocks=args.sft_fp8_boundary_blocks,
             include_kv=fp8_kv,
-            share_activation_cast=args.sft_fp8_share_activation_cast,
             outlier_share=args.sft_fp8_outlier_share,
             outlier_roles=args.sft_fp8_outlier_roles,
             exact_projections=args.sft_fp8_exact_projections,

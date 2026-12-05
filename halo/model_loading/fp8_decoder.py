@@ -14,7 +14,7 @@ import torch.nn as nn
 from transformers import PreTrainedModel
 
 from halo.kernels.lowp.fp8_cast import MIN_CAPABILITY, supported_capability
-from halo.kernels.lowp.fp8_linear import FP8Linear, SharedActivationCast
+from halo.kernels.lowp.fp8_linear import FP8Linear
 from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS, OUTLIER_SPLIT_PROJECTIONS
 from halo.models.introspection.module_tree import decoder_layers
 
@@ -41,7 +41,6 @@ def install_fp8_linears(
     retain_weight_transpose: bool = False,
     include_boundary_blocks: bool = False,
     include_kv: bool = False,
-    share_activation_cast: bool = False,
     outlier_share: float = 0.0,
     outlier_roles: Sequence[str] = OUTLIER_SPLIT_PROJECTIONS,
     exact_projections: Sequence[str] = (),
@@ -60,8 +59,6 @@ def install_fp8_linears(
             raise ValueError(f"Unknown FP8 {label} {unknown}: choose from {ATTENTION_PROJECTIONS + MLP_PROJECTIONS}.")
     if not 0.0 <= outlier_share < 1.0:
         raise ValueError(f"The FP8 outlier share must be in [0, 1), got {outlier_share}.")
-    if share_activation_cast and outlier_share and outlier_roles:
-        raise ValueError("SFT FP8 activation cast sharing and the outlier split both cast the input: choose one.")
     implicit = group == "auto"
     if group == "off" and not include_kv:
         return 0
@@ -72,9 +69,6 @@ def install_fp8_linears(
         if implicit:
             return 0
         raise ValueError("SFT FP8 linears require a decoder with at least one selected block.")
-    if share_activation_cast and model.config.model_type != "qwen3":
-        raise ValueError("SFT FP8 activation cast sharing requires a Qwen3 decoder.")
-    shared: dict[nn.Linear, SharedActivationCast] = {}
     projections: dict[nn.Linear, bool] = {}
     split: set[nn.Linear] = set()
     try:
@@ -102,13 +96,6 @@ def install_fp8_linears(
                 found = _projections(mlp, names, "mlp")
                 projections.update(dict.fromkeys(found, False))
                 split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
-            if share_activation_cast:
-                for owner, names in ((attention, ("q_proj", "k_proj", "v_proj")), (mlp, ("gate_proj", "up_proj"))):
-                    if owner is None:
-                        continue
-                    siblings = [linear for name in names if (linear := getattr(owner, name, None)) in projections]
-                    if len(siblings) > 1:
-                        shared.update(dict.fromkeys(siblings, SharedActivationCast(owner)))
     except (AttributeError, TypeError):
         # Automatic selection declines a decoder whose blocks do not expose these projections, and a run that asked
         # for them by name is told which one is missing.
@@ -121,7 +108,6 @@ def install_fp8_linears(
             fp8_backward=fp8_backward,
             retain_weight_transpose=retain_weight_transpose,
             use_kv_cost=use_kv_cost,
-            shared_activation=shared.get(linear),
             outlier_share=outlier_share if linear in split else 0.0,
         )
     return len(projections)

@@ -175,47 +175,6 @@ def test_retaining_the_weight_transpose_matches_recasting(monkeypatch):
     )
 
 
-def test_sibling_projections_share_cast_and_match_independent_delayed_scales(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    rng = torch.Generator().manual_seed(29)
-    owner = nn.Module()
-    shared = fp8_linear.SharedActivationCast(owner)
-    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16)
-    weights = [torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True) for _ in range(2)]
-    independent = [_state(x) for _ in weights]
-    grouped = [_state(x) for _ in weights]
-    for state in grouped:
-        state.shared_activation = shared
-    owner.forward = lambda value: tuple(
-        fp8_linear._FP8LinearFunction.apply(value, w, state, True) for w, state in zip(weights, grouped, strict=True)
-    )
-    for factor in (4, 1, 2):
-        value = (x * factor).requires_grad_()
-        expected = tuple(
-            fp8_linear._FP8LinearFunction.apply(value, w, state, True)
-            for w, state in zip(weights, independent, strict=True)
-        )
-        with monkeypatch.context() as context:
-            calls = []
-            real = fp8_linear._DelayedScale.cast
-
-            def count(self, *args, **kwargs):
-                calls.append(self)
-                return real(self, *args, **kwargs)
-
-            context.setattr(fp8_linear._DelayedScale, "cast", count)
-            actual = owner(value)
-        assert len(calls) == 1
-        assert shared.source is None and shared.result is None
-        for result, reference in zip(actual, expected, strict=True):
-            torch.testing.assert_close(result, reference, rtol=0, atol=0)
-        reference_grads = torch.autograd.grad(sum(y.float().sum() for y in expected), (value, *weights))
-        results = torch.autograd.grad(sum(y.float().sum() for y in actual), (value, *weights))
-        for result, reference in zip(results, reference_grads, strict=True):
-            torch.testing.assert_close(result, reference, rtol=0, atol=0)
-
-
 def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
     def rejected(*args, **kwargs):
         raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
@@ -543,33 +502,6 @@ def test_a_forward_alone_pads_nothing(monkeypatch):
     y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), False)
     assert pads == [] and y.shape == (3000, 48)
     assert _scaled_mm.calls == [(3000, 48, 32)]
-
-
-def test_a_sibling_that_reuses_the_shared_cast_does_not_pad_again(monkeypatch):
-    """The first sibling pads the input and caches the cast at the padded count; the others read it."""
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    pads = []
-    real_pad = F.pad
-    monkeypatch.setattr(fp8_linear.F, "pad", lambda *a, **k: pads.append(a[0].shape) or real_pad(*a, **k))
-    rng = torch.Generator().manual_seed(47)
-    x = torch.randn(40, 32, generator=rng, dtype=torch.bfloat16)
-    weights = [torch.randn(48, 32, generator=rng, dtype=torch.bfloat16) for _ in range(2)]
-    owner = nn.Module()
-    shared = fp8_linear.SharedActivationCast(owner)
-    shared.active = True
-    states = [
-        fp8_linear.FP8State(
-            activation=fp8_linear._DelayedScale.like(x),
-            gradient=fp8_linear._DelayedScale.like(x),
-            shared_activation=shared,
-        )
-        for _ in weights
-    ]
-    outputs = [fp8_linear._FP8LinearFunction.apply(x, w, s, True) for w, s in zip(weights, states, strict=True)]
-    assert [tuple(o.shape) for o in outputs] == [(40, 48), (40, 48)]
-    assert pads == [torch.Size([40, 32])], "one padded copy of the input for both siblings"
-    assert _scaled_mm.calls == [(48, 48, 32), (48, 48, 32)]
 
 
 def _outlier_inputs(rows, contraction=16, cols=8, outliers=(3,)):

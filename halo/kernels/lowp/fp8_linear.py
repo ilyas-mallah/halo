@@ -163,7 +163,6 @@ def _cost_wins(
     *,
     retain_weight_transpose: bool = False,
     use_kv_cost: bool = False,
-    reuse_input_cast: bool = False,
     launches_paid: bool = True,
     outlier_share: float = 0.0,
 ) -> bool:
@@ -197,14 +196,11 @@ def _cost_wins(
     else:
         cast_bytes = 5 * weights + 3 * padded_inputs
         launches = 5
-    if reuse_input_cast:
-        cast_bytes -= 3 * padded_inputs
-        launches -= 2
     if padded != rows:
-        # The tail is copied, not gathered: the input in the forward (once for the siblings that share its cast), then
-        # the input again and the gradient in the backward, 2 bytes read and 2 written an element, over the rows that
-        # exist rather than over the tail the lines above already price.
-        cast_bytes += 4 * ((0 if reuse_input_cast else inputs) + inputs + gradients)
+        # The tail is copied, not gathered: the input in the forward, then the input again and the gradient in the
+        # backward, 2 bytes read and 2 written an element, over the rows that exist rather than over the tail the
+        # lines above already price.
+        cast_bytes += 4 * (inputs + inputs + gradients)
     if outlier_share:
         # The exact channels: their BF16 product and the accumulate that reads and writes the output once more. A call
         # that chooses its own channels also reads the input's columns and gathers both operands.
@@ -318,7 +314,6 @@ def eligible(
     fp8_backward: bool = True,
     retain_weight_transpose: bool = False,
     use_kv_cost: bool = False,
-    reuse_input_cast: bool = False,
     pad_rows: bool = False,
     outlier_share: float = 0.0,
 ) -> bool:
@@ -335,7 +330,6 @@ def eligible(
         fp8_backward,
         retain_weight_transpose=retain_weight_transpose,
         use_kv_cost=use_kv_cost,
-        reuse_input_cast=reuse_input_cast,
         launches_paid=not _LAUNCH_FREE,
         outlier_share=outlier_share,
     )
@@ -516,52 +510,12 @@ class _DelayedScale:
         return pending
 
 
-class SharedActivationCast:
-    """Reuse a cast within one attention or MLP forward, with a delayed scale for the shared input."""
-
-    def __init__(self, owner: nn.Module) -> None:
-        self.active = False
-        self.source: torch.Tensor | None = None
-        self.result: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
-        self.scale: _DelayedScale | None = None
-        owner.register_forward_pre_hook(self._enter)
-        owner.register_forward_hook(self._leave, always_call=True)
-
-    def _enter(self, _module, _args) -> None:
-        self.active = True
-
-    def _leave(self, _module, _args, _output) -> None:
-        self.active = False
-        self.source = None
-        self.result = None
-
-    def has_cast(self, source: torch.Tensor) -> bool:
-        return self.source is source and self.result is not None
-
-    def cast(
-        self, source: torch.Tensor, flat: torch.Tensor, *, save_amax: bool
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
-        if not self.active or (self.source is not None and self.source is not source):
-            return None
-        if self.result is None:
-            if self.scale is None:
-                if flat.is_cuda and torch.cuda.is_current_stream_capturing():
-                    return None
-                self.scale = _DelayedScale.like(flat)
-            used_amax = torch.empty_like(self.scale.amax) if save_amax else None
-            row, _, deq = self.scale.cast(flat, extended=False, used_amax=used_amax, fixed_addresses=True)
-            self.source = source
-            self.result = row, deq, used_amax
-        return self.result
-
-
 @dataclass
 class FP8State:
     """A projection's scaling state: one delayed scale for its activations and one for its gradients."""
 
     activation: _DelayedScale
     gradient: _DelayedScale
-    shared_activation: SharedActivationCast | None = None
     # Set once a scaled matmul of an emitted operand was refused, so the producer's group gate stops offering
     # operands to this projection and it dequantizes nothing further.
     emit_failed: bool = False
@@ -677,22 +631,15 @@ class _FP8LinearFunction(torch.autograd.Function):
         # the one the backward quantizes: it casts its own at the whole abs-maxes.
         ctx.retain_weight_transpose = retain_weight_transpose and ctx.needs_input_grad[0] and not outlier_share
         w8 = w8t = x8 = None
-        # The shared cast is refused at install beside a split, so a split call never reads it.
-        shared = None if outlier_share else state.shared_activation
         # An unaligned token count carries a zero tail through the GEMM: an output row is its own input row's, so the
         # tail changes no number and its rows are dropped below.
-        shared_hit = shared is not None and shared.has_cast(x)
-        operand = flat if padded == rows or shared_hit else F.pad(flat, (0, 0, 0, padded - rows))
+        operand = flat if padded == rows else F.pad(flat, (0, 0, 0, padded - rows))
         if not outlier_share:
             weight_amax = torch.empty((), dtype=torch.float32, device=weight.device)
             abs_max(weight, weight_amax)
             w8, w8t, sw = cast(weight, weight_amax, extended=ctx.retain_weight_transpose)
-            activation = shared.cast(x, operand, save_amax=fp8_backward) if shared is not None else None
-            if activation is None:
-                input_amax = torch.empty_like(weight_amax) if fp8_backward else None
-                x8, _x8t, sx = state.activation.cast(operand, extended=False, used_amax=input_amax)
-            else:
-                x8, sx, input_amax = activation
+            input_amax = torch.empty_like(weight_amax) if fp8_backward else None
+            x8, _x8t, sx = state.activation.cast(operand, extended=False, used_amax=input_amax)
         try:
             if outlier_share:
                 out, input_amax, weight_amax = _split_matmul(operand, weight, outlier_share)
@@ -916,7 +863,6 @@ class FP8Linear(nn.Linear):
     fp8_backward: bool = False
     retain_weight_transpose: bool = False
     use_kv_cost: bool = False
-    shared_activation: SharedActivationCast | None = None
     # The share of the contraction a call multiplies in BF16 instead of FP8, the channels that carry the most output;
     # zero keeps every channel in FP8.
     outlier_share: float = 0.0
@@ -932,8 +878,6 @@ class FP8Linear(nn.Linear):
         flat = x.reshape(-1, weight.shape[1])
         rows, contraction = flat.shape
         cols = weight.shape[0]
-        shared = self.shared_activation
-        reuse_input_cast = shared is not None and shared.has_cast(x)
         retain = (
             self.fp8_backward
             and self.retain_weight_transpose
@@ -949,7 +893,6 @@ class FP8Linear(nn.Linear):
             fp8_backward=self.fp8_backward,
             retain_weight_transpose=retain,
             use_kv_cost=self.use_kv_cost,
-            reuse_input_cast=reuse_input_cast,
             outlier_share=self.outlier_share,
             pad_rows=True,
         ):
@@ -969,7 +912,6 @@ class FP8Linear(nn.Linear):
                     cols,
                     self.fp8_backward,
                     use_kv_cost=self.use_kv_cost,
-                    reuse_input_cast=reuse_input_cast,
                     launches_paid=not _LAUNCH_FREE,
                 )
                 and _workspace_fits(flat, _forward_bytes(padded, contraction, cols))
@@ -977,7 +919,7 @@ class FP8Linear(nn.Linear):
                 logger.debug("FP8 forward workspace exceeds available memory. Using BF16 for this projection.")
                 return F.linear(x, weight, self.bias)
             retain = False
-        state = self._scales(flat, shared)
+        state = self._scales(flat)
         if state is None:
             return F.linear(x, weight, self.bias)
         return _FP8LinearFunction.apply(  # type: ignore[return-value]
@@ -1008,7 +950,7 @@ class FP8Linear(nn.Linear):
             row8, operand.grad_edge, operand.transposed, operand.deq, weight, state, self.fp8_backward
         )
 
-    def _scales(self, like: torch.Tensor, shared: SharedActivationCast | None = None) -> FP8State | None:
+    def _scales(self, like: torch.Tensor) -> FP8State | None:
         """The projection's scaling state, created on its first eager call.
 
         ``None`` for a capture that would have to create it: the buffers would be tensors of the graph's pool, which the
@@ -1019,9 +961,7 @@ class FP8Linear(nn.Linear):
         if state is None:
             if _capturing():
                 return None
-            state = FP8State(
-                activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like), shared_activation=shared
-            )
+            state = FP8State(activation=_DelayedScale.like(like), gradient=_DelayedScale.like(like))
             self.__dict__["_fp8_state"] = state
         return state
 
@@ -1033,7 +973,6 @@ class FP8Linear(nn.Linear):
         fp8_backward: bool,
         retain_weight_transpose: bool = False,
         use_kv_cost: bool = False,
-        shared_activation: SharedActivationCast | None = None,
         outlier_share: float = 0.0,
     ) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
@@ -1042,5 +981,4 @@ class FP8Linear(nn.Linear):
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
         linear.retain_weight_transpose = retain_weight_transpose  # type: ignore[union-attr]
         linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]
-        linear.shared_activation = shared_activation  # type: ignore[union-attr]
         linear.outlier_share = outlier_share  # type: ignore[union-attr]

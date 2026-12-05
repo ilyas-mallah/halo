@@ -193,21 +193,12 @@ def test_roles_apply_to_the_kv_projections_selected_by_name():
     assert (attention.k_proj.outlier_share, attention.v_proj.outlier_share) == (0.0016, 0.0)
 
 
-def test_a_split_that_names_no_role_leaves_the_shared_activation_cast_allowed():
-    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
-    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
-    assert install_fp8_linears(
-        model, "all", fp8_backward=True, share_activation_cast=True, outlier_share=0.0016, outlier_roles=()
-    )
-
-
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
         ({"exact_projections": ("lm_head",)}, "lm_head"),
         ({"outlier_share": 0.01, "outlier_roles": ("q_proj", "lm_head")}, "outlier roles.*lm_head"),
         ({"outlier_share": 1.0}, "outlier share"),
-        ({"outlier_share": 0.01, "share_activation_cast": True}, "choose one"),
     ],
 )
 def test_the_split_refuses_what_it_cannot_do(kwargs, match):
