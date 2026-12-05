@@ -1,15 +1,8 @@
 """Mistral4's llama-4 query scale, skipped where it is exactly one.
 
-``Mistral4Attention.forward`` multiplies every query by ``1 + beta * log(1 + floor(position / original_max))``, built
-from the position ids in every layer. For a position under ``original_max_position_embeddings`` the floor is 0, the log
-is 0 and the scale is exactly 1.0, so ``query * 1.0`` changes no bit. A caller that knows on the host that every
-position of a forward is under that bound (a packed micro-batch builds its positions there, from its rows' lengths)
-passes it as :data:`POSITION_BOUND_KWARG`, and the layer skips the scale's kernels. The decision rides in the layer's
-own keyword arguments, so a gradient checkpoint's replay takes the same path as its forward; no bound, or a bound at or
-above the original maximum, leaves the stock computation.
-
-The patched forward is a copy of one transformers release's: it installs only when the stock source matches that
-release, and a mismatch leaves the stock forward with a warning.
+A caller that knows on the host that every position id of a forward is under ``original_max_position_embeddings``
+passes :data:`POSITION_BOUND_KWARG`, and the layer skips the scale's kernels. The patched forward is a copy of one
+transformers release's and installs only when the stock source matches it.
 """
 
 import functools
@@ -54,8 +47,11 @@ def positions_below(bound: int) -> dict[str, int]:
 
 
 def skips_query_scale(config, bound: int | None) -> bool:
-    """Whether positions all under ``bound`` leave the query scale at exactly one: ``floor(position / original_max)``
-    is 0 for every position below ``original_max_position_embeddings``."""
+    """Whether positions all under ``bound`` leave the query scale at exactly one. ``Mistral4Attention.forward`` multiplies
+    every query by ``1 + beta * log(1 + floor(position / original_max))``; for a position under
+    ``original_max_position_embeddings`` the floor and the log are 0, so ``query * 1.0`` changes no bit. The decision
+    rides in the layer's own keyword arguments, so a gradient checkpoint's replay takes the same path as its forward;
+    no bound, or a bound at or above the original maximum, leaves the stock computation."""
     original_max = config.rope_parameters.get("original_max_position_embeddings")
     return bound is not None and original_max is not None and bound <= original_max
 
