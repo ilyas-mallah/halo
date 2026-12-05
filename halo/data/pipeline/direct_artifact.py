@@ -100,6 +100,19 @@ def _serialize(table: pa.Table, schema: pa.Schema) -> list[pa.Buffer]:
     return [batch.serialize() for batch in table.combine_chunks().to_batches() if batch.num_rows]
 
 
+def _alive(pid: int) -> bool:
+    """Whether the bake process ``pid`` still runs. The workers are a tree of forks, so only the root's own children have
+    it for a parent: asking a grandchild whether its parent is the root would read a wait of a tenth of a second as the
+    root's death."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _await_end(shared: _Shared, window: int, parent: int) -> int:
     """The file offset the window before ``window`` ends at, once it is known."""
     spins = 0
@@ -107,7 +120,7 @@ def _await_end(shared: _Shared, window: int, parent: int) -> int:
         end = int(shared.ends[window])
         if end:
             return end - 1
-        if shared.control[1] or (spins % 1024 == 1023 and os.getppid() != parent):
+        if shared.control[1] or (spins % 1024 == 1023 and not _alive(parent)):
             raise DirectArtifactRefused("another worker or the parent stopped")
         spins += 1
         time.sleep(0 if spins < 50 else 0.0001)
