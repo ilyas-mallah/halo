@@ -6,6 +6,16 @@ relative bias plane 1,024 wide, one sink per query, bf16, batch 1.
     python scripts/profiling/inkling2_diag_layer.py --part sweep   --out DIR   # (a) FlexAttention kernel_options
     python scripts/profiling/inkling2_diag_layer.py --part atomics --out DIR   # (b) the bias gradient's share
     python scripts/profiling/inkling2_diag_layer.py --part plane   --out DIR   # (c) the bias plane pipeline
+    python scripts/profiling/inkling2_diag_layer.py --part short   --out DIR   # (d) the forward tile on short and packed rows
+
+``sweep`` takes ``--window N`` for a sliding layer (the default is the full layer), ``--arm-set forward`` for the short
+list of the forward tile (base, ``BLOCKS_ARE_CONTIGUOUS``, the forward tiles, one combined arm, the base again) and
+``--check-documents A,B,C`` for the lengths of the packed row each arm's values are checked on (default two equal
+documents, which sit on 128 token tile edges; unequal ones do not).
+
+``short`` compares the forward tile ``BLOCK_M`` 64, ``BLOCK_N`` 128, alone and with ``BLOCKS_ARE_CONTIGUOUS``, to the
+stock tile on rows of 129 to 1,500 tokens, batch 1 and 2, one document and packed unequal documents, full and sliding.
+It reports each case's largest difference over the stock tile's largest value, or the error the case raised.
 
 ``sweep`` times the FULL layer (every key, the bias read out to the extent) at 4,096, 8,192 and 16,384 tokens under
 single changes of ``kernel_options`` on top of the tiles the model runs today (``_MEASURED_KERNEL_OPTIONS``, the
@@ -33,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import time
 
 import _diag_common as common
@@ -46,6 +57,8 @@ HEADS, KV_HEADS, WIDTH, EXTENT, D_REL = 24, 8, 128, 1024, 16
 SCALE = WIDTH**-0.5
 PAD = 64  # columns the padded plane adds, one per residue of the key index
 LENGTHS = (4096, 8192, 16384)
+MAX_ERROR = 0.01  # largest difference over the base's largest value an arm may show and still join the combined arm
+FORWARD_TILE = {"BLOCK_M": 64, "BLOCK_N": 128}
 
 _RESOLVE = fx.resolve_kernel_options
 _SCORE_MOD = fx._relative_score_mod
@@ -73,6 +86,11 @@ def make_inputs(batch: int, length: int, device: torch.device, plane_columns: in
         "sinks": randn(batch, HEADS, length, 1),
         "grad_out": randn(batch, length, HEADS, WIDTH),
     }
+
+
+def document_positions(lengths: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    """``position_ids`` of one row holding documents of exactly these lengths."""
+    return torch.cat([torch.arange(n, device=device) for n in lengths])[None]
 
 
 def packed_positions(length: int, documents: int, device: torch.device) -> torch.Tensor:
@@ -148,7 +166,7 @@ def patched(options: dict | str | None, bias: str = "grad"):
     and the bias in one of three modes: "grad" (the model's), "detached" (a captured bias with no gradient), "padded"."""
     captured = dict(options) if isinstance(options, dict) else options
     if options != "current":
-        fx.resolve_kernel_options = lambda query, key, extent, scaling: captured
+        fx.resolve_kernel_options = lambda query, key, extent, scaling, windowed=False: captured
     if bias == "detached":
         fx._relative_score_mod = lambda position_bias: _SCORE_MOD(position_bias.detach())
     elif bias == "padded":
@@ -160,11 +178,12 @@ def patched(options: dict | str | None, bias: str = "grad"):
         fx._relative_score_mod = _SCORE_MOD
 
 
-def current_options(device: torch.device) -> dict | None:
-    """The tiles the model runs for this signature on this device (the fed01cf2 entry on an H200)."""
+def current_options(device: torch.device, windowed: bool = False) -> dict | None:
+    """The tiles the model runs for this signature on this device (the fed01cf2 entry on an H200), for a windowed call
+    or a full layer's."""
     query = torch.empty(1, HEADS, 8, WIDTH, device=device, dtype=torch.bfloat16)
     key = torch.empty(1, KV_HEADS, 8, WIDTH, device=device, dtype=torch.bfloat16)
-    found = _RESOLVE(query, key, EXTENT, SCALE)
+    found = _RESOLVE(query, key, EXTENT, SCALE, windowed)
     return None if found is None else dict(found)
 
 
@@ -246,6 +265,14 @@ def forward_tile_arms(current: dict | None) -> list[Arm]:
     ]
 
 
+def forward_set_arms(current: dict | None) -> list[Arm]:
+    """The short list for a layer whose forward tile is the question: the contiguous flag and the forward tiles that
+    fit (128 by 128 is refused for shared memory)."""
+    flags = [arm for arm in flag_arms(current) if arm.name.startswith("BLOCKS_ARE_CONTIGUOUS")]
+    tiles = [arm for arm in forward_tile_arms(current) if arm.name != "fwd BLOCK_M=128 BLOCK_N=128"]
+    return flags + tiles
+
+
 def forward_pipeline_arms(current: dict | None, block_m: int, block_n: int) -> list[Arm]:
     base = {**(current or {}), "BLOCK_M": block_m, "BLOCK_N": block_n}
     return [
@@ -271,7 +298,14 @@ def combined_arm(current: dict | None, results: list[dict], gain: float) -> Arm 
     together."""
     base = dict(current or {})
     winners = sorted(
-        (r for r in results if r.get("geo_vs_base") and r["geo_vs_base"] <= 1 - gain), key=lambda r: -r["geo_vs_base"]
+        (
+            r
+            for r in results
+            if r.get("geo_vs_base")
+            and r["geo_vs_base"] <= 1 - gain
+            and max(r.get("error_vs_base", {}).values(), default=0.0) <= MAX_ERROR  # a wrong result is no winner
+        ),
+        key=lambda r: -r["geo_vs_base"],
     )  # noqa: E501
     merged = dict(base)
     for row in winners:  # slowest first, so the fastest arm's value is written last
@@ -296,7 +330,7 @@ def run_arm(
         row["compile_s"] = time.perf_counter() - began
         for length, layer in layers.items():
             measured = times_of(layer, repeats)
-            measured["tflops_fwd_bwd"] = attention_flops(length, None, True) / (
+            measured["tflops_fwd_bwd"] = attention_flops(length, layer.window, True) / (
                 max(measured["fwd_bwd"]["median"], 1e-9) * 1e9
             )
             row["lengths"][length] = measured
@@ -320,12 +354,15 @@ def rank_against(row: dict, base: dict) -> None:
 
 def part_sweep(args, device: torch.device) -> common.Report:
     clock = common.Clock(args.budget_s)
-    current = current_options(device)
+    current = current_options(device, args.window is not None)
     report = common.Report(
         args.out,
         "layer-sweep",
         {
             "part": "sweep",
+            "window": args.window,
+            "arm_set": args.arm_set,
+            "check_documents": args.check_documents,
             "current": current,
             "lengths": args.lengths,
             "repeats": args.repeats,
@@ -333,10 +370,14 @@ def part_sweep(args, device: torch.device) -> common.Report:
         },
     )  # noqa: E501
     layers = {
-        length: Layer(make_inputs(1, length, device), None, packed_positions(length, 1, device))
+        length: Layer(make_inputs(1, length, device), args.window, packed_positions(length, 1, device))
         for length in args.lengths
     }
-    check = Layer(make_inputs(1, args.check_length, device), None, packed_positions(args.check_length, 2, device))
+    if args.check_documents and sum(args.check_documents) == args.check_length:
+        check_positions = document_positions(args.check_documents, device)
+    else:
+        check_positions = packed_positions(args.check_length, 2, device)
+    check = Layer(make_inputs(1, args.check_length, device), args.window, check_positions)
     with patched("current"):
         if device.type == "cuda":
             names = fused_kernel_names(next(iter(layers.values())).fwd_bwd)
@@ -348,8 +389,11 @@ def part_sweep(args, device: torch.device) -> common.Report:
     report.set("baseline_self_error", relative_error(noise, reference))
     arms = [Arm("base", "current", "the model's own tiles")]
     results: list[dict] = []
-    queue = list(arms) + flag_arms(current) + forward_tile_arms(current) + backward_arms(current)
-    forward_stage_done = False
+    if args.arm_set == "forward":
+        queue = list(arms) + forward_set_arms(current)
+    else:
+        queue = list(arms) + flag_arms(current) + forward_tile_arms(current) + backward_arms(current)
+    forward_stage_done = args.arm_set == "forward"
     base_row: dict | None = None
     index = 0
     while index < len(queue) and not (args.max_arms and len(results) >= args.max_arms):
@@ -394,6 +438,60 @@ def part_sweep(args, device: torch.device) -> common.Report:
             report.error("base again", error)
     report.set("seconds", clock.spent())
     report.finish("DIAG_SWEEP")
+    return report
+
+
+# --- (d) the forward tile on short and packed rows ----------------------------------------------------------------------
+
+# (length, batch, document lengths per row): a hidden short input, a batch of two, documents off the 128 token tile edges.
+SHORT_CASES = (
+    (129, 1, (129,)),
+    (200, 2, (200,)),
+    (300, 1, (100, 200)),
+    (1100, 2, (1100,)),
+    (1500, 1, (700, 800)),
+)
+
+
+def part_short(args, device: torch.device) -> common.Report:
+    """The forward tile against the stock tile on short rows, batch 2 and packed unequal documents, for a full layer
+    and a sliding one: each case's values over the stock tile's, or the error the case raised."""
+    clock = common.Clock(args.budget_s)
+    report = common.Report(
+        args.out, "layer-short", {"part": "short", "window": EXTENT, "device": str(device), "cases": SHORT_CASES}
+    )
+    for window in (None, EXTENT):
+        stock = current_options(device, window is not None)
+        arms = {
+            "stock": stock,
+            "fwd 64x128": {**(stock or {}), **FORWARD_TILE},
+            "fwd 64x128 + contiguous": {**(stock or {}), **FORWARD_TILE, "BLOCKS_ARE_CONTIGUOUS": True},
+        }
+        for length, batch, documents in SHORT_CASES:
+            if not clock.has(20):
+                report.error(f"{length}x{batch}", RuntimeError("skipped, the part's budget is spent"))
+                continue
+            inputs = make_inputs(batch, length, device)
+            positions = document_positions(documents, device)
+            row = {
+                "layer": "full" if window is None else "sliding",
+                "length": length,
+                "batch": batch,
+                "documents": documents,
+            }
+            reference = None
+            for name, options in arms.items():
+                try:
+                    with patched(options):
+                        values = Layer(inputs, window, positions).values()
+                    reference = values if reference is None else reference
+                    errors = relative_error(values, reference)
+                    row[name] = {"max": max(errors.values()), "by_value": errors}
+                except Exception as error:  # noqa: BLE001, one case's answer, not the part's
+                    row[name] = {"error": f"{type(error).__name__}: {error}"[:300]}
+            report.row("SHORT", row)
+    report.set("seconds", clock.spent())
+    report.finish("DIAG_SHORT")
     return report
 
 
@@ -627,7 +725,21 @@ def part_plane(args, device: torch.device) -> common.Report:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--part", choices=("sweep", "atomics", "plane"), required=True)
+    parser.add_argument("--part", choices=("sweep", "atomics", "plane", "short"), required=True)
+    parser.add_argument(
+        "--window", type=int, help="sweep: time a sliding layer of this window (default the full layer)"
+    )
+    parser.add_argument(
+        "--arm-set",
+        choices=("all", "forward"),
+        default="all",
+        help="sweep: every arm, or the short list of the forward tile",
+    )
+    parser.add_argument(
+        "--check-documents",
+        type=lambda text: tuple(int(n) for n in text.split(",")),
+        help="sweep: comma separated document lengths of the checked row, summing to --check-length",
+    )
     parser.add_argument("--out", help="directory the part's JSON goes to")
     parser.add_argument("--length", type=int, action="append", help="a length to time (default 4096, 8192, 16384)")
     parser.add_argument("--repeats", type=int, default=5, help="timed calls per reading")
@@ -666,7 +778,9 @@ def main() -> int:
             f"{torch.cuda.get_device_name(device)}, torch {torch.__version__}, {HEADS}/{KV_HEADS} heads of {WIDTH}, extent {EXTENT}",
             flush=True,
         )  # noqa: E501
-    part = {"sweep": part_sweep, "atomics": part_atomics, "plane": part_plane}[args.part]
+    # Every arm names its tiles itself, on top of the stock forward tile.
+    os.environ[fx.FORWARD_TILES_ENV] = "off"
+    part = {"sweep": part_sweep, "atomics": part_atomics, "plane": part_plane, "short": part_short}[args.part]
     if (
         not args.no_smoke
     ):  # the part at 256 tokens first, so a bug of the harness fails in seconds, not after the compiles
