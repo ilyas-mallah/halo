@@ -95,11 +95,18 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=20, help="timed samples, median reported")
     ap.add_argument("--inner", type=int, default=3, help="back to back calls per sample (hides host launch cost)")
     ap.add_argument("--act-scale", type=float, default=2.0, help="preactivation std, 2.0 makes the clamp fire")
-    ap.add_argument("--tuned", default="default", choices=["both", "tuned", "default"],
-                    help="default: quack's fixed heuristic config (no autotune, safe under changing row counts); "
-                    "tuned: autotune per shape (cold cost of minutes per shape)")
-    ap.add_argument("--variants", default="quack,hybrid_fwdepi_plaingemm_bwd,plain_all",
-                    help="comma list of the quack variants to run next to the current path")
+    ap.add_argument(
+        "--tuned",
+        default="default",
+        choices=["both", "tuned", "default"],
+        help="default: quack's fixed heuristic config (no autotune, safe under changing row counts); "
+        "tuned: autotune per shape (cold cost of minutes per shape)",
+    )
+    ap.add_argument(
+        "--variants",
+        default="quack,hybrid_fwdepi_plaingemm_bwd,plain_all",
+        help="comma list of the quack variants to run next to the current path",
+    )
     ap.add_argument("--exposure", action="store_true", help="also run the short input, empty group and churn probes")
     ap.add_argument("--smoke", action="store_true", help="2048 rows, 3 iters: checks every variant compiles and runs")
     ap.add_argument("--dry-run", action="store_true", help="print the shape plan, no GPU, no torch")
@@ -128,16 +135,21 @@ def main() -> None:
         from quack.epilogue.library import dswiglu_oai_moe_mod
         from quack.gemm_interface import gemm
     except Exception as exc:  # noqa: BLE001
-        die(f"quack-kernels 0.6.4 is not importable ({exc!r}). The Hopper image installs it with its last pip step; "
-            f"pip install quack-kernels==0.6.4 nvidia-cutlass-dsl==4.6.2 (Apache-2.0).")
+        die(
+            f"quack-kernels 0.6.4 is not importable ({exc!r}). The Hopper image installs it with its last pip step; "
+            f"pip install quack-kernels==0.6.4 nvidia-cutlass-dsl==4.6.2 (Apache-2.0)."
+        )
     try:
         import torch.nn.functional as F  # noqa: F401
+
         from halo.kernels import quack_expert as qe
         from halo.kernels.fused_glu import GluCombine, interleaved_glu_backward, interleaved_glu_forward
         from halo.kernels.grouped_mm import grouped_mm
         from halo.kernels.moe_permute import MoEExpertBiasGather, expert_bias_grad
     except Exception as exc:  # noqa: BLE001
-        die(f"the head's expert kernels are not importable from {repo} ({exc!r}); run inside the  checkout")
+        die(
+            f"the head's expert kernels are not importable from {repo} ({exc!r}); run inside the  checkout"
+        )
     swiglu_oai_limit_bias_mod = qe.swiglu_oai_limit_bias_mod
 
     dev = torch.device("cuda")
@@ -174,7 +186,11 @@ def main() -> None:
             e.synchronize()
             samples.append(s.elapsed_time(e) / inner)
         samples.sort()
-        return {"median_ms": statistics.median(samples), "min_ms": samples[0], "p90_ms": samples[int(0.9 * (len(samples) - 1))]}
+        return {
+            "median_ms": statistics.median(samples),
+            "min_ms": samples[0],
+            "p90_ms": samples[int(0.9 * (len(samples) - 1))],
+        }
 
     def timed_once(fn):
         torch.cuda.synchronize()
@@ -195,7 +211,10 @@ def main() -> None:
     def err(a, ref):
         a, ref = a.float(), ref.float()
         d = (a - ref).abs()
-        return {"max_abs": d.max().item(), "rel_fro": (d.pow(2).sum().sqrt() / ref.pow(2).sum().sqrt().clamp_min(1e-30)).item()}
+        return {
+            "max_abs": d.max().item(),
+            "rel_fro": (d.pow(2).sum().sqrt() / ref.pow(2).sum().sqrt().clamp_min(1e-30)).item(),
+        }
 
     def bitwise(a, b):
         eq = a.view(torch.int16) == b.view(torch.int16) if a.dtype == bf16 else a == b
@@ -250,7 +269,7 @@ def main() -> None:
         g_out32 = d["dO"].float() * d["score"].float().unsqueeze(-1)  # exact, not the bf16 rounded one
         names = list(leaf)
         grads = torch.autograd.grad(o, [leaf[k] for k in names], g_out32)
-        res = {k: v.detach() for k, v in zip(names, grads)}
+        res = {k: v.detach() for k, v in zip(names, grads, strict=False)}
         res["o"] = o.detach()
         bd_rows = d["bd"].float()[d["eids"]]
         res["dscore_full"] = ((o.detach()) * d["dO"].float()).sum(-1)
@@ -272,7 +291,7 @@ def main() -> None:
         with torch.enable_grad():
             o = current_forward(d, leaves)
         grads = torch.autograd.grad(o, leaves, d["g_out"])
-        return o, dict(zip(("x", "Wg", "Wu", "Wd", "bg", "bu", "bd"), grads))
+        return o, dict(zip(("x", "Wg", "Wu", "Wd", "bg", "bu", "bd"), grads, strict=False))
 
     def time_current(d):
         leaves = [d[k].detach().requires_grad_(True) for k in ("x", "Wg", "Wu", "Wd", "bg", "bu", "bd")]
@@ -307,12 +326,17 @@ def main() -> None:
 
     def quack_backward(d, h, y, tuned):
         cu, score = d["cu"], d["score"].float().contiguous()
-        rows = h.shape[0]
+        h.shape[0]
         dh = torch.empty_like(h)
         ys = torch.empty_like(y)
         res = dswiglu_oai_moe_mod(
-            d["dO"], d["Wd"].transpose(-2, -1), h, out={"D": dh, "postact": ys},
-            cu_seqlens_m=cu, tuned=tuned, score=score,
+            d["dO"],
+            d["Wd"].transpose(-2, -1),
+            h,
+            out={"D": dh, "postact": ys},
+            cu_seqlens_m=cu,
+            tuned=tuned,
+            score=score,
         )
         dx = q_gemm(dh, d["Wgu"].transpose(-2, -1), tuned, cu_seqlens_m=cu)
         dWgu = q_gemm(d["x"].transpose(0, 1), dh, tuned, cu_seqlens_k=cu)
@@ -320,8 +344,15 @@ def main() -> None:
         # down bias gradient: sum over each expert's rows of score * dO, one small GEMM as the head's one hot does
         onehot = (torch.arange(EXPERTS, device=dev).unsqueeze(1) == d["eids"]).to(bf16) * d["score"]
         dbd = onehot @ d["dO"]
-        return {"x": dx, "dWgu": dWgu, "Wd": dWd, "bd": dbd, "dscore": res.get("dscore"),
-                "dbias_g": res.get("dbias_g"), "dbias_u": res.get("dbias_u")}
+        return {
+            "x": dx,
+            "dWgu": dWgu,
+            "Wd": dWd,
+            "bd": dbd,
+            "dscore": res.get("dscore"),
+            "dbias_g": res.get("dbias_g"),
+            "dbias_u": res.get("dbias_u"),
+        }
 
     def run_quack(d, tuned):
         h, y, o = quack_forward(d, tuned)
@@ -356,7 +387,7 @@ def main() -> None:
         leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
         with torch.enable_grad():
             o = hybrid_forward(d, leaves, fused, tuned)
-        return o, dict(zip(leaf_names, torch.autograd.grad(o, leaves, d["g_out"])))
+        return o, dict(zip(leaf_names, torch.autograd.grad(o, leaves, d["g_out"]), strict=False))
 
     def time_hybrid(d, fused, tuned):
         leaves = [d[k].detach().requires_grad_(True) for k in leaf_names]
@@ -379,19 +410,21 @@ def main() -> None:
     def hybrid_breakdown(d, fused, tuned):
         """Per kernel ms of one hybrid layer: what the layout, the Triton GLU and each GEMM cost on their own."""
         x, Wg, Wu, Wd, bg, bu = (d[k] for k in ("x", "Wg", "Wu", "Wd", "bg", "bu"))
-        cu, eids, rows = d["cu"], d["eids"], d["x"].shape[0]
+        cu, eids, _rows = d["cu"], d["eids"], d["x"].shape[0]
         w_int, b_int = qe.interleave_gate_up(Wg, Wu), qe.interleave_gate_up(bg, bu)
         h = qe.varlen_m_gemm(x, w_int, cu, bias=b_int, tuned=tuned)
         y = interleaved_glu_forward(h, glu)
         dy = d["g_out"][:, :INTER].contiguous()
         dh = interleaved_glu_backward(h, dy, glu)
         dW = qe.varlen_k_gemm(x.transpose(0, 1), dh, cu, tuned=tuned)
-        quick = dict(warmup=3, iters=10, inner=1)
+        quick = {"warmup": 3, "iters": 10, "inner": 1}
         pieces = {
             "layout_interleave_weights": lambda: qe.interleave_gate_up(Wg, Wu),
             "fwd_gate_up_epilogue" if fused else "fwd_gate_up_plain_bias": (
                 (lambda: qe.gate_up_epilogue(x, w_int, cu, b_int, tuned=tuned))
-                if fused else (lambda: qe.varlen_m_gemm(x, w_int, cu, bias=b_int, tuned=tuned))),
+                if fused
+                else (lambda: qe.varlen_m_gemm(x, w_int, cu, bias=b_int, tuned=tuned))
+            ),
             "fwd_glu_triton": lambda: interleaved_glu_forward(h, glu),
             "fwd_down": lambda: qe.varlen_m_gemm(y, Wd, cu, tuned=tuned),
             "bwd_glu_triton": lambda: interleaved_glu_backward(h, dy, glu),
@@ -421,8 +454,12 @@ def main() -> None:
             dd = make_inputs(rows, sizes, seed=2)
             t, _ = timed_once(lambda: runner(dd, tuned))
             lat.append({"rows": rows, "first_call_s": t})
-            del dd
-        return {"calls": lat, "max_s": max(c["first_call_s"] for c in lat[1:]), "max_incl_first_s": max(c["first_call_s"] for c in lat)}
+            dd = None
+        return {
+            "calls": lat,
+            "max_s": max(c["first_call_s"] for c in lat[1:]),
+            "max_incl_first_s": max(c["first_call_s"] for c in lat),
+        }
 
     # ---------------------------------------------------------------- per role GEMM timings
     def role_table(d, rows, tuned):
@@ -477,17 +514,40 @@ def main() -> None:
             for who in ("current", "quack"):
                 if isinstance(cell.get(who), dict) and "median_ms" in cell[who]:
                     cell[who]["tflops"] = flops / (cell[who]["median_ms"] * 1e9)
-            if isinstance(cell.get("current"), dict) and isinstance(cell.get("quack"), dict) and "tflops" in cell["quack"]:
+            if (
+                isinstance(cell.get("current"), dict)
+                and isinstance(cell.get("quack"), dict)
+                and "tflops" in cell["quack"]
+            ):
                 cell["quack_over_current"] = cell["quack"]["tflops"] / cell["current"]["tflops"]
             table[name] = cell
         # plain GEMM outputs, bitwise check on the two roles that produce the same tensor
         chk = {}
-        safe("bitwise.fwd_down", lambda: chk.update(fwd_down=bitwise(gmm(y, Wd, offs=offs), q_gemm(y, Wd, tuned, cu_seqlens_m=cu))), chk)
-        safe("bitwise.dgrad_down", lambda: chk.update(dgrad_down=bitwise(
-            gmm(d["g_out"], Wd.transpose(-2, -1), offs=offs),
-            q_gemm(d["g_out"], Wd.transpose(-2, -1), tuned, cu_seqlens_m=cu))), chk)
-        safe("bitwise.wgrad_down", lambda: chk.update(wgrad_down=bitwise(
-            gmm(y.transpose(0, 1), d["g_out"], offs=offs), q_gemm(y.transpose(0, 1), d["g_out"], tuned, cu_seqlens_k=cu))), chk)
+        safe(
+            "bitwise.fwd_down",
+            lambda: chk.update(fwd_down=bitwise(gmm(y, Wd, offs=offs), q_gemm(y, Wd, tuned, cu_seqlens_m=cu))),
+            chk,
+        )
+        safe(
+            "bitwise.dgrad_down",
+            lambda: chk.update(
+                dgrad_down=bitwise(
+                    gmm(d["g_out"], Wd.transpose(-2, -1), offs=offs),
+                    q_gemm(d["g_out"], Wd.transpose(-2, -1), tuned, cu_seqlens_m=cu),
+                )
+            ),
+            chk,
+        )
+        safe(
+            "bitwise.wgrad_down",
+            lambda: chk.update(
+                wgrad_down=bitwise(
+                    gmm(y.transpose(0, 1), d["g_out"], offs=offs),
+                    q_gemm(y.transpose(0, 1), d["g_out"], tuned, cu_seqlens_k=cu),
+                )
+            ),
+            chk,
+        )
         table["bitwise_vs_grouped_mm"] = chk
         return table
 
@@ -537,8 +597,12 @@ def main() -> None:
                                 refW[e] = x[s : s + n].float().T @ g[s : s + n].float()
                             s += n
                         wg_ok = err(dW, refW)
-                    return {"first_call_s": t, "fwd_err": err(o, ref) if rows else {"max_abs": 0.0}, "wgrad_err": wg_ok,
-                            "nan": bool(torch.isnan(o).any().item()) if rows else False}
+                    return {
+                        "first_call_s": t,
+                        "fwd_err": err(o, ref) if rows else {"max_abs": 0.0},
+                        "wgrad_err": wg_ok,
+                        "nan": bool(torch.isnan(o).any().item()) if rows else False,
+                    }
 
                 safe_sink = {}
                 r = safe(cname, one, safe_sink)
@@ -554,8 +618,11 @@ def main() -> None:
                 cu[1:] = torch.cumsum(torch.tensor(sizes, device=dev), 0).to(torch.int32)
                 t, _ = timed_once(lambda: q_gemm(x, W, tuned, cu_seqlens_m=cu))
                 lat.append({"rows": rows, "first_call_s": t})
-            res["row_count_churn"] = {"calls": lat, "max_s": max(c["first_call_s"] for c in lat[1:]),
-                                      "note": "the first call compiles; a later call above ~0.5 s means a recompile or an autotune per new row count"}
+            res["row_count_churn"] = {
+                "calls": lat,
+                "max_s": max(c["first_call_s"] for c in lat[1:]),
+                "note": "the first call compiles; a later call above ~0.5 s means a recompile or an autotune per new row count",
+            }
             layer_runners = {}
             if "quack" in variants:
                 layer_runners["quack"] = lambda dd, tuned: run_quack(dd, tuned)
@@ -585,8 +652,11 @@ def main() -> None:
                 interleave_t = bench(lambda: interleave(d["Wg"], d["Wu"]))
                 dWgu_dummy = torch.empty(EXPERTS, HIDDEN, 2 * INTER, device=dev, dtype=bf16)
                 split_t = bench(lambda: (dWgu_dummy[..., 0::2].contiguous(), dWgu_dummy[..., 1::2].contiguous()))
-                layout_cost = {"interleave_weights_ms": interleave_t["median_ms"], "split_wgrad_ms": split_t["median_ms"],
-                               "note": "per layer; skipped if the parameters are stored interleaved as HF does"}
+                layout_cost = {
+                    "interleave_weights_ms": interleave_t["median_ms"],
+                    "split_wgrad_ms": split_t["median_ms"],
+                    "note": "per layer; skipped if the parameters are stored interleaved as HF does",
+                }
             ref = safe("reference", lambda: reference(d, sizes), run)
             cur = safe("current.run", lambda: run_current(d), run)
             if ref is not None and cur is not None:
@@ -605,11 +675,17 @@ def main() -> None:
                         gu_g, gu_u = g_q["dWgu"][..., 0::2], g_q["dWgu"][..., 1::2]
                         corr = ref["bias_dot"]
                         q["err_vs_fp32"] = {
-                            "o": err(o_q, ref["o"]), "x": err(g_q["x"], ref["x"]), "Wg": err(gu_g, ref["Wg"]),
-                            "Wu": err(gu_u, ref["Wu"]), "Wd": err(g_q["Wd"], ref["Wd"]), "bd": err(g_q["bd"], ref["bd"]),
+                            "o": err(o_q, ref["o"]),
+                            "x": err(g_q["x"], ref["x"]),
+                            "Wg": err(gu_g, ref["Wg"]),
+                            "Wu": err(gu_u, ref["Wu"]),
+                            "Wd": err(g_q["Wd"], ref["Wd"]),
+                            "bd": err(g_q["bd"], ref["bd"]),
                             "bg": err(g_q["dbias_g"], ref["bg"]) if g_q["dbias_g"] is not None else None,
                             "bu": err(g_q["dbias_u"], ref["bu"]) if g_q["dbias_u"] is not None else None,
-                            "dscore_plus_bias_dot": err(g_q["dscore"].float() + corr, ref["dscore_full"]) if g_q["dscore"] is not None else None,
+                            "dscore_plus_bias_dot": err(g_q["dscore"].float() + corr, ref["dscore_full"])
+                            if g_q["dscore"] is not None
+                            else None,
                         }
                     if cur is not None:
                         o_c, g_c = cur
@@ -621,9 +697,17 @@ def main() -> None:
                             "Wu_grad": err(g_q["dWgu"][..., 1::2], g_c["Wu"]),
                         }
                     q["layer"] = safe(f"quack.{qt}.time", lambda tuned=tuned: time_quack(d, tuned), q)
-                    if isinstance(q.get("layer"), dict) and isinstance(run.get("current"), dict) and "total_ms" in run["current"]:
+                    if (
+                        isinstance(q.get("layer"), dict)
+                        and isinstance(run.get("current"), dict)
+                        and "total_ms" in run["current"]
+                    ):
                         q["layer"]["speedup_vs_current"] = run["current"]["total_ms"] / q["layer"]["total_ms"]
-                        q["layer"]["plus_layout_ms"] = q["layer"]["total_ms"] + layout_cost["interleave_weights_ms"] + layout_cost["split_wgrad_ms"]
+                        q["layer"]["plus_layout_ms"] = (
+                            q["layer"]["total_ms"]
+                            + layout_cost["interleave_weights_ms"]
+                            + layout_cost["split_wgrad_ms"]
+                        )
                     q["roles"] = safe(f"quack.{qt}.roles", lambda tuned=tuned: role_table(d, rows, tuned), q)
                 run["quack"][qt] = q
             run["hybrid"] = {}
@@ -635,7 +719,8 @@ def main() -> None:
                         continue
                     q = {}
                     first_s, hres = timed_once(
-                        lambda: safe(f"{vname}.{qt}.run", lambda: run_hybrid(d, fused, tuned), q))
+                        lambda: safe(f"{vname}.{qt}.run", lambda: run_hybrid(d, fused, tuned), q)
+                    )
                     q["first_run_s"] = first_s
                     if hres is not None:
                         o_h, g_h = hres
@@ -643,15 +728,23 @@ def main() -> None:
                             q["err_vs_fp32"] = {"o": err(o_h, ref["o"]), **{k: err(g_h[k], ref[k]) for k in g_h}}
                         if cur is not None:
                             o_c, g_c = cur
-                            q["vs_current"] = {"o": {**bitwise(o_h, o_c), **err(o_h, o_c)},
-                                               **{k: {**bitwise(g_h[k], g_c[k]), **err(g_h[k], g_c[k])} for k in g_h}}
+                            q["vs_current"] = {
+                                "o": {**bitwise(o_h, o_c), **err(o_h, o_c)},
+                                **{k: {**bitwise(g_h[k], g_c[k]), **err(g_h[k], g_c[k])} for k in g_h},
+                            }
                         q["layer"] = safe(f"{vname}.{qt}.time", lambda: time_hybrid(d, fused, tuned), q)
-                        if isinstance(q.get("layer"), dict) and isinstance(run.get("current"), dict) and "total_ms" in run["current"]:
+                        if (
+                            isinstance(q.get("layer"), dict)
+                            and isinstance(run.get("current"), dict)
+                            and "total_ms" in run["current"]
+                        ):
                             q["layer"]["speedup_vs_current"] = run["current"]["total_ms"] / q["layer"]["total_ms"]
-                        q["breakdown_ms"] = safe(f"{vname}.{qt}.breakdown", lambda: hybrid_breakdown(d, fused, tuned), q)
+                        q["breakdown_ms"] = safe(
+                            f"{vname}.{qt}.breakdown", lambda: hybrid_breakdown(d, fused, tuned), q
+                        )
                     run["hybrid"][qt][vname] = q
             result["runs"][tag] = run
-            del d
+            d = None
             torch.cuda.empty_cache()
     result["layout_cost"] = layout_cost
     if args.exposure or args.smoke:
@@ -678,12 +771,22 @@ def main() -> None:
                     head[tag][f"{vname}_{qt}_saves_24_layers_ms"] = 24 * (cur["total_ms"] - lay["total_ms"])
     # the go criteria of 2026-12-05-quack-hybrid.md: B speed (A and D are read off the JSON by eye), C whole layer churn
     go = {}
-    for key in {k[: -len("_saves_24_layers_ms")] for h in head.values() for k in h if k.endswith("_saves_24_layers_ms")}:
+    for key in {
+        k[: -len("_saves_24_layers_ms")] for h in head.values() for k in h if k.endswith("_saves_24_layers_ms")
+    }:
         b_8192 = head.get("8192x2/skew13", {}).get(f"{key}_saves_24_layers_ms")
         b_4096 = head.get("4096x5/skew13", {}).get(f"{key}_saves_24_layers_ms")
-        go[key] = {"saves_8192x2_skew13_ms": b_8192, "saves_ge_40_ms_at_8192x2": None if b_8192 is None else b_8192 >= 40.0,
-                   "saves_4096x5_skew13_ms": b_4096, "saves_gt_0_ms_at_4096x5": None if b_4096 is None else b_4096 > 0.0}
-    churn = (result.get("exposure") or {}).get("default", {}).get("layer_row_count_churn", {}) if isinstance(result.get("exposure"), dict) else {}
+        go[key] = {
+            "saves_8192x2_skew13_ms": b_8192,
+            "saves_ge_40_ms_at_8192x2": None if b_8192 is None else b_8192 >= 40.0,
+            "saves_4096x5_skew13_ms": b_4096,
+            "saves_gt_0_ms_at_4096x5": None if b_4096 is None else b_4096 > 0.0,
+        }
+    churn = (
+        (result.get("exposure") or {}).get("default", {}).get("layer_row_count_churn", {})
+        if isinstance(result.get("exposure"), dict)
+        else {}
+    )
     for vname, c in churn.items():
         if isinstance(c, dict) and "max_s" in c:
             go.setdefault(vname + "_default", {})["layer_churn_max_s"] = c["max_s"]
@@ -692,10 +795,17 @@ def main() -> None:
     result["headline"] = head
     # what a warmed quack compile cache holds (the .o files are what a run would have to compile or ship)
     import tempfile
-    cache_root = os.environ.get("QUACK_CACHE_DIR") or os.path.join(tempfile.gettempdir(), os.environ.get("USER", "user"), "quack_cache")
+
+    cache_root = os.environ.get("QUACK_CACHE_DIR") or os.path.join(
+        tempfile.gettempdir(), os.environ.get("USER", "user"), "quack_cache"
+    )
     files = [os.path.join(r, f) for r, _, fs in os.walk(cache_root) for f in fs] if os.path.isdir(cache_root) else []
-    result["quack_cache"] = {"dir": cache_root, "files": len(files), "o_files": sum(f.endswith(".o") for f in files),
-                             "bytes": sum(os.path.getsize(f) for f in files)}
+    result["quack_cache"] = {
+        "dir": cache_root,
+        "files": len(files),
+        "o_files": sum(f.endswith(".o") for f in files),
+        "bytes": sum(os.path.getsize(f) for f in files),
+    }
 
     line = json.dumps(result)
     if args.out:

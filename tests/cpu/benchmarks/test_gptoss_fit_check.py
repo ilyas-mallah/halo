@@ -7,6 +7,7 @@ tests drive its functions on the recorded peaks as numbers, which is what the ch
 
 import pytest
 
+from halo.models.gradient_checkpointing_plan import predict_peak
 from scripts.benchmarks.gptoss_fit_check import (
     GIB,
     LAYERS,
@@ -16,7 +17,6 @@ from scripts.benchmarks.gptoss_fit_check import (
     layer_saved_giB,
     plane_bytes,
 )
-from halo.models.gradient_checkpointing_plan import predict_peak
 
 
 def _records(peaks: dict[str, float]) -> dict[tuple[int, int], dict]:
@@ -80,9 +80,9 @@ def test_the_checkpointed_reading_prices_back_to_the_measured_peak():
     step = checkpointed_step(112.6, tokens, growth)
     assert predict_peak(step, LAYERS, 0) == pytest.approx(112.6 * GIB, rel=1e-6)
     assert predict_peak(step, LAYERS, 1) == pytest.approx((112.6 - LAYERS * saved) * GIB, rel=1e-6)
-    assert predict_peak(step, LAYERS, 8) == pytest.approx(
-        (112.6 - 3 * saved) * GIB, rel=1e-6
-    ), "ceil(24 / 8) layers stay checkpointed, so 21 keep their saved set"
+    assert predict_peak(step, LAYERS, 8) == pytest.approx((112.6 - 3 * saved) * GIB, rel=1e-6), (
+        "ceil(24 / 8) layers stay checkpointed, so 21 keep their saved set"
+    )
 
 
 def test_a_fit_reads_as_the_repeats_it_held():

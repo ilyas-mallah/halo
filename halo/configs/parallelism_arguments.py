@@ -400,7 +400,7 @@ def _layout_profile(dist_args, training_config, model_config, trainer_cls, exper
 
 def _device_total_bytes() -> int:
     """The bound device's memory, 0 without CUDA."""
-    import torch
+    import torch  # noqa: PLC0415 - torch loads only when the layout is asked for
 
     if not torch.cuda.is_available():
         return 0
@@ -554,10 +554,7 @@ def parallelism_config_from_args(
     layout = _resolve_expert_layout(
         dist_args, training_config, model_config, trainer_cls, rows_per_forward, row_length, expert_lora
     )
-    if layout.changed:
-        config = _build_ep1_config(kwargs, layout)
-    else:
-        config = ParallelismConfig(**kwargs)
+    config = _build_ep1_config(kwargs, layout) if layout.changed else ParallelismConfig(**kwargs)
     # An open-ended generation-shaped row has only the context window to be judged by, which every node-local run
     # exceeds; the Gin ceiling it can hit on a cross-domain group is the one worth refusing at load.
     if trainer_cls.GENERATION_SHAPED_ROWS and not row_length and not config.requires_rdma:

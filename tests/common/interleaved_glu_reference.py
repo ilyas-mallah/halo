@@ -27,7 +27,13 @@ def interleaved_mismatches() -> list[str]:
             fused_glu._glu_backward(gate, up, grad, dgate, dup, combine)
             packed_grad = torch.empty_like(packed)
             fused_glu._glu_backward(
-                packed[:, 0::2], packed[:, 1::2], grad, packed_grad[:, 0::2], packed_grad[:, 1::2], combine, col_stride=2
+                packed[:, 0::2],
+                packed[:, 1::2],
+                grad,
+                packed_grad[:, 0::2],
+                packed_grad[:, 1::2],
+                combine,
+                col_stride=2,
             )
             if not (torch.equal(packed_grad[:, 0::2], dgate) and torch.equal(packed_grad[:, 1::2], dup)):
                 found.append(f"{name} backward")

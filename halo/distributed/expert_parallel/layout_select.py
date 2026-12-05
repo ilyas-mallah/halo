@@ -137,6 +137,7 @@ def select_layout(mode: str, profile: dict, *, tokens: int, total: int) -> Layou
 
 def log_decision(decision: LayoutDecision, mode: str) -> None:
     """One line on rank 0, whatever the outcome, so a run says which layout it trained on."""
+
     def gib(value: int) -> str:
         return f"{value / _GIB:.1f} GiB" if value else "n/a"
 
