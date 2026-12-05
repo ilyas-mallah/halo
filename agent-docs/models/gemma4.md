@@ -34,14 +34,6 @@ Under `none` nothing is stamped, but `output_router_logits: true` in `model_init
 
 The router's top-k field is spelled `top_k_experts` (not `num_experts_per_tok`) and lives on the text sub-config, along with `num_experts`. Halo's shared detection reads both, so `moe/*` metrics and the S-MFU sparsity factor use the real top-k.
 
-## Fused norm and add chains
-
-The decoder layer's elementwise chain is where a step spends its passes rather than its FLOPs, so `halo/models/families/gemma4.py` replaces it with one kernel a chain, behind `HALO_GEMMA4_FUSED_CHAINS` (off by default).
-
-The chain that closes the layer (`post_feedforward_layernorm_1`, `post_feedforward_layernorm_2`, the branch add, `post_feedforward_layernorm`, the residual add, and the layer scalar) runs as one kernel per row: five launches and twelve plane passes become two and four. The same kernel covers the attention pair (`post_attention_layernorm` and its residual add) and the router's two norm reads of one tensor, and the layer scalar folds into the epilogue that writes the layer's output. `halo/kernels/rms_norm_add.py`.
-
-Upstream's forward stays as the reference and the fallback. Each call asks the family's own fusable check first, so a weight this rank holds only a shard of, a non-CUDA device, or a layout the kernel cannot index runs the modules unchanged and logs the reason once on rank 0. The kernels write the roundings the eager modules write, at the same points, and `tests/cpu/kernels/test_gemma4_fused_chains.py` compiles every one for sm90 and inspects the ttgir for `tt.dot` and `tf32`, because a reduction over a small axis can lower to a tf32 tensor core dot. The layer equality tests hold forward and backward against upstream's modules.
-
 ## Why TP and CP aren't supported
 
 Gemma 4 attention uses two patterns that need bespoke wrappers:

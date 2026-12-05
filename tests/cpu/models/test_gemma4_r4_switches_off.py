@@ -1,8 +1,7 @@
-"""The levers stacked on the Gemma entry (the fused norm and add chain and the dense MLP overlap)
-are each behind a switch that is off unless a launch sets it, and with all three off the model load leaves transformers'
-Gemma 4 layer, the kernel warm-up registry, the module graph, the logits and the CUDA connection count
-as they were. The load's own entry point runs in a fresh interpreter because a patch replaces a class's forward for
-every instance in the process.
+"""The lever stacked on the Gemma entry (the dense MLP overlap) and the CUDA connection count are each behind a
+switch that is off unless a launch sets it, and with both off the model load leaves transformers' Gemma 4 layer, the
+kernel warm-up registry, the module graph, the logits and the CUDA connection count as they were. The load's own entry
+point runs in a fresh interpreter because a patch replaces a class's forward for every instance in the process.
 """
 
 import ast
@@ -13,7 +12,6 @@ from halo.models.families import gemma4
 from tests.common.repo import REPO_ROOT, probe_findings
 
 SWITCHES = (
-    "HALO_GEMMA4_FUSED_CHAINS",
     "HALO_EP_SHARED_OVERLAP",
     "HALO_CUDA_MAX_CONNECTIONS",
 )
@@ -61,7 +59,7 @@ if layer.forward is not forward:
     findings.append("the layer's forward changed")
 if _warmups != warmups:
     findings.append("a kernel warm-up was registered")
-for name in ("_halo_fused_chains", "_halo_gemma4_dense_mlp_overlap"):
+for name in ("_halo_gemma4_dense_mlp_overlap",):
     if hasattr(layer, name) or hasattr(layer.forward, name):
         findings.append(f"the layer carries {{name}}")
 
@@ -83,7 +81,6 @@ def test_with_every_switch_off_the_load_changes_nothing():
 def test_every_switch_defaults_off(monkeypatch):
     for name in SWITCHES:
         monkeypatch.delenv(name, raising=False)
-    assert not gemma4.uses_fused_chains()
     assert not gemma4.uses_dense_mlp_overlap()
 
 
@@ -102,7 +99,6 @@ def test_the_model_load_reaches_the_gemma_levers_through_one_entry_point():
 def test_the_family_entry_point_asks_each_switch(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(gemma4, "apply_gemma4_dense_mlp_overlap", lambda: calls.append("overlap"))
-    monkeypatch.setattr(gemma4, "apply_gemma4_patches", lambda: calls.append("fused"))
     for name in SWITCHES:
         monkeypatch.delenv(name, raising=False)
     gemma4.apply_gemma4_family_patches()
@@ -110,14 +106,6 @@ def test_the_family_entry_point_asks_each_switch(monkeypatch):
     monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", "1")
     gemma4.apply_gemma4_family_patches()
     assert calls == ["overlap"]
-    monkeypatch.setenv("HALO_GEMMA4_FUSED_CHAINS", "1")
-    calls.clear()
-    gemma4.apply_gemma4_family_patches()
-    assert calls == ["overlap", "fused"]
-    monkeypatch.delenv("HALO_EP_SHARED_OVERLAP")
-    calls.clear()
-    gemma4.apply_gemma4_family_patches()
-    assert calls == ["fused"]
 
 
 if __name__ == "__main__":

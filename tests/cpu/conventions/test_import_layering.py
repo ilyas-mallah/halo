@@ -60,7 +60,6 @@ _TOOL_UNSAFE = frozenset({"runtime", "distributed", "weight_sync", "model_loadin
 # low-precision Linear quantizes, and the one a fused chain reads its own shard of and hands its weight gradient back to.
 _TOOL_SAFE_TORCH_DISTRIBUTED = {
     "kernels.lowp.linear": "torch.distributed.tensor",
-    "kernels.rms_norm_add": "torch.distributed.tensor",
 }
 # Rank queries start no process group, collective or sync, so a tool-safe unit may import them; their own imports are
 # pinned to _RANK_QUERIES_IMPORTS.
