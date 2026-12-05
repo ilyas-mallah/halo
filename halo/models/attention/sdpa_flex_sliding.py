@@ -37,6 +37,7 @@ from halo.models.attention.selection import (
     layer_widths_fit_flash,
     preferred_flash_impl,
 )
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,9 @@ _CHUNKED_GLOBAL_HEAD_DIM = 512
 _FFPA_HEAD_DIM = 512
 # FFPA's kernel is checked on rows of 700 tokens and more; a shorter row keeps the path below, which serves any length.
 _FFPA_MIN_ROW = 128
+# Query tokens (batch times row length) under which a global call keeps the base's matmul attention, FFPA's fixed cost
+# per layer not being paid back there (S1 points, the short shape report). `HALO_SHAPE_GATE=0` lifts the floor.
+_FFPA_MIN_TOKENS = 2048
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -96,6 +100,7 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _warmed_deterministic: bool | None = None
 
 _warned_unwarmed_calls: set[tuple] = set()
+_warned_gate: set[tuple[int, ...]] = set()
 _ffpa_import_lock = Lock()
 
 
@@ -580,6 +585,40 @@ def ffpa_attention_enabled() -> bool:
     return env_flag("HALO_FFPA_ATTENTION", True)
 
 
+def shape_gate_enabled() -> bool:
+    """``HALO_SHAPE_GATE=0`` lifts the gate below, the A/B of the gated and the ungated dispatch on one row."""
+    return env_flag("HALO_SHAPE_GATE", True)
+
+
+def ffpa_min_tokens() -> int:
+    """The query tokens a call needs for FFPA to take it (``HALO_FFPA_MIN_TOKENS``), 0 with the gate off."""
+    return max(0, env_int("HALO_FFPA_MIN_TOKENS", _FFPA_MIN_TOKENS)) if shape_gate_enabled() else 0
+
+
+def _matmul_global_fits(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """Whether the scores saved for backward fit the matmul attention's budget, the base's own memory plan."""
+    return query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+
+
+def _warn_ffpa_kept_below(query: torch.Tensor) -> None:
+    """One WARNING per call shape on the main process, so a call the gate keeps on the base path is never silent."""
+    if is_global_main_process():
+        batch, heads, seq, dim = query.shape
+        warn_once(
+            logger,
+            _warned_gate,
+            tuple(query.shape),
+            "%s: FFPA keeps the base path (matmul attention) for a global call of batch %d, %d heads, %d tokens, "
+            "width %d, under its floor of %d query tokens (HALO_FFPA_MIN_TOKENS); HALO_SHAPE_GATE=0 lifts the gate.",
+            SDPA_FLEX_SLIDING,
+            batch,
+            heads,
+            seq,
+            dim,
+            ffpa_min_tokens(),
+        )
+
+
 def _ffpa_global_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -804,7 +843,8 @@ def flex_sliding_attention(
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, a windowed sliding call on the
     flash varlen entry, the other masked causal calls on FlexAttention, wide-head global calls on FFPA where it is
-    installed, the rest on ``sdpa``."""
+    installed, the rest on ``sdpa``. FFPA takes a call only from its token floor and the chunked kernel only past
+    the matmul attention's budget (``HALO_SHAPE_GATE``); under either the call runs the path the base runs."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -822,20 +862,27 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    if eligible and sliding_window is None and is_causal is not False and query.shape[-1] == _FFPA_HEAD_DIM:
+    # Known from the shape alone, so a call the gate keeps below runs no mask analysis, kernel entry or host sync.
+    ffpa_call = eligible and sliding_window is None and is_causal is not False and query.shape[-1] == _FFPA_HEAD_DIM
+    if ffpa_call and query.shape[0] * query.shape[-2] >= ffpa_min_tokens():
         out = _ffpa_global_attention(query, key, value, attention_mask, scale)
         if out is not None:
             return out, None
+    elif ffpa_call and ffpa_attention_enabled() and is_hopper_gpu():
+        _warn_ffpa_kept_below(query)
     if eligible and sliding_window:
         cu_seqlens = _windowed_flash_serves(query, key, value, attention_mask, sliding_window)
         if cu_seqlens is not None:
             return _windowed_flash_attention(query, key, value, cu_seqlens, sliding_window, scale), None
-    if eligible and _chunked_global_serves(query, key, value, attention_mask, sliding_window, is_causal, module):
-        return _ChunkedGlobalAttention.apply(query, key, value, scale), None
+    # Under the base's own budget matmul attention runs, as it did: the chunked kernel is for the calls past it.
+    chunked_kept = shape_gate_enabled() and mem_efficient_only and _matmul_global_fits(query, key)
     if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+        eligible
+        and not chunked_kept
+        and _chunked_global_serves(query, key, value, attention_mask, sliding_window, is_causal, module)
     ):
+        return _ChunkedGlobalAttention.apply(query, key, value, scale), None
+    if mem_efficient_only and _matmul_global_fits(query, key):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
