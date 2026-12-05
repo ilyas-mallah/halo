@@ -503,7 +503,6 @@ def main():
             model,
             fp8_group,
             fp8_backward=args.sft_fp8_backward == "fp8",
-            retain_weight_transpose=args.sft_fp8_retain_weight_transpose,
             include_boundary_blocks=args.sft_fp8_boundary_blocks,
             include_kv=fp8_kv,
             outlier_share=args.sft_fp8_outlier_share,

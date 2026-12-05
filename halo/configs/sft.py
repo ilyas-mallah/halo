@@ -338,11 +338,6 @@ class SFTScriptArguments(
         metadata={"help": "Backward GEMM precision for projections selected by sft_fp8_linears."},
     )
 
-    sft_fp8_retain_weight_transpose: bool = field(
-        default=False,
-        metadata={"help": "Keep one FP8 weight layout per selected projection for backward to avoid recasting it."},
-    )
-
     sft_fp8_boundary_blocks: bool = field(
         default=False,
         metadata={"help": "Include the first and last decoder blocks in the selected FP8 projection groups."},

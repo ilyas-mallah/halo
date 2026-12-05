@@ -150,31 +150,6 @@ def test_the_backward_replays_the_forward_scales_without_saving_fp8_operands(mon
     torch.testing.assert_close(torch.tensor(replayed[1][1]), x.abs().amax().float())
 
 
-def test_retaining_the_weight_transpose_matches_recasting(monkeypatch):
-    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
-    _scaled_mm.calls = []
-    rng = torch.Generator().manual_seed(23)
-    x = torch.randn(16, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn(48, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
-    g = torch.randn(16, 48, generator=rng, dtype=torch.bfloat16)
-    recast = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False)
-    expected = torch.autograd.grad(recast, (x, w), g)
-    real = fp8_linear.cast_transposed
-
-    def record(operand, amax):
-        assert operand.shape == x.shape
-        return real(operand, amax)
-
-    monkeypatch.setattr(fp8_linear, "cast_transposed", record)
-    retained = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, True)
-    torch.testing.assert_close(retained, recast, rtol=0, atol=0)
-    for actual, reference in zip(torch.autograd.grad(retained, (x, w), g), expected, strict=True):
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-    assert fp8_linear._forward_bytes(16, 32, 48, retain_weight_transpose=True) == (
-        fp8_linear._forward_bytes(16, 32, 48) + w.numel()
-    )
-
-
 def test_a_rejected_scaled_matmul_falls_back_to_bf16(monkeypatch):
     def rejected(*args, **kwargs):
         raise RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED")
@@ -578,7 +553,7 @@ def test_a_split_call_at_an_unaligned_count_pads_its_gemms_and_drops_the_tail(mo
     x = (x.float() + 0.01 * torch.randn(100, 64, generator=rng)).bfloat16().requires_grad_()
     w = w.requires_grad_()
     g = torch.randn(100, 48, generator=rng, dtype=torch.bfloat16)
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     assert y.shape == (100, 48) and dx.shape == (100, 64) and dw.shape == (48, 64)
     assert _scaled_mm.calls == [(112, 48, 64), (112, 64, 48), (48, 64, 112)]
@@ -596,7 +571,7 @@ def test_the_split_backward_quantizes_at_the_whole_abs_maxes(monkeypatch):
     x = (x.float() + 0.01 * torch.randn(32, 64, generator=rng)).bfloat16().requires_grad_()
     w = w.requires_grad_()
     g = torch.randn(32, 48, generator=rng, dtype=torch.bfloat16)
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     assert [call[1:] for call in _scaled_mm.calls] == [(48, 64), (64, 48), (48, 64)] or len(_scaled_mm.calls) == 3
     ref_dx, ref_dw = torch.autograd.grad(F.linear(x, w), (x, w), g)
@@ -708,7 +683,7 @@ def test_the_split_stays_within_the_fp8_error_of_the_bf16_linear(monkeypatch, ro
     x = x.requires_grad_()
     w = torch.randn(cols, contraction, generator=rng).bfloat16().requires_grad_()
     g = torch.randn(rows, cols, generator=rng).bfloat16()
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     reference = F.linear(x, w)
     ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)
@@ -731,7 +706,7 @@ def test_the_split_reads_no_scalar_to_the_host(monkeypatch):
     x, w = _outlier_inputs(32, contraction=64, outliers=(5, 40))
     x.requires_grad_()
     with Record():
-        out = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+        out = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     assert out.shape == (32, 8)
     assert {"topk", "index_select", "index_fill_", "addmm_"} <= set(seen)
     host_reads = {"_local_scalar_dense", "item", "nonzero", "equal", "is_nonzero", "masked_select", "unique"}
@@ -760,7 +735,7 @@ def test_a_split_call_neither_reads_nor_moves_the_delayed_scale(monkeypatch):
     x, w = _outlier_inputs(32, contraction=64, outliers=(5,))
     state = _state(x)
     before = (state.activation.amax.clone(), state.activation.next_amax.clone())
-    fp8_linear._FP8LinearFunction.apply(x, w, state, True, False, 0.01)
+    fp8_linear._FP8LinearFunction.apply(x, w, state, True, 0.01)
     assert torch.equal(state.activation.amax, before[0]) and torch.equal(state.activation.next_amax, before[1])
 
 
@@ -773,7 +748,7 @@ def test_a_rejected_split_call_declines_to_the_bf16_linear_and_its_gradients(mon
     x = torch.randn(20, 64, generator=rng).bfloat16().requires_grad_()
     w = torch.randn(16, 64, generator=rng).bfloat16().requires_grad_()
     g = torch.randn(20, 16, generator=rng).bfloat16()
-    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, False, 0.01)
+    y = fp8_linear._FP8LinearFunction.apply(x, w, _state(x), True, 0.01)
     dx, dw = torch.autograd.grad(y, (x, w), g)
     reference = F.linear(x, w)
     ref_dx, ref_dw = torch.autograd.grad(reference, (x, w), g)

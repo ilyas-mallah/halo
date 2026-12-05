@@ -38,7 +38,6 @@ def install_fp8_linears(
     group: str,
     *,
     fp8_backward: bool,
-    retain_weight_transpose: bool = False,
     include_boundary_blocks: bool = False,
     include_kv: bool = False,
     outlier_share: float = 0.0,
@@ -106,7 +105,6 @@ def install_fp8_linears(
         FP8Linear.convert_(
             linear,
             fp8_backward=fp8_backward,
-            retain_weight_transpose=retain_weight_transpose,
             use_kv_cost=use_kv_cost,
             outlier_share=outlier_share if linear in split else 0.0,
         )
