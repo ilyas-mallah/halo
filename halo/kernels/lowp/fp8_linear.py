@@ -885,7 +885,8 @@ class _FP8OperandLinearFunction(torch.autograd.Function):
             if not _unsupported(error):
                 raise
             _log_decline(
-                "cuBLAS rejected the scaled matmul on an emitted operand", (row8.shape[0], weight.shape[1], weight.shape[0])
+                "cuBLAS rejected the scaled matmul on an emitted operand",
+                (row8.shape[0], weight.shape[1], weight.shape[0]),
             )
             state.emit_failed = True
             del w8
@@ -1027,9 +1028,7 @@ class FP8Linear(nn.Linear):
         ):
             return _dequantized_linear(operand, weight, self.bias)
         if not eligible(rows, contraction, weight.shape[0], row8, fp8_backward=True):
-            _declined(
-                "an emitted operand: ", rows, contraction, weight.shape[0], row8, weight, True, pad_rows=False
-            )
+            _declined("an emitted operand: ", rows, contraction, weight.shape[0], row8, weight, True, pad_rows=False)
             return _dequantized_linear(operand, weight, self.bias)
         state = self._scales(row8)
         if state is None:

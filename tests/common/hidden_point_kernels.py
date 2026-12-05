@@ -60,7 +60,9 @@ def _add_norm_findings() -> list[str]:
             s, y, rstd = add_norm._kernel_forward(x, r, w, 1e-6)
             s_ref, y_ref, rstd_ref = add_norm._reference_forward(x, r, w, 1e-6)
             for name, actual, expected in (("s", s, s_ref), ("y", y, y_ref), ("rstd", rstd, rstd_ref.flatten())):
-                if not bool(torch.isfinite(actual).all()) or not torch.allclose(actual, expected, rtol=1e-5, atol=1e-6):
+                if not bool(torch.isfinite(actual).all()) or not torch.allclose(
+                    actual, expected, rtol=1e-5, atol=1e-6
+                ):
                     findings.append(f"add_norm forward {name} {rows}x{cols}: not finite or off torch")
     return findings
 

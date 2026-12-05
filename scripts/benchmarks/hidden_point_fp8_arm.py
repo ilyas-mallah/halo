@@ -21,6 +21,15 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp import fp8_linear
+from halo.kernels.lowp.fp8_gemm_plans import install_fp8_gemm_plans
+from halo.model_loading.fp8_decoder import install_fp8_linears
+from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
+from halo.models.families.qwen3 import apply_qwen3_patches
+from halo.optimizers.adamw_bf16 import AdamWBF16
+
 MARK = "HIDDEN_POINT_ARM "
 ROWS = (1, 3, 17, 127, 129)
 STEPS = 3
@@ -68,11 +77,6 @@ def build(cfg: Qwen3Config, device: torch.device, *, head: bool) -> Qwen3ForCaus
     torch.manual_seed(SEED)
     model = Qwen3ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16)
     if head:
-        from halo.kernels.lowp.fp8_gemm_plans import install_fp8_gemm_plans
-        from halo.model_loading.fp8_decoder import install_fp8_linears
-        from halo.model_loading.gemm_plan_decoder import install_qwen3_gemm_plans
-        from halo.models.families.qwen3 import apply_qwen3_patches
-
         apply_qwen3_patches()
         # The defaults of ``SFTConfig``: auto group, FP8 backward, the split on q, o and down at 0.0016, not delayed.
         converted = install_fp8_linears(model, "auto", fp8_backward=True, outlier_share=0.0016)
@@ -90,8 +94,6 @@ def _loss(model: Qwen3ForCausalLM, ids: torch.Tensor, *, head: bool) -> torch.Te
     targets = ids[0, 1:]
     count = int(targets.numel())
     if head:
-        from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
-
         return bf16_cross_entropy_sum(logits.contiguous(), targets, torch.tensor(count, device=ids.device))
     return F.cross_entropy(logits.float(), targets, reduction="sum") / max(count, 1)
 
@@ -100,9 +102,6 @@ def h1_cases(device: torch.device, vocab: int) -> list[dict]:
     """The bf16 loss fork's own kernel at each row count with no label, one label and every label, against a window count of
     0 (clamped to 1), the supervised count, and a larger one as an accumulation window holds: loss and gradient against
     torch's fp32 cross-entropy, and a zero loss and gradient where no label counts."""
-    from halo.kernels.bf16_cross_entropy import bf16_cross_entropy_sum
-    from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-
     cases = []
     for rows in ROWS:
         generator = torch.Generator().manual_seed(SEED + rows)
@@ -152,9 +151,6 @@ def run_arm(model, rows: int, *, head: bool, vocab: int, optimizer) -> dict:
 
 
 def main_run(tiny: bool) -> dict:
-    from halo.kernels.lowp import fp8_linear
-    from halo.optimizers.adamw_bf16 import AdamWBF16
-
     device = torch.device("cpu" if tiny else "cuda")
     cfg = config(tiny)
     started = time.time()
@@ -170,11 +166,13 @@ def main_run(tiny: bool) -> dict:
         for rows in ROWS:
             model = build(cfg, device, head=True)
             names = [name for name, _ in model.named_parameters()]
-            optimizer = None if tiny else AdamWBF16([{"params": list(model.parameters()), "param_names": names}], lr=1e-4)
+            optimizer = (
+                None if tiny else AdamWBF16([{"params": list(model.parameters()), "param_names": names}], lr=1e-4)
+            )
             calls = {"scaled": 0}
 
-            def counted(*args, _real=real_scaled, **kwargs):
-                calls["scaled"] += 1
+            def counted(*args, _real=real_scaled, _calls=calls, **kwargs):
+                _calls["scaled"] += 1
                 return _real(*args, **kwargs)
 
             fp8_linear._scaled = counted

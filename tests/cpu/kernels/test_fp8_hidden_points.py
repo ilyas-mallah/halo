@@ -30,7 +30,9 @@ def card(monkeypatch):
     monkeypatch.setattr(fp8_linear, "_workspace_fits", lambda like, needed: True)
     monkeypatch.setattr(fp8_cast, "fused_casts", lambda x: False)
     real = fp8_linear.take_outliers
-    monkeypatch.setattr(fp8_linear, "take_outliers", lambda columns, count, *, fused: real(columns, count, fused=False))
+    monkeypatch.setattr(
+        fp8_linear, "take_outliers", lambda columns, count, *, fused: real(columns, count, fused=False)
+    )
     fp8_linear._logged_declines.clear()
     fp8_linear._declined_shapes.clear()
     _scaled_mm.calls = []
@@ -109,7 +111,9 @@ def test_a_batch_of_no_rows_takes_the_plain_linear_and_says_so(card, caplog):
 
 @pytest.mark.parametrize("contraction", [1, 4, 8, 12, 24, 72])
 @pytest.mark.parametrize("share", [0.0, SHARE])
-def test_a_width_the_scaled_matmul_cannot_take_declines_once_and_equals_bf16(card, monkeypatch, caplog, contraction, share):
+def test_a_width_the_scaled_matmul_cannot_take_declines_once_and_equals_bf16(
+    card, monkeypatch, caplog, contraction, share
+):
     """A contraction below the split's minimum channel count (and every width off a multiple of 16) never reaches the
     FP8 path: the call is the BF16 linear bit for bit, forward and both gradients, and one warning names the cause."""
     monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
@@ -221,7 +225,9 @@ def test_an_emitted_operand_at_an_unaligned_count_dequantizes_and_says_so_once(c
     with caplog.at_level(logging.INFO, logger=LOGGER):
         for _ in range(3):
             out = linear(operand)
-    expected = F.linear((operand.row.as_subclass(torch.Tensor).float() * operand.deq).to(torch.bfloat16), linear.weight)
+    expected = F.linear(
+        (operand.row.as_subclass(torch.Tensor).float() * operand.deq).to(torch.bfloat16), linear.weight
+    )
     torch.testing.assert_close(out.as_subclass(torch.Tensor), expected, rtol=0, atol=0)
     assert card == []
     lines = [r for r in caplog.records if "emitted operand" in r.message]

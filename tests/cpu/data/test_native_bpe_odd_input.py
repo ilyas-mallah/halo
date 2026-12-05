@@ -11,8 +11,8 @@ import pytest
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import native_bpe
-from halo.data.preprocessed import tokenization  # noqa: F401  (the text map's module, imported as the kit does)
 from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.data.preprocessed import tokenization  # noqa: F401  (the text map's module, imported as the kit does)
 from tests.cpu.data.test_native_bpe import _ADDED, _QWEN, _tokenizer
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
