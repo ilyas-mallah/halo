@@ -306,16 +306,14 @@ def test_the_end_of_the_launch_leaves_no_compiler_of_the_build_ahead_running(tmp
     fake = tmp_path / "cc"  # a compiler that never finishes, like a cold one on a busy machine
     fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/cc.$$.pid\nsleep 30\n")
     fake.chmod(0o755)
-    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake)}
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake), native_bpe.SHIPPED_ENV: "0"}
     env.pop(native_bpe.LIBRARY_ENV, None)
-    folder = str(tmp_path)
-    wait = f"for _ in range(250):\n    if list(Path({folder!r}).glob('cc.*.pid')): break\n    time.sleep(0.02)\n"
-    launch = "import time\nfrom pathlib import Path\nfrom halo.data.pipeline import native_bpe\n"
-    launch += f"native_bpe.build_ahead()\n{wait}"
+    wait = f"for _ in range(250):\n    if len(list(Path({str(tmp_path)!r}).glob('cc.*.pid'))) >= 3: break\n    time.sleep(0.02)\n"
+    launch = f"import time\nfrom pathlib import Path\nfrom halo.data.pipeline import native_bpe\nnative_bpe.build_ahead()\n{wait}"
     subprocess.run([sys.executable, "-c", launch], env=env, cwd=compiled_library._REPO, timeout=60, check=True)
     started = [int(path.name.split(".")[1]) for path in tmp_path.glob("cc.*.pid")]
     try:
-        assert started, "the build ahead started its compiler"
+        assert len(started) == 3, "the build ahead started its three compilers"
         time.sleep(3)  # the kit gives a launch's leftovers ten seconds; nothing the build runs may need them
         assert not any(_running(pid) for pid in started), "a launch that ended left its compilers running"
     finally:

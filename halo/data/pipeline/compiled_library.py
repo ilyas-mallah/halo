@@ -107,8 +107,8 @@ def build_library(
         signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compilers this build runs, in their own groups
         for path, target in objects.items():  # each in its own process group, so a stop also reaches cc1 and as
             command = [cc, *compile_flags, "-c", "-o", target, path]
-            running[path] = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
-            _groups.append(running[path].pid)
+            running[path] = process = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
+            _groups.append(process.pid)
         written, made = [], None
         if extras:  # made beside the compilers
             try:
