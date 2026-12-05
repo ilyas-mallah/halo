@@ -23,7 +23,7 @@ from halo.data.pipeline.compiled_library import build_library, load_library, rep
 from halo.data.pipeline.native_bpe_classes import save_classes, unicode_classes
 from halo.data.pipeline.native_bpe_json import configure_reader, read_spec
 from halo.data.pipeline.native_bpe_tables import COUNTS, TABLES, load_tables, read_tables, save_tables, saved_tables
-from halo.data.pipeline.native_pack import build_native_pack_library
+from halo.data.pipeline.native_pack import build_native_pack_library, native_pack_library
 from halo.env import env_str
 
 logger = logging.getLogger(__name__)
@@ -81,6 +81,8 @@ def _build_and_read(file: str | None, tables: Path) -> None:
         read = read_tables(Path(file).read_bytes(), functools.partial(read_spec, lib=_load(str(library))))
         if read is not None:
             save_tables(read, tables)
+    if library is not None:
+        native_pack_library()  # the packer's build, after the tables the encode waits for, while it encodes
 
 
 class _ArrowRange(ctypes.Structure):

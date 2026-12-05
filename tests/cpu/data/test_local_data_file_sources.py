@@ -4,7 +4,6 @@
 import json
 import os
 import threading
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
@@ -12,8 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 
-from halo.data.sources import loading, parquet_stream_cache
-from halo.data.sources.loading import load_dataset_from_source, load_datasets
+from halo.data.sources import parquet_stream_cache
+from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.paths import parse_dataset_source
 
 ROWS = [{"prompt": "a", "label": 0}, {"prompt": "b", "label": 1}, {"prompt": "c", "label": 2}]
