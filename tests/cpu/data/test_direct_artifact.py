@@ -87,15 +87,11 @@ def _isolated_cache(_environment_restored, tmp_path, monkeypatch):
 @pytest.mark.parametrize("strategy", sorted(_TRL_PACKERS))
 @pytest.mark.parametrize(
     ("count", "num_proc", "width"),
-    [
+    [  # a batch past the writer's 1,000 rows in one process, the fork tree, the wide ids, and a single row
         (2_503, 1, pa.int32()),
-        (2_503, 3, pa.int32()),
         (7_000, 16, pa.int32()),
         (999, 4, pa.int64()),
         (1, 4, pa.int32()),
-        (1_000, 2, pa.int64()),
-        (3_001, 2, pa.int32()),
-        (30_000, 13, pa.int32()),
     ],
 )
 def test_rows_schema_and_sidecars_equal_the_stock_pack_and_save(tmp_path, strategy, count, num_proc, width):

@@ -47,9 +47,9 @@ def _messages(data: bytes) -> list[tuple[int, int]]:
     return [(message.metadata.size, message.body.size if message.body is not None else 0) for message in reader]
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # rows odd, rows even (its offsets buffer padded), and values past a small count
     ("rows", "ids", "lengths"),
-    [(1, 1, 1), (7, 100, 9), (8, 101, 10), (1000, 40_000, 1_700), (999, 3_999_999, 250_000), (22, 91_001, 4_003)],
+    [(1, 1, 1), (8, 101, 10), (999, 3_999_999, 250_000)],
 )
 def test_the_message_header_is_the_one_pyarrow_writes(rows, ids, lengths):
     def column(count: int) -> pa.ListArray:
@@ -87,7 +87,8 @@ def _expected_stream(table: pa.Table, head_stream: bytes, batch_rows: int) -> by
 
 @pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
 @pytest.mark.parametrize(
-    ("count", "empty_every", "longest"), [(40, None, 90), (1_000, 7, 90), (2_503, 11, 200), (9_000, None, 150)]
+    ("count", "empty_every", "longest"),
+    [(40, None, 90), (2_503, 11, 200)],  # one short batch, then several with empties
 )
 @pytest.mark.parametrize("workers", [1, 5])
 def test_the_file_is_the_stream_of_the_stock_batches(

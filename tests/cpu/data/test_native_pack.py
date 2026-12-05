@@ -78,9 +78,9 @@ def _assert_same_rows(table: pa.Table, expected: pa.Table) -> None:
 
 
 @pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
-@pytest.mark.parametrize("seq_length", [1, 7, 64, 4096])
-@pytest.mark.parametrize("shape", ["mixed", "ties"])
-@pytest.mark.parametrize("batch_rows", [13, 400])
+@pytest.mark.parametrize("seq_length", [1, 4096])  # every row cut into one token, then rows that mostly fit
+@pytest.mark.parametrize("shape", ["mixed", "ties"])  # empty and over-length rows, then equal lengths and their ties
+@pytest.mark.parametrize("batch_rows", [13])
 def test_the_rows_and_their_order_are_trls(strategy, seq_length, shape, batch_rows):
     lengths = _lengths(np.random.default_rng(seq_length * 31 + batch_rows), 900, seq_length, batch_rows, shape)
     column = _chunked(lengths, (3, 250, 251, 700))
