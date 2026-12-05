@@ -10,6 +10,7 @@ import torch.distributed as dist
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from halo.optimizers.remainder_master import remainder_master_enabled
 from halo.runtime.collectives import build_groups
 from halo.runtime.ranks import get_global_rank, get_global_world_size, has_process_group, is_global_main_process
 
@@ -133,8 +134,15 @@ class EPConfig:
 
     @property
     def keeps_fp32_experts(self) -> bool:
-        """Whether the expert weights are kept as fp32 masters; under FSDP2 its bf16 policy casts them."""
-        return self.fp32_experts and not self.experts_fsdp_managed
+        """Whether the expert weights are kept as fp32 master parameters; under FSDP2 its bf16 policy casts them, and
+        a remainder master (:attr:`remainder_master_experts`) is a bf16 parameter."""
+        return self.fp32_experts and not self.experts_fsdp_managed and not remainder_master_enabled()
+
+    @property
+    def remainder_master_experts(self) -> bool:
+        """Whether ``fp32_experts`` is met by bf16 expert parameters plus an int16 remainder the optimizer owns
+        (``HALO_BF16_REMAINDER_MASTER``): the same ``fp32_experts`` run, with no fp32 expert parameter."""
+        return self.fp32_experts and not self.experts_fsdp_managed and remainder_master_enabled()
 
     @property
     def spans_domains(self) -> bool:
