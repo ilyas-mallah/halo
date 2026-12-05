@@ -535,6 +535,8 @@ def _with_model(trainer, model, checkpointing):
 
 
 VERIFIED = "2.11.0+cu130"
+# The cached self test without its cache, taken before the fixture stands in for it.
+_REAL_SELF_TEST = step_graph.dropout_self_test.__wrapped__
 
 
 @pytest.fixture
@@ -662,7 +664,7 @@ def test_the_self_test_without_a_device_declines_with_a_no_cuda_cause_and_never_
     cuda, verified_torch, monkeypatch
 ):
     trainer, _ = cuda
-    monkeypatch.setattr(step_graph, "dropout_self_test", step_graph.dropout_self_test.__wrapped__)
+    monkeypatch.setattr(step_graph, "dropout_self_test", _REAL_SELF_TEST)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert step_graph.dropout_self_test() == "no CUDA device to run it on"
     _with_model(trainer, _peft_qwen3(0.05), False)
