@@ -178,6 +178,11 @@ class WgradQueue:
             self.main = self.rt.current()
         self.pending.append(job)
         self._pending_bytes += need
+        if not STATS["deferred"] and is_global_main_process():
+            logger.info(
+                f"{DEFERRED_WGRAD_ENV}={deferred_wgrad_mode()}: expert weight gradients run on a side stream beside the "
+                f"dispatch backward's combine (CUDA_DEVICE_MAX_CONNECTIONS={os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')})."
+            )
         STATS["deferred"] += 1
         return True
 

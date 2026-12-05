@@ -287,6 +287,17 @@ def test_the_switch_spellings(monkeypatch, spelling, mode):
     assert dw.deferred_wgrad_mode() == mode and dw.deferred_wgrad_enabled() is bool(mode)
 
 
+def test_the_first_deferral_logs_one_line_naming_the_mode_and_the_connection_count(monkeypatch, caplog):
+    monkeypatch.setenv(ENV, "2")
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "8")
+    with caplog.at_level(logging.INFO, logger=dw.logger.name):
+        for _ in range(2):
+            layer, tokens = _GemmaLayer(), _tokens()
+            _backward(layer, tokens)
+    lines = [r.getMessage() for r in caplog.records if "side stream beside" in r.getMessage()]
+    assert len(lines) == 1 and f"{ENV}=2" in lines[0] and "CUDA_DEVICE_MAX_CONNECTIONS=8" in lines[0], lines
+
+
 def test_the_input_gradient_is_computed_before_the_weight_gradient_is_queued(monkeypatch):
     monkeypatch.setenv(ENV, "1")
     log = _recording(monkeypatch)
