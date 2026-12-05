@@ -1,7 +1,8 @@
 """Recompute scopes shared by an activation checkpoint's two passes, and the gradient-checkpointing enable that
 installs them. A scope makes the pass count an exact recompute signal and lets a layer replay first-pass results. Also
-the input a reentrant checkpoint needs for its layer's trainable parameters to take a gradient, and the forward
-replacement that keeps a transformers layer checkpointing."""
+the linears a recompute need not run, since a reentrant checkpoint never reads the layer's output, the input it needs
+for its layer's trainable parameters to take a gradient, and the forward replacement that keeps a transformers layer
+checkpointing."""
 
 from __future__ import annotations
 
@@ -10,12 +11,15 @@ import inspect
 import logging
 import re
 import threading
+import types
 from collections.abc import Callable
 
 import torch
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.env import env_flag
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +127,80 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
     return scoped
 
 
+def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
+    """Read through :func:`scoped_checkpoint_func` to the ``partial`` transformers installs. A function that declares
+    nothing counts as reentrant, as the input it then gets changes no gradient under a non-reentrant one."""
+    while (wrapped := getattr(checkpoint_func, "__wrapped__", None)) is not None:
+        checkpoint_func = wrapped
+    return getattr(checkpoint_func, "keywords", {}).get("use_reentrant") is False
+
+
+class _LinearWithUnreadOutput(torch.autograd.Function):
+    """``F.linear`` without a bias for a call whose result nothing reads: the output is a zero stride placeholder, and
+    the backward runs the two matmuls ``F.linear``'s own backward runs, on the operands it saves."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        return x.new_zeros(()).expand(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        grad_rows = grad_output.reshape(-1, weight.shape[0])
+        grad_x = grad_rows.mm(weight).view(x.shape) if ctx.needs_input_grad[0] else None
+        grad_weight = grad_rows.t().mm(x.view(-1, x.shape[-1])) if ctx.needs_input_grad[1] else None
+        return grad_x, grad_weight
+
+
+def _output_is_unread(linear: nn.Linear, x: torch.Tensor) -> bool:
+    """A recompute call of a plain matmul that ``F.linear`` would run as the one ``mm`` of the placeholder's backward:
+    contiguous rows, one dtype, no autocast cast, no bias, no DTensor, no CUDA graph capture."""
+    scope = active_recompute_scope()
+    if scope is None or not scope.is_recompute or not torch.is_grad_enabled():
+        return False
+    weight = linear.weight
+    device_type = x.device.type
+    casts = torch.is_autocast_enabled(device_type) and torch.get_autocast_dtype(device_type) != weight.dtype
+    return (
+        linear.bias is None
+        and type(x) is torch.Tensor
+        and type(weight) in (torch.Tensor, nn.Parameter)
+        and x.dtype == weight.dtype
+        and x.dim() >= 2
+        and x.numel() > 0
+        and x.is_contiguous()
+        and not casts
+        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+
+
+def _forward_with_unread_output(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    if _output_is_unread(linear, x):
+        return _LinearWithUnreadOutput.apply(x, linear.weight)
+    return nn.Linear.forward(linear, x)
+
+
+def install_unread_output_linears(layer: nn.Module) -> int:
+    """For a layer under a reentrant checkpoint, whose recompute never reads its output: the plain ``nn.Linear``s at the
+    dotted paths its class lists in ``UNREAD_RECOMPUTE_OUTPUTS``, which feed that output alone, skip their matmul in the
+    recompute. A path the layer lacks, an adapted or otherwise replaced linear and a non-reentrant checkpoint are left
+    alone. Idempotent. Returns the number of linears now installed, 0 unless ``HALO_RECOMPUTE_DEAD_TAILS`` is on."""
+    if not env_flag("HALO_RECOMPUTE_DEAD_TAILS") or _declares_non_reentrant(layer._gradient_checkpointing_func):
+        return 0
+    installed = 0
+    for path in getattr(type(layer), "UNREAD_RECOMPUTE_OUTPUTS", ()):
+        linear = functools.reduce(lambda module, name: getattr(module, name, None), path.split("."), layer)
+        if type(linear) is nn.Linear:
+            linear.forward = types.MethodType(_forward_with_unread_output, linear)
+            installed += 1
+    return installed
+
+
+def count_unread_output_linears(model: nn.Module) -> int:
+    return sum(getattr(module.forward, "__func__", None) is _forward_with_unread_output for module in model.modules())
+
+
 def install_recompute_scopes(model) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
@@ -132,6 +210,7 @@ def install_recompute_scopes(model) -> int:
         if inner is None:
             continue
         module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        install_unread_output_linears(module)
         installed += 1
     return installed
 
@@ -222,8 +301,10 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
     _rescope_on_reenable(model)
+    skipping = count_unread_output_linears(model)
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
+        + (f", {skipping} linears skip their recompute matmul" if skipping else "")
     )
 
 
@@ -235,14 +316,6 @@ def patch_layer_forward(owner: type, forward: Callable) -> None:
     owner.forward = forward
     if issubclass(owner, GradientCheckpointingLayer):
         GradientCheckpointingLayer.__init_subclass__.__func__(owner)
-
-
-def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
-    """Read through :func:`scoped_checkpoint_func` to the ``partial`` transformers installs. A function that declares
-    nothing counts as reentrant, as the input it then gets changes no gradient under a non-reentrant one."""
-    while (wrapped := getattr(checkpoint_func, "__wrapped__", None)) is not None:
-        checkpoint_func = wrapped
-    return getattr(checkpoint_func, "keywords", {}).get("use_reentrant") is False
 
 
 def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
