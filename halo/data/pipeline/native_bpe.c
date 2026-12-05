@@ -346,7 +346,10 @@ static int encode_piece(const Model *model, Scratch *scratch, const uint8_t *tex
             CacheSlot *slot = &set[way];
             if (slot->text[0] == key[0] && slot->text[1] == key[1] && slot->length == n) {
                 int count = slot->count;
-                memcpy(out, slot->ids, (size_t)count * sizeof(int32_t));
+                if (count == 1)
+                    out[0] = slot->ids[0];
+                else
+                    memcpy(out, slot->ids, (size_t)count * sizeof(int32_t));
                 if (way) { /* the latest hit leads its set */
                     CacheSlot hit = set[1];
                     set[1] = set[0];
