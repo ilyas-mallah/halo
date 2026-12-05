@@ -17,6 +17,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from halo.entrypoints import model_setup
 from halo.entrypoints.model_setup import PolicyLoad
 from halo.model_loading.parallel import model_source
+from tests.common.parallelism import fp8_launch_fields
 from tests.common.repo import REPO_ROOT, load_script_module
 
 _TRAINING_DIR = REPO_ROOT / "scripts" / "training"
@@ -80,7 +81,7 @@ def _run_sft(tmp_path, yaml_body: str, dataset: DatasetDict, *, stub_vlm_prep: b
     model.generation_config = None
     processing_class = types.SimpleNamespace(tokenizer=None)
     runtime = types.SimpleNamespace(
-        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1),
+        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1, **fp8_launch_fields()),
         model_source=_VLM_MODEL_ID,
         mode_suffix="",
         local_rank=0,
@@ -102,6 +103,7 @@ def _run_sft(tmp_path, yaml_body: str, dataset: DatasetDict, *, stub_vlm_prep: b
 
     patches = [
         mock.patch.object(module, "init_training_script", return_value=runtime),
+        mock.patch.object(module, "apply_workspace_env", return_value=0),
         mock.patch.object(module, "load_policy_model", side_effect=load_model),
         mock.patch.object(module, "apply_max_length", side_effect=lambda cfg, args, model, tok: tok),
         mock.patch.object(module, "install_resolved_tokenizer", side_effect=lambda pc, tok: pc),
@@ -141,7 +143,7 @@ def _run_dpo(tmp_path, dataset: DatasetDict, tokenizer):
     model.config = CONFIG_MAPPING["gemma3"]()
     processing_class = types.SimpleNamespace(tokenizer=None)
     runtime = types.SimpleNamespace(
-        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1),
+        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1, **fp8_launch_fields()),
         model_source=_VLM_MODEL_ID,
         mode_suffix="",
         local_rank=0,
@@ -161,6 +163,7 @@ def _run_dpo(tmp_path, dataset: DatasetDict, tokenizer):
 
     patches = [
         mock.patch.object(module, "init_training_script", return_value=runtime),
+        mock.patch.object(module, "apply_workspace_env", return_value=0),
         # The policy-and-reference load DPO shares with KTO runs for real around these stubs.
         mock.patch.object(model_setup, "load_policy_model", side_effect=load_model),
         mock.patch.object(model_setup, "load_reference_model_for_preference", return_value=None),

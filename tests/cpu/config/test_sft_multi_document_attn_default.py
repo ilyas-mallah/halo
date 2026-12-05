@@ -25,6 +25,7 @@ from halo.models.attention import selection
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.modality import is_vlm_model
+from tests.common.parallelism import fp8_launch_fields
 from tests.common.repo import load_script_module
 
 # The families the default moves to FA2: GatedDeltaNet decoders on FA4's head_dim-256 kernel, every spelling,
@@ -423,7 +424,7 @@ def _run_sft_main(
     rows = {"prompt": [_TEXT_TURNS]}
     dataset = DatasetDict({"train": Dataset.from_dict(rows), "test": Dataset.from_dict(rows)})
     runtime = types.SimpleNamespace(
-        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1),
+        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1, **fp8_launch_fields()),
         model_source="stub/model",
         mode_suffix="",
         local_rank=0,
@@ -482,6 +483,7 @@ def _run_sft_main(
         mock.patch.object(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", _SEGMENT_AWARE_KERNELS_PRESENT),
         mock.patch.object(module, "plan_row_attention", side_effect=plan_rows),
         mock.patch.object(module, "init_training_script", side_effect=init_training_script),
+        mock.patch.object(module, "apply_workspace_env", return_value=0),
         *_run_setup_stubs(tmp_path),
         mock.patch.object(module, "resolve_training_dtype", return_value=torch.bfloat16),
         mock.patch.object(model_setup, "resolve_training_dtype", return_value=torch.bfloat16),

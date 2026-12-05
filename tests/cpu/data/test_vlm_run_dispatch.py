@@ -40,6 +40,7 @@ from halo.data.vlm_render import extract_conversation_images
 from halo.entrypoints import data_setup
 from halo.entrypoints.data_setup import resolve_vlm_run
 from halo.entrypoints.model_setup import apply_text_path_padding_side
+from tests.common.parallelism import fp8_launch_fields
 from tests.common.repo import load_script_module
 
 # Real configs, not stand-ins: the verdict must follow what transformers says about the architecture.
@@ -219,11 +220,9 @@ def test_sft_refuses_an_image_run_under_context_parallelism_before_the_load(tmp_
         f"model_name_or_path: stub/model\ndataset:\n- dummy/dataset\noutput_dir: {tmp_path / 'out'}\n"
         f"bf16: false\nuse_cpu: true\nmax_length: 512\nimages_field: images\n"
     )
-    # world_size, fp32_non_ep_params and lowp are what the FP8 launch gate (sft_fp8_linears defaults to auto) reads.
-    parallelism = SimpleNamespace(
-        is_cp_mode=True, world_size=1, fp32_non_ep_params=False, lowp=SimpleNamespace(precision="bf16")
+    runtime = SimpleNamespace(
+        parallelism_config=SimpleNamespace(is_cp_mode=True, **fp8_launch_fields()), resume_checkpoint=None
     )
-    runtime = SimpleNamespace(parallelism_config=parallelism, resume_checkpoint=None)
     monkeypatch.setattr(module, "probe_checkpoint", lambda *a, **k: (CONFIG_MAPPING["qwen3_vl"](), True))
     monkeypatch.setattr(module, "plan_row_attention", lambda *a, **k: SimpleNamespace(attn_default=None))
     monkeypatch.setattr(module, "init_training_script", lambda *a, **k: runtime)

@@ -4,6 +4,7 @@ global rank is patched."""
 from __future__ import annotations
 
 import contextlib
+import types
 from collections.abc import Iterable, Iterator
 from unittest.mock import patch
 
@@ -16,6 +17,12 @@ from halo.runtime.ranks import get_global_rank
 
 _MOD = "halo.distributed.parallelism_config"
 _RULES_MOD = "halo.distributed.parallelism_rules"
+
+
+def fp8_launch_fields() -> dict:
+    """The fields ``scripts/training/sft.py`` reads off the parallelism config before it loads a model (its FP8 launch
+    gate runs at the default ``sft_fp8_linears: auto``), as a one GPU full BF16 run holds them."""
+    return {"world_size": 1, "fp32_non_ep_params": False, "lowp": types.SimpleNamespace(precision="bf16")}
 
 
 @contextlib.contextmanager

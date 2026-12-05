@@ -38,6 +38,7 @@ from halo.entrypoints.data_setup import (
 )
 from tests.common.datatrove_shards import write_token_folder
 from tests.common.gloo import run_gloo_ranks
+from tests.common.parallelism import fp8_launch_fields
 from tests.common.repo import load_script_module
 
 MAX_LENGTH = 8
@@ -520,10 +521,7 @@ def _runtime(resume_checkpoint=None):
             is_cp_mode=False,
             pp_size=1,
             data_parallel_size=1,
-            # The FP8 launch gate (sft_fp8_linears defaults to auto) reads these before the data checks.
-            world_size=1,
-            fp32_non_ep_params=False,
-            lowp=types.SimpleNamespace(precision="bf16"),
+            **fp8_launch_fields(),
         ),
         model_source=_MODEL_ID,
         mode_suffix="",

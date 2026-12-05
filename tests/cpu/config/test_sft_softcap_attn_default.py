@@ -18,6 +18,7 @@ from halo.entrypoints import model_setup
 from halo.entrypoints.model_setup import PolicyLoad
 from halo.model_loading.parallel import loader
 from halo.models.attention import selection
+from tests.common.parallelism import fp8_launch_fields
 from tests.common.repo import REPO_ROOT, load_script_module
 
 FA2, FA4 = "flash_attention_2", "flash_attention_4"
@@ -41,7 +42,7 @@ def _dataset() -> DatasetDict:
 
 def _runtime():
     return types.SimpleNamespace(
-        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1),
+        parallelism_config=types.SimpleNamespace(cp_size=1, is_cp_mode=False, pp_size=1, **fp8_launch_fields()),
         model_source=_MODEL_ID,
         mode_suffix="",
         local_rank=0,
@@ -77,6 +78,7 @@ def _blackwell_main(module, tmp_path, yaml_body: str, dtype: torch.dtype = torch
     with (
         _blackwell(module, dtype),
         mock.patch.object(module, "init_training_script", return_value=_runtime()),
+        mock.patch.object(module, "apply_workspace_env", return_value=0),
         mock.patch.object(module, "with_distributed_teardown", lambda fn: fn),
         mock.patch("halo.entrypoints.script.install_log_tee"),
         mock.patch.object(sys, "argv", ["prog", str(config)]),
