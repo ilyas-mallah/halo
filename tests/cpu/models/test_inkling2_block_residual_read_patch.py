@@ -202,7 +202,7 @@ def test_the_patch_still_reaches_both_residual_modules():
     assert inkling2_modeling.Inkling2BlockAttentionResidual.forward is family._block_attention_residual_forward
     assert (
         inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
-        is family._message_attention_residual_forward
+        is family._message_read_forward
     )
 
 
