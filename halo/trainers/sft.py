@@ -39,6 +39,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.grpo.offline.checkpoint_relief import install_checkpoint_relief
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -231,7 +232,19 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
         self._settle_folded_bf16_loss()
         self._install_supervised_capacity()
+        self._install_checkpoint_relief()
         self._freeze_loaded_objects()
+
+    def _install_checkpoint_relief(self) -> None:
+        """The memory keyed keep plan on the model the base built, for a run whose step may replay as a CUDA graph: it
+        only decides which layers recompute, and a run without checkpointing or with its own policy keeps what it set."""
+        self._checkpoint_relief = None
+        if getattr(self, "args", None) is None or getattr(self, "model", None) is None:
+            # A construction that stubs the base init, as the trainer's own tests do, has no step to plan for.
+            return
+        self._checkpoint_relief = install_checkpoint_relief(
+            self.args, self.model, peft=is_peft_model(self.model), step_graph=True
+        )
 
     def _freeze_loaded_objects(self) -> None:
         """Move what the run has loaded into the collector's permanent generation, once the model, tokenizer, dataset
