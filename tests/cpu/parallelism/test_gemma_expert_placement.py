@@ -21,6 +21,7 @@ from halo.distributed.expert_parallel.placement import (
     block_totals,
     match_blocks_to_ranks,
     place_greedily,
+    place_keeping_rows,
     placement_memory_plan,
     placement_warmup_steps,
 )
@@ -106,6 +107,49 @@ def test_matching_blocks_keeps_each_layers_busiest_rank_and_levels_the_sum_over_
     assert carried == pytest.approx(matched_total)
 
 
+def test_place_keeping_rows_keeps_every_expert_in_its_own_local_row():
+    """Expert ``e`` lands in row ``e % per`` of some rank, one expert of each class a rank, so the stochastic rounding
+    noise keyed by the local offset is the contiguous layout's."""
+    loads = [float((index * 37) % 11) ** 2 for index in range(64)]
+    row = place_keeping_rows(loads, 4)
+    per = 16
+    assert sorted(row) == list(range(64))
+    assert all(row[rank * per + local] % per == local for rank in range(4) for local in range(per))
+    assert all(len({row[rank * per + local] // per for rank in range(4)}) == 4 for local in range(per))
+
+
+def test_place_keeping_rows_balances_the_heavy_cluster_and_is_deterministic():
+    loads = [8, 7, 1, 1, 1, 1, 1, 1]
+    row = place_keeping_rows(loads, 2)
+    assert row == place_keeping_rows(loads, 2)
+    assert max(block_totals(row, loads, 2)) < max(block_totals(range(8), loads, 2))
+    assert [row[rank * 4 + local] % 4 for rank in range(2) for local in range(4)] == [0, 1, 2, 3, 0, 1, 2, 3]
+
+
+def test_place_keeping_rows_matches_or_beats_the_greedy_fit_on_a_skewed_layer():
+    generator = torch.Generator().manual_seed(3)
+    loads = (torch.rand(128, generator=generator) ** 4 * 1000).tolist()
+
+    def busiest(row):
+        totals = block_totals(row, loads, 8)
+        return max(totals) / (sum(totals) / 8)
+
+    assert busiest(place_keeping_rows(loads, 8)) <= busiest(place_greedily(loads, 8)) * 1.1
+    assert busiest(place_keeping_rows(loads, 8)) < busiest(tuple(range(128)))
+
+
+def test_place_keeping_rows_refuses_an_expert_count_the_ranks_do_not_divide():
+    with pytest.raises(ValueError, match="must divide"):
+        place_keeping_rows([1, 1, 1], 2)
+
+
+def test_matching_blocks_keeps_every_experts_local_row():
+    counts = [float((index * 13) % 7 + 1) for index in range(64)]
+    row = place_keeping_rows(counts, 4)
+    matched = match_blocks_to_ranks(row, counts, [3.0, 0.0, 1.0, 2.0])
+    assert all(matched[rank * 16 + local] % 16 == local for rank in range(4) for local in range(16))
+
+
 def test_matching_blocks_is_deterministic_and_ties_go_to_the_lower_rank():
     counts = [1.0] * 16
     row = place_greedily(counts, 4)
@@ -140,11 +184,10 @@ def test_invalid_rows_are_refused(row):
 
 
 def _reading(**fields) -> MemoryReading:
-    """The r3 head at 8192x1 on an H200 (S1 sweep: 96.818 GiB allocated, 107.197 reserved of 139.81), with the static
+    """The r3 head at 8192x1 on an H200 (S1 sweep: 107.197 GiB reserved of 139.81), with the static
     state derived from the bank sizes (24 GiB), the allocator's outside share at 3.5 GiB and the move's 4 x 127 MB."""
     defaults = {
         "total": int(139.81 * GIB),
-        "peak_allocated": int(96.818 * GIB),
         "peak_reserved": int(107.197 * GIB),
         "external": int(3.5 * GIB),
         "static": 24 * GIB,
@@ -170,12 +213,12 @@ def test_the_plan_admits_the_8192x1_head_with_room_to_spare():
 
 def test_the_plan_prices_the_load_a_rank_gains_by_the_activations():
     """The greedy fit alone moves rank 0 from 1.00 to 1.138 of the mean total: +13.8 percent of the load proportional
-    activation, 72.8 GiB here, 10.0 GiB. The matched fit stays within 3 percent."""
+    activation, 83.2 GiB here, 11.5 GiB. The matched fit stays within 3 percent."""
     flat = placement_memory_plan(_reading(), 100.0, 100.0)[1]
     greedy = placement_memory_plan(_reading(), 100.0, 113.8)[1]
     matched = placement_memory_plan(_reading(), 100.0, 102.7)[1]
-    assert greedy - flat == pytest.approx(0.138 * (96.818 * GIB - 24 * GIB), rel=1e-3)
-    assert matched - flat == pytest.approx(0.027 * (96.818 * GIB - 24 * GIB), rel=1e-3)
+    assert greedy - flat == pytest.approx(0.138 * (107.197 * GIB - 24 * GIB), rel=1e-3)
+    assert matched - flat == pytest.approx(0.027 * (107.197 * GIB - 24 * GIB), rel=1e-3)
     assert placement_memory_plan(_reading(), 100.0, 90.0)[1] == flat, "a rank that sheds load predicts no saving"
 
 
@@ -188,9 +231,9 @@ def test_the_plan_scales_the_activations_to_the_forward_the_run_may_carry():
     """The warm-up saw 1,024 token forwards of a run that declares 8,192: nothing the warm-up measured bounds that."""
     ok, _, _, _ = placement_memory_plan(_reading(tokens_seen=1024), 100.0, 100.0)
     assert not ok
-    shorter = _reading(peak_allocated=50 * GIB, peak_reserved=58 * GIB, tokens_seen=4096)
+    shorter = _reading(peak_reserved=58 * GIB, tokens_seen=4096)
     ok, predicted, _, _ = placement_memory_plan(shorter, 100.0, 100.0)
-    assert ok and predicted == 58 * GIB + (50 - 24) * GIB + shorter.external + shorter.exchange
+    assert ok and predicted == 58 * GIB + (58 - 24) * GIB + shorter.external + shorter.exchange
     assert placement_memory_plan(_reading(tokens_seen=16384), 100.0, 100.0)[0], "a longer warm-up never shrinks it"
 
 
@@ -198,7 +241,6 @@ def test_the_plan_scales_the_activations_to_the_forward_the_run_may_carry():
     "fields",
     [
         {"total": 0},
-        {"peak_allocated": 0},
         {"peak_reserved": 0},
         {"tokens_declared": 0},
         {"tokens_seen": 0},
@@ -221,7 +263,6 @@ def test_the_plan_never_falls_as_any_input_grows():
         {"external": int(5 * GIB)},
         {"exchange": GIB},
         {"tokens_seen": 4096},
-        {"peak_allocated": int(99 * GIB)},
     ):
         assert placement_memory_plan(_reading(**growth), 100.0, 100.0)[1] >= base, growth
 
@@ -249,7 +290,7 @@ def test_the_trainer_counts_the_largest_warm_up_forward_and_fits_after_the_windo
         _ep_placement_fit_at=None,
         _ep_placement_tokens_seen=0,
         _ep_placement_finalized=False,
-        _finish_expert_placement=lambda config: fitted.append(trainer.state.global_step),
+        _finish_expert_placement=lambda config, inputs: fitted.append(trainer.state.global_step),
     )
     config = SimpleNamespace(warmup_placement_steps=4)
     advance = ExpertPlacementMixin._advance_expert_placement

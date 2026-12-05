@@ -112,13 +112,15 @@ class _Trainer(DistributedTrainerMixin, _Backward):
     def _ep_layers(self):
         return [self.layer]
 
+    def compute_loss(self, model, inputs):
+        return model(inputs["hidden"], inputs["ids"], inputs["weights"]).float().square().mean()
+
     def _declared_forward_tokens(self):
         return TOKENS
 
     def _expert_placement_reading(self, layers):
         return MemoryReading(
             total=self.card_gib * GIB,
-            peak_allocated=30 * GIB,
             peak_reserved=34 * GIB,
             external=GIB,
             static=10 * GIB,
@@ -242,7 +244,8 @@ def _training(_directory):
         _assert_experts_match(base, placed)
     table = placed.layer._placement
     slots = table.slot_ids(torch.arange(E))
-    assert slots[0] // (E // WORLD) != slots[1] // (E // WORLD), "the two hottest experts share a rank"
+    assert table.row() != tuple(range(E)), "the fit left every expert where it was"
+    assert all(slots[expert] % (E // WORLD) == expert % (E // WORLD) for expert in range(E)), "an expert left its row"
     assert placed.layer._placement_loads is None and placed.layer.ep_config.warmup_placement_steps == 0
     assert all(original[name] is p for name, p in placed.layer.named_parameters()), "a parameter changed identity"
     _assert_experts_match(base, placed, state=True)
@@ -445,6 +448,28 @@ def _dtensor_experts_refuse(_directory):
     assert "plain tensor" in placed.layer.expert_rows_to_move(None)[2]
 
 
+def _probe_agrees(_directory):
+    """With the probe on, the loss of the fit step's own batch before the move equals the one after to the sum order, and
+    rank 0 logs both."""
+    base, placed = _pair()
+    records = _Records()
+    log = logging.getLogger("halo.trainers.parallelism.expert_placement")
+    log.addHandler(records)
+    log.setLevel(logging.INFO)
+    with patch.dict("os.environ", {"HALO_EP_PLACEMENT_PROBE": "1"}):
+        for step in range(WARMUP + 1):
+            base.step(step, 0)
+            placed.step(step, 0)
+            base.update()
+            placed.update()
+    assert placed.layer._placement is not None
+    if dist.get_rank() == 0:
+        lines = [r.getMessage() for r in records.records if "probe" in r.getMessage()]
+        assert len(lines) == 1, lines
+        difference = float(lines[0].rsplit("difference ", 1)[1].rstrip("."))
+        assert difference < 1e-5, lines
+
+
 def _off_means_off(_directory):
     """The default: no counting, no collective, no table, whatever the trainer does."""
     experts = _experts(torch.float32)
@@ -478,6 +503,7 @@ def _worker(rank, rendezvous, scenario):
         _empty_receive,
         _one_rank_refuses,
         _a_held_gradient_refuses,
+        _probe_agrees,
         _dtensor_experts_refuse,
         _off_means_off,
     ],
