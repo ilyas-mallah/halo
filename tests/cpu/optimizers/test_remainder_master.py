@@ -6,6 +6,11 @@ import types
 import pytest
 import torch
 from torch import nn
+from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
+    get_optimizer_state_dict,
+    set_optimizer_state_dict,
+)
 from triton.backends.compiler import GPUTarget
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -14,8 +19,8 @@ from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.remainder_master import (
     REMAINDER_KEY,
     canonical_fp32,
-    join_fp32,
     is_remainder_master,
+    join_fp32,
     mark_remainder_master,
     master_fp32,
     reject_unsupported_run,
@@ -48,8 +53,12 @@ def _finite(value: torch.Tensor) -> torch.Tensor:
 
 def test_bf16_half_is_round_to_nearest_even_and_the_rest_rebuilds_but_one_tie():
     highs = torch.arange(1 << 16, dtype=torch.int32)
-    lows = torch.cat([torch.tensor([0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF], dtype=torch.int32),
-                      torch.randint(0, 1 << 16, (58,), generator=torch.Generator().manual_seed(1), dtype=torch.int32)])
+    lows = torch.cat(
+        [
+            torch.tensor([0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF], dtype=torch.int32),
+            torch.randint(0, 1 << 16, (58,), generator=torch.Generator().manual_seed(1), dtype=torch.int32),
+        ]
+    )
     value = _fp32_from_halves(highs, lows)
     value = value[_finite(value)]
     high, remainder = split_fp32(value)
@@ -70,7 +79,9 @@ def test_bf16_half_is_round_to_nearest_even_and_the_rest_rebuilds_but_one_tie():
 def test_no_split_into_a_nearest_even_half_and_an_int16_can_rebuild_every_fp32():
     """An even bf16 value is the round to nearest even of 65,537 fp32 values; an int16 distinguishes 65,536."""
     one = 0x3F80
-    values = _fp32_from_halves(torch.tensor([one - 1, one], dtype=torch.int32), torch.arange(1 << 16, dtype=torch.int32))
+    values = _fp32_from_halves(
+        torch.tensor([one - 1, one], dtype=torch.int32), torch.arange(1 << 16, dtype=torch.int32)
+    )
     mapped_to_one = (values.to(torch.bfloat16).view(torch.int16) == one).sum().item()
     assert mapped_to_one == (1 << 16) + 1
 
@@ -94,7 +105,10 @@ def _step_pair(steps, sizes, *, seed=3):
         mark_remainder_master(p)
     canonical = [nn.Parameter(w.float()) for w in start]
     plain = [nn.Parameter(w.float()) for w in start]
-    make = lambda params: AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], **ROW_HYPERPARAMETERS)
+
+    def make(params):
+        return AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], **ROW_HYPERPARAMETERS)
+
     optimizers = [make(master), make(canonical), make(plain)]
     for step in range(steps):
         grads = [(torch.randn(n, generator=gen) * 1e-3).bfloat16() for n in sizes]
@@ -125,7 +139,9 @@ def test_hundred_steps_rebuild_the_fp32_master_bit_for_bit_and_the_weight_is_its
         moved += (exact != twin.data).sum().item()
         flipped += (_bits(p.data) != _bits(twin.data.to(torch.bfloat16))).sum().item()
         max_ulps = max(max_ulps, (_bits(exact).to(torch.int64) - _bits(twin.data).to(torch.int64)).abs().max().item())
-    print(f"100 steps, {total} elements: {moved} masters differ from plain fp32, {flipped} bf16 weights, max {max_ulps} ulp")
+    print(
+        f"100 steps, {total} elements: {moved} masters differ from plain fp32, {flipped} bf16 weights, max {max_ulps} ulp"
+    )
     assert max_ulps <= 2
     assert moved <= total * 1e-3
     assert flipped <= 2
@@ -188,11 +204,6 @@ def test_torch_would_cast_the_state_without_the_load_hooks():
 
 def test_dcp_state_dict_round_trip():
     """The path the checkpoint code takes: ``get_optimizer_state_dict`` then ``set_optimizer_state_dict``."""
-    from torch.distributed.checkpoint.state_dict import (
-        StateDictOptions,
-        get_optimizer_state_dict,
-        set_optimizer_state_dict,
-    )
 
     def build():
         torch.manual_seed(0)
@@ -291,7 +302,9 @@ def test_switch_is_off_by_default_and_selects_the_loader_and_the_layer(monkeypat
     off = types.SimpleNamespace(fp32_experts=False, experts_fsdp_managed=False)
     assert EPConfig.keeps_fp32_experts.fget(off) is False and EPConfig.remainder_master_experts.fget(off) is False
     managed = types.SimpleNamespace(fp32_experts=True, experts_fsdp_managed=True)
-    assert EPConfig.keeps_fp32_experts.fget(managed) is False and EPConfig.remainder_master_experts.fget(managed) is False
+    assert (
+        EPConfig.keeps_fp32_experts.fget(managed) is False and EPConfig.remainder_master_experts.fget(managed) is False
+    )
 
 
 def test_switch_off_params_step_as_before():
@@ -403,7 +416,12 @@ def test_remainder_kernel_compiles_offline(arch, width, aligned):
 def test_launch_tables_carry_the_fifth_role():
     p = nn.Parameter(torch.zeros(2049).bfloat16())
     mark_remainder_master(p)
-    state = {"step": 1, "exp_avg": torch.zeros(2049), "exp_avg_sq": torch.zeros(2049), REMAINDER_KEY: torch.zeros(2049, dtype=torch.int16)}
+    state = {
+        "step": 1,
+        "exp_avg": torch.zeros(2049),
+        "exp_avg_sq": torch.zeros(2049),
+        REMAINDER_KEY: torch.zeros(2049, dtype=torch.int16),
+    }
     p.grad = torch.zeros(2049).bfloat16()
     optimizer = AdamWBF16([("w", p)], **ROW_HYPERPARAMETERS)
     update = adamw_bf16._fused_update(p, "w", state, optimizer.param_groups[0], adamw_bf16._remainder_shards(p, state))
@@ -438,7 +456,13 @@ def test_cuda_step_launches_the_remainder_kernel_with_five_tensors(monkeypatch):
 
     assert len(launches) == 2
     remainder_launch = next(args for _, args, _ in launches if len(args) == 10)
-    assert [t.dtype for t in remainder_launch[:5]] == [torch.bfloat16, torch.bfloat16, torch.float32, torch.float32, torch.int16]
+    assert [t.dtype for t in remainder_launch[:5]] == [
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float32,
+        torch.int16,
+    ]
     ((_, _, options),) = [launch for launch in launches if len(launch[1]) == 10]
     assert options["enable_fp_fusion"] is False and "REM_ALIGNED" in options and options["HAS_GRAD_SCALE"] is False
 
@@ -455,10 +479,14 @@ def test_the_optimizer_build_marks_the_experts_of_remainder_layers_and_refuses_a
     def fake_layer(weight_dtype, remainder=True):
         weight = nn.Parameter(torch.zeros(4, dtype=weight_dtype))
         frozen = nn.Parameter(torch.zeros(4, dtype=weight_dtype), requires_grad=False)
-        return types.SimpleNamespace(
-            ep_config=types.SimpleNamespace(remainder_master_experts=remainder),
-            _base_expert_named_params=lambda: [("gate_up_proj", weight), ("down_proj", frozen)],
-        ), weight, frozen
+        return (
+            types.SimpleNamespace(
+                ep_config=types.SimpleNamespace(remainder_master_experts=remainder),
+                _base_expert_named_params=lambda: [("gate_up_proj", weight), ("down_proj", frozen)],
+            ),
+            weight,
+            frozen,
+        )
 
     layer, weight, frozen = fake_layer(torch.bfloat16)
     monkeypatch.setattr(optimizer_selection, "named_ep_layers", lambda model: [("model.layers.0.mlp", layer)])
