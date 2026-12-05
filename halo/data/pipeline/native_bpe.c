@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 /* Class bits in CLASSES order (native_bpe_classes.py), NFC_STOP last. */
 enum { LETTER = 1, NUMBER = 2, SPACE = 4, UPPERS = 8, LOWERS = 16, NEWLINE = 32, NFC_STOP = 64 };
@@ -33,6 +36,8 @@ typedef struct {
     size_t word_mask;
     const uint8_t *spellings;
     uint8_t added_first[256];
+    uint8_t first_bytes[4]; /* the distinct first bytes of the added tokens, repeated to four; first_count 0 when over four */
+    int first_count;
     const int32_t *added_single;
     const uint32_t *added_buckets; /* ADDED_BUCKETS (65537, native_bpe_tables.py) spelling indices */
     const uint32_t *added_offsets; /* spelling of token i is added_text[added_offsets[i] .. added_offsets[i + 1]] */
@@ -86,6 +91,17 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
         goto fail;
     for (int64_t i = 0; i < n[ADDED_COUNT]; ++i)
         model->added_first[model->added_text[model->added_offsets[i]]] = 1;
+    for (int byte = 0; byte < 256; ++byte) {
+        if (!model->added_first[byte])
+            continue;
+        if (model->first_count == 4) {
+            model->first_count = 0;
+            break;
+        }
+        model->first_bytes[model->first_count++] = (uint8_t)byte;
+    }
+    for (int i = model->first_count; model->first_count && i < 4; ++i)
+        model->first_bytes[i] = model->first_bytes[0];
     memset(model->merges, -1, merge_size * sizeof(Merge)); /* rank -1 marks a free slot */
     for (int64_t rank = 0; rank < n[MERGE_COUNT]; ++rank) {
         uint64_t key = pair_key(merges[3 * rank], merges[3 * rank + 1]);
@@ -395,11 +411,31 @@ static const uint8_t *piece_end(const Model *model, const uint8_t *start, const 
         return newline;
     return at == end || last == start ? at : last;
 }
+/* The first byte at or after at that begins an added token, or end. Sixteen bytes at a time when the added tokens
+   begin with four distinct bytes or fewer, one table lookup per byte otherwise. */
+static const uint8_t *scan_first(const Model *model, const uint8_t *at, const uint8_t *end) {
+#ifdef __SSE2__
+    if (model->first_count) {
+        const __m128i a = _mm_set1_epi8((char)model->first_bytes[0]), b = _mm_set1_epi8((char)model->first_bytes[1]),
+                      c = _mm_set1_epi8((char)model->first_bytes[2]), d = _mm_set1_epi8((char)model->first_bytes[3]);
+        for (; end - at >= 16; at += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)at);
+            __m128i hit = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, a), _mm_cmpeq_epi8(v, b)),
+                                       _mm_or_si128(_mm_cmpeq_epi8(v, c), _mm_cmpeq_epi8(v, d)));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask)
+                return at + __builtin_ctz((unsigned)mask);
+        }
+    }
+#endif
+    while (at < end && !model->added_first[*at])
+        ++at;
+    return at;
+}
+
 static const uint8_t *next_added(const Model *model, const uint8_t *at, const uint8_t *end, const uint8_t **stop,
                                  int32_t *id) {
-    for (; at < end; ++at) {
-        if (!model->added_first[*at])
-            continue;
+    for (; (at = scan_first(model, at, end)) < end; ++at) {
         if (end - at >= 2) {
             unsigned bucket = at[0] << 8 | at[1];
             uint32_t limit = model->added_buckets[bucket + 1];
