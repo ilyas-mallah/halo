@@ -414,27 +414,43 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
     assert not _running(child)
 
 
-def test_the_library_is_handed_on_while_the_class_table_still_builds(monkeypatch, tmp_path):
+def test_the_reader_is_handed_on_while_the_class_table_still_builds(monkeypatch, tmp_path):
     marker, real = tmp_path / "handed-on", native_bpe.save_classes
 
-    def slow_classes(library):  # holds the class table until the library has been handed on
+    def slow_classes(library):  # holds the class table until the reader has been handed on
         for _ in range(300):
             if marker.exists():
                 break
             time.sleep(0.1)
         return real(library)
 
-    def hand_on(library):
-        assert library.is_file() and library.parent.name.endswith(f".work-{os.getpid()}"), "the work copy"
-        assert native_bpe._load(str(library)).native_bpe_open, "a library that loads"
+    def hand_on(reader):
+        assert reader.name == "native_bpe_json-alone.so" and reader.parent.name.endswith(f".work-{os.getpid()}")
+        lib = native_bpe._load_reader(str(reader))
+        assert lib.native_bpe_parse and not hasattr(lib, "native_bpe_open"), "the reader and nothing else"
         marker.write_text("1")
 
     monkeypatch.setattr(native_bpe, "save_classes", slow_classes)
-    built = native_bpe.build_native_bpe_library(tmp_path / "s", on_built=hand_on)
+    built = native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on)
     assert built is not None and marker.exists() and native_bpe_classes.classes_file(built).is_file()
+    assert native_bpe._load(str(built)).native_bpe_open and native_bpe._load_reader(str(built)).native_bpe_parse
     marker.unlink()
-    assert native_bpe.build_native_bpe_library(tmp_path / "s", on_built=hand_on) == built
+    assert native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on) == built
     assert not marker.exists(), "a library that is reused is not handed on"
+
+
+def test_the_units_compile_at_once_and_a_failing_one_fails_the_build(monkeypatch, tmp_path, capsys):
+    fake = tmp_path / "cc"  # the unit of the reader fails; the others would finish after it
+    fake.write_text(
+        '#!/bin/sh\nfor a; do case "$a" in *native_bpe_json.c) echo broken >&2; exit 3;; esac; done\n'
+        'sleep 20\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    start = time.monotonic()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    assert time.monotonic() - start < 10, "the other units were stopped, not waited for"
+    assert "exited 3" in capsys.readouterr().err
 
 
 def test_a_library_built_in_a_process_that_may_start_none_makes_its_class_table_itself(monkeypatch, tmp_path):
