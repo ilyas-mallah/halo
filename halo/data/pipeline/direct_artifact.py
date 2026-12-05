@@ -278,11 +278,8 @@ def pack_into_artifact(
     dataset: Dataset, output_dir: str, *, seq_length: int, strategy: str, split: str, num_proc: int
 ) -> Dataset:
     """Pack ``dataset`` and write ``output_dir`` as ``DatasetDict({split: packed}).save_to_disk(output_dir)`` would, the
-    stock pack's rows. The rows, their order and the schema are the stock pack's (TRL packs each 1000-row window alone,
-    as :func:`halo.data.pipeline.coordinated_map.coordinated_pack` does); the record batch boundary differs: one batch per
-    window, where ``save_to_disk`` cuts 1000 packed rows, and a reader sees the same table. Returns the written split,
-    loaded from the file. Raises :class:`DirectArtifactRefused`, the partial output removed, when the stock pack and
-    save must do it."""
+    stock pack's rows. Returns the written split, loaded from the file. Raises :class:`DirectArtifactRefused`, the
+    output removed, when the stock pack must do it."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     if not len(dataset):

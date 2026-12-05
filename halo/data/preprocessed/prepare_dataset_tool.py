@@ -24,7 +24,8 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.pipeline.native_bpe import build_ahead
+from halo.data.pipeline.native_bpe import build_ahead, lazy_tokenizer_object
+from halo.data.preprocessed.input_overlap import input_overlap
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -63,6 +64,9 @@ class PrepareDatasetArguments:
             "would refuse its rows."
         },
     )
+
+    def __post_init__(self):
+        input_overlap.declare(self.input)
 
 
 def bake_num_proc() -> int:
@@ -159,11 +163,17 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     if config.mode == "text":  # overlap the library build and the encoder tables with loading the tokenizer
         build_ahead(config.model_name_or_path)
-    with _collector_paused():
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, **_tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code)
-        )
-    apply_tokenizer_overrides(tokenizer, config)
+    input_overlap.start()  # a local Parquet input decodes in a child while the tokenizer parses
+    kwargs = _tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code)
+    try:
+        with _collector_paused():
+            if config.mode == "text" and (lazy := lazy_tokenizer_object(config.model_name_or_path)) is not None:
+                kwargs["tokenizer_object"] = lazy  # a header read at once; the vocabulary loads only if asked
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **kwargs)
+        apply_tokenizer_overrides(tokenizer, config)
+    except BaseException:
+        input_overlap.join()
+        raise
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -190,6 +200,7 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
+    input_overlap.join()
     dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
