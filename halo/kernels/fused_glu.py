@@ -264,6 +264,8 @@ def _glu_forward(
 ) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if n_rows == 0:
+        return out  # a rank that received no token; the launcher's own zero-grid skip is not relied on
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](
         gate,
@@ -291,6 +293,8 @@ def _glu_backward(
     *expert_bias: torch.Tensor,
 ) -> None:
     n_rows, width = gate.shape
+    if n_rows == 0:
+        return
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
