@@ -27,7 +27,8 @@ from halo.checkpoint.format import EP_SHARD_KEY_INFIX
 from halo.checkpoint.parallel.ep import _rank_shard
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
-from halo.distributed.expert_parallel.placement import MemoryReading
+from halo.distributed.expert_parallel.moe_layer import layer as layer_module
+from halo.distributed.expert_parallel.placement import MemoryReading, place_greedily
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.collectives import all_gather_cat
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -470,6 +471,88 @@ def _probe_agrees(_directory):
         assert difference < 1e-5, lines
 
 
+def _probe_agrees_bf16(_directory):
+    """The probe on bf16, the dtype the head runs: the move changes only the grouping of a token's expert sum, so
+    the fit step's loss before and after differs by the bf16 regroup size (about 1e-4, at most 1e-3), never near
+    the 1e-1 a mis mapped row, a dropped row or a wrong optimizer row would read on the spot."""
+    base, placed = _pair(torch.bfloat16)
+    records = _Records()
+    log = logging.getLogger("halo.trainers.parallelism.expert_placement")
+    log.addHandler(records)
+    log.setLevel(logging.INFO)
+    with patch.dict("os.environ", {"HALO_EP_PLACEMENT_PROBE": "1"}):
+        for step in range(WARMUP + 1):
+            base.step(step, 0)
+            placed.step(step, 0)
+            base.update()
+            placed.update()
+    assert placed.layer._placement is not None
+    if dist.get_rank() == 0:
+        lines = [r.getMessage() for r in records.records if "probe" in r.getMessage()]
+        assert len(lines) == 1, lines
+        difference = float(lines[0].rsplit("difference ", 1)[1].rstrip("."))
+        print(f"PLACEMENT_PROBE_BF16 loss before and after the move, relative difference {difference:.2e}")
+        assert difference < 1e-3, lines
+
+
+def _bf16_first_placed_update(_directory):
+    """K4, the stochastic rounding noise the move carries: one bf16 ``AdamWBF16`` step on CPU, contiguous against
+    the keeping rows fit and against the greedy fit as the negative control. After the move both trainers step on
+    the same canonical gradients, so only the layout differs: the keeping rows fit keeps every expert's noise key
+    (the element's offset in its local shard) and moves the optimizer rows with it, so the first placed update is
+    the contiguous run's bit for bit; the greedy fit moves the noise, so its weights differ, within the learning
+    rate and a few percent of the distance the warm-up moved the weights."""
+    for fit_name, fitter in (("keeping rows", layer_module.place_keeping_rows), ("greedy", place_greedily)):
+        base, placed = _pair(torch.bfloat16)
+        start = [p.detach().clone() for _, p in base.layer.expert_named_params()]
+        for step in range(WARMUP):
+            base.step(step, 0)
+            placed.step(step, 0)
+            base.update()
+            placed.update()
+        with patch.object(layer_module, "place_keeping_rows", fitter):
+            placed.step(WARMUP, 0)
+        assert placed.layer._placement is not None
+        placement = placed.layer._placement
+        assert placement.row() != tuple(range(E)), "the fit left every expert where it was"
+        base.optimizer.zero_grad()
+        placed.optimizer.zero_grad()
+        rank, per = dist.get_rank(), E // WORLD
+        for index, ((_name, p), (_, q)) in enumerate(
+            zip(base.layer.expert_named_params(), placed.layer.expert_named_params(), strict=True)
+        ):
+            generator = torch.Generator().manual_seed(100 + index)
+            full = torch.randn(E, *p.shape[1:], generator=generator, dtype=p.dtype)
+            p.grad = full[rank * per : (rank + 1) * per].clone()
+            q.grad = full[torch.tensor(placement.row()[rank * per : (rank + 1) * per])].clone()
+        base.update()
+        placed.update()
+        # Expert indexed, as the fit moves experts across the rank boundary: a rank's placed block can hold an
+        # expert the contiguous run keeps on its partner.
+        bit_equal, gap, moved, worst = True, 0.0, 0.0, 0.0
+        for (_, p), (_, q), first in zip(
+            base.layer.expert_named_params(), placed.layer.expert_named_params(), start, strict=True
+        ):
+            reference, actual = _gather(p), _canonical(placed, q)
+            difference = actual.float() - reference.float()
+            bit_equal = bit_equal and torch.equal(actual, reference)
+            gap += difference.square().sum().item()
+            moved += (reference.float() - _gather(first).float()).square().sum().item()
+            worst = max(worst, difference.abs().max().item())
+        lr = base.optimizer.param_groups[0]["lr"]
+        if dist.get_rank() == 0:
+            print(
+                f"PLACEMENT_FIRST_UPDATE {fit_name} fit: bit equal {bit_equal}, max abs difference {worst:.3e} "
+                f"of lr {lr}, rms gap over rms move {(gap / moved) ** 0.5:.4f}"
+            )
+        if fitter is layer_module.place_keeping_rows:
+            assert bit_equal, "the keeping rows fit moved the rounding noise or an optimizer row"
+        else:
+            assert not bit_equal, "the greedy fit kept every noise key: the negative control is vacuous"
+            assert worst <= lr, "a moved noise key changed an element by more than one learning rate step"
+            assert (gap / moved) ** 0.5 < 0.25, "the greedy arm's gap is not the known by design size"
+
+
 def _off_means_off(_directory):
     """The default: no counting, no collective, no table, whatever the trainer does."""
     experts = _experts(torch.float32)
@@ -504,6 +587,8 @@ def _worker(rank, rendezvous, scenario):
         _one_rank_refuses,
         _a_held_gradient_refuses,
         _probe_agrees,
+        _probe_agrees_bf16,
+        _bf16_first_placed_update,
         _dtensor_experts_refuse,
         _off_means_off,
     ],

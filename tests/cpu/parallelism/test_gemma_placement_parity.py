@@ -32,10 +32,16 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from halo.distributed.expert_parallel.moe_layer.layer import apply_expert_placement, fit_expert_placement
-from halo.distributed.expert_parallel.placement import place_greedily
+from halo.distributed.expert_parallel.placement import (
+    block_totals,
+    match_blocks_to_ranks,
+    place_greedily,
+    place_keeping_rows,
+)
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.collectives import all_gather_cat
+from tests.cpu.parallelism.test_gemma_expert_placement import CENSUS_LAYERS
 
 WARMUP = 4
 # Gemma 4 scaled down: 8 of 64 experts, 16 a rank at EP4 as Gemma has at EP8, a skewed router, a few layers.
@@ -161,8 +167,9 @@ def _canonical(layer, tensor, world):
     return gathered if layer._placement is None else gathered[layer._placement.canonical_order()]
 
 
-def _run(world, transport, dtype, fit, sr_shift, place, steps):
-    """One training run on every rank, with the transport, fit and rounding key patched for its whole length."""
+def _run(world, transport, dtype, fit, sr_shift, place, steps, seed=0):
+    """One training run on every rank, with the transport, fit and rounding key patched for its whole length. The
+    data draw follows ``seed``; 0 is the draw every other test reads."""
     transport_class = {"rank": _RankTransport, "route": _RouteTransport}[transport]
     fitter = {"rows": layer_module.place_keeping_rows, "greedy": place_greedily}[fit]
     with contextlib.ExitStack() as stack:
@@ -172,10 +179,10 @@ def _run(world, transport, dtype, fit, sr_shift, place, steps):
         stack.enter_context(patch("halo.distributed.expert_parallel.config.supports_grouped_mm", return_value=True))
         stack.enter_context(patch.object(layer_module, "place_keeping_rows", fitter))
         stack.enter_context(patch.object(adamw_bf16, "_SR_KEY", adamw_bf16._SR_KEY + sr_shift))
-        return _train(world, dtype, place, steps)
+        return _train(world, dtype, place, steps, seed)
 
 
-def _train(world, dtype, place, steps):
+def _train(world, dtype, place, steps, seed=0):
     """Per step, rank 0's record of loss, global gradient norm, gradients and weights."""
     model = _Model(world, dtype, WARMUP if place else 0)
     names = [name for name, _ in model.named_parameters()]
@@ -193,7 +200,7 @@ def _train(world, dtype, place, steps):
     for step in range(steps):
         if place and step == WARMUP:
             apply_expert_placement(fit_expert_placement(expert_layers), optimizer)
-        generator = torch.Generator().manual_seed(1000 * step + dist.get_rank())
+        generator = torch.Generator().manual_seed(1000 * step + dist.get_rank() + 7919 * seed)
         tokens = torch.randint(0, SHAPE["vocab"], (SHAPE["tokens"],), generator=generator)
         labels = (tokens * 7 + 3) % SHAPE["vocab"]
         with patch.object(EPGemma4MoELayer, "_grouped_mm", _cpu_grouped_mm):
@@ -328,6 +335,110 @@ def test_without_the_row_keeping_fit_the_rounding_noise_moves(tmp_path):
     first_placed = table[WARMUP]
     assert first_placed["loss_rel"] == 0 and first_placed["expert_grad_rel"] == 0, first_placed
     assert table[-1]["weight_gap_over_move"] > 0, table[-1]
+
+
+SEEDS = (0, 1, 2, 3, 4)
+
+
+def _scatter_worker(rank, rendezvous, world, seeds, steps, out):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=world, init_method=f"file://{rendezvous}", timeout=timedelta(seconds=120)
+    )
+    try:
+        series = {}
+        for seed in seeds:
+            record, _first = _run(world, "rank", torch.bfloat16, "rows", 0, False, steps, seed)
+            series[seed] = [(row["loss"], row["grad_norm"]) for row in record]
+        repeat, _first = _run(world, "rank", torch.bfloat16, "rows", 0, False, steps, seeds[0])
+        if rank == 0:
+            Path(out).write_text(
+                json.dumps(
+                    {
+                        "series": {str(seed): rows for seed, rows in series.items()},
+                        "repeat": [(row["loss"], row["grad_norm"]) for row in repeat],
+                    }
+                )
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_the_contiguous_base_is_bit_stable_and_its_seed_scatter_stays_far_under_the_cards(tmp_path):
+    """K1, the launch scatter of the chaotic early steps: the contiguous arm alone (no placement anywhere), five data
+    draws, ten steps, printing the per step loss and grad norm of each. Two launches of one draw must agree to the
+    last bit: the card's base does not (identical code reads +3.3 percent apart at step 5), and if the CPU base
+    scattered run to run the way the card does, this fails. Across draws the spread is what a changed data draw does
+    to the same program, a strictly bigger perturbation than a relaunch: it grows step on step and stays inside 15
+    percent at every step, so the card's same data step 5 excursion (+9.7 percent) is not something the CPU model
+    reproduces, and the scatter verdict stays with the card's repeat arm."""
+    out = tmp_path / "scatter.json"
+    spawn(_scatter_worker, args=(tmp_path / "rendezvous", 2, SEEDS, 10, str(out)), nprocs=2)
+    table = json.loads(out.read_text())
+    series = {int(seed): rows for seed, rows in table["series"].items()}
+    assert series[SEEDS[0]] == table["repeat"], "two launches of one draw differ: the CPU base scatters run to run"
+    print("PLACEMENT_SCATTER per step loss and grad norm, five draws of the contiguous arm (world 2, bf16):")
+    for step in range(10):
+        losses = [series[seed][step][0] for seed in SEEDS]
+        norms = [series[seed][step][1] for seed in SEEDS]
+        spread = (max(losses) - min(losses)) / (sum(losses) / len(losses))
+        print(
+            f"  step {step + 1:2d} loss {min(losses):.6f} to {max(losses):.6f} (spread {spread:.2%}) grad norm {min(norms):8.3f} to {max(norms):8.3f}"
+        )
+        assert spread < 0.15, f"step {step + 1}: two data draws of one program spread {spread:.2%} of the loss"
+        assert all(loss == loss and norm > 0 for loss, norm in zip(losses, norms, strict=True))
+
+
+def test_one_layers_combine_at_the_real_census_distribution_regroups_at_one_bf16_ulp():
+    """K3, the bf16 regroup of the expert sum, at the real distribution: one layer of the census at E=128, top 8,
+    8192 tokens, bf16, contiguous rank partials and summed output against the placed ones. A placement changes only
+    which experts share a rank partial, so the error must sit at the bf16 ulp of the partials, far under the percent
+    level: at percent level K3 would rise above K1 and had to be bounded before the head."""
+    ep, tokens, top_k, hidden, per = 8, 8192, 8, 2816, 16
+
+    def contiguous_ratio(layer):
+        return max(block_totals(range(128), layer, ep)) / (sum(layer) / ep)
+
+    counts = max(CENSUS_LAYERS, key=contiguous_ratio)
+    row = match_blocks_to_ranks(place_keeping_rows(counts, ep), counts, [0.0] * ep)
+    assert row != tuple(range(128)), "the fit left every expert where it was"
+    routes = torch.repeat_interleave(torch.arange(128), torch.tensor(counts))
+    order = torch.randperm(routes.numel(), generator=torch.Generator().manual_seed(0))
+    routes = routes[order].view(tokens, top_k)
+    generator = torch.Generator().manual_seed(1)
+    scores = torch.randn(tokens, 128, generator=generator).softmax(-1)
+    weights = scores.gather(1, routes)
+    weights = weights / weights.sum(-1, keepdim=True)
+    outputs = (torch.randn(128, hidden, generator=generator) * 0.1).to(torch.bfloat16)
+
+    def combine(blocks):
+        """The combine as the stack runs it: each rank sums its own experts' weighted outputs for a token in fp32
+        and hands back one bf16 partial, the partials added per token."""
+        total = torch.zeros(tokens, hidden)
+        for block in blocks:
+            member = torch.isin(routes, torch.tensor(block))
+            token_of_route = member.nonzero(as_tuple=True)[0]
+            partial = torch.zeros(tokens, hidden)
+            partial.index_add_(
+                0,
+                token_of_route,
+                weights[member].float().unsqueeze(1) * outputs[routes[member]].float(),
+            )
+            total += partial.to(torch.bfloat16).float()
+        return total
+
+    contiguous = combine(tuple(range(rank * per, (rank + 1) * per)) for rank in range(ep))
+    placed = combine(tuple(row[rank * per : (rank + 1) * per]) for rank in range(ep))
+    error = (placed - contiguous).abs()
+    scale = contiguous.abs().max().item()
+    assert error.max().item() > 0, "the regroup changed no element: the placement did not move a grouping"
+    relative = error.max().item() / scale
+    rms_relative = (error.square().mean().sqrt() / contiguous.square().mean().sqrt()).item()
+    print(
+        f"PLACEMENT_REGROUP one layer, 8192 tokens, bf16: max abs error {error.max().item():.6f} of output scale "
+        f"{scale:.3f} (relative {relative:.2e}, one bf16 ulp is 3.9e-3; rms relative {rms_relative:.2e})"
+    )
+    assert relative < 1e-2, f"the regroup reads {relative:.1%} of the output: percent level, not a rounding draw"
 
 
 if __name__ == "__main__":
