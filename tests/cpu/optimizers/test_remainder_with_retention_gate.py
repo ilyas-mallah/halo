@@ -36,3 +36,7 @@ def test_the_optimizer_refuses_compact_gradients_for_a_remainder_master():
     optimizer = AdamWBF16([{"params": [weight], "param_names": ["w"]}], lr=1e-3)
     with pytest.raises(ValueError, match="remainder master.*HALO_MISTRAL_BF16_EXPERT_GRADS"):
         optimizer.store_compact_expert_gradients([weight], 8)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
