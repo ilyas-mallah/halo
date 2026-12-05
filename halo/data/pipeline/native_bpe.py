@@ -109,7 +109,7 @@ def build_ahead(source: str | None = None) -> None:
     with contextlib.suppress(Exception):  # a process that may not start one builds in build_native_bpe
         job = get_context("fork").Process(target=_build_and_read, args=(file, tables))
         job.start()
-        atexit.register(job.terminate)  # the end of the launch stops a build still running, and joins none for long
+        atexit.register(lambda: (job.terminate(), job.join(5)))  # a stop that ends its compilers, and a bounded wait
         atexit.register(tables.unlink, missing_ok=True)
         _ahead.append(job)
         if file is not None:
