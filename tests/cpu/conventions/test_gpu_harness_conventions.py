@@ -245,5 +245,65 @@ def test_no_gpu_test_names_a_host_scratch_path():
     )
 
 
+# What a body decorated with ``gpu_test_main`` may return: the harness reads ``result["checks"]`` and
+# ``result["metrics"]`` and reports "body returned no checks" for a bare dict of checks, so a literal must name
+# ``checks`` and a returned name must not be the checks or metrics dict itself. A call, a conditional of calls or
+# another name delegates the shape.
+_BODY_KEYS = frozenset({"checks", "metrics"})
+
+
+def _bad_body_returns(tree: ast.AST) -> list[tuple[str, int]]:
+    """``(function, line)`` of every return of a ``gpu_test_main`` body that cannot carry ``{"checks": ...}``."""
+    bad = []
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef) or not any(
+            _HARNESS in ast.unparse(decorator) for decorator in function.decorator_list
+        ):
+            continue
+        stack = list(function.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+            if not isinstance(node, ast.Return):
+                continue
+            value = node.value
+            if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Set)):
+                bad.append((function.name, node.lineno))
+            elif isinstance(value, ast.Dict):
+                keys = {key.value for key in value.keys if isinstance(key, ast.Constant)}
+                if "checks" not in keys:
+                    bad.append((function.name, node.lineno))
+            elif isinstance(value, ast.Name) and value.id in _BODY_KEYS:
+                bad.append((function.name, node.lineno))
+    return bad
+
+
+def test_every_manifest_script_body_returns_the_dict_the_harness_reads():
+    """``return checks`` instead of ``return {"checks": checks}`` makes the harness fail the script with "body returned
+    no checks" after every check printed PASS; the hidden shapes job stopped on it at ``gpu-kmem-saved-set``."""
+    offenders = {}
+    for rel in MANIFEST:
+        bad = _bad_body_returns(_parse(script_path(rel)))
+        if bad:
+            offenders[rel] = bad
+    assert not offenders, f"a gpu_test_main body returns something other than {{'checks': ...}}: {offenders}"
+
+
+def test_the_return_scan_reads_the_slip_and_the_right_shapes():
+    def scan(body: str) -> list[tuple[str, int]]:
+        return _bad_body_returns(ast.parse("@gpu_test_main()\ndef run(ctx):\n" + body))
+
+    assert scan("    checks = {}\n    return checks\n") == [("run", 3)]
+    assert scan("    return metrics\n") == [("run", 2)]
+    assert scan("    return {'metrics': {}}\n") == [("run", 2)]
+    assert scan("    return\n") == [("run", 2)]
+    assert scan("    return {'checks': {}}\n") == []
+    assert scan("    return {'checks': checks, 'metrics': metrics}\n") == []
+    assert scan("    return run_dense(ctx) if ARGS.dense else run_moe(ctx)\n") == []
+    assert scan("    def helper():\n        return 3\n    return {'checks': {}}\n") == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
