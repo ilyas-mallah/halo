@@ -149,5 +149,11 @@ def test_sft_splits_one_percent_of_the_channels_by_default():
     assert fields["sft_fp8_exact_projections"].default_factory() == []
 
 
+@pytest.mark.parametrize("share", [-0.1, 1.0, float("nan"), True])
+def test_sft_refuses_an_outlier_share_that_leaves_no_fp8_channel(share):
+    with pytest.raises(ValueError, match="sft_fp8_outlier_share"):
+        SFTScriptArguments(sft_fp8_outlier_share=share)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

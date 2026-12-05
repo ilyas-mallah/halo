@@ -384,6 +384,8 @@ class SFTScriptArguments(
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        # Below one: a split that took every channel would leave nothing for the FP8 GEMM.
+        require_finite(type(self).__name__, ge=0, lt=1, sft_fp8_outlier_share=self.sft_fp8_outlier_share)
         if self.token_sources is None:
             return
         if self.train_on_completions_only:
