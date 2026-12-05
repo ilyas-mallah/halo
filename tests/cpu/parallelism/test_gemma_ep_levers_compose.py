@@ -3,6 +3,7 @@
 a loopback transport. Both off, the layers run the base projection and no table or queue exists. Both on, a placement's
 remapped slots and the deferred weight gradient give the placed run's loss and every gradient bit for bit."""
 
+import os
 import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,9 +17,11 @@ from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.distributed.expert_parallel.placement import ExpertPlacement, placement_warmup_steps
+from halo.distributed.expert_parallel.placement import ExpertPlacement, placement_probe_enabled, placement_warmup_steps
+from halo.env import apply_max_connections, requested_max_connections
 from halo.kernels import deferred_wgrad as dw
 from tests.common.ep_stubs import LoopbackBackend
+from tests.common.gemma_switch_record import SWITCHES
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -37,7 +40,7 @@ def _reference_grouped_mm(mat_a, mat_b, offs=None, **_):
 @pytest.fixture(autouse=True)
 def _cpu_kernel_and_clean_state(monkeypatch):
     monkeypatch.setattr(F, "grouped_mm", _reference_grouped_mm)
-    for name in (DEFERRED, PLACEMENT):
+    for name in SWITCHES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(dw, "_queues", {})
     monkeypatch.setattr(dw, "_live_uses", {})
@@ -84,6 +87,22 @@ def test_both_switches_off_leave_the_ep_layers_on_the_base_projection_and_no_tab
     base_loss, base_grads, _ = _step({})
     assert torch.equal(loss, base_loss) and grads.keys() == base_grads.keys()
     assert all(torch.equal(grads[name], base_grads[name]) for name in grads)
+
+
+def test_every_switch_unset_reads_off_and_the_connection_count_writes_nothing(monkeypatch):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    assert placement_warmup_steps() == 0 and not placement_probe_enabled() and not dw.deferred_wgrad_enabled()
+    assert requested_max_connections() is None and apply_max_connections() is None
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+
+
+def test_the_probe_and_the_connection_count_change_no_value_of_a_placed_deferred_step(monkeypatch):
+    base_loss, base, _ = _step({PLACEMENT: "2", DEFERRED: "1"}, reverse_placement=True)
+    monkeypatch.setenv("HALO_CUDA_MAX_CONNECTIONS", "4")
+    assert requested_max_connections() == 4
+    loss, grads, _ = _step({PLACEMENT: "2", DEFERRED: "1", "HALO_EP_PLACEMENT_PROBE": "1"}, reverse_placement=True)
+    assert placement_probe_enabled() is False, "the probe is read from the step's environment, not the test's"
+    assert torch.equal(base_loss, loss) and all(torch.equal(base[name], grads[name]) for name in base)
 
 
 def test_the_placement_switch_alone_only_opens_the_fit_and_changes_no_value():
