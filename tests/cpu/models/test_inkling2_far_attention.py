@@ -293,3 +293,7 @@ def test_another_architecture_has_no_far_kernel_and_says_so(caplog):
         assert far.resolve_far_kernel(10) is None
     assert "off on SM100" in caplog.text
     far.resolve_far_kernel.cache_clear()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
