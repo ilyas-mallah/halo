@@ -361,7 +361,7 @@ def test_the_real_trainer_takes_the_selective_checkpoint_on_more_steps_when_the_
     run_gloo_ranks(_real_run_worker, 2, str(tmp_path))
     summary = json.loads((tmp_path / "summary.json").read_text())
     print("real trainer, 2 gloo ranks:", json.dumps(summary))
-    assert summary["selective_steps"]["dealt"] > summary["selective_steps"]["sampler"]
+    assert summary["selective_steps"] == {"sampler": 10, "dealt": 20}, "of 24 steps, the first having no reading"
 
 
 if __name__ == "__main__":
