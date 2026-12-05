@@ -83,10 +83,12 @@ from halo.trainers.grpo.offline.selective_checkpoint_budget import (
     selective_checkpoint_budget,
 )
 from halo.trainers.grpo.offline.unpadded_rows import (
+    log_unpadded_plan,
     packs_unpadded_rows,
     unpadded_batch,
     unpadded_min_share,
     unpadded_refusal,
+    unpadded_step_refusal,
 )
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -192,6 +194,7 @@ class OfflineGRPOTrainer(
         # The unpadded step runs inside the chunked scorer, so a run it would pack scores through it.
         packs_unpadded = packs_unpadded_rows(args, parallelism_config, model)
         self._use_chunked_grpo_logprobs |= packs_unpadded
+        log_unpadded_plan(args, parallelism_config, model)
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -451,13 +454,14 @@ class OfflineGRPOTrainer(
             return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
     def _unpadded_refusal(self) -> str | None:
-        """Decided once per run from the model and batch size, and logged on the main process when it refuses."""
+        """Decided once per run from the model and the rows per rank. A model the packed call cannot take is logged
+        here on the main process (the row gate's reason is logged at construction by ``log_unpadded_plan``)."""
         if not hasattr(self, "_unpadded_reason"):
-            self._unpadded_reason = unpadded_refusal(
-                self.accelerator.unwrap_model(self.model), self.args.per_device_train_batch_size
-            )
-            if self._unpadded_reason is not None and is_global_main_process():
-                logger.info(f"Offline GRPO keeps the padded path: {self._unpadded_reason}")
+            batch_size = self.args.per_device_train_batch_size
+            unwrapped = self.accelerator.unwrap_model(self.model)
+            self._unpadded_reason = unpadded_step_refusal(unwrapped, batch_size)
+            if (reason := unpadded_refusal(unwrapped, batch_size)) is not None and is_global_main_process():
+                logger.info(f"Offline GRPO keeps the padded path: {reason}")
         return self._unpadded_reason
 
     def _compute_cp_loss_inner(self, model, inputs, normalizer=None):
