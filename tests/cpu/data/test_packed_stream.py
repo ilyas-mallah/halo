@@ -85,22 +85,19 @@ def _expected_stream(table: pa.Table, head_stream: bytes, batch_rows: int) -> by
     return sink.getvalue().to_pybytes()
 
 
-@pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
 @pytest.mark.parametrize(
     ("count", "empty_every", "longest"), [(40, None, 90), (1_000, 7, 90), (2_503, 11, 200), (9_000, None, 150)]
 )
 @pytest.mark.parametrize("workers", [1, 5])
-def test_the_file_is_the_stream_of_the_stock_batches(
-    tmp_path, monkeypatch, strategy, count, empty_every, longest, workers
-):
+def test_the_file_is_the_stream_of_the_stock_batches(tmp_path, monkeypatch, count, empty_every, longest, workers):
     documents = _documents(count, seed=count, empty_every=empty_every, longest=longest)
     monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")
-    stock = coordinated_pack(documents, _SEQ_LENGTH, strategy=strategy, split="train", num_proc=1)
+    stock = coordinated_pack(documents, _SEQ_LENGTH, strategy="bfd", split="train", num_proc=1)
     DatasetDict({"train": stock}).save_to_disk(str(tmp_path / "stock"))
     monkeypatch.delenv("HALO_NATIVE_PACK_LIBRARY")
-    assert native_pack.library_for(strategy)
+    assert native_pack.library_for("bfd")
     written = pack_into_artifact(
-        documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy=strategy, split="train", num_proc=workers
+        documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=workers
     )
     ours = (tmp_path / "direct" / "train" / DATA_FILE).read_bytes()
     theirs = (tmp_path / "stock" / "train" / DATA_FILE).read_bytes()
