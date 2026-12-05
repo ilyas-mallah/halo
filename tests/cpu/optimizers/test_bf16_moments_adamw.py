@@ -15,6 +15,7 @@ from halo.optimizers.adamw_bf16 import _SR_KEY, AdamWBF16, _eager_bf16_moments_s
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_seed_pair, stochastic_round_to_bf16
 from tests.common.repo import probe_findings
 from tests.cpu.optimizers.test_adamw_bf16_fused_launch import _compiled_asm, _CudaParameter
+from tests.cpu.optimizers.test_fp32_fused_adamw import _fp32_reference
 
 # The entry row's optimizer: learning_rate 5e-6, constant schedule, weight_decay 0, AdamW's default betas and epsilon
 # (scripts/benchmarks/reference/configs/mistral-small-4-offline-grpo-ep8.yaml), 100 steps.
@@ -273,6 +274,8 @@ def test_the_switch_selects_the_launch_and_the_launch_advances_versions(monkeypa
         step=0, exp_avg=torch.zeros_like(mixed, dtype=torch.bfloat16), exp_avg_sq=torch.zeros_like(mixed)
     )
     versions = [p._version for p in packed]
+    # The first fp32 launch is checked on copies (mistral-robust), which launches the recorded kernel once more.
+    optimizer._fp32_verified = True
     optimizer.step()
 
     ((name, grid, sizes, seeds),) = launches
@@ -393,6 +396,97 @@ def test_the_eager_step_is_the_fp32_chain_and_only_its_stores_round():
     torch.testing.assert_close(p.detach(), start - 1e-3 * gradient / (gradient.abs() + eps), rtol=1e-6, atol=0.0)
     torch.testing.assert_close(state["exp_avg"].float(), (1 - beta1) * gradient, rtol=2.0**-7, atol=0.0)
     torch.testing.assert_close(state["exp_avg_sq"].float(), (1 - beta2) * gradient * gradient, rtol=2.0**-7, atol=0.0)
+
+
+def _bf16_moments_kernel(monkeypatch, launch):
+    """An ``_adam_fp32_bf16_moments_kernel`` whose launch is ``launch(p, grad, ea, easq, index, hparams, n, ...)``."""
+    calls = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                calls.append(args[4].tolist()[adamw_bf16._ROW_NUMEL.value])
+                launch(*args, **kwargs)
+
+            return run
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_bf16_moments_kernel", Kernel())
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    return calls
+
+
+def _reference_launch(fault=None):
+    """What the kernel owes: the fp32 update from the widened moments, the moments stored in bf16 (rounded to nearest
+    here, within the check's one bf16 step of the kernel's stochastic rounding), the weight in fp32."""
+
+    def launch(p, grad, ea, easq, index, hparams, n, *args, **kwargs):
+        count = index.tolist()[adamw_bf16._ROW_NUMEL.value][0]
+        expected = _fp32_reference(
+            p[:count], grad[:count], ea[:count].float(), easq[:count].float(), tuple(hparams[:, 0].tolist()), None
+        )
+        if fault == "exp_avg_sq":
+            expected = (expected[0], expected[1], expected[2] * 1.5)
+        p[:count].copy_(expected[0])
+        ea[:count].copy_(expected[1].bfloat16())
+        easq[:count].copy_(expected[2].bfloat16())
+
+    return launch
+
+
+def _narrow_step_once(monkeypatch, steps=1, n=1025):
+    monkeypatch.setenv("HALO_BF16_MOMENTS", "1")
+    p = _CudaParameter(torch.ones(n))
+    optimizer = AdamWBF16([("w", p)], lr=0.125)
+    for _ in range(steps):
+        p.grad = torch.ones_like(p)
+        optimizer.step()
+    return p, optimizer
+
+
+def test_the_first_launch_check_passes_a_correct_bf16_moments_kernel(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=adamw_bf16.logger.name)
+    calls = _bf16_moments_kernel(monkeypatch, _reference_launch())
+    _, optimizer = _narrow_step_once(monkeypatch, steps=2)
+
+    assert calls == [[1025]] * 3  # the check on a copy, then one launch a step
+    assert optimizer._fused_fp32 and optimizer._fp32_verified
+    assert not [r for r in caplog.records if "failed" in r.getMessage()]
+
+
+def test_the_first_launch_check_rejects_a_wrong_bf16_moments_kernel(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=adamw_bf16.logger.name)
+    calls = _bf16_moments_kernel(monkeypatch, _reference_launch("exp_avg_sq"))
+    p, optimizer = _narrow_step_once(monkeypatch)
+
+    assert calls == [[1025]]  # the copy only: the real launch never ran
+    assert not optimizer._fused_fp32
+    assert "differs from the eager update on exp_avg_sq" in caplog.text
+    # The eager bf16 moments step ran for the weights: the moments stay bf16 and the weight moved.
+    state = optimizer.state[p]
+    assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.bfloat16
+    assert bool(torch.all(p.detach() < 1))
+
+
+def test_a_bf16_moments_launch_that_raises_after_a_good_check_takes_the_eager_moments_step(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=adamw_bf16.logger.name)
+    good = []
+    reference = _reference_launch()
+
+    def launch(*args, **kwargs):
+        if good:
+            raise RuntimeError("too many resources requested for launch")
+        good.append(True)
+        reference(*args, **kwargs)
+
+    calls = _bf16_moments_kernel(monkeypatch, launch)
+    p, optimizer = _narrow_step_once(monkeypatch)
+
+    assert calls == [[1025], [1025]]
+    assert not optimizer._fused_fp32 and "too many resources" in caplog.text
+    state = optimizer.state[p]
+    assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.bfloat16
+    assert bool(torch.all(torch.isfinite(p.detach()))) and bool(torch.all(p.detach() < 1))
 
 
 if __name__ == "__main__":
