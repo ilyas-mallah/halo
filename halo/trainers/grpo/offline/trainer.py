@@ -76,6 +76,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     resolve_pp_max_length,
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
+from halo.trainers.grpo.offline.rank_balance import OfflineRankBalanceMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
 from halo.trainers.grpo.offline.unpadded_rows import (
     packs_unpadded_rows,
@@ -91,6 +92,7 @@ logger = logging.getLogger(__name__)
 class OfflineGRPOTrainer(
     LogprobScoringMixin,
     OfflineGRPOPipelineMixin,
+    OfflineRankBalanceMixin,
     GroupedLoaderMixin,
     OfflineGRPOReferenceMixin,
     DistributedTrainerMixin,
@@ -355,6 +357,8 @@ class OfflineGRPOTrainer(
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
+        # The recorder queued this micro-batch's digest before compute_loss, so the deal below leaves it as sampled.
+        inputs = self._rank_balanced(inputs, unpadded_min_share() if self._use_chunked_grpo_logprobs else None)
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
@@ -568,6 +572,8 @@ class OfflineGRPOTrainer(
         current_min_log_prob = self._live_min_log_prob
         if current_min_log_prob is not None:
             metrics["min_log_prob_restriction"] = current_min_log_prob
+        if mode == "train":
+            metrics |= self._drain_rank_balance_metrics()
 
         if self._pp_runner is not None:
             metrics = self._pp_broadcast_log_metrics(metrics)
