@@ -40,7 +40,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
-from halo.models.families.gemma4 import apply_gemma4_patches
+from halo.models.families.gemma4 import apply_gemma4_patches, uses_fused_chains
 from halo.models.families.gemma4_attention import apply_gemma4_attention_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
@@ -197,8 +197,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     if model_type_matches(model_config, "gemma4"):
         apply_gemma4_attention_patches()
     # Else each decoder layer runs five kernels and twelve plane passes for a norm and add chain whose working set is
-    # one row, and two more plane passes for a layer scalar and the router's scale folds.
-    if model_type_matches(model_config, "gemma4"):
+    # one row, and two more plane passes for a layer scalar and the router's scale folds. Installed only when
+    # HALO_GEMMA4_FUSED_CHAINS asks, so a run without it keeps transformers' layer.
+    if model_type_matches(model_config, "gemma4") and uses_fused_chains():
         apply_gemma4_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):

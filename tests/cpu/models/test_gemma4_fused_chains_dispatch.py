@@ -29,7 +29,9 @@ _MARKER = "GEMMA4_FUSED_CHAIN_FINDINGS:"
 
 
 @pytest.fixture(autouse=True)
-def _installed():
+def _installed(monkeypatch):
+    """The knob is off unless a launch sets it, so these cases turn it on for themselves, probes included."""
+    monkeypatch.setenv(KNOB, "1")
     apply_gemma4_patches()
 
 
@@ -48,9 +50,9 @@ class _States:
         return self._contiguous
 
 
-def test_the_knob_is_on_by_default_and_read_per_call(monkeypatch):
+def test_the_knob_is_off_by_default_and_read_per_call(monkeypatch):
     monkeypatch.delenv(KNOB, raising=False)
-    assert uses_fused_chains()
+    assert not uses_fused_chains()
     for value, expected in (("1", True), ("0", False), ("true", True), ("off", False)):
         monkeypatch.setenv(KNOB, value)
         assert uses_fused_chains() is expected

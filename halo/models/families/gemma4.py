@@ -56,8 +56,8 @@ _LAYER_PARAMETERS = (
 
 
 def uses_fused_chains() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling the patch."""
-    return env_flag("HALO_GEMMA4_FUSED_CHAINS", True)
+    """Read per call, so a test or an A/B toggles without reinstalling the patch. Off unless the launch sets it."""
+    return env_flag("HALO_GEMMA4_FUSED_CHAINS", False)
 
 
 def _norms(layer: gemma4_modeling.Gemma4TextDecoderLayer) -> tuple[torch.nn.Module, ...]:

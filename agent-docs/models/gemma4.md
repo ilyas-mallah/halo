@@ -36,7 +36,7 @@ The router's top-k field is spelled `top_k_experts` (not `num_experts_per_tok`) 
 
 ## Fused norm and add chains
 
-The decoder layer's elementwise chain is where a step spends its passes rather than its FLOPs, so `halo/models/families/gemma4.py` replaces it with one kernel a chain, behind `HALO_GEMMA4_FUSED_CHAINS` (on by default).
+The decoder layer's elementwise chain is where a step spends its passes rather than its FLOPs, so `halo/models/families/gemma4.py` replaces it with one kernel a chain, behind `HALO_GEMMA4_FUSED_CHAINS` (off by default).
 
 The chain that closes the layer (`post_feedforward_layernorm_1`, `post_feedforward_layernorm_2`, the branch add, `post_feedforward_layernorm`, the residual add, and the layer scalar) runs as one kernel per row: five launches and twelve plane passes become two and four. The same kernel covers the attention pair (`post_attention_layernorm` and its residual add) and the router's two norm reads of one tensor, and the layer scalar folds into the epilogue that writes the layer's output. `halo/kernels/rms_norm_add.py`.
 
