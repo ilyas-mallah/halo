@@ -37,13 +37,11 @@ def triton_warm_enabled() -> bool:
 
 
 def deep_ep_import_enabled() -> bool:
-    """Off by default: ``HALO_STARTUP_DEEPEP_IMPORT=1`` starts the import thread at an EP load."""
-    return env_flag(DEEPEP_IMPORT_ENV, False)
+    return env_flag(DEEPEP_IMPORT_ENV, True)
 
 
 def compile_report_enabled() -> bool:
-    """Off by default: ``HALO_STARTUP_COMPILE_REPORT=1`` installs the Triton compile hooks."""
-    return env_flag(COMPILE_REPORT_ENV, False)
+    return env_flag(COMPILE_REPORT_ENV, True)
 
 
 class BackgroundWarm:
@@ -167,7 +165,7 @@ _reporter: _CompileReporter | None = None
 def install_compile_report() -> _CompileReporter | None:
     """Idempotent. Hooks Triton's compile so each first-use compile is logged with its seconds, and a kernel the warm
     already built but compiles again is a warning that carries the launch's specialization. ``None`` with no Triton
-    or unless ``HALO_STARTUP_COMPILE_REPORT=1``."""
+    or ``HALO_STARTUP_COMPILE_REPORT=0``."""
     global _reporter
     if _reporter is not None:
         return _reporter

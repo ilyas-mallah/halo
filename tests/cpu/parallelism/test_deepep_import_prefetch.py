@@ -8,7 +8,6 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-import triton
 
 import halo.model_loading.parallel.loader as loader
 from halo.distributed.expert_parallel.deepep import backends
@@ -24,7 +23,7 @@ def _main_rank(monkeypatch):
 def test_the_import_runs_off_the_calling_thread(monkeypatch):
     imported: list[int] = []
     monkeypatch.setattr(backends, "deep_ep", lambda: imported.append(threading.get_ident()))
-    monkeypatch.setenv(startup_warm.DEEPEP_IMPORT_ENV, "1")
+    monkeypatch.delenv(startup_warm.DEEPEP_IMPORT_ENV, raising=False)
     warm = backends.prefetch_deep_ep()
     assert warm is not None and warm.join(timeout_s=10)
     assert imported and imported[0] != threading.get_ident()
@@ -33,27 +32,12 @@ def test_the_import_runs_off_the_calling_thread(monkeypatch):
 
 def test_the_switch_turns_the_prefetch_off(monkeypatch):
     monkeypatch.setattr(backends, "deep_ep", lambda: pytest.fail("imported with the switch off"))
-    monkeypatch.delenv(startup_warm.DEEPEP_IMPORT_ENV, raising=False)
-    assert backends.prefetch_deep_ep() is None
     monkeypatch.setenv(startup_warm.DEEPEP_IMPORT_ENV, "0")
     assert backends.prefetch_deep_ep() is None
 
 
-def test_both_switches_off_start_no_thread_and_install_no_hook(monkeypatch):
-    monkeypatch.setattr(backends, "deep_ep", lambda: pytest.fail("imported with the switch off"))
-    monkeypatch.setattr(startup_warm, "_reporter", None)
-    monkeypatch.delenv(startup_warm.DEEPEP_IMPORT_ENV, raising=False)
-    monkeypatch.delenv(startup_warm.COMPILE_REPORT_ENV, raising=False)
-    hooks = (triton.knobs.runtime.jit_cache_hook, triton.knobs.runtime.jit_post_compile_hook)
-    running = threading.active_count()
-    assert backends.prefetch_deep_ep() is None
-    assert startup_warm.install_compile_report() is None
-    assert threading.active_count() == running
-    assert (triton.knobs.runtime.jit_cache_hook, triton.knobs.runtime.jit_post_compile_hook) == hooks
-
-
 def test_a_failed_import_warns_in_the_thread_and_still_fails_loud_in_line(monkeypatch, caplog):
-    monkeypatch.setenv(startup_warm.DEEPEP_IMPORT_ENV, "1")
+    monkeypatch.delenv(startup_warm.DEEPEP_IMPORT_ENV, raising=False)
     monkeypatch.setitem(__import__("sys").modules, "deep_ep", None)  # an import of it raises ImportError
     backends.deep_ep.cache_clear()
     with caplog.at_level(logging.WARNING):

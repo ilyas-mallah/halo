@@ -60,7 +60,7 @@ def prefetch_deep_ep() -> BackgroundWarm | None:
     """Imports DeepEP on a background thread, so the import runs beside the tokenizer and config work that precede the
     model build, where the first dispatcher imports it in line. DeepEP's nvcc JIT does not run at import: it builds
     each kernel at its first dispatch, for the arena's capacity. A failed import warns here and raises again, with
-    the install note, at the dispatcher's own call. Nothing starts unless ``HALO_STARTUP_DEEPEP_IMPORT=1``."""
+    the install note, at the dispatcher's own call. ``HALO_STARTUP_DEEPEP_IMPORT=0`` skips it."""
     if not deep_ep_import_enabled():
         return None
     return start_background_warm("DeepEP import", [("import deep_ep", lambda: deep_ep())])
