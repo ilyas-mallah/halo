@@ -23,7 +23,14 @@ from datasets import Dataset
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
-from halo.data.pipeline import compiled_library, native_bpe, native_bpe_classes, native_bpe_json, native_bpe_tables
+from halo.data.pipeline import (
+    compiled_library,
+    native_bpe,
+    native_bpe_classes,
+    native_bpe_json,
+    native_bpe_tables,
+    parquet_pages,
+)
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -195,8 +202,13 @@ def test_builds_started_ahead_leave_their_files_to_the_encoder(monkeypatch, tmp_
     stock = [t for row in backend.encode_batch(_TEXTS, add_special_tokens=False) for t in row.ids]
     assert native.encode(_TEXTS, None, None, None)[1].tolist() == stock
     lines = capfd.readouterr().err
-    assert lines.count('"reason": "built"') == 1, "the library is built once, by the build ahead"
-    assert lines.count('"reason": "reused"') == 1, "the encoder reuses it"
+    encoder = [line for line in lines.splitlines() if '"key": "native_bpe"' in line]
+    assert sum('"reason": "built"' in line for line in encoder) == 1, "the library is built once, by the build ahead"
+    assert sum('"reason": "reused"' in line for line in encoder) == 1, "the encoder reuses it"
+    pages = [line for line in lines.splitlines() if '"key": "parquet_pages"' in line]
+    assert sum('"reason": "built"' in line for line in pages) == 1, "the page reader is built beside it"
+    assert parquet_pages.build_parquet_pages_library() is not None
+    assert '"reason": "reused"' in capfd.readouterr().err, "the map finds it built, and builds nothing"
     assert len(list((tmp_path / "halo-compiled").glob("native_bpe-*/tables-*.npz"))) == 1, "the check saves its own"
 
 
@@ -214,7 +226,9 @@ def test_a_build_ahead_that_fails_or_is_turned_off_leaves_the_stock_path(monkeyp
     native_bpe.build_ahead(str(folder))
     backend = PreTrainedTokenizerFast.from_pretrained(folder).backend_tokenizer
     assert native_bpe.build_native_bpe(backend, source=str(folder)) is None
-    assert capfd.readouterr().err.count("fell back to the STOCK path") == 2, "each process says so once"
+    lines = [line for line in capfd.readouterr().err.splitlines() if "fell back to the STOCK path" in line]
+    assert sum("native_bpe fell back" in line for line in lines) == 2, "each process says so once"
+    assert sum("parquet_pages fell back" in line for line in lines) == 1, "the build ahead says so for the page reader"
     assert not (tmp_path / "halo-compiled").exists() or not list((tmp_path / "halo-compiled").iterdir())
 
 
