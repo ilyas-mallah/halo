@@ -598,12 +598,14 @@ def test_record_is_written_by_the_save_rank_read_on_every_rank_and_torn_copies_r
 
 class _PlainTrainer:
     SYNCS_TO_EXTERNAL_GENERATOR = False
+    SPLITS_BATCH_ROWS = False
     POLICY_GRADIENT_LOSS = False
 
 
 class _RolloutTrainer:
     SYNCS_TO_EXTERNAL_GENERATOR = True
     POLICY_GRADIENT_LOSS = True
+    SPLITS_BATCH_ROWS = False
 
 
 def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
