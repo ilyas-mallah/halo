@@ -1,10 +1,6 @@
-"""The sample's decode run in a forked child beside the tokenizer's parse, so the input load that follows finds it done. A
-process of its own, because ``tokenizers`` holds the GIL for the whole parse. The child decodes with the native page
-decoder into an arena the two processes share and the input load adopts the table from it; a file the decoder does not
-read is decoded the page group way into the Arrow stream cache, which the input load maps.
-
-The tool arguments declare the input when they are built, ``load_tokenizer`` starts the child, and every path out of
-the tokenizer load and into the input load joins it.
+"""The sample's decode run in a forked child beside the tokenizer's parse (``tokenizers`` holds the GIL for the whole
+parse), so the input load finds it done. The child decodes natively into a shared arena or, for a file the native decoder
+does not read, into the Arrow stream cache (see agent-docs/data/dataset-preparation.md).
 """
 
 import contextlib
@@ -12,6 +8,7 @@ import os
 from multiprocessing import get_context
 from multiprocessing.process import BaseProcess
 
+from halo.data.pipeline.compiled_library import report_unavailable
 from halo.data.sources import native_parquet
 from halo.data.sources.parquet_stream_cache import identity_name, load_parquet_file
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
@@ -32,11 +29,13 @@ def _fill(path: str, arena: native_parquet.SharedArena | None) -> None:
     with contextlib.suppress(Exception):
         decoded = False
         if arena is not None:
-            with contextlib.suppress(
-                Exception
-            ):  # a file or a host the native decoder does not read: the page group way
+            try:
                 native_parquet.decode_into(arena, path)
                 decoded = True
+            except (
+                Exception
+            ) as error:  # a file or a host the native decoder does not read: the page group way, said once
+                report_unavailable("native_parquet", f"{type(error).__name__}: {error}")
         if not decoded:
             load_parquet_file(path)
     os._exit(
