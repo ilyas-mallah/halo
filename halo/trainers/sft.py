@@ -9,6 +9,7 @@ from typing import ClassVar
 
 import datasets
 import torch
+from accelerate.utils import is_peft_model
 from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
@@ -42,6 +43,12 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+
+
+def _forward_owner(model):
+    """The module whose class holds the forward the head reads: a PEFT wrapper's own ``forward(**kwargs)`` hands every
+    argument on to its base model's."""
+    return model.get_base_model() if is_peft_model(model) else model
 
 
 def _forward_slices_by_position(model) -> bool:
@@ -345,7 +352,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         alone; None where they can. The count is read off the dataset's labels, so the batches must be its first rows
         in order, scored as given, and the forward and loss must take positions and targets in place of every row."""
         config, args = self.parallelism_config, self.args
-        model = self._top_level_model()
+        model = _forward_owner(self._top_level_model())
         if config.is_cp_mode or config.is_pp_mode or getattr(args, "world_size", None) != 1:
             return "the batches are split across ranks or stages"
         if args.loss_type != "nll" or self.LOSS_READS_LOGITS:
@@ -455,7 +462,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     def _forward_accepts_supervised_head(self) -> bool:
         """Whether forward is Halo's ``lce_forward`` that gathers supervised rows on request; read at the first
         forward that asks, so both the class-level patch and TRL's instance-level re-application are visible."""
-        model = self._top_level_model()
+        model = _forward_owner(self._top_level_model())
         try:
             return "supervised_head" in inspect.signature(model.forward).parameters
         except (TypeError, ValueError):

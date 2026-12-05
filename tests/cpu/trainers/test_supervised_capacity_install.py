@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 from datasets import Dataset
+from peft import LoraConfig, TaskType, get_peft_model
 from transformers import Qwen3Config, Qwen3ForCausalLM, Trainer
 
 from halo.data.collators.padded import DataCollatorForCompletionOnlyLM, DataCollatorForLanguageModelingWithVarlen
@@ -254,6 +255,72 @@ def test_an_eval_pass_keeps_every_position():
     trainer = make_trainer(model=_qwen3(training=False))
     _, outputs, _ = _scored(trainer, dict(batch), count)
     assert outputs.logits.shape == (2, 16, VOCAB)
+
+
+# The row recipe's adapter targets (examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml); random B, so the adapter acts.
+_ROW_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def _peft(model=None):
+    config = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.0,
+        target_modules=_ROW_TARGETS,
+        task_type=TaskType.CAUSAL_LM,
+        init_lora_weights=False,
+    )
+    return get_peft_model(model if model is not None else _qwen3(), config).train()
+
+
+def test_a_peft_wrapped_model_arms_the_head_and_logs_it(caplog):
+    trainer = make_trainer(model=_peft(), max_steps=3)
+    assert trainer._supervised_capacity_off_reason() is None
+    with caplog.at_level(logging.INFO, logger="halo.trainers.sft"):
+        trainer._install_supervised_capacity()
+    assert isinstance(trainer.data_collator, SupervisedCapacityCollator)
+    assert "Supervised head on: 5 positions per row" in caplog.text
+
+
+def test_a_peft_wrapped_forward_scores_the_selected_positions_to_the_unarmed_loss():
+    batch, count = _batch_with_selection(capacity=12)
+    base_inputs = {
+        key: value for key, value in batch.items() if key not in (SUPERVISED_POSITIONS_KEY, SUPERVISED_TARGETS_KEY)
+    }
+    model = _peft()
+    loss, outputs, metrics = _scored(make_trainer(model=model), dict(batch), count)
+    base_loss, base_outputs, base_metrics = _scored(make_trainer(model=model), dict(base_inputs), count)
+    assert outputs.logits.shape == (2, 12, VOCAB) and base_outputs.logits.shape == (2, 16, VOCAB)
+    torch.testing.assert_close(loss, base_loss, rtol=1e-6, atol=0)
+    assert metrics["mean_token_accuracy"] == pytest.approx(base_metrics["mean_token_accuracy"], rel=1e-6)
+
+
+class _OwnSliceQwen3(Qwen3ForCausalLM):
+    """A forward that does not cut its hidden states through ``slice_logits_to_keep`` itself."""
+
+    def forward(self, *args, **kwargs):
+        return super().forward(*args, **kwargs)
+
+
+def test_a_peft_wrapped_forward_that_cannot_slice_falls_back_loudly_naming_the_base(caplog):
+    torch.manual_seed(0)
+    base = _OwnSliceQwen3(Qwen3Config(**TINY_QWEN3_CONFIG))
+    trainer = make_trainer(model=_peft(base))
+    original = trainer.data_collator
+    reason = trainer._supervised_capacity_off_reason()
+    assert reason is not None and reason.startswith("_OwnSliceQwen3's forward does not slice"), reason
+    with caplog.at_level(logging.INFO, logger="halo.trainers.sft"):
+        trainer._install_supervised_capacity()
+    assert trainer.data_collator is original and f"Supervised head off: {reason}" in caplog.text
+
+
+def test_a_peft_wrapped_fused_forward_is_seen_to_take_the_supervised_head():
+    model = _qwen3()
+    assert not make_trainer(model=model)._forward_accepts_supervised_head
+    model.forward = types.MethodType(build_lce_forward(), model)
+    assert make_trainer(model=model)._forward_accepts_supervised_head
+    assert make_trainer(model=_peft(model))._forward_accepts_supervised_head
+    assert not make_trainer(model=_peft())._forward_accepts_supervised_head
 
 
 if __name__ == "__main__":
