@@ -98,6 +98,7 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_unsaved_grown_vocabulary,
 )
 from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointing_args, resolve_use_reentrant
+from halo.trainers.parallelism.expert_placement import ExpertPlacementMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
@@ -185,6 +186,7 @@ class DistributedTrainerMixin(
     DataParallelLoaderMixin,
     EPLayersMixin,
     EvaluationMixin,
+    ExpertPlacementMixin,
     GradientClippingMixin,
     GradientSyncMixin,
     ModeSetupMixin,
@@ -630,6 +632,9 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        ep_config = getattr(self, "_ep_config", None)
+        if ep_config is not None and ep_config.warmup_placement_steps > 0 and not self._ep_placement_finalized:
+            self._advance_expert_placement(ep_config, inputs)
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
@@ -644,6 +649,7 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+            self._log_expert_placement_peak()
         return loss
 
     def _warn_once_on_thin_memory_margin(self):
