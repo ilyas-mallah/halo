@@ -782,7 +782,7 @@ def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(librar
     native = native_bpe.NativeBpe(ahead.library, backend, ahead.tables, None)
     column = pa.chunked_array([pa.array(["quick<|new|>fox"])])
     entered, release = threading.Event(), threading.Event()
-    encode = native.lib.native_bpe_encode_arrow
+    encode = native.lib.native_bpe_encode_column
 
     def pause_first(model, *args):
         if not entered.is_set():
@@ -796,7 +796,7 @@ def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(librar
     def encode_rows():
         return native.encode_arrow(column, None, None, 2, with_mask=False)
 
-    monkeypatch.setattr(native.lib, "native_bpe_encode_arrow", pause_first)
+    monkeypatch.setattr(native.lib, "native_bpe_encode_column", pause_first)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(encode_rows)
         try:
@@ -881,12 +881,31 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     backend = _tokenizer(_TEKKEN, True)
     native = native_bpe.build_native_bpe(backend, str(library))
     rows = ["a" * 400 if i == 127 else f"sample row {i}" for i in range(1300)]
-    column = pa.chunked_array([pa.array(rows)])
+    first = pa.array(["ignored first", *rows[:900], "ignored last"]).slice(1, 900)
+    empty = pa.array([], type=pa.string())
+    column = pa.chunked_array([empty, first, empty, pa.array(rows[900:])])
     table = native.encode_arrow(column, 21, 17, 4, with_mask=True)
     expected = [e.ids[:21] + [17] for e in backend.encode_batch_fast(rows, add_special_tokens=False)]
     assert table["input_ids"].to_pylist() == expected
     assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
     assert "stock fallback" not in caplog.text
+
+
+def test_arrow_validates_each_live_row_even_after_the_token_cap(library, capsys):
+    backend = _tokenizer(_TEKKEN, True)
+    native = native_bpe.build_native_bpe(backend, str(library))
+    compiled_library.report_unavailable.cache_clear()
+    offsets = pa.py_buffer(np.array([0, 3, 5, 6], dtype=np.int32))
+    # The null row holds invalid bytes, and the next code point straddles the two live rows.
+    raw = pa.py_buffer(b"\xed\xa0\x80a\xc3\xa9")
+    chunk = pa.Array.from_buffers(pa.string(), 3, [pa.py_buffer(b"\x06"), offsets, raw])
+    assert native.encode_arrow(pa.chunked_array([chunk]), 1, None, 2, with_mask=False) is None
+    assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
+
+    valid_offsets = pa.py_buffer(np.array([0, 3, 6, 6], dtype=np.int32))
+    valid = pa.Array.from_buffers(pa.string(), 3, [pa.py_buffer(b"\x06"), valid_offsets, raw])
+    table = native.encode_arrow(pa.chunked_array([valid]), 1, None, 2, with_mask=False)
+    assert table["input_ids"].to_pylist() == [backend.encode("aé", add_special_tokens=False).ids[:1]]
 
 
 if __name__ == "__main__":
