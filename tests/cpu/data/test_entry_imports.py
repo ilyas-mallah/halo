@@ -34,7 +34,9 @@ def _run_probe(code: str) -> subprocess.CompletedProcess:
 def test_the_entry_imports_no_part_of_the_generation_stack():
     out = _run_probe(_PROBE)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.split() == [], f"the entry imported {out.stdout.split()}"
+    # The probe's own line is the last one: a library may log a warning to stdout above it.
+    imported = out.stdout.splitlines()[-1].split() if out.stdout.splitlines() else []
+    assert imported == [], f"the entry imported {imported}"
 
 
 def test_the_generation_callback_is_importable_where_the_run_builds_it():

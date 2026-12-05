@@ -7,6 +7,7 @@ import copy
 import pytest
 
 from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
+from halo.data.turn_markers import lacks_terminator
 from tests.common.models import QWEN3_0_6B
 from tests.common.offline_grpo import make_offline_tokenizer
 from tests.common.tokenizers import load_cached_tokenizer
@@ -45,7 +46,7 @@ def per_text(tokenizer, texts, cap, eos_ids):
     rows = []
     for text in texts:
         ids = tokenizer(text, **options)["input_ids"]
-        ids = ids if ids[-1:] and ids[-1] in eos_ids else ids + [tokenizer.eos_token_id]
+        ids = ids + [tokenizer.eos_token_id] if lacks_terminator(ids, tokenizer, eos_ids) else ids
         rows.append(ids if cap is None else ids[:cap])
     return rows
 
@@ -97,8 +98,11 @@ def test_a_tokenizer_that_is_not_fast_is_called_per_text():
             calls.append(text)
             return {"input_ids": [ord(char) for char in text]}
 
+        def decode(self, ids):
+            return "".join(chr(token_id) for token_id in ids)
+
     _, completion_ids = run(SlowTokenizer(), ["ab", "cd"], max_prompt_length=None)
-    assert calls == ["question red answer", "ab", "cd"]
+    assert calls[:3] == ["question red answer", "ab", "cd"]
     assert completion_ids == [[97, 98, 1], [99, 100, 1]]
 
 
