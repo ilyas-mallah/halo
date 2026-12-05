@@ -1,6 +1,7 @@
 """``gradient_checkpointing_plan: auto`` for offline GRPO: the token bound the planner prices its kept layers at, read from
 the tokenized rows, and the plan callback added once the trainer has tokenized them."""
 
+import copy
 import logging
 from dataclasses import dataclass
 
@@ -63,14 +64,18 @@ def offline_row_token_bound(args, parallelism_config, train_dataset) -> int | No
     return rank_max([padded_batch_bound(args.per_device_train_batch_size, longest)])[0]
 
 
-def add_checkpointing_plan(trainer, script_args, config, model, context) -> None:
+def add_checkpointing_plan(trainer, script_args, config, model, context, *, gradient_checkpointing: bool) -> None:
     """COLLECTIVE: with ``gradient_checkpointing_plan: auto``, the plan callback priced at the bound of the rows the trainer
-    tokenized. The script's callback roster is built with the plan off, as the bound exists only after tokenization."""
+    tokenized. The script's callback roster is built with the plan off, as the bound exists only after tokenization.
+    ``gradient_checkpointing`` is the config's setting read before the trainer was built: an EP trainer clears the flag
+    in its constructor once it has enabled its own scoped checkpointing, which the plan then relaxes layer by layer."""
     if script_args.gradient_checkpointing_plan != "auto":
         return
+    plan_config = copy.copy(config)
+    plan_config.gradient_checkpointing = gradient_checkpointing
     bound = offline_row_token_bound(config, context.parallelism_config, trainer.train_dataset)
     plan = build_gradient_checkpointing_plan_callback(
-        config,
+        plan_config,
         model,
         context.parallelism_config,
         context.trainer_cls,

@@ -177,16 +177,23 @@ def test_the_plan_is_added_after_the_trainer_with_the_rows_bound(mode, monkeypat
     seen = {}
 
     def build(config, model, parallelism, trainer_cls, *, row_token_bound, multimodal_rows):
-        seen.update(bound=row_token_bound, multimodal=multimodal_rows)
+        seen.update(bound=row_token_bound, multimodal=multimodal_rows, checkpointing=config.gradient_checkpointing)
         return "plan"
 
     monkeypatch.setattr(offline_plan, "build_gradient_checkpointing_plan_callback", build)
     trainer, added = _trainer()
     context = SimpleNamespace(parallelism_config=PLAIN, trainer_cls=object)
-    config = SimpleNamespace(per_device_train_batch_size=ROW_BATCH)
-    add_checkpointing_plan(trainer, SimpleNamespace(gradient_checkpointing_plan=mode), config, object(), context)
+    config = SimpleNamespace(per_device_train_batch_size=ROW_BATCH, gradient_checkpointing=False)
+    add_checkpointing_plan(
+        trainer,
+        SimpleNamespace(gradient_checkpointing_plan=mode),
+        config,
+        object(),
+        context,
+        gradient_checkpointing=True,
+    )
     if mode == "auto":
-        assert seen == {"bound": ROW_BOUND, "multimodal": False} and added == ["plan"]
+        assert seen == {"bound": ROW_BOUND, "multimodal": False, "checkpointing": True} and added == ["plan"]
     else:
         assert seen == {} and added == []
 
@@ -198,3 +205,7 @@ def test_the_offline_script_builds_its_roster_with_the_plan_off_and_adds_it_afte
     calls = sorted((n.lineno, n.func.id) for n in nodes)
     order = [name for _, name in calls if name in {"OfflineGRPOTrainer", "add_checkpointing_plan", "run_trainer"}]
     assert order == ["OfflineGRPOTrainer", "add_checkpointing_plan", "run_trainer"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
