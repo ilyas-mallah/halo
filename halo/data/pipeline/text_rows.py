@@ -1,10 +1,14 @@
-"""Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
+"""Text row processors: the per-row chat render and the batched raw-text encode a coordinated map runs over a text
+corpus."""
 
 import functools
+import itertools
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+import numpy as np
+import pyarrow as pa
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -18,6 +22,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.native_bpe import NativeBpe, build_native_bpe
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -152,31 +157,126 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
+    """Texts to token ids, no special tokens and no truncation. A fast tokenizer at default settings encodes through
+    the Rust ``encode_batch_fast``, which skips the offsets the ids never read. Everything else is called text by text:
+    a slow tokenizer, a tokenizer proxy, a preset padding or truncation, the special-token splitting the wrapper syncs
+    from ``split_special_tokens`` before each encode, and a subclass that overrides a step of its call."""
+    backend = _default_backend(tokenizer)
+    if backend is None:
+        return lambda texts: [tokenizer(t, add_special_tokens=False, truncation=False)["input_ids"] for t in texts]
+    return lambda texts: [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+
+_CALL_STEPS = ("__call__", "_call_one", "encode_plus", "batch_encode_plus", "_encode_plus", "_batch_encode_plus")
+
+
+def _default_backend(tokenizer: PreTrainedTokenizer):
+    """The Rust tokenizer of a fast tokenizer at default settings whose class changes no step of its call, else None."""
+    backend = tokenizer.backend_tokenizer if isinstance(tokenizer, PreTrainedTokenizerFast) else None
+    default_settings = (
+        backend is not None
+        and backend.padding is None
+        and backend.truncation is None
+        and not backend.encode_special_tokens
+        and not tokenizer.split_special_tokens
+        and all(getattr(type(tokenizer), s, None) is getattr(PreTrainedTokenizerFast, s, None) for s in _CALL_STEPS)
+    )
+    return backend if default_settings else None
+
+
+def _build_token_columns(rows: list[list[int]], usable: list[bool], *, with_mask: bool = True) -> pa.Table:
+    """``input_ids`` of ``rows`` as an Arrow list from one flat array. The ids keep the 32 bit width the base's row
+    dicts stored, and a vocabulary that needs the wide type keeps it."""
+    lengths = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
+    ids = np.fromiter(itertools.chain.from_iterable(rows), dtype=np.int64, count=int(lengths.sum()))
+    narrow = not len(ids) or ids.max() < 2**31  # a vocabulary that needs the wide type keeps it
+    return _token_columns(lengths, ids.astype(np.int32) if narrow else ids, usable, with_mask)
+
+
+def _token_columns(lengths: np.ndarray, ids: np.ndarray, usable: list[bool], with_mask: bool) -> pa.Table:
+    offsets = pa.array(np.concatenate(([0], np.cumsum(lengths)))).cast(pa.int32())
+    columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids))}
+    if with_mask:
+        mask = np.ones(len(ids), dtype=np.int8)
+        mask[np.repeat(~np.asarray(usable, dtype=bool), lengths)] = 0
+        columns["attention_mask"] = pa.ListArray.from_arrays(offsets, pa.array(mask))
+    return pa.table(columns)
+
+
+def _native_text_encoder(
+    tokenizer: PreTrainedTokenizer, max_length: int, append_eos: bool, serialized: str | None
+) -> tuple[NativeBpe | None, int, int | None]:
+    eos = tokenizer.eos_token_id if append_eos and isinstance(tokenizer.eos_token_id, int) else None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - (eos is not None)
+    backend = _default_backend(tokenizer)
+    source = getattr(tokenizer, "name_or_path", None)  # tables a build ahead read from its file, checked on use
+    native = build_native_bpe(backend, text=serialized, source=source) if backend is not None and cap >= 0 else None
+    return native, cap, eos
+
+
+def tokenize_text_arrow(
+    column: pa.ChunkedArray,
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    append_eos: bool,
+    pack_sequences: bool,
+    workers: int,
+    packing_strategy: str | None = None,
+) -> tuple[pa.Table, str] | None:
+    """The token columns of ``column`` and the backend serialization the encoder's tables were checked against, or
+    None, announced, for the stock path. A document that ``bfd`` packs is cut at ``max_length`` ids, the stock cut of its
+    ids and EOS, so the encoder stops there and its EOS (past the cut for a longer document) is cut with the rest; the other
+    packing strategies keep the whole document."""
+    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, None)
+    if native is None:
+        return None
+    limit = (max_length if packing_strategy == "bfd" else None) if pack_sequences else cap
+    table = native.encode_arrow(column, limit, eos, workers, with_mask=not pack_sequences)
+    return None if table is None or native.serialized is None else (table, native.serialized)
+
+
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
-    eos_id = tokenizer.eos_token_id
+    with_mask: bool = True,
+    serialized: str | None = None,
+) -> Callable[[dict[str, list]], pa.Table]:
+    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
+    typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
+    (``bfd_split`` keeps it, ``bfd`` drops it). The table it returns replaces the row and holds no other column, so a
+    source column does not survive a map that returns it, ``remove_columns`` or not.
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
+    ``with_mask=False`` builds no ``attention_mask`` column, for a caller that packs the rows and drops that column
+    anyway: a rejected row is then an empty id list, which the row predicate drops as it drops a document the
+    tokenizer found nothing in, and every other row of a usable document holds at least its EOS. ``serialized``
+    is the backend's ``to_str()`` when the caller has it already."""
+    native, cap, eos = _native_text_encoder(tokenizer, max_length, append_eos, serialized)
+    encode = build_text_encoder(tokenizer)
+    rejection_ids = build_rejection_row()["input_ids"] if with_mask else []
+    limits = cap if truncate else None, eos, rejection_ids[0] if rejection_ids else None
+
+    def process_batch(batch: dict[str, list]) -> pa.Table:
+        texts = batch.get(text_field, [None] * len(next(iter(batch.values()))))
+        usable = [isinstance(text, str) and bool(text) for text in texts]
+        if native is not None:
+            encoded = native.encode([t if keep else None for t, keep in zip(texts, usable, strict=True)], *limits)
+            if encoded is not None:
+                return _token_columns(*encoded, usable, with_mask)
+        encoded = iter(encode([text for text, keep in zip(texts, usable, strict=True) if keep]))
+        rows = []
+        for keep in usable:
+            if not keep:
+                rows.append(rejection_ids)
+                continue
+            ids = next(encoded)
+            if truncate and len(ids) > cap:
                 ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            rows.append([*ids, eos] if eos is not None else ids)
+        return _build_token_columns(rows, usable, with_mask=with_mask)
 
-    return process_row
+    return process_batch

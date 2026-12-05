@@ -1,8 +1,11 @@
 #!/usr/bin/env python
 """``staged_map`` is the plain map of a transform that runs inside ``coordinated_dataset_transform``, on the load rank
 alone. It keeps what ``coordinated_map`` does to a map besides caching it: one pickle of the callable for all the
-workers, and the typed map of a dataset with a ``Json`` column."""
+workers (inherited by forks, else pickled once), and the typed map of a dataset with a ``Json`` column."""
 
+import types
+
+import multiprocess
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, Features, Json, List, Value
@@ -10,7 +13,7 @@ from datasets import Dataset, Features, Json, List, Value
 PartialState()
 
 from halo.data.pipeline import coordinated_map
-from halo.data.pipeline.coordinated_map import _PickledOnceCallable, staged_map
+from halo.data.pipeline.coordinated_map import _WorkerCallable, staged_map
 from halo.data.pipeline.coordinated_map import coordinated_map as cached_map
 
 
@@ -46,18 +49,21 @@ def test_workers_get_one_pickle_of_the_callable(monkeypatch, num_proc, pickled_o
     rows = staged_map(Dataset.from_dict({"x": [1, 2, 3]}), _add, num_proc=num_proc, fn_kwargs={"amount": 2})
     assert rows["x"] == [3, 4, 5]
     ((fn, kwargs),) = seen
-    assert isinstance(fn, _PickledOnceCallable) is pickled_once
+    assert isinstance(fn, _WorkerCallable) is pickled_once
     assert kwargs["num_proc"] == (num_proc if pickled_once else None)
     assert ("fn_kwargs" in kwargs) is not pickled_once
 
 
-def test_a_callable_the_workers_pickler_refuses_takes_the_plain_map_with_one_warning(monkeypatch, caplog):
-    class RefusingPickler:
-        @staticmethod
-        def dumps(obj):
-            raise TypeError("refused by the workers' pickler")
+class _RefusingPickler:
+    @staticmethod
+    def dumps(obj):
+        raise TypeError("refused by the workers' pickler")
 
-    monkeypatch.setattr(coordinated_map, "ForkingPickler", RefusingPickler)
+
+def test_a_callable_the_workers_pickler_refuses_takes_the_plain_map_with_one_warning(monkeypatch, caplog):
+    # Workers that are not forks get the callable by pickle; forked ones inherit it (the next test).
+    monkeypatch.setattr(coordinated_map, "multiprocess", types.SimpleNamespace(get_start_method=lambda: "spawn"))
+    monkeypatch.setattr(coordinated_map, "ForkingPickler", _RefusingPickler)
     caplog.set_level("WARNING", logger=coordinated_map.logger.name)
     coordinated_map._staged_pickle_fallbacks.clear()
     rows = Dataset.from_dict({"x": [1, 2, 3]})
@@ -67,6 +73,18 @@ def test_a_callable_the_workers_pickler_refuses_takes_the_plain_map_with_one_war
     warnings = [r.getMessage() for r in caplog.records if "does not pickle" in r.getMessage()]
     assert len(warnings) == 1 and "mapping it as datasets does" in warnings[0]
     coordinated_map._staged_pickle_fallbacks.clear()
+
+
+@pytest.mark.skipif(multiprocess.get_start_method() != "fork", reason="inheritance needs the fork start method")
+def test_forked_workers_inherit_the_callable_and_no_pickle_is_taken(monkeypatch, caplog):
+    monkeypatch.setattr(coordinated_map, "ForkingPickler", _RefusingPickler)
+    caplog.set_level("WARNING", logger=coordinated_map.logger.name)
+    mapped = staged_map(
+        Dataset.from_dict({"x": [1, 2, 3, 4]}), _add, num_proc=2, desc="inherited map", fn_kwargs={"amount": 1}
+    )
+    assert mapped["x"] == [2, 3, 4, 5]
+    assert not [r for r in caplog.records if "does not pickle" in r.getMessage()]
+    assert not coordinated_map._inherited_callables
 
 
 def test_a_bound_method_is_refused_for_workers():

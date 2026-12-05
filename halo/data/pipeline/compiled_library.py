@@ -1,0 +1,201 @@
+"""The C parts of the data pipeline, each built from its source with the system C compiler (no download) into a
+scratch directory outside the repo, once per source and flags. Every build prints one status line, compiled or stock."""
+
+import contextlib
+import ctypes
+import functools
+import hashlib
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from multiprocessing import get_context
+from pathlib import Path
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired, run
+
+from halo.env import env_str
+
+_REPO = Path(__file__).resolve().parents[3]
+_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
+_POLL_S = 0.02  # how often a build looks for a helper that failed
+_MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
+
+
+def _run_extras(send, extras: Callable[[Path], list[Path]], library: Path) -> None:
+    """The helper process: ``extras``' files, or the error that stopped it, sent back whole."""
+    try:
+        send.send((True, extras(library)))
+    except BaseException as error:  # the build that started this helper reports it
+        send.send((False, f"{type(error).__name__}: {error}"))
+    finally:
+        send.close()
+
+
+def _received(receive) -> list[Path]:
+    """What the helper sent: its files, or an OSError naming what stopped it."""
+    made, written = receive.recv()
+    if not made:
+        raise OSError(written)
+    return written
+
+
+def build_library(
+    sources: Sequence[Path],
+    flags: tuple,
+    scratch: Path | None = None,
+    extras: Callable[[Path], list[Path]] | None = None,
+    early: tuple[Path, Callable[[Path], None]] | None = None,
+    depends: Sequence[Path] = (),
+) -> Path | None:
+    """``sources`` built once per source and flags (``(compile flags, link flags)``) into ``scratch``, else an
+    absolute ``HALO_SCRATCH``, else the temp dir, load tested and published with the files ``extras`` writes. None,
+    announced, means the stock path. The library is named after the first source.
+
+    Every unit compiles in a process of its own and ``extras`` runs in a forked helper, all at once. ``early`` is one
+    of the ``sources`` and a function: the moment that unit's object is done it is linked alone and the function gets
+    that small library, in the build's own process beside the compilers still running (only for a library built in
+    this call; an error in it is left to its caller). ``depends`` are the headers the units include."""
+    compile_flags, link_flags = flags
+    key = sources[0].stem
+    texts = b"".join(path.read_bytes() for path in (*sources, *depends))
+    named = texts + " ".join((*compile_flags, "|", *link_flags)).encode()
+    configured = Path(env_str("HALO_SCRATCH") or "")
+    chosen = scratch or (configured if configured.is_absolute() else Path(tempfile.gettempdir())) / "halo-compiled"
+    root = chosen.resolve() / f"{key}-{hashlib.sha256(named).hexdigest()[:16]}"
+    library, work = root / f"{key}.so", root.with_name(f"{root.name}.work-{os.getpid()}")
+    running: dict[Path, Popen] = {}
+    helper = receive = None
+    try:
+        if _complete(root):
+            load_library(library)
+            announce(key, {"mode": "compiled", "reason": "reused", "artifact": str(library)})
+            return library
+        if _REPO in (root, *root.parents):
+            raise ValueError("the scratch directory must be outside the repo tree")
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        cc = Path(os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "cc")
+        objects = {path: work / f"{path.stem}.o" for path in sources}
+        deadline = time.monotonic() + _BUILD_S
+        for path, target in objects.items():  # each in its own process group, so a stop also reaches cc1 and as
+            command = [cc, *compile_flags, "-c", "-o", target, path]
+            running[path] = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
+        written, made = [], None
+        if extras:  # made beside the compilers
+            try:
+                receive, send = (context := get_context("fork")).Pipe(duplex=False)
+                arguments = (send, extras, work / library.name)
+                helper = context.Process(target=_run_extras, args=arguments)  # not a daemon: it forks shards
+                helper.start()
+                send.close()
+            except Exception:  # a process that may start no other makes them itself, while the compilers run
+                helper = receive = None
+                written = extras(work / library.name)
+        waiting, errors = dict(running), {}
+        while waiting:  # a helper that fails ends the compilers at once
+            for path, process in list(waiting.items()):
+                if process.poll() is None:
+                    continue
+                del waiting[path]
+                errors[path] = process.stderr.read()
+                if process.returncode:
+                    raise OSError(f"{cc.name} exited {process.returncode}: {' '.join(errors[path].split())[-300:]}")
+                if early is not None and path == early[0]:
+                    alone = work / f"{path.stem}-alone.so"
+                    _link(cc, link_flags, alone, [objects[path]], deadline)
+                    early[1](alone)
+            if waiting:
+                if time.monotonic() > deadline:
+                    raise TimeoutExpired(cc.name, _BUILD_S)
+                if receive is not None and made is None and receive.poll(_POLL_S):
+                    made = _received(receive)
+        _link(cc, link_flags, work / library.name, list(objects.values()), deadline)
+        load_library(work / library.name)
+        if helper is not None:
+            if made is None:
+                if not receive.poll(max(0.0, deadline - time.monotonic())):
+                    raise TimeoutError(f"the files built beside {library.name} took over {_BUILD_S} seconds")
+                made = _received(receive)
+            helper.join()
+            written = made
+        _publish(work, root, [work / library.name, *written])
+    except Exception as error:  # anything at all ends in the stock path
+        for process in running.values():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        if helper is not None:
+            helper.terminate()
+        report_unavailable(key, f"{type(error).__name__}: {error}")
+        return None
+    finally:
+        for process in running.values():
+            process.wait()
+            process.stderr.close()
+        shutil.rmtree(work, ignore_errors=True)
+    announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
+    return library
+
+
+def _link(cc: Path, flags: tuple, target: Path, objects: list[Path], deadline: float) -> None:
+    wait = max(1.0, deadline - time.monotonic())
+    done = run([cc, *flags, "-o", target, *objects], capture_output=True, text=True, timeout=wait)
+    if done.returncode:
+        raise OSError(f"{cc.name} exited {done.returncode}: {' '.join(done.stderr.split())[-300:]}")
+
+
+def _publish(work: Path, root: Path, files: list[Path]) -> None:
+    (work / _MANIFEST).write_text(_manifest(files))
+    try:
+        os.replace(work, root)  # one rename; an existing folder refuses it
+    except OSError:
+        if _complete(root):  # a racing publisher renamed the same build first
+            return
+        shutil.rmtree(root, ignore_errors=True)  # a damaged folder is replaced
+        os.replace(work, root)
+
+
+def _manifest(files: list[Path]) -> str:
+    return "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in files)
+
+
+def _complete(root: Path) -> bool:
+    """The folder holds every file it was published with, unchanged, so other bytes under the same names rebuild."""
+    try:
+        listed = (root / _MANIFEST).read_text()
+        return bool(listed) and listed == _manifest([root / line.split("  ", 1)[1] for line in listed.splitlines()])
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def load_library(path: Path) -> ctypes.CDLL:
+    """The library at ``path``, or the same bytes through an anonymous file when its mount is noexec. That file stays
+    open: the loader knows a library by its path, so a reused fd number would return the earlier library."""
+    try:
+        return ctypes.CDLL(str(path))
+    except OSError:
+        if not hasattr(os, "memfd_create"):
+            raise
+    fd = os.memfd_create(path.name, os.MFD_CLOEXEC)
+    try:
+        os.write(fd, path.read_bytes())
+        return ctypes.CDLL(f"/proc/self/fd/{fd}")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@functools.lru_cache(maxsize=16)
+def report_unavailable(key: str, reason: str) -> None:
+    announce(key, {"mode": "stock fallback", "reason": reason})
+
+
+def announce(key: str, record: dict) -> None:
+    # One HALO_COMPILED_STATUS line per library from every process that asks for it, compiled or stock.
+    line = f"HALO_COMPILED_STATUS {json.dumps({'key': key, **record}, sort_keys=True)}"
+    if record["mode"] != "compiled":
+        line = f"WARNING {key} fell back to the STOCK path ({record['reason']}). {line}"
+    sys.stderr.write(line + "\n")

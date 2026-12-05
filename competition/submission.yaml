@@ -231,6 +231,8 @@ notes: >-     # free form: anything else the judges should know
   leaves off because it is the one lever that is not bit equal to the stock forward (the launch's step 1 loss was
   -0.11510 against -0.11589 for both previous-head launches), so this head's own step time is TODO: the block. The 3
   repeat block of this head against the base, which gives the result block: TODO, not run yet.
+  This head also carries the shared compiled encoder core (the Tekken grammar only), the compiled packer and the native
+  Parquet decode, as this entry's own claims for the tokenization and data processing rows.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
