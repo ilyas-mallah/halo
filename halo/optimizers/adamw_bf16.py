@@ -622,7 +622,7 @@ def _eager_adam_fp32_step(
     p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
 
-_FP32_EAGER_LOGGED: set[Hashable] = set()
+_fp32_eager_logged: set[Hashable] = set()
 
 
 class _FusedFp32Mismatch(RuntimeError):
@@ -858,7 +858,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         )
         warn_once(
             logger,
-            _FP32_EAGER_LOGGED,
+            _fp32_eager_logged,
             frozenset(eager),
             "AdamWBF16: %d fp32 params (%.1fM elements) took the eager update and %d (%.1fM) the fused step. %s",
             took,

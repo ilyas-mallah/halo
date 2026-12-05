@@ -237,12 +237,12 @@ print("FP32_ADAMW_ERRORS:" + "|".join(errors))
 
 @pytest.fixture
 def fp32_log(caplog, monkeypatch):
-    adamw_bf16._FP32_EAGER_LOGGED.clear()
+    adamw_bf16._fp32_eager_logged.clear()
     caplog.set_level(logging.WARNING, logger=adamw_bf16.logger.name)
     monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: 256)
     monkeypatch.setattr(Tensor, "pin_memory", lambda self: self)
     yield caplog
-    adamw_bf16._FP32_EAGER_LOGGED.clear()
+    adamw_bf16._fp32_eager_logged.clear()
 
 
 def _mock_kernel(monkeypatch, launch):

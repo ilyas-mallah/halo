@@ -18,9 +18,9 @@ STOCK_FORWARD = modeling_mistral4.Mistral4Attention.forward
 @pytest.fixture(autouse=True)
 def restore_stock_forward(monkeypatch):
     monkeypatch.setattr(modeling_mistral4.Mistral4Attention, "forward", STOCK_FORWARD)
-    scale_skip._WARNED.clear()
+    scale_skip._warned.clear()
     yield
-    scale_skip._WARNED.clear()
+    scale_skip._warned.clear()
 
 
 @pytest.fixture

@@ -19,7 +19,7 @@ from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, 
 
 logger = logging.getLogger(__name__)
 
-_PACK_GATE_LOGGED: set[str] = set()
+_pack_gate_logged: set[str] = set()
 
 
 def _rope_type(text) -> str | None:
@@ -68,7 +68,7 @@ def decide_mistral_fa4_packing(args, parallelism_config, config, *, chunked_scor
     if getattr(text_config(config), "model_type", None) == "mistral4":
         warn_once(
             logger,
-            _PACK_GATE_LOGGED,
+            _pack_gate_logged,
             reason,
             "Mistral4 FA4 row packing is off, each row runs its own forward: %s.",
             reason,

@@ -60,10 +60,10 @@ def _gate_inputs(change, *, batch=8):
 
 @pytest.fixture
 def gate_log(caplog):
-    offline_rules._PACK_GATE_LOGGED.clear()
+    offline_rules._pack_gate_logged.clear()
     caplog.set_level(logging.WARNING, logger=offline_rules.logger.name)
     yield caplog
-    offline_rules._PACK_GATE_LOGGED.clear()
+    offline_rules._pack_gate_logged.clear()
 
 
 @pytest.mark.parametrize(

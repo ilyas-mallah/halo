@@ -59,14 +59,14 @@ def test_a_callable_the_workers_pickler_refuses_takes_the_plain_map_with_one_war
 
     monkeypatch.setattr(coordinated_map, "ForkingPickler", RefusingPickler)
     caplog.set_level("WARNING", logger=coordinated_map.logger.name)
-    coordinated_map._STAGED_PICKLE_FALLBACKS.clear()
+    coordinated_map._staged_pickle_fallbacks.clear()
     rows = Dataset.from_dict({"x": [1, 2, 3]})
     for _ in range(2):
         mapped = staged_map(rows, _add, num_proc=2, desc="refused map", fn_kwargs={"amount": 1})
         assert mapped["x"] == [2, 3, 4]
     warnings = [r.getMessage() for r in caplog.records if "does not pickle" in r.getMessage()]
     assert len(warnings) == 1 and "mapping it as datasets does" in warnings[0]
-    coordinated_map._STAGED_PICKLE_FALLBACKS.clear()
+    coordinated_map._staged_pickle_fallbacks.clear()
 
 
 def test_a_bound_method_is_refused_for_workers():

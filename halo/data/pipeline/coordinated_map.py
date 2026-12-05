@@ -336,7 +336,7 @@ def coordinated_map(
     return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
 
 
-_STAGED_PICKLE_FALLBACKS: set[str] = set()
+_staged_pickle_fallbacks: set[str] = set()
 
 
 def staged_map(
@@ -357,7 +357,7 @@ def staged_map(
         except Exception as error:
             warn_once(
                 logger,
-                _STAGED_PICKLE_FALLBACKS,
+                _staged_pickle_fallbacks,
                 operation_name,
                 "%s: the callable does not pickle for the workers once (%s: %s); mapping it as datasets does.",
                 operation_name,
