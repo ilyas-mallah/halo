@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
@@ -32,8 +31,8 @@ logger = logging.getLogger(__name__)
 
 
 def is_global_main_process() -> bool:
-    """Rank 0 of the live process group, or the only process; the kernels layer reads no runtime module."""
-    return not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0
+    """Rank 0 by the launcher's ``RANK`` (unset in a lone process); the kernels layer imports no runtime module."""
+    return os.environ.get("RANK", "0") == "0"
 
 
 DEFERRED_WGRAD_ENV = "HALO_GEMMA_DEFERRED_WGRAD"

@@ -108,7 +108,7 @@ def test_the_placed_gradients_are_the_unplaced_ones_in_slot_order_and_the_gate_s
     loss, grads, _ = _step({})
     placed_loss, placed, layers = _step({PLACEMENT: "2", DEFERRED: "1"}, reverse_placement=True)
     torch.testing.assert_close(placed_loss, loss, rtol=1e-3, atol=1e-5)
-    expert_names = [name for name in grads if "gate_up_proj" in name or "down_proj" in name]
+    expert_names = [name for name in grads if grads[name].ndim == 3 and "proj" in name]
     assert expert_names
     for name in expert_names:
         gap = (placed[name].float() - grads[name].flip(0).float()).norm() / grads[name].float().norm()
