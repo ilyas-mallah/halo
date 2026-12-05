@@ -426,3 +426,7 @@ def test_the_margin_turns_a_step_that_fitted_into_a_stock_step(monkeypatch):
     budget.margin = 6 * GIB
     assert not budget.choose(5500), "and not with 6 GiB given up"
     assert budget.history == [] and "memory budget" in budget._kind
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
