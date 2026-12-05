@@ -100,6 +100,8 @@ class OfflineGRPOTrainer(
     adapters disabled; native expert LoRA uses an explicit frozen base model."""
 
     _tag_names = ["trl", "offline-grpo"]
+    # Rewritten in __init__ from the run's args and layout; the default is the padded, full-logits path.
+    _use_chunked_grpo_logprobs = False
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
     # is scored by the shared reference sweep before training.
@@ -389,7 +391,7 @@ class OfflineGRPOTrainer(
         """The policy's log-probs over the completion window. A training batch whose pads reach the share
         ``unpadded_batch`` takes runs its backbone on the real tokens alone; every other batch, and any model the packed
         call would change, takes the padded path."""
-        min_share = unpadded_min_share() if self.model.training and self._use_chunked_grpo_logprobs else None
+        min_share = unpadded_min_share() if self._use_chunked_grpo_logprobs and self.model.training else None
         if min_share is None or self._pp_runner is not None or self._unpadded_refusal() is not None:
             return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
         batch = unpadded_batch(attention_mask, logits_to_keep, min_share)

@@ -285,7 +285,9 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         accelerator=types.SimpleNamespace(unwrap_model=lambda model: model),
         _get_per_token_logps=per_token_logps,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
+        _use_chunked_grpo_logprobs=False,
     )
+    host._policy_token_logps = types.MethodType(OfflineGRPOTrainer._policy_token_logps, host)
     host._reference_policy = types.MethodType(LogprobScoringMixin._reference_policy, host)
     inputs = {
         "prompt_input_ids": torch.zeros(1, 3, dtype=torch.long),
