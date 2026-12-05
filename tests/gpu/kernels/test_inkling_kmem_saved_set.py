@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's saved-set changes on CUDA, with the real kernels: the grouped GEMM saving only what its frozen weight
-needs (``HALO_GROUPED_MM_MIN_SAVE``), the shared message read (``HALO_INKLING2_SHARED_MESSAGE_READ``) and the expert
-output recompute (``HALO_MOE_EXPERT_OUTPUT_RECOMPUTE``). Each check runs the switch on and off, compares outputs and
-gradients, and sums the bytes autograd saves, as ``scripts/profiling/saved_tensor_census.py`` does on CPU, so one run
-prices each change on the card the census prices it in tensors."""
+needs (``HALO_GROUPED_MM_MIN_SAVE``) and the shared message read (``HALO_INKLING2_SHARED_MESSAGE_READ``). Each check
+runs the switch on and off, compares outputs and gradients, and sums the bytes autograd saves, as
+``scripts/profiling/saved_tensor_census.py`` does on CPU, so one run prices each change on the card the census prices
+it in tensors."""
 
 from collections.abc import Callable
 
@@ -11,10 +11,8 @@ import torch
 
 import halo.kernels.grouped_mm as grouped_mm_module
 import halo.models.families.inkling2_message_read as message_read
-from halo.kernels.fused_glu import GluCombine
 from halo.kernels.grouped_mm import grouped_mm
-from halo.kernels.moe_expert_combine import MoEGluDownUnpermute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
+from halo.kernels.moe_permute import build_inv_map
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
@@ -74,40 +72,6 @@ def test_grouped_mm_min_save_is_bit_identical_and_keeps_the_activations_out():
     assert results[False][2] - results[True][2] == ROWS * HIDDEN * 2
 
 
-def test_expert_output_recompute_forward_is_bit_identical_and_saves_the_expert_output_less():
-    sorted_token_idx, offs, inv_map = _routing()
-    down = _bf16(EXPERTS, INTERMEDIATE, HIDDEN, seed=4, scale=0.02)
-    grad_out = _bf16(TOKENS, HIDDEN, seed=5)
-    glu = GluCombine.silu().packed
-
-    def unfused(gate_up, weights):
-        return MoEWeightedUnpermute.apply(
-            grouped_mm(glu(gate_up), down, offs=offs).contiguous(), weights, sorted_token_idx, inv_map
-        )
-
-    def fused(gate_up, weights):
-        return MoEGluDownUnpermute.apply(gate_up, down, offs, weights, sorted_token_idx, inv_map, glu)
-
-    results = {}
-    for name, path in (("unfused", unfused), ("fused", fused)):
-        gate_up = _bf16(ROWS, 2 * INTERMEDIATE, seed=6).requires_grad_()
-        weights = (torch.rand(ROWS, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))).to(
-            torch.bfloat16
-        )
-        weights.requires_grad_()
-        out, saved = _saved_bytes(lambda: path(gate_up, weights), parameters=[down])
-        out.backward(grad_out)
-        results[name] = (out.detach(), gate_up.grad.float(), weights.grad.float(), saved)
-    assert torch.equal(results["unfused"][0], results["fused"][0])
-    for index, label in ((1, "gate_up"), (2, "router weight")):
-        error = (results["fused"][index] - results["unfused"][index]).norm() / results["unfused"][index].norm()
-        log(f"expert output recompute, {label} gradient against the unfused path: relative difference {error:.2e}")
-        assert error < 5e-2
-    freed = results["unfused"][3] - results["fused"][3]
-    log(f"expert output recompute saved {freed / MIB:.1f} MiB less, arithmetic {ROWS * HIDDEN * 2 / MIB:.1f} MiB")
-    assert freed >= ROWS * HIDDEN * 2
-
-
 def _tiny_loop_model(shared: bool):
     message_read._SHARED_MESSAGE_READ = shared
     torch.manual_seed(0)
@@ -146,11 +110,6 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(
         checks, "grouped_mm_min_save", test_grouped_mm_min_save_is_bit_identical_and_keeps_the_activations_out
-    )
-    record_check(
-        checks,
-        "expert_output_recompute",
-        test_expert_output_recompute_forward_is_bit_identical_and_saves_the_expert_output_less,
     )
     record_check(
         checks, "shared_message_read", test_shared_message_read_is_bit_identical_and_lowers_the_checkpointed_forward

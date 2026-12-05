@@ -16,7 +16,6 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_expert_combine import MoEGluDownUnpermute, expert_output_recompute_enabled
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -249,39 +248,11 @@ class EPExpertComputeMixin:
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
-        if self._recomputes_expert_output(sorted_weights):
-            with torch.amp.autocast("cuda", dtype=output_dtype):
-                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
-            return MoEGluDownUnpermute.apply(
-                gate_up,
-                self.down_proj.to(output_dtype),
-                offs,
-                sorted_weights.to(output_dtype),
-                sorted_token_idx,
-                inv_map,
-                self._glu_combine_packed,
-            )
-
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
-        )
-
-    def _recomputes_expert_output(self, sorted_weights: torch.Tensor) -> bool:
-        """Whether the down projection and the unpermute run as :class:`MoEGluDownUnpermute`, which keeps no expert
-        output for the router weight's gradient: a fused ``gate_up_proj`` over bf16 banks, a frozen ``down_proj`` with
-        no adapter, no low precision GEMM, and a router weight that takes a gradient."""
-        return (
-            expert_output_recompute_enabled()
-            and torch.is_grad_enabled()
-            and sorted_weights.requires_grad
-            and self._stores_fused_glu
-            and not getattr(self, "has_frozen_banks", False)
-            and not self.down_proj.requires_grad
-            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
-            and (self._lowp is None or not self._lowp.enabled)
         )
 
     def _grouped_expert_ffn(
