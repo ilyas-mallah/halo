@@ -50,7 +50,6 @@ class EPExpertComputeMixin:
     expert_lora_scaling: float
     expert_lora_dropout: nn.Module
     expert_named_params: Callable[[], list]
-    training: bool
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
@@ -395,13 +394,7 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """The per-expert loop: :meth:`_expert_forward` per expert, outputs weighted and accumulated."""
         if tokens.shape[0] == 0:
-            output = torch.zeros((0, tokens.shape[-1]), device=tokens.device, dtype=output_dtype)
-            if self.training and self.ep_size > 1 and self.ep_config.warmup_placement_steps:
-                # While the fit is open a rank that received nothing still gives its banks a zero gradient, so the
-                # optimizer state the move compares exists on every rank.
-                for _, param in self.expert_named_params():
-                    output = output + param[:0].sum().to(output_dtype)
-            return output
+            return torch.zeros((0, tokens.shape[-1]), device=tokens.device, dtype=output_dtype)
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         output = torch.zeros(tokens.shape, device=tokens.device, dtype=output_dtype)
