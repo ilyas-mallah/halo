@@ -110,7 +110,11 @@ def test_rows_schema_and_sidecars_equal_the_stock_pack_and_save(tmp_path, strate
 
 @pytest.mark.parametrize("strategy", sorted(_TRL_PACKERS))
 def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, monkeypatch, strategy):
-    """Each window packed by the compiled library leaves the bytes of the same artifact packed by TRL alone."""
+    """Each window packed by the compiled library in the fork tree leaves the bytes of the same artifact packed by TRL
+    alone (the one call write, which has the stock layout, is tested against the stock file in test_packed_stream)."""
+    from halo.data.pipeline import packed_stream
+
+    monkeypatch.setattr(packed_stream, "write", lambda *args, **kwargs: None)
     documents = _documents(4_321, seed=11)
     files = {}
     for name, library in (("stock", "0"), ("compiled", None)):
@@ -125,7 +129,8 @@ def test_the_compiled_packer_writes_the_stream_the_stock_packer_does(tmp_path, m
     assert files["compiled"] == files["stock"]
 
 
-def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path):
+def test_the_file_is_the_stream_pyarrow_writes_over_the_window_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("HALO_NATIVE_PACK_LIBRARY", "0")  # the workers pack with TRL's packer, one record batch a window
     documents = _documents(3_333, seed=5)
     pack_into_artifact(
         documents, str(tmp_path / "direct"), seq_length=_SEQ_LENGTH, strategy="bfd", split="train", num_proc=4
