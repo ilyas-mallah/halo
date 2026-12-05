@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The Mistral stack's switches all on, on two gloo ranks and the tiny Mistral4 config: the steps run, every loss is
+"""The Mistral stack's bit exact switches all on, on two gloo ranks and the tiny Mistral4 config: the steps run, every loss is
 finite, and step 1's loss is bit equal to the all off run's. Each rank is a data parallel replica with EP layers of
 ``ep_size=1``; the switches are set in the parent, so every module reads them at import as a launch would."""
 
@@ -12,12 +12,15 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
 from transformers import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
 from halo.distributed.expert_parallel.moe_layer import grad_sync
+from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
 from halo.distributed.grad_reduce import finish_async_grad_reduces
 from halo.models.attention.mistral4_query_scale import install_query_scale_skip, positions_below
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -38,7 +41,11 @@ STACK_ON = {
     "HALO_SHARED_EXPERT_AFTER_ROUTED": "1",
     "HALO_EP_SHARED_OVERLAP": "1",
     "HALO_FUSED_CLIP_NORM": "1",
+    "HALO_BF16_MOMENTS": "1",
+    "HALO_MEMO_GRAD_SWEEP": "1",
+    "HALO_SKIP_PRESENCE_AGREEMENT": "1",
 }
+# HALO_MISTRAL_NATIVE_RMSNORM is not here: it is not bit equal to Liger's norm, so a job runs it as its own launch.
 STACK_OFF = {name: "0" for name in STACK_ON}
 # The retention gate is installed by the trainer under HALO_MISTRAL_SPLIT_CHECKPOINT_MIB; here it is installed as that
 # switch does (a budget in bytes), and it has no device reading on CPU, so every layer retains.
@@ -75,7 +82,7 @@ def _batch(rank: int, step: int, doc_lens=(5, 4, 3)):
     return ids, positions
 
 
-def _worker(rank: int, out_dir: str, stack: bool) -> None:
+def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
     ep = EPConfig(
         1,
         stage_world_size=WORLD,
@@ -117,6 +124,11 @@ def _worker(rank: int, out_dir: str, stack: bool) -> None:
         assert marked == 0 and all(p.dtype == torch.float32 for p in experts)
         installed, gate = False, None
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    if fsdp:
+        # The row's wrap: the EP layers (experts, router, shared expert) stay out, everything else is sharded.
+        left_out = IdentityParamSet(p for layer in model.model.layers for p in layer.mlp.parameters())
+        policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+        apply_fsdp2_per_layer(model, init_device_mesh("cpu", (WORLD,)), policy, False, left_out, layers_per_unit=1)
     optimizer = AdamWBF16(model.named_parameters(), lr=LR, weight_decay=0.0)
     expert_ids = {id(p) for p in experts}
 
@@ -134,7 +146,13 @@ def _worker(rank: int, out_dir: str, stack: bool) -> None:
                 grad = p.grad.float()
                 dist.all_reduce(grad)
                 p.grad = (grad / WORLD).to(p.grad.dtype)
-        norm = torch.sqrt(sum(p.grad.float().square().sum() for p in model.parameters() if p.grad is not None))
+        norm = torch.sqrt(
+            sum(
+                (p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad).float().square().sum()
+                for p in model.parameters()
+                if p.grad is not None
+            )
+        )
         optimizer.step()
         optimizer.zero_grad()
         losses.append(loss.detach().float().item())
@@ -151,20 +169,21 @@ def _worker(rank: int, out_dir: str, stack: bool) -> None:
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
 
 
-def _run(tmp_path, monkeypatch, env: dict[str, str], stack: bool) -> list[dict]:
+def _run(tmp_path, monkeypatch, env: dict[str, str], stack: bool, fsdp: bool) -> list[dict]:
     out = tmp_path / ("on" if stack else "off")
     out.mkdir()
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        run_gloo_ranks(_worker, WORLD, str(out), stack)
+        run_gloo_ranks(_worker, WORLD, str(out), stack, fsdp)
     return [torch.load(out / f"{rank}.pt") for rank in range(WORLD)]
 
 
-def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path, monkeypatch):
-    off = _run(tmp_path, monkeypatch, STACK_OFF, stack=False)
-    on = _run(tmp_path, monkeypatch, STACK_ON, stack=True)
+@pytest.mark.parametrize("fsdp", [False, True], ids=["replicas", "fsdp2-dense"])
+def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path, monkeypatch, fsdp):
+    off = _run(tmp_path, monkeypatch, STACK_OFF, stack=False, fsdp=fsdp)
+    on = _run(tmp_path, monkeypatch, STACK_ON, stack=True, fsdp=fsdp)
     for rank in range(WORLD):
         assert len(on[rank]["losses"]) == STEPS
         assert all(torch.isfinite(torch.tensor(on[rank]["losses"] + on[rank]["norms"])))
