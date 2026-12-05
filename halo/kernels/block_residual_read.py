@@ -1,4 +1,4 @@
-"""Inkling 2's block attention residual and message read for one to four queries as one Triton program per token.
+"""Inkling 2's block attention residual for one to four queries as one Triton program per token.
 The forward reads a token's stacked states in two passes (norm sums and query dots, then the weighted output) and keeps
 three fp32 scalars per slot. The closed form backward reads them in two passes (gradient dots, then every gradient
 written once) and takes the query gradient from the same read, with no fp32 stack. ``HALO_INKLING2_ONE_QUERY_READ``
@@ -38,7 +38,7 @@ _NUM_WARPS = 4
 
 @functools.cache
 def one_query_read_enabled() -> bool:
-    """Whether ``HALO_INKLING2_ONE_QUERY_READ`` routes one query block reads and the message read to this kernel."""
+    """Whether ``HALO_INKLING2_ONE_QUERY_READ`` routes one query block reads to this kernel."""
     return env_flag("HALO_INKLING2_ONE_QUERY_READ", False)
 
 

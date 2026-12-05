@@ -418,7 +418,7 @@ def _fused_few_query_read(
 def _warm_few_query_reads(device: torch.device, x_dtype: torch.dtype, hidden: int, num_queries: int) -> None:
     """Compile the one-program kernels at one width and query count; one that cannot build leaves its read on the eager
     chain for the run, with the warning of :func:`_fused_few_query_read`."""
-    name = "block_residual" if num_queries == 1 else "message_residual"
+    name = "block_residual"
     try:
         warm_fused_block_residual_read_kernels(device, x_dtype, hidden, num_queries)
     except KERNEL_FAILURE as error:
@@ -433,7 +433,8 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     matmuls. On CUDA the whole chain (cat, fp32 cast, unweighted norm, both matmuls and the block softmax) is one launch
     per position with its own analytic backward; CPU and any shape the fused kernel's tiles do not hold keep the eager
     chain. With ``HALO_INKLING2_ONE_QUERY_READ`` on, a one-query read takes the one-program-per-token kernel of
-    ``halo/kernels/block_residual_read.py``, whose closed-form backward reads each position's states twice."""
+    ``halo/kernels/block_residual_read.py``, whose closed-form backward reads each position's states twice. The
+    three-query reads keep their own kernel."""
     if self.query.dim() == 1:
         read = _fused_few_query_read("block_residual", block_states, partial_block_states, self.query)
         if read is not None:
@@ -472,16 +473,12 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads. With
-    ``HALO_INKLING2_ONE_QUERY_READ`` on, the four-query read takes the kernel of ``halo/kernels/block_residual_read.py``."""
-    layer_queries = self.query[loop_layer_idx]
-    read = _fused_few_query_read("message_residual", block_states, partial_block_states, layer_queries)
-    if read is not None:
-        return read
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads. The read stays on
+    the eager chain: the one-program kernel ran it at 0.43x to 0.62x of eager on an H200."""
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
-    queries = layer_queries.float()
+    queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
@@ -896,16 +893,13 @@ _BLOCK_RESIDUAL_CLASSES = (
 
 def _block_residual_read_layouts(model) -> set[tuple]:
     """``(device, x dtype, hidden, num_queries)`` of each read ``HALO_INKLING2_ONE_QUERY_READ`` sends to the one-program
-    kernel: a one-query block residual and Mini's four-query message read. Empty with the switch off, so the default
-    run compiles nothing extra."""
+    kernel: a one-query block residual. Empty with the switch off, so the default run compiles nothing extra."""
     if not one_query_read_enabled():
         return set()
     layouts = set()
     for module in model.modules():
         if isinstance(module, _BLOCK_RESIDUAL_CLASSES) and module.query.dim() == 1:
             layouts.add((module.query.device, model.dtype, module.query.shape[-1], 1))
-        elif isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual):
-            layouts.add((module.query.device, model.dtype, module.query.shape[-1], module.query.shape[-2]))
     return layouts
 
 

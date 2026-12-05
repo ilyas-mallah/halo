@@ -1,4 +1,4 @@
-"""The routing of Inkling 2's one query block residual and Mini's message read to the one-program-per-token kernel
+"""The routing of Inkling 2's one query block residual to the one-program-per-token kernel
 (``halo/kernels/block_residual_read.py``): off unless ``HALO_INKLING2_ONE_QUERY_READ`` is on, then taken only where the
 kernel takes the tensors, and falling back to the eager chain with a warning, once per reason, where it cannot. The
 kernel's own numbers are proven under Triton's interpreter (``tests/cpu/kernels/test_inkling2_block_residual_read.py``)
@@ -94,15 +94,18 @@ def test_a_three_query_read_keeps_the_three_query_kernel(kernel, monkeypatch):
     assert kernel == [] and fused == [3]
 
 
-def test_the_message_read_takes_the_kernel_with_four_queries(kernel):
-    message = SimpleNamespace(query=torch.nn.Parameter(torch.randn(2, 4, _HIDDEN)))
+def test_the_message_read_stays_eager_with_the_switch_on(kernel):
+    message = SimpleNamespace(
+        query=torch.nn.Parameter(torch.randn(2, 4, _HIDDEN)),
+        norm=inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm(),
+    )
     states, partial = _states()
     out = family._message_attention_residual_forward(message, states, partial, 1)
-    assert kernel == [(4, _HIDDEN)]
+    assert kernel == []
     assert out.shape == (2, 5, 4, _HIDDEN)
 
 
-def test_the_message_read_is_the_eager_chain_with_the_switch_off(monkeypatch):
+def test_the_message_read_is_the_eager_chain(monkeypatch):
     monkeypatch.setattr(family, "one_query_read_enabled", lambda: False)
     message = SimpleNamespace(
         query=torch.nn.Parameter(torch.randn(2, 4, _HIDDEN)),
@@ -166,22 +169,16 @@ def test_a_warm_up_that_cannot_build_leaves_the_read_eager_with_a_warning(monkey
     monkeypatch.setattr(family, "warm_fused_block_residual_read_kernels", _fail)
     family._warn_eager_residual_read.cache_clear()
     with caplog.at_level("WARNING", logger=family.__name__):
-        family._warm_few_query_reads(torch.device("cpu"), torch.bfloat16, _HIDDEN, 4)
-    assert family._failed_reads == {"message_residual"}
+        family._warm_few_query_reads(torch.device("cpu"), torch.bfloat16, _HIDDEN, 1)
+    assert family._failed_reads == {"block_residual"}
     assert any("failed to build or launch" in record.getMessage() for record in caplog.records)
 
 
-def test_a_named_off_switch_keeps_each_read_eager(kernel, monkeypatch):
+def test_a_named_off_switch_keeps_the_read_eager(kernel, monkeypatch):
     monkeypatch.setattr(family, "is_kernel_fused", lambda name: name != "block_residual")
     states, partial = _states()
     family._block_attention_residual_forward(_module(), states, partial)
     assert kernel == []
-    message = SimpleNamespace(
-        query=torch.nn.Parameter(torch.randn(2, 4, _HIDDEN)),
-        norm=inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm(),
-    )
-    family._message_attention_residual_forward(message, states, partial, 0)
-    assert kernel == [(4, _HIDDEN)]
 
 
 def test_the_warmup_layouts_follow_the_switch(monkeypatch):

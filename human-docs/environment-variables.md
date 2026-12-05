@@ -91,7 +91,7 @@ the default.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
   - `HALO_UNFUSED_KERNELS=<names>`: Inkling 2's fused paths, by name, comma separated
     (`block_residual`, `sink_rescale` and the others the reference lists).
-  - `HALO_INKLING2_ONE_QUERY_READ=1`: Inkling 2's one-query block residual reads and Mini's message read on
+  - `HALO_INKLING2_ONE_QUERY_READ=1`: Inkling 2's one-query block residual reads on
     their own kernel, off by default.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`

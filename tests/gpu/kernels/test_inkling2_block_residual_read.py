@@ -3,13 +3,12 @@
 three gradients against the eager chain in fp64 at Inkling-2-Mini's width (2304) and at small and odd shapes, with fp32,
 bf16 and the model's mixed states (bf16 blocks over an fp32 partial state), one to four queries and zero to eight
 finished blocks; the query gradient bitwise the same on a second run; the fused read's peak memory against the eager
-chain's; and the patched forwards of ``halo/models/families/inkling2.py`` with ``HALO_INKLING2_ONE_QUERY_READ`` on."""
+chain's; and the patched forward of ``halo/models/families/inkling2.py`` with ``HALO_INKLING2_ONE_QUERY_READ`` on."""
 
 import time
 from types import SimpleNamespace
 
 import torch
-import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
 from halo.kernels.block_residual_read import fused_block_residual_read
@@ -29,7 +28,7 @@ _ZERO_REFERENCE = 1e-12
 _MEMORY_POINT = (4096, 8, _HIDDEN, 1)
 # (positions, finished blocks, hidden, queries): the partial-only softmax, a lone block, odd widths over one and two
 # tiles, the 16-slot tile, Mini's width with one query at the microbench's lengths and odd positions, three queries and
-# the message read's four.
+# the kernel's four.
 _SHAPES = (
     (7, 0, 64, 1),
     (7, 1, 64, 1),
@@ -153,9 +152,9 @@ def _peaks_no_higher_than_eager(device) -> None:
     assert scored["fused"][1] <= scored["eager"][1], "the fused read peaks higher than the eager chain"
 
 
-def _patched_forwards_take_the_kernel(device) -> None:
-    """With the switch on, the family's one-query block residual and Mini's four-query message read return the kernel's
-    values: outputs and gradients against the fp64 chain."""
+def _patched_forward_takes_the_kernel(device) -> None:
+    """With the switch on, the family's one-query block residual returns the kernel's values: output and gradients against the
+    fp64 chain."""
     config = SimpleNamespace(hidden_size=_HIDDEN, _attn_implementation="eager")
     module = Inkling2BlockAttentionResidual(config, num_queries=1).to(device)
     torch.nn.init.normal_(module.query, std=1.0)
@@ -168,14 +167,6 @@ def _patched_forwards_take_the_kernel(device) -> None:
     ref_grads = torch.autograd.grad(reference, ref_leaves, grad.double())
     assert fro_rel_err(read, reference[:, 0]) <= _FP32, "the block residual differs from the fp64 chain"
     assert fro_rel_err(got_grads[2], ref_grads[2].reshape(-1)) <= _FP32, "its query gradient differs"
-
-    message = SimpleNamespace(
-        query=torch.nn.Parameter(torch.randn(2, 4, _HIDDEN, device=device)),
-        norm=inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm().to(device),
-    )
-    got = family._message_attention_residual_forward(message, block_states, partial, 1)
-    expected = _reference(block_states, partial, message.query[1].detach())
-    assert fro_rel_err(got, expected) <= _FP32, "the message read differs from the fp64 chain"
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual_read_kernel", partial_state=False)
@@ -197,7 +188,7 @@ def run(ctx) -> dict:
     original = family.one_query_read_enabled
     family.one_query_read_enabled = lambda: True
     try:
-        record_check(checks, "patched_forwards_take_the_kernel", lambda: _patched_forwards_take_the_kernel(device))
+        record_check(checks, "patched_forward_takes_the_kernel", lambda: _patched_forward_takes_the_kernel(device))
     finally:
         family.one_query_read_enabled = original
     return {"checks": checks}
