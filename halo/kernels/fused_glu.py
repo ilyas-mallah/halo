@@ -9,11 +9,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_permute import MoEExpertBiasGather, add_expert_bias, expert_bias_grad
 
 logger = logging.getLogger(__name__)
@@ -340,6 +342,98 @@ class _FusedGLU(torch.autograd.Function):
         return *grads, gate_bias_grad, up_bias_grad, None
 
 
+def _glu_kernels_apply(t: torch.Tensor) -> bool:
+    """Whether the combine over ``t`` runs the Triton kernels, which :meth:`GluCombine.__call__` decides the same way."""
+    return t.is_cuda and fused_glu_enabled()
+
+
+def _glu_activate(
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, expert_bias: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    """``combine`` over 2-D halves with the folded ``expert_bias`` added, as the stock call picks it: the kernel pair
+    (which adds the bias itself) or the eager combine over the gathered sums."""
+    if _glu_kernels_apply(gate):
+        return _glu_forward(gate, up, combine, *expert_bias)
+    if expert_bias:
+        gate_bias, up_bias, expert_ids = expert_bias
+        gate, up = gate + gate_bias.index_select(0, expert_ids), up + up_bias.index_select(0, expert_ids)
+    return combine._eager(gate, up)
+
+
+class _FusedGLUGroupedMM(torch.autograd.Function):
+    """``grouped_mm(combine(gate, up), weight, offs)``, the activation recomputed in backward instead of saved. Stock
+    autograd keeps the combine's output for the down projection's weight gradient, one ``[rows, width]`` tensor per
+    layer; this keeps only the halves the combine's own backward needs anyway, and runs the combine's forward again
+    where the weight gradient reads it. The same kernel on the same bits, so the output and every gradient are
+    bit for bit the stock pair of Functions'. ``expert_bias`` is as for :class:`_FusedGLU`."""
+
+    @staticmethod
+    def forward(ctx, gate, up, combine, weight, offs, *expert_bias):
+        gate, up, offs = _as_rows(gate), _as_rows(up), offs.to(torch.int32)
+        ctx.save_for_backward(gate, up, weight, offs, *expert_bias)
+        ctx.combine = combine
+        return F.grouped_mm(_glu_activate(gate, up, combine, expert_bias).to(weight.dtype), weight, offs=offs)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up, weight, offs, *expert_bias = ctx.saved_tensors
+        needs_gate, needs_up, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[3]
+        needs_bias = len(expert_bias) > 0 and (ctx.needs_input_grad[5] or ctx.needs_input_grad[6])
+        needs_halves = needs_gate or needs_up or needs_bias
+        if _glu_kernels_apply(gate):
+            act = _glu_activate(gate, up, ctx.combine, tuple(expert_bias)).to(weight.dtype) if needs_weight else None
+            grad_act, grad_weight = grouped_mm_grads(act, weight, grad_out, offs, needs_halves, needs_weight)
+            del act
+            grads = (None, None)
+            if needs_halves:
+                dgate, dup = (
+                    torch.empty_like(gate, memory_format=torch.contiguous_format),
+                    torch.empty_like(up, memory_format=torch.contiguous_format),
+                )
+                _glu_backward(gate, up, grad_act.to(gate.dtype), dgate, dup, ctx.combine, *expert_bias)
+                grads = (dgate, dup)
+            bias_grads = ()
+            if expert_bias:
+                gate_bias, up_bias, expert_ids = expert_bias
+                bias_grads = (
+                    expert_bias_grad(grads[0], expert_ids, gate_bias.shape[0]) if ctx.needs_input_grad[5] else None,
+                    expert_bias_grad(grads[1], expert_ids, up_bias.shape[0]) if ctx.needs_input_grad[6] else None,
+                    None,
+                )
+            return grads[0], grads[1], None, grad_weight, None, *bias_grads
+        return _eager_backward(ctx, gate, up, weight, offs, expert_bias, grad_out, needs_weight, needs_halves)
+
+
+def _eager_backward(ctx, gate, up, weight, offs, expert_bias, grad_out, needs_weight, needs_halves):
+    """The stock eager graph rebuilt under autograd over detached halves: the combine, then the down projection's
+    gradients, each by the op the stock path runs."""
+    with torch.enable_grad():
+        leaves = [t.detach().requires_grad_(ctx.needs_input_grad[i]) for i, t in enumerate((gate, up))]
+        halves = list(leaves)
+        bias_leaves = []
+        if expert_bias:
+            gate_bias, up_bias, expert_ids = expert_bias
+            bias_leaves = [
+                gate_bias.detach().requires_grad_(ctx.needs_input_grad[5]),
+                up_bias.detach().requires_grad_(ctx.needs_input_grad[6]),
+            ]
+            halves = [
+                halves[0] + MoEExpertBiasGather.apply(bias_leaves[0], expert_ids),
+                halves[1] + MoEExpertBiasGather.apply(bias_leaves[1], expert_ids),
+            ]
+        act = ctx.combine._eager(*halves)
+        act_in = act.detach().to(weight.dtype)
+    grad_act, grad_weight = grouped_mm_grads(act_in, weight, grad_out, offs, needs_halves, needs_weight)
+    grads = [None] * len(leaves + bias_leaves)
+    wanted = [t for t in leaves + bias_leaves if t.requires_grad]
+    if needs_halves and wanted:
+        with torch.enable_grad():
+            found = iter(torch.autograd.grad(act, wanted, grad_act.to(act.dtype), allow_unused=True))
+        grads = [next(found) if t.requires_grad else None for t in leaves + bias_leaves]
+    bias_grads = (*grads[2:], None) if expert_bias else ()
+    return grads[0], grads[1], None, grad_weight, None, *bias_grads
+
+
 class _FusedPackedGLU(torch.autograd.Function):
     """Over a ``[..., 2M]`` ``[gate | up]`` output, read in place with the gradient written as one buffer, so no
     ``.contiguous()`` copies of the halves and no ``cat`` behind ``chunk``."""
@@ -404,7 +498,7 @@ class GluCombine:
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if gate.is_cuda and fused_glu_enabled():
+        if _glu_kernels_apply(gate):
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
 
@@ -418,15 +512,28 @@ class GluCombine:
     ) -> torch.Tensor:
         """``self(gate + gate_bias[expert_ids], up + up_bias[expert_ids])`` over 2-D halves, the fused kernels adding
         the biases where they run."""
-        if gate.is_cuda and fused_glu_enabled():
+        if _glu_kernels_apply(gate):
             return _FusedGLU.apply(gate, up, self, gate_bias, up_bias, expert_ids)
         return self(
             gate + MoEExpertBiasGather.apply(gate_bias, expert_ids),
             up + MoEExpertBiasGather.apply(up_bias, expert_ids),
         )
 
+    def then_grouped_mm(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        weight: torch.Tensor,
+        offs: torch.Tensor,
+        *expert_bias: torch.Tensor,
+    ) -> torch.Tensor:
+        """``grouped_mm(self(gate, up), weight, offs=offs)`` over 2-D halves, or with ``expert_bias`` the
+        ``with_expert_bias`` activation, saving the halves and not the activation: it runs again in backward, bit
+        for bit as the forward ran it."""
+        return _FusedGLUGroupedMM.apply(gate, up, self, weight, offs, *expert_bias)
+
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
-        if gate_up.is_cuda and fused_glu_enabled():
+        if _glu_kernels_apply(gate_up):
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
 

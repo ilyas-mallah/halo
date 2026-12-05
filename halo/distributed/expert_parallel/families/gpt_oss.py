@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -13,6 +15,23 @@ from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+# ``HALO_EP_RECOMPUTE_EXPERT_ACT=1`` saves the expert GLU's two halves and not its output for backward, which runs the
+# GLU again where the down projection's weight gradient reads it: bit for bit the same step, 0.527 GiB less held per
+# 1,024 tokens a rank over 24 layers. Off by default: it costs one extra GLU pass per layer.
+ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
+_announced: set[str] = set()
+
+
+def _announce_once(key: str, message: str) -> None:
+    """Rank 0 logs ``message`` once per process and ``key``: a lever that changes what the step holds is never silent."""
+    if key not in _announced:
+        _announced.add(key)
+        if is_global_main_process():
+            logger.warning(message)
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -21,6 +40,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     SUPPORTS_BIAS_BALANCING = True
 
+    _recompute_expert_act = False
+
     _ROUTER_ATTR = "router"
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
@@ -28,6 +49,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         are attributes, since a substituted default corrupts every expert's clamp."""
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
         self._fold_expert_bias = env_flag("HALO_EP_FOLD_EXPERT_BIAS", False)
+        self._recompute_expert_act = env_flag(ENV_RECOMPUTE_EXPERT_ACT, False)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
@@ -151,6 +173,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate_bias = self._folded_expert_bias(gate_attr, output_dtype)
         up_bias = self._folded_expert_bias(up_attr, output_dtype)
+        if self._recompute_expert_act and self._recompute_expert_act_applies():
+            return self._grouped_expert_ffn_recompute_act(
+                sorted_tokens, offs, sorted_expert_ids, output_dtype, gate_attr, up_attr, gate_bias, up_bias
+            )
         if gate_bias is not None and up_bias is not None:
             gated = self._gptoss_glu.with_expert_bias(
                 self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype),
@@ -168,6 +194,55 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
 
+    def _recompute_expert_act_applies(self) -> bool:
+        """Whether the down projection is the plain bf16 grouped GEMM the recompute wraps: not under a low precision
+        compute, an adapter on ``down_proj`` or a frozen quantized bank, which each add their own saved tensors."""
+        lowp = self._lowp
+        reason = None
+        if lowp is not None and lowp.enabled:
+            reason = "a low precision expert compute"
+        elif self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs:
+            reason = "an expert adapter on down_proj"
+        elif self.frozen_expert_banks():
+            reason = "frozen quantized expert banks"
+        if reason is not None:
+            _announce_once(
+                f"off:{reason}", f"{ENV_RECOMPUTE_EXPERT_ACT}=1 has no effect on this layer: it runs {reason}."
+            )
+            return False
+        _announce_once(
+            "on",
+            f"{ENV_RECOMPUTE_EXPERT_ACT}=1: the expert GLU output is recomputed in backward, not saved "
+            f"(bit for bit the same step, one extra GLU pass per layer).",
+        )
+        return True
+
+    def _grouped_expert_ffn_recompute_act(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+        gate_attr: str,
+        up_attr: str,
+        gate_bias: torch.Tensor | None,
+        up_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """:meth:`_grouped_expert_ffn` with the GLU and the down projection one Function that saves the GLU's halves,
+        the biases added where the stock path adds them."""
+        gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+        up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+        folded = ()
+        if gate_bias is not None and up_bias is not None:
+            folded = (gate_bias, up_bias, sorted_expert_ids)
+        else:
+            gate = self._add_expert_bias(gate, gate_attr, sorted_expert_ids)
+            up = self._add_expert_bias(up, up_attr, sorted_expert_ids)
+        down = self._gptoss_glu.then_grouped_mm(gate, up, self.down_proj.to(output_dtype), offs, *folded)
+        if self._unpermute_bias(output_dtype) is not None:
+            return down
+        return self._add_expert_bias(down, "down_proj", sorted_expert_ids)
+
     def _folded_expert_bias(self, weight_attr: str, dtype: torch.dtype) -> torch.Tensor | None:
         """The bias of ``weight_attr`` under ``HALO_EP_FOLD_EXPERT_BIAS`` when it has the projection's ``dtype``, the
         one the kernels round the sum to; else None, and the projection adds its bias itself."""
@@ -180,7 +255,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
     ) -> torch.Tensor:
-        out = self._expert_proj(x, weight_attr, offs, out_dtype)
+        return self._add_expert_bias(self._expert_proj(x, weight_attr, offs, out_dtype), weight_attr, eids)
+
+    def _add_expert_bias(self, out: torch.Tensor, weight_attr: str, eids: torch.Tensor) -> torch.Tensor:
         bias = getattr(self, f"{weight_attr}_bias", None)
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
