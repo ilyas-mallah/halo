@@ -832,12 +832,25 @@ def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
     assert table["input_ids"].combine_chunks().values.to_numpy().tolist() == stock
 
 
+def _class_points(bit: int) -> np.ndarray:
+    """The code points of one class bit, scanned over the whole range."""
+    points = np.arange(0x110000, dtype=np.uint32)
+    points = points[(points < 0xD800) | (points >= 0xE000)]
+    found = [
+        points[begin:end]
+        for begin, end in native_bpe_classes._spans(
+            native_bpe_classes.CLASSES[bit] + "+", native_bpe_classes._text(points)
+        )
+    ]
+    return np.concatenate(found) if found else np.zeros(0, np.uint32)
+
+
 def test_the_class_table_is_the_one_a_whole_range_scan_gives():
     """The union scan covers every class, so its table is the table six scans of the whole range give."""
     union = native_bpe_classes.build_classes()
     direct = np.zeros(0x110000, dtype=np.uint8)
     for bit in range(len(native_bpe_classes.CLASSES)):
-        direct[native_bpe_classes._class_points(bit)] |= 1 << bit
+        direct[_class_points(bit)] |= 1 << bit
     direct[native_bpe_classes._nfc_stop_points()] |= native_bpe_classes.NFC_STOP_BIT
     assert np.array_equal(union, direct)
 

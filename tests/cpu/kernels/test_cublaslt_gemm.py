@@ -46,7 +46,7 @@ def test_a_missing_library_is_a_typed_refusal_not_a_crash(monkeypatch):
     assert cublaslt_gemm.available() is False
     assert cublaslt_gemm.version() is None
     with pytest.raises(cublaslt_gemm.CublasLtMissing):
-        cublaslt_gemm.enumerate_candidates(_call(), 1024 * 1024)
+        cublaslt_gemm.prepare(_call(), tuple(range(1, cublaslt_gemm.ALGO_WORDS + 1)))
 
 
 def test_a_failed_status_raises_so_the_caller_can_fall_back():
@@ -81,12 +81,6 @@ def test_the_heuristic_result_matches_the_cuda13_layout():
     by_offset = {offset: name for name, offset in _field_offsets(struct).items()}
     assert by_offset[64] == "workspace_bytes"
     assert by_offset[72] == "state"
-
-
-def test_a_candidate_carries_the_words_the_run_path_replays():
-    candidate = cublaslt_gemm.Candidate(algo=(7, 0, 1, 0, 0, 0, 0, 0), workspace_bytes=0, waves=1.5)
-    assert len(candidate.algo) == cublaslt_gemm.ALGO_WORDS
-    assert candidate.waves == 1.5
 
 
 def test_every_enum_the_binding_passes_is_the_number_the_headers_spell():

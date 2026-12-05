@@ -30,11 +30,6 @@ def configure(table: PlanTable | None) -> None:
         _plan_workspace()
 
 
-def configured_table() -> PlanTable | None:
-    """The table in force, for the log line at install time."""
-    return _table
-
-
 def _plan_workspace() -> torch.Tensor | None:
     """One persistent workspace tensor, sized by the table's fingerprint: a fixed pointer is what a graph capture
     and a repeated plan both need, and the row has gigabytes of headroom for it."""
@@ -100,16 +95,6 @@ def _planned_mm(op_a: str, op_b: str, m: int, n: int, k: int, a: torch.Tensor, b
         _disabled(key, f"{op_a}{op_b} {m}x{n}x{k}", exc)
         return None
     return out
-
-
-def plan_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ weight.T`` through the table, or torch's own GEMM in a shape's stead. Biasless only, which is what
-    every Qwen3 decoder projection of this row is."""
-    flat = x.reshape(-1, weight.shape[1])
-    out = _planned_mm("N", "T", flat.shape[0], weight.shape[0], weight.shape[1], flat, weight)
-    if out is None:
-        out = flat @ weight.t()
-    return out.reshape(*x.shape[:-1], weight.shape[0])
 
 
 class _PlanLinearFunction(torch.autograd.Function):

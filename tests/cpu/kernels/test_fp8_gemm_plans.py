@@ -15,12 +15,6 @@ import torch
 
 from halo.kernels import cublaslt_gemm, gemm_plans
 from halo.kernels.lowp import fp8_gemm_plans, fp8_linear
-from tests.common.repo import load_script_module
-
-sweep = load_script_module("scripts/benchmarks/gemm_plans/sweep.py", "halo_test_fp8_gemm_plan_sweep", register=True)
-probe = load_script_module(
-    "scripts/benchmarks/gemm_plans/fp8_probe.py", "halo_test_fp8_gemm_plan_probe", register=True
-)
 
 _INCLUDE = (
     Path(sys.prefix)
@@ -252,12 +246,6 @@ def test_an_fp8_call_without_both_scales_is_refused_before_any_launch():
         cublaslt_gemm._bind_scales(None, None, _call(scale_b=0))  # type: ignore[arg-type]
 
 
-def test_an_unknown_algorithm_setting_is_named_and_the_id_is_read_only():
-    for name in ("tilee", "id"):
-        with pytest.raises(ValueError, match=name):
-            cublaslt_gemm.with_settings(tuple(range(1, 9)), **{name: 1})
-
-
 def test_the_fp8_inventory_is_one_memory_order_and_the_middle_blocks():
     counts = gemm_plans.fp8_inventory((16384,))
     assert {key.split("|")[0] for key in counts} == {"NT"}
@@ -467,82 +455,6 @@ def test_the_shipped_fp8_table_runs_on_the_card_it_was_tuned_on_and_nowhere_else
     assert not refused.usable and not refused.entries
 
 
-def test_a_candidate_is_judged_against_torch_and_against_the_exact_product():
-    tolerance = gemm_plans.FP8_NUMERIC_TOLERANCE
-    assert sweep.accepted(1e-3, 2.0e-3, 2.0e-3, tolerance)
-    assert not sweep.accepted(2 * tolerance, 2.0e-3, 2.0e-3, tolerance), "far from torch's own result"
-    assert not sweep.accepted(1e-3, 5.0e-3, 2.0e-3, tolerance), "close to torch, but worse accumulation"
-    assert sweep.accepted(1e-3, None, None, tolerance), "bf16 candidates have no exact reference"
-
-
-def test_the_fp8_sweep_inventories_are_the_fp8_ones_and_price_no_head():
-    args = sweep.argparse.Namespace(dtype=gemm_plans.FP8_DTYPE, tokens=[4096, 16384])
-    counts, priced, tokens_of = sweep.inventories(args)
-    assert priced == {} and set(counts) == set(tokens_of)
-    assert all(key.startswith("NT|") for key in counts)
-    assert sweep.step_ms(gemm_plans.FP8_DTYPE)[16384] == 1044.6
-    for key in counts:
-        assert sweep.parse_shape(key).key == key
-
-
-def test_an_fp8_operand_pair_carries_different_scales_so_a_reused_scale_is_visibly_wrong():
-    """The sweep builds E4M3 operands on a device, so the quantizer is read on the host: the second operand is 0.37 of
-    the first's magnitude and the two scales differ by about that factor."""
-    first, scale_first = sweep._quantized(torch.randn(256, 64, dtype=torch.bfloat16))
-    second, scale_second = sweep._quantized(0.37 * torch.randn(256, 64, dtype=torch.bfloat16))
-    assert first.dtype == second.dtype == torch.float8_e4m3fn
-    assert scale_first.shape == scale_second.shape == ()
-    assert scale_first != scale_second
-    assert float(first.float().abs().max()) <= 448.0
-
-
-def test_the_bringup_shapes_are_fp8_products_a_scaled_matmul_accepts():
-    for key in probe.BRINGUP_SHAPES:
-        shape = sweep.parse_shape(key)
-        assert (shape.op_a, shape.op_b) == ("N", "T")
-        assert shape.n % 16 == 0 and shape.k % 16 == 0, "torch._scaled_mm's operand alignment"
-
-
-def test_the_probes_refuse_a_host_with_no_card_instead_of_reporting_nothing(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert probe.main(["--mode", "bringup"]) == 2
-    assert probe.main(["--mode", "layers"]) == 2
-    assert probe.main(["--mode", "host"]) == 2
-    assert probe.main(["--mode", "confirm", "--shapes", "missing.json"]) == 2
-
-
-def test_the_difference_the_probe_reports_is_scale_free():
-    reference = torch.arange(1.0, 9.0)
-    assert probe.relative_difference(reference, reference) == 0.0
-    assert probe.relative_difference(1.01 * reference, reference) == pytest.approx(0.01, rel=1e-4)
-    assert probe.relative_difference(10.1 * reference, 10 * reference) == pytest.approx(0.01, rel=1e-4)
-
-
-def test_a_probe_block_chains_seven_projections_and_trains_every_weight():
-    block = probe._Block()
-    assert [tuple(p.weight.shape) for p in block.projections()] == [
-        (4096, 2560),
-        (1024, 2560),
-        (1024, 2560),
-        (2560, 4096),
-        (9728, 2560),
-        (9728, 2560),
-        (2560, 9728),
-    ]
-    x = torch.randn(8, probe.HIDDEN, requires_grad=True)
-    block(x).sum().backward()
-    assert x.grad is not None and torch.isfinite(x.grad).all()
-    assert all(p.weight.grad is not None and p.weight.grad.abs().sum() > 0 for p in block.projections())
-
-
-def test_the_selftest_reads_the_fp8_table_beside_the_bf16_one(capsys):
-    assert sweep.main(["--mode", "selftest"]) == 0
-    payload = json.loads(capsys.readouterr().out.strip()[len("S6_SELFTEST ") :])
-    assert payload["fp8_shipped_usable"] is False, "this host has no H200 to match a shipped table's fingerprint"
-    assert payload["fp8_shipped_entries"] == 0
-    assert payload["fp8_shipped_summary"].startswith("GEMM plans off")
-
-
 def test_an_fp8_table_does_not_care_what_workspace_the_environment_asks_for(tmp_path):
     """The router passes its plans a workspace of its own, so another lever's CUBLASLT_WORKSPACE_SIZE is no reason to
     drop them, unlike the bf16 path's table."""
@@ -661,7 +573,7 @@ def test_every_shipped_fp8_plan_saves_more_than_it_costs_the_host():
         pytest.skip("the shipped FP8 table is not filled yet")
     for key, body in raw["entries"].items():
         saving = body["stock_us"] - body["us"]
-        assert saving >= probe.CONFIRM_MIN_SAVING_US, f"{key} saves {saving:.1f} us a call"
+        assert saving >= 8.0, f"{key} saves {saving:.1f} us a call"
         assert body["max_rel_err"] == 0.0, f"{key} differs from torch's own result"
 
 

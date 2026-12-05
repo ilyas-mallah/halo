@@ -185,12 +185,6 @@ def plan_key(op_a: Op, op_b: Op, m: int, n: int, k: int) -> str:
     return f"{op_a}{op_b}|{m}|{n}|{k}"
 
 
-def operand_leading_dimensions(op_a: Op, op_b: Op, m: int, n: int, k: int) -> tuple[int, int, int]:
-    """A, B and D are row major: A is ``[m, k]`` under N and ``[k, m]`` under T, B ``[k, n]`` under N and
-    ``[n, k]`` under T, D always ``[m, n]``. Returns the three leading dimensions."""
-    return (k if op_a == "N" else m, n if op_b == "N" else k, n)
-
-
 def plans_enabled(environ: Mapping[str, str] | None = None, switch: str = ENABLE_ENV, default: bool = True) -> bool:
     """Whether the switch lets a table in: ``default`` when it is absent or blank, else off for ``0``, ``false``, ``no``
     and ``off`` and on for anything else."""
@@ -411,20 +405,6 @@ def fp8_inventory(
 ) -> dict[str, int]:
     """The same inventory for the FP8 products of the decoder's middle blocks, which all take one memory order."""
     return inventory(tokens_per_step, layers=layers, projections=projections, keys=_fp8_projection_keys)
-
-
-def priced_only(
-    tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
-    *,
-    projections: Sequence[Projection] = (QWEN3_4B_HEAD,),
-) -> dict[str, int]:
-    """Shapes the sweep times but the router cannot claim, so a reader sees the head's numbers without them
-    entering the row's estimate."""
-    keys: dict[str, int] = {}
-    for tokens in tokens_per_step:
-        for projection in projections:
-            keys.update(dict.fromkeys(_projection_keys(projection, tokens), 0))
-    return keys
 
 
 def tokens_per_shape(
