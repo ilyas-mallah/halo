@@ -26,7 +26,7 @@ from halo.distributed.expert_parallel.placement import (
     ExpertPlacement,
     block_totals,
     match_blocks_to_ranks,
-    place_greedily,
+    place_keeping_rows,
 )
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
@@ -417,7 +417,7 @@ class LayerFit:
 
 def fit_expert_placement(layers: list[EPMoELayerBase]) -> list[LayerFit]:
     """COLLECTIVE over every rank, at an optimizer boundary: each layer's loads are summed over the stage (replicas of
-    an expert share one table), fitted by :func:`place_greedily`, and the rank blocks of layers taken in order are
+    an expert share one table), fitted by :func:`place_keeping_rows`, and the rank blocks of layers taken in order are
     matched to ranks by the load carried so far. A layer that recorded no routing is left unplaced. Moves nothing."""
     fits: list[LayerFit] = []
     carried: dict[int, list[float]] = {}
@@ -430,7 +430,7 @@ def fit_expert_placement(layers: list[EPMoELayerBase]) -> list[LayerFit]:
         dist.all_reduce(loads, group=layer.ep_config.dp_scope_group)
         counts = tuple(loads.cpu().tolist())
         if any(counts):
-            row = place_greedily(counts, layer.ep_size)
+            row = place_keeping_rows(counts, layer.ep_size)
             row = match_blocks_to_ranks(row, counts, carried.setdefault(layer.ep_size, [0.0] * layer.ep_size))
             fits.append(LayerFit(layer, counts, row))
     return fits
