@@ -1025,9 +1025,9 @@
  "provenance": {
   "job": "",
   "measured": "one process per workspace on one GPU, median of five launches after two warmups",
-  "note": "Filled by the S6 sweep on one H200: 105 shapes timed at five workspaces, 63 kept where a cuBLASLt candidate beat torch's own heuristic by 0.5 percent inside a 2e-3 bf16 error. Every entry's max_rel_err is 0.0. Fill again with scripts/benchmarks/gemm_plans/run.sh; a table whose fingerprint does not match the card and library in the process is refused whole, and a shape it does not name runs the stock path.",
+  "note": "Filled by the S6 sweep on one H200: 105 shapes timed at five workspaces, 63 kept where a cuBLASLt candidate beat torch's own heuristic by 0.5 percent inside a 2e-3 bf16 error. Every entry's max_rel_err is 0.0. The sweep lives outside this tree; a table whose fingerprint does not match the card and library in the process is refused whole, and a shape it does not name runs the stock path.",
   "row": "qwen3-4b-sft-1gpu",
-  "sweep": "scripts/benchmarks/gemm_plans/run.sh",
+  "sweep": "the S6 sweep, outside this tree",
   "tag": "s6-gemm-plans-20261204-161754"
  },
  "schema": 1,
