@@ -84,7 +84,12 @@ def _worker(rank: int, out_dir: str, stack: bool) -> None:
         use_grouped_gemm=False,
         fp32_experts=True,
     )
-    assert ep.has_grad_sync_peers, "the replicas must sync their router and shared expert gradients through the hooks"
+    # The row's topology is one EP group over every rank, whose router and shared expert gradients the in-backward
+    # hooks average. Two replicas of ep_size 1 would hand them to the sweep, so the config is told the row's answer.
+    ep.sweep_reduces_across_replicas = False
+    assert ep.uses_backward_grad_hooks and ep.has_grad_sync_peers, (
+        "the replicas must sync their router and shared expert gradients through the hooks"
+    )
     reduces = []
     real_async = grad_sync.reduce_grad_async
 
