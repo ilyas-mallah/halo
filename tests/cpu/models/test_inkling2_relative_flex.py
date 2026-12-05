@@ -748,14 +748,23 @@ if __name__ == "__main__":
 
 
 _FORWARD_TILE = {"BLOCK_M": 64, "BLOCK_N": 128}
+# The tiny model's rows: the tile starts here, so rows of 301 tokens take it and rows of 77 and 9 do not. The warm-up's
+# short row is 259 tokens and its long one 283.
+_MIN_TOKENS = 280
 
 
 @pytest.fixture
 def forward_tiles(monkeypatch):
-    """The tiny signature measured on a device of major 9, with fresh refusals and warnings and the switch unset."""
+    """The tiny signature measured on a device of major 9 for full and windowed calls, a tile minimum of `_MIN_TOKENS`,
+    fresh refusals and warnings and the switch unset."""
     signature = _signature(_model())
     monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
-    monkeypatch.setattr(kernel, "_MEASURED_FORWARD_TILES", {(9, signature, False): _FORWARD_TILE})
+    monkeypatch.setattr(
+        kernel,
+        "_MEASURED_FORWARD_TILES",
+        {(9, signature, False): _FORWARD_TILE, (9, signature, True): _FORWARD_TILE},
+    )
+    monkeypatch.setattr(kernel, "_FORWARD_TILE_MIN_TOKENS", _MIN_TOKENS)
     monkeypatch.setattr(kernel, "_REFUSED_FORWARD_TILES", set())
     monkeypatch.setattr(kernel, "_REFUSED_KERNEL_OPTIONS", set())
     monkeypatch.setattr(kernel, "_SAID", set())
@@ -770,16 +779,20 @@ def _flex_model(dtype: torch.dtype = torch.float32):
     return model
 
 
-def _resolved(signature, windowed: bool = False, length: int = LENGTH, batch: int = 1, dtype=torch.bfloat16):
+def _resolved(signature, windowed: bool = False, length: int = _MIN_TOKENS, batch: int = 1, dtype=torch.bfloat16):
     query, key = _planes(signature, length, dtype)
     query, key = query.expand(batch, -1, -1, -1), key.expand(batch, -1, -1, -1)
     return resolve_kernel_options(query, key, signature.extent, signature.scaling, windowed)
 
 
-def test_the_switch_defaults_to_the_full_layers_and_reads_off_full_and_all(monkeypatch):
+_STOCK = kernel._PINNED_KERNEL_OPTIONS
+_TILED = {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
+
+
+def test_the_switch_defaults_to_all_and_reads_off_full_and_all(monkeypatch):
     monkeypatch.delenv(kernel.FORWARD_TILES_ENV, raising=False)
-    assert kernel.forward_tile_mode() == "full"
-    for value, mode in (("off", "off"), ("full", "full"), ("all", "all"), (" ALL ", "all"), ("", "full")):
+    assert kernel.forward_tile_mode() == "all"
+    for value, mode in (("off", "off"), ("full", "full"), ("all", "all"), (" ALL ", "all"), ("", "all")):
         monkeypatch.setenv(kernel.FORWARD_TILES_ENV, value)
         assert kernel.forward_tile_mode() == mode
 
@@ -788,7 +801,7 @@ def test_an_unknown_switch_value_keeps_the_stock_tile_and_says_so_once(monkeypat
     monkeypatch.setenv(kernel.FORWARD_TILES_ENV, "everything")
     with caplog.at_level("WARNING", logger=kernel.logger.name):
         assert [kernel.forward_tile_mode() for _ in range(3)] == ["off"] * 3
-        assert _resolved(forward_tiles) == kernel._PINNED_KERNEL_OPTIONS
+        assert _resolved(forward_tiles) == _STOCK
     assert caplog.text.count("is not one of") == 1
     assert kernel.FORWARD_TILES_ENV in caplog.text
 
@@ -798,55 +811,79 @@ def test_an_unknown_switch_value_keeps_the_stock_tile_and_says_so_once(monkeypat
 )
 def test_the_switch_picks_the_calls_that_take_the_forward_tile(monkeypatch, forward_tiles, mode, full, windowed):
     monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
-    stock = kernel._PINNED_KERNEL_OPTIONS
-    tiled = {**stock, **_FORWARD_TILE}
-    assert _resolved(forward_tiles) == (tiled if full else stock)
-    assert _resolved(forward_tiles, windowed=True) == (tiled if windowed else stock)
+    assert _resolved(forward_tiles) == (_TILED if full else _STOCK)
+    assert _resolved(forward_tiles, windowed=True) == (_TILED if windowed else _STOCK)
 
 
-def test_a_windowed_entry_of_its_own_serves_a_windowed_call_under_all_only(monkeypatch, forward_tiles):
-    own = {"BLOCK_M": 128, "BLOCK_N": 64}
-    monkeypatch.setitem(kernel._MEASURED_FORWARD_TILES, (9, forward_tiles, True), own)
-    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, "all")
-    assert _resolved(forward_tiles, windowed=True) == {**kernel._PINNED_KERNEL_OPTIONS, **own}
-    assert _resolved(forward_tiles) == {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
-    monkeypatch.setenv(kernel.FORWARD_TILES_ENV, "full")
-    assert _resolved(forward_tiles, windowed=True) == kernel._PINNED_KERNEL_OPTIONS
+def test_the_default_gives_full_and_windowed_calls_the_tile(forward_tiles):
+    assert _resolved(forward_tiles) == _TILED
+    assert _resolved(forward_tiles, windowed=True) == _TILED
+
+
+def test_a_row_under_the_minimum_keeps_the_stock_tile(forward_tiles):
+    for windowed in (False, True):
+        assert _resolved(forward_tiles, windowed, length=_MIN_TOKENS - 1) == _STOCK
+        assert _resolved(forward_tiles, windowed, length=_MIN_TOKENS) == _TILED
+        assert _resolved(forward_tiles, windowed, length=_MIN_TOKENS - 1, batch=2) == _STOCK
+
+
+def test_the_minimum_is_4096_tokens_and_the_measured_entries_cover_full_and_windowed_calls():
+    signature = kernel._WarmupCall(24, 8, 128, 1024, 0.08838834764831845)
+    assert kernel._FORWARD_TILE_MIN_TOKENS == 4096
+    table = dict(kernel._MEASURED_FORWARD_TILES)
+    assert table == {(9, signature, False): _FORWARD_TILE, (9, signature, True): _FORWARD_TILE}
+
+
+def test_the_real_table_serves_an_h200_from_4096_tokens(monkeypatch):
+    signature = kernel._WarmupCall(24, 8, 128, 1024, 0.08838834764831845)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.delenv(kernel.FORWARD_TILES_ENV, raising=False)
+    swept = kernel._MEASURED_KERNEL_OPTIONS[(9, signature)]
+    for windowed in (False, True):
+        assert _resolved(signature, windowed, length=4096) == {**swept, **_FORWARD_TILE}
+        assert _resolved(signature, windowed, length=4095) == swept
+        assert _resolved(signature, windowed, length=129, batch=2) == swept
+
+
+def test_no_option_set_carries_the_contiguous_flag(monkeypatch, forward_tiles):
+    """It is wrong on packed documents off the tile edge and on a window (error 0.39 to 0.60 measured)."""
+    for tile in (*kernel._MEASURED_FORWARD_TILES.values(), *kernel._MEASURED_KERNEL_OPTIONS.values()):
+        assert "BLOCKS_ARE_CONTIGUOUS" not in tile
+    assert "BLOCKS_ARE_CONTIGUOUS" not in kernel._PINNED_KERNEL_OPTIONS
+    for mode in ("off", "full", "all"):
+        monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
+        for windowed in (False, True):
+            assert "BLOCKS_ARE_CONTIGUOUS" not in (_resolved(forward_tiles, windowed) or {})
 
 
 def test_the_forward_tile_merges_into_the_swept_backward_tiles(monkeypatch, forward_tiles):
     monkeypatch.setitem(kernel._MEASURED_KERNEL_OPTIONS, (9, forward_tiles), _SWEPT_TILES)
     assert _resolved(forward_tiles) == {**_SWEPT_TILES, **_FORWARD_TILE}
-    assert _resolved(forward_tiles, windowed=True) == _SWEPT_TILES
+    assert _resolved(forward_tiles, windowed=True) == {**_SWEPT_TILES, **_FORWARD_TILE}
+    assert _resolved(forward_tiles, length=_MIN_TOKENS - 1) == _SWEPT_TILES
 
 
-@pytest.mark.parametrize(("length", "batch"), [(1, 1), (5, 2), (129, 1), (200, 2), (4096, 1)])
-def test_the_forward_tile_does_not_depend_on_the_length_or_the_batch(forward_tiles, length, batch):
-    """A hidden short input, a batch of two and a long row take the one table entry."""
-    assert _resolved(forward_tiles, length=length, batch=batch) == {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
+@pytest.mark.parametrize("batch", [1, 2])
+def test_the_forward_tile_does_not_depend_on_the_batch(forward_tiles, batch):
+    assert _resolved(forward_tiles, batch=batch, length=4096) == _TILED
 
 
 def test_a_fp32_query_a_cpu_and_a_refused_tile_take_no_forward_tile(monkeypatch, forward_tiles):
     assert _resolved(forward_tiles, dtype=torch.float32) is None
     monkeypatch.setattr(kernel, "_REFUSED_FORWARD_TILES", {(9, forward_tiles, False)})
-    assert _resolved(forward_tiles) == kernel._PINNED_KERNEL_OPTIONS
+    assert _resolved(forward_tiles) == _STOCK
+    assert _resolved(forward_tiles, windowed=True) == _TILED
     monkeypatch.setattr(kernel, "_REFUSED_FORWARD_TILES", set())
     monkeypatch.setattr(kernel, "_device_major", lambda device: 0)
-    assert _resolved(forward_tiles) == kernel._PINNED_KERNEL_OPTIONS
+    assert _resolved(forward_tiles) == _STOCK
 
 
 def test_a_signature_with_no_forward_tile_runs_the_stock_tile_and_says_so_once(caplog, forward_tiles):
     other = forward_tiles._replace(extent=2 * forward_tiles.extent)
     with caplog.at_level("WARNING", logger=kernel.logger.name):
-        assert [_resolved(other) for _ in range(3)] == [kernel._PINNED_KERNEL_OPTIONS] * 3
+        assert [_resolved(other) for _ in range(3)] == [_STOCK] * 3
     assert caplog.text.count("No forward tile was measured") == 1
     assert "stock forward tile" in caplog.text
-
-
-def test_the_measured_forward_tile_is_the_benched_one_and_leaves_out_the_contiguous_flag():
-    ((key, tile),) = kernel._MEASURED_FORWARD_TILES.items()
-    assert key == (9, kernel._WarmupCall(24, 8, 128, 1024, 0.08838834764831845), False)
-    assert tile == {"BLOCK_M": 64, "BLOCK_N": 128}
 
 
 def _flex_options_of_a_call(signature, *, split: bool, sliding_window: int | None, length: int, batch: int):
@@ -876,12 +913,11 @@ def _flex_options_of_a_call(signature, *, split: bool, sliding_window: int | Non
     return option
 
 
-@pytest.mark.parametrize(("length", "batch"), [(20, 1), (LENGTH, 2), (200, 2)])
+@pytest.mark.parametrize(("length", "batch"), [(20, 1), (_MIN_TOKENS - 1, 2), (_MIN_TOKENS, 1), (300, 2)])
 def test_the_option_dict_reaches_the_compiled_call_per_kind_of_call(monkeypatch, forward_tiles, length, batch):
     """A full layer, a sliding layer and the near call of a split full layer, under each value of the switch."""
-    stock = kernel._PINNED_KERNEL_OPTIONS
-    tiled = {**stock, **_FORWARD_TILE}
-    expected = {"off": (stock, stock, stock), "full": (tiled, stock, stock), "all": (tiled, tiled, tiled)}
+    tiled = {**_STOCK, **_FORWARD_TILE} if length >= _MIN_TOKENS else _STOCK
+    expected = {"off": (_STOCK,) * 3, "full": (tiled, _STOCK, _STOCK), "all": (tiled,) * 3}
     for mode, (full, sliding, near) in expected.items():
         monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
         call = {"length": length, "batch": batch}
@@ -890,83 +926,100 @@ def test_the_option_dict_reaches_the_compiled_call_per_kind_of_call(monkeypatch,
         assert _flex_options_of_a_call(forward_tiles, split=True, sliding_window=None, **call) == near
 
 
-def _record_compiles(monkeypatch, windowed: list, resolved: list, fail=None):
-    """Stand in for the warm-up's compile: it records each call's kind and the options that call would run."""
+def _record_compiles(monkeypatch, signature, lengths: list, resolved: list, fail=None):
+    """Stand in for the warm-up's compile: it records each call's length and the options that call would run."""
 
     def compile_signature(call, device, dtype, position_ids, sliding_window=None):
-        windowed.append(sliding_window is not None)
-        resolved.append(_resolved(call, windowed=sliding_window is not None))
+        lengths.append(position_ids.shape[1])
+        resolved.append(_resolved(call, windowed=sliding_window is not None, length=position_ids.shape[1]))
         if fail is not None:
             fail()
 
     monkeypatch.setattr(kernel, "_compile_signature", compile_signature)
 
 
-@pytest.mark.parametrize(
-    ("mode", "kinds"), [("off", [False] * 2), ("full", [False] * 2 + [True] * 2), ("all", [False] * 2)]
-)
-def test_the_warm_up_compiles_the_windowed_graphs_where_their_options_differ(monkeypatch, forward_tiles, mode, kinds):
+@pytest.mark.parametrize("mode", ["off", "full", "all"])
+def test_the_warm_up_compiles_one_pair_per_distinct_option_set(monkeypatch, forward_tiles, mode):
+    """A short and a long row; where the switch is off the two share the stock options and one pair compiles."""
     monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
     monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 8)
-    windowed: list = []
-    _record_compiles(monkeypatch, windowed, [])
+    lengths: list = []
+    resolved: list = []
+    _record_compiles(monkeypatch, forward_tiles, lengths, resolved)
     warm_inkling2_relative_flex_kernels(_flex_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
-    assert windowed == kinds
-    assert torch._dynamo.config.cache_size_limit == (kernel._GRAPH_LIMIT if len(kinds) > 2 else 8)
+    if mode == "off":
+        assert lengths == [259, 259] and resolved == [_STOCK, _STOCK]
+        assert torch._dynamo.config.cache_size_limit == 8
+    else:
+        assert lengths == [259, 259, 283, 283] and resolved == [_STOCK, _STOCK, _TILED, _TILED]
+        assert torch._dynamo.config.cache_size_limit == kernel._GRAPH_LIMIT
 
 
-@pytest.mark.parametrize("failure", [_out_of_resources, lambda: RuntimeError("unknown kernel option BLOCK_M")])
+_INDUCTOR_SHARED_MEMORY = "No valid triton configs. OutOfMemoryError: out of resource: shared memory, Required: 296960"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _out_of_resources,
+        lambda: _inductor_error(_INDUCTOR_SHARED_MEMORY),
+        lambda: RuntimeError("unknown kernel option BLOCK_M"),
+    ],
+    ids=["triton launch", "inductor shared memory at compile", "any other error"],
+)
 def test_a_forward_tile_the_compile_refuses_falls_back_to_the_stock_tile_loudly(
     monkeypatch, caplog, forward_tiles, failure
 ):
-    windowed: list = []
+    lengths: list = []
     resolved: list = []
-    stock = kernel._PINNED_KERNEL_OPTIONS
 
     def fail_while_tiled():
-        if resolved[-1] != stock:
+        if resolved[-1] != _STOCK:
             raise failure()
 
-    _record_compiles(monkeypatch, windowed, resolved, fail_while_tiled)
+    _record_compiles(monkeypatch, forward_tiles, lengths, resolved, fail_while_tiled)
     with caplog.at_level("WARNING", logger=kernel.logger.name):
         warm_inkling2_relative_flex_kernels(_flex_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
-    assert {(9, forward_tiles, False)} == kernel._REFUSED_FORWARD_TILES
-    assert resolved == [{**stock, **_FORWARD_TILE}, stock, stock, stock, stock]
-    assert windowed == [False] * 3 + [True] * 2
-    assert "keeps the stock forward tile" in caplog.text
+    # The short row compiles stock; the long row's full call tries the tile and is refused, then its windowed call (an
+    # entry of its own) is refused too, and both end on the stock options already compiled.
+    assert {(9, forward_tiles, False), (9, forward_tiles, True)} == kernel._REFUSED_FORWARD_TILES
+    assert resolved == [_STOCK, _STOCK, _TILED, _TILED]
+    assert lengths == [259, 259, 283, 283]
+    assert caplog.text.count("keeps the stock forward tile") == 2
     assert "BLOCK_M" in caplog.text
+    assert _resolved(forward_tiles, length=4096) == _STOCK
 
 
 def test_a_failure_the_stock_tile_shares_is_not_blamed_on_the_forward_tile(monkeypatch, forward_tiles):
     def fail_always():
         raise RuntimeError("a defect that is not the tile's")
 
-    _record_compiles(monkeypatch, [], [], fail_always)
+    _record_compiles(monkeypatch, forward_tiles, [], [], fail_always)
     with pytest.raises(RuntimeError, match="not the tile's"):
         warm_inkling2_relative_flex_kernels(_flex_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
-    assert {(9, forward_tiles, False)} == kernel._REFUSED_FORWARD_TILES
+    assert not kernel._REFUSED_FORWARD_TILES
 
 
 @pytest.mark.usefixtures("fresh_dynamo")
 @pytest.mark.parametrize("mode", ["full", "all"])
 def test_a_warmed_model_compiles_nothing_on_its_first_rows_with_the_forward_tile(monkeypatch, forward_tiles, mode):
-    """Sliding and full layers run different options under "full": both graphs are warmed, none compiles at a row."""
+    """Short and long rows run different options: both graphs are warmed, none compiles at a row."""
     monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
     model = _model(torch.bfloat16).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     rows = (
-        {"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))},
-        {"input_ids": _ids(model, 2, 77, seed=3)},
-        {"input_ids": _ids(model, 1, 9, seed=4)},
+        ({"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))}, True),
+        ({"input_ids": _ids(model, 2, 77, seed=3)}, False),
+        ({"input_ids": _ids(model, 1, 9, seed=4)}, False),
+        ({"input_ids": _ids(model, 2, 290, seed=5)}, True),
     )
     calls: list = []
     options: list = []
-    tiled = {**kernel._PINNED_KERNEL_OPTIONS, **_FORWARD_TILE}
     with kernel_on_cpu(calls, options):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-        assert len(calls) == (8 if mode == "full" else 4)
+        assert len(calls) == 8
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
-            for row in rows:
+            for row, long in rows:
                 for train in (True, False):
                     calls.clear()
                     options.clear()
@@ -975,5 +1028,5 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows_with_the_forward_tile
                     if train:
                         logits.float().square().mean().backward()
                     assert len(calls) == _layer_calls(model)
-                    assert tiled in options
-                    assert (kernel._PINNED_KERNEL_OPTIONS in options) == (mode == "full")
+                    assert (_TILED in options) == long
+                    assert (_STOCK in options) == (not long or mode == "full")
