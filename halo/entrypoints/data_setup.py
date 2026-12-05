@@ -365,7 +365,7 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
     image run that still trains one, a batch holding no image is refused where the reduces could not pair. Under an
     adapter wrap the refusal waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist
     yet."""
-    if not is_vlm:
+    if not is_vlm and model is not None:
         # The verdict is agreed across ranks: no rank's batch will carry media, which HALO_SKIP_PRESENCE_AGREEMENT reads.
         mark_text_only_run(model)
     if args.min_pixels is not None or args.max_pixels is not None:
