@@ -110,21 +110,24 @@ def test_the_fused_scan_equals_upstreams(device: torch.device, stock_scan) -> No
     seam a live block would, so the comparison runs on the geometry's own generated operands."""
     generator = torch.Generator(device=device).manual_seed(_SEED)
 
-    def leaf(*dims):
-        return (0.25 * torch.randn(*dims, device=device, generator=generator, dtype=torch.float32)).requires_grad_()
+    def draw(*dims):
+        return 0.25 * torch.randn(*dims, device=device, generator=generator, dtype=torch.float32)
 
     heads, head_dim, groups, state = 64, 64, 8, 128
+    # Drawn once, so both sides run on the same operands. A is negative: a positive A grows the state past fp32.
+    operands = {
+        "hidden_states": draw(1, _ROW_TOKENS, heads, head_dim),
+        "dt": draw(1, _ROW_TOKENS, heads),
+        "B": draw(1, _ROW_TOKENS, groups, state),
+        "C": draw(1, _ROW_TOKENS, groups, state),
+        "A": -(torch.rand(heads, device=device, generator=generator) + 0.25),
+        "D": draw(heads),
+    }
+    dt_bias = draw(heads)
     results = []
     for function in (stock_scan, nemotron_h._document_chunk_scan):
-        inputs = {
-            "hidden_states": leaf(1, _ROW_TOKENS, heads, head_dim),
-            "dt": leaf(1, _ROW_TOKENS, heads),
-            "B": leaf(1, _ROW_TOKENS, groups, state),
-            "C": leaf(1, _ROW_TOKENS, groups, state),
-            "A": -torch.rand(heads, device=device, generator=generator).sub_(0.25).requires_grad_(True),
-            "D": leaf(heads),
-        }
-        bias = leaf(heads)
+        inputs = {key: value.clone().requires_grad_() for key, value in operands.items()}
+        bias = dt_bias.clone().requires_grad_()
         output = function(
             **inputs,
             chunk_size=256,
