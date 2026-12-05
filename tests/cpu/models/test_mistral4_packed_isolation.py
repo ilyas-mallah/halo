@@ -157,7 +157,9 @@ def test_split_checkpoint_matches_full_layer(dtype, budget, attention_replays, g
 
 
 @pytest.mark.parametrize("split", [False, True])
-def test_compact_expert_gradients_keep_the_clipped_adamw_step(split):
+def test_compact_expert_gradients_keep_the_clipped_adamw_step(monkeypatch, split):
+    monkeypatch.setenv("HALO_BF16_REMAINDER_MASTER", "0")  # the compact path is for fp32 masters
+
     class Clip(GradientClippingMixin):
         _device_mesh = None
         _fsdp_wrapped = False

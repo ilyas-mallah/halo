@@ -951,8 +951,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             return
         if any(is_remainder_master(p) for p in params):
             raise ValueError(
-                "Compact expert gradients cannot be stored for a remainder master: with HALO_BF16_REMAINDER_MASTER=1 "
-                "the expert gradients are already bf16. Unset HALO_MISTRAL_BF16_EXPERT_GRADS."
+                "Compact expert gradients cannot be stored for a remainder master: with the remainder master on "
+                "(HALO_BF16_REMAINDER_MASTER, on unless 0) the expert gradients are already bf16. Unset "
+                "HALO_MISTRAL_BF16_EXPERT_GRADS or set HALO_BF16_REMAINDER_MASTER=0."
             )
         stepped = {id(p) for group in self.param_groups for p in group["params"]}
         if not (0 < divisor <= 2**16 and divisor.bit_count() == 1) or any(
