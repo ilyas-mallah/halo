@@ -56,6 +56,8 @@ _UNSUPPORTED_MARKERS = ("CUBLAS_STATUS_NOT_SUPPORTED", "not supported")
 # Whether this run's steps replay a CUDA graph, so the cost gate does not charge a cast's CPU launches: see
 # ``set_launch_free``. Off until a trainer that installs a step graph says otherwise.
 _LAUNCH_FREE = False
+# Whether this step's projections run in bf16 because the run is warming up: see ``set_fp8_warmup``. Off by default.
+_FP8_WARMUP = False
 # The fewest channels a split call multiplies in BF16, and the granule that count rounds up to so the exact product's
 # contraction stays a multiple of eight.
 _OUTLIER_MIN_CHANNELS = 4
@@ -240,6 +242,22 @@ def set_launch_free(launch_free: bool) -> None:
 def launch_free() -> bool:
     """Whether the cost gate is pricing a replayed step, as ``set_launch_free`` last declared."""
     return _LAUNCH_FREE
+
+
+def set_fp8_warmup(active: bool) -> None:
+    """Declare whether the step the trainer is about to take runs the FP8 linears in bf16.
+
+    The first step's forward has no delayed amax history behind it, so it primes every scale from the tensor it reads,
+    which is the least safe step of a run. A run-level switch and not a per-call query: the trainer knows how many
+    steps it holds, and the step a graph captures reads the flag in Python at capture time. Off by default.
+    """
+    global _FP8_WARMUP
+    _FP8_WARMUP = active
+
+
+def fp8_warmup() -> bool:
+    """Whether the FP8 linears hold this step in bf16, as ``set_fp8_warmup`` last declared."""
+    return _FP8_WARMUP
 
 
 def _capturing() -> bool:
@@ -956,6 +974,8 @@ class FP8Linear(nn.Linear):
         weight = self.weight
         if isinstance(x, FP8Operand):
             return self._operand_forward(x)
+        if fp8_warmup():
+            return F.linear(x, weight, self.bias)
         if self.bias is not None or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
             return F.linear(x, weight, self.bias)
         flat = x.reshape(-1, weight.shape[1])
@@ -1021,7 +1041,8 @@ class FP8Linear(nn.Linear):
         row8 = operand.row
         rows, contraction = row8.shape
         if (
-            self.bias is not None
+            fp8_warmup()
+            or self.bias is not None
             or not self.fp8_backward
             or weight.dtype != torch.bfloat16
             or not weight.is_contiguous()
@@ -1138,7 +1159,13 @@ class FP8WeightGradLinear(FP8Linear):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self.weight
-        if self.bias is not None or not weight.requires_grad or weight.dtype != torch.bfloat16 or not x.is_cuda:
+        if (
+            fp8_warmup()
+            or self.bias is not None
+            or not weight.requires_grad
+            or weight.dtype != torch.bfloat16
+            or not x.is_cuda
+        ):
             return F.linear(x, weight, self.bias)
         cols, contraction = weight.shape
         flat = x.reshape(-1, contraction)

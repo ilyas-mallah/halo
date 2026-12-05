@@ -4,7 +4,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from halo.kernels.lowp import fp8_linear
+from halo.kernels.lowp import fp8_cast, fp8_linear
+from tests.common.fake_cuda import CudaLike
 
 
 def _state(x):
@@ -1066,6 +1067,63 @@ def test_a_delayed_split_is_priced_below_the_split_that_reads_its_own_operands()
     assert fp8_linear._cost_wins(3200, 2560, 4096, True, outlier_share=0.0016, outlier_delayed=True)
     assert fp8_linear._cost_wins(16384, 2560, 9728, True, outlier_share=0.0016, outlier_delayed=True)
     assert fp8_linear._cost_wins(3200, 2560, 4096, True)
+
+
+@pytest.fixture
+def warm_up(monkeypatch):
+    """A stand-in card with the warm up flag on for one test, the flag off however the test ends: it is process wide,
+    so the next test in this worker would run its projections in bf16."""
+    monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
+    monkeypatch.setattr(fp8_linear, "fused_casts", lambda like: True)
+    monkeypatch.setattr(fp8_linear, "_workspace_fits", lambda like, needed: True)
+    monkeypatch.setattr(fp8_linear, "_cost_wins", lambda *args, **kwargs: True)
+    monkeypatch.setattr(fp8_cast, "fused_casts", lambda x: False)
+    _scaled_mm.calls = []
+    fp8_linear.set_fp8_warmup(True)
+    yield _scaled_mm.calls
+    fp8_linear.set_fp8_warmup(False)
+
+
+def test_the_warm_up_step_returns_the_bf16_linear_and_reaches_no_scaled_matmul(warm_up):
+    """Step 1 has no delayed amax history to prime from, so the projection is the plain bf16 linear bit for bit; the
+    same call after the warm up takes the FP8 GEMMs."""
+    linear = nn.Linear(32, 64, bias=False).to(torch.bfloat16)
+    x = torch.randn(64, 32, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
+    plain = x.as_subclass(torch.Tensor)
+    fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
+    out = linear(x.as_subclass(CudaLike))
+    assert warm_up == []
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), F.linear(plain, linear.weight), rtol=0, atol=0)
+    fp8_linear.set_fp8_warmup(False)
+    armed = linear(x.as_subclass(CudaLike))
+    assert warm_up, "the armed step runs the FP8 GEMMs through the scaled matmul"
+    assert not torch.equal(armed.as_subclass(torch.Tensor), F.linear(plain, linear.weight))
+
+
+def test_the_warm_up_step_dequantizes_an_emitted_operand_and_reaches_no_scaled_matmul(warm_up):
+    """The operand path holds its channels in E4M3, so its bf16 step is the linear on the operand dequantized, the way a
+    projection that declines the operand runs it."""
+    linear = nn.Linear(32, 64, bias=False).to(torch.bfloat16)
+    fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
+    x = torch.randn(16, 32, generator=torch.Generator().manual_seed(6)).to(torch.bfloat16)
+    row8, transposed, deq = fp8_linear.cast(x, x.abs().amax(), extended=True)
+    operand = fp8_linear.FP8Operand(row8, transposed, deq, torch.empty_like(x))
+    out = linear(operand)
+    assert warm_up == []
+    expected = F.linear((row8.float() * deq).to(torch.bfloat16), linear.weight)
+    torch.testing.assert_close(out.float(), expected.float(), rtol=0, atol=0)
+
+
+def test_the_warm_up_fixture_leaves_the_flag_off(request):
+    """The fixture disarms it at teardown, which runs before this test's own finalizers: a test that dies with the flag
+    on arms no later projection in bf16."""
+
+    def assert_disarmed():
+        assert not fp8_linear.fp8_warmup(), "the warm up flag outlived its test"
+
+    request.addfinalizer(assert_disarmed)
+    request.getfixturevalue("warm_up")
+    assert fp8_linear.fp8_warmup(), "the fixture armed the flag"
 
 
 if __name__ == "__main__":
