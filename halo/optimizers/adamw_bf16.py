@@ -62,6 +62,8 @@ _MAX_TENSORS_PER_LAUNCH = 256
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # Set to 0 to step one tensor per launch on every GPU.
 _MULTI_TENSOR_ENV = "HALO_ADAMW_BF16_MULTI_TENSOR"
+# Hopper steps one tensor per launch unless this is 1, so the head's behaviour is the default and an A/B arm sets it.
+_HOPPER_MULTI_TENSOR_ENV = "HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR"
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -332,7 +334,10 @@ _multi_tensor_failure: Exception | None = None
 def _tensors_per_launch(device: torch.device) -> int:
     if _multi_tensor_failure is not None or os.environ.get(_MULTI_TENSOR_ENV) == "0":
         return 1
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (9, 0) and os.environ.get(_HOPPER_MULTI_TENSOR_ENV) != "1":
+        return 1
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 

@@ -150,9 +150,9 @@ def test_placement_fit_env(monkeypatch, fit, expected):
     assert placement_fit() == expected
 
 
-def test_placement_fit_defaults_to_lpt_and_refuses_an_unknown_name(monkeypatch):
+def test_placement_fit_defaults_to_greedy_and_refuses_an_unknown_name(monkeypatch):
     monkeypatch.delenv(ENV_FIT, raising=False)
-    assert placement_fit() == "lpt"
+    assert placement_fit() == "greedy"
     monkeypatch.setenv(ENV_FIT, "copies")
     with pytest.raises(ValueError, match=ENV_FIT):
         placement_fit()
@@ -184,7 +184,7 @@ def stub_all_reduce(monkeypatch):
 def test_finalize_carries_the_rank_load_through_the_layers_in_model_order(stub_all_reduce, monkeypatch):
     rng = random.Random(2)
     counts = [[float(round(1000 * x)) for x in _skew(rng, 0.8)] for _ in range(LAYERS)]
-    monkeypatch.delenv(ENV_FIT, raising=False)
+    monkeypatch.setenv(ENV_FIT, "lpt")
     layers = [_FakeLayer(c) for c in counts]
     layer_module.finalize_expert_placement(layers, None)
     carried, expected = [0.0] * EP, []
@@ -206,7 +206,7 @@ def test_finalize_with_the_greedy_fit_places_each_layer_alone(stub_all_reduce, m
 
 
 def test_two_ranks_that_hold_the_same_counts_build_the_same_tables(stub_all_reduce, monkeypatch):
-    monkeypatch.delenv(ENV_FIT, raising=False)
+    monkeypatch.setenv(ENV_FIT, "lpt")
     rng = random.Random(8)
     counts = [[float(round(1000 * x)) for x in _skew(rng, 0.9)] for _ in range(LAYERS)]
     first, second = [_FakeLayer(c) for c in counts], [_FakeLayer(list(c)) for c in counts]
@@ -230,3 +230,15 @@ def test_a_proposed_saving_of_0_70_gib_admits_4096x5_and_still_refuses_32768x1(m
     ok, predicted, limit = placement_memory_plan(4096, 5, CARD, 0, 0, EXTERNAL_AND_EXCHANGE, fused_head=True)
     assert ok and 5 * GIB < limit - predicted < 9 * GIB
     assert not placement_memory_plan(32768, 1, CARD, 0, 0, EXTERNAL_AND_EXCHANGE, fused_head=True)[0]
+
+
+def test_the_gate_credit_env_lowers_the_head_line_and_unset_leaves_it(monkeypatch):
+    from halo.distributed.expert_parallel import placement as placement_module
+
+    total = 141 * 1024**3
+    monkeypatch.delenv(placement_module.ENV_GATE_CREDIT, raising=False)
+    plain = placement_module._head_reserved_bytes(8192, total, True)
+    monkeypatch.setenv(placement_module.ENV_GATE_CREDIT, "0")
+    assert placement_module._head_reserved_bytes(8192, total, True) == plain
+    monkeypatch.setenv(placement_module.ENV_GATE_CREDIT, "0.5")
+    assert plain - placement_module._head_reserved_bytes(8192, total, True) == int(0.5 * 8 * 1024**3)

@@ -10,9 +10,14 @@ import torch.distributed as dist
 
 # Number of warm-up steps whose routing loads are gathered to fit a per layer table; 0 keeps the contiguous layout.
 ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
-# Which fit lays the table: "lpt" (default, ``place_lpt`` with the rank load carried through the layers) or "greedy"
-# (the earlier per layer ``place_greedily``, kept for an A/B on one tree).
+# Which fit lays the table: "greedy" (default on this branch, the per layer ``place_greedily`` the head ships) or "lpt"
+# (``place_lpt`` with the rank load carried through the layers), so one tree runs both arms of an A/B.
 ENV_FIT = "HALO_EP_PLACEMENT_FIT"
+# GiB per 1,024 tokens subtracted from the gate's head line (0 unless set). An A/B arm sets it where a lever has freed
+# memory the gate cannot yet price (LPT, expert activation recompute), so the gate can admit a point it refuses today.
+ENV_GATE_CREDIT = "HALO_EP_PLACEMENT_GATE_CREDIT_GIB_PER_1K"
+# "1" copies the slot table to each device once; unset or 0 copies it on every ``slot_ids`` call, as the head does.
+ENV_SLOT_CACHE = "HALO_EP_SLOT_TABLE_CACHE"
 _GIB = 1024**3
 
 
@@ -49,6 +54,7 @@ def _head_reserved_bytes(tokens: int, total: int, fused_head: bool) -> int:
     function of the point rather than a lookup of the judged one."""
     per_1k = _HEAD_GIB_PER_1K_TOKENS - (_FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS if fused_head else 0.0)
     per_1k -= _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
+    per_1k -= max(0.0, float(os.environ.get(ENV_GATE_CREDIT, "0")))
     allocated = (_HEAD_FIXED_GIB + per_1k * tokens / 1024) * _GIB
     return int(allocated) + total * _RESERVE_SHARE_PERCENT // 100
 
@@ -76,8 +82,8 @@ def placement_warmup_steps() -> int:
 
 
 def placement_fit() -> str:
-    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``lpt`` unless it says ``greedy``."""
-    fit = os.environ.get(ENV_FIT, "lpt").strip().lower()
+    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``greedy`` unless it says ``lpt``."""
+    fit = os.environ.get(ENV_FIT, "greedy").strip().lower()
     if fit not in ("lpt", "greedy"):
         raise ValueError(f"{ENV_FIT} must be 'lpt' or 'greedy', got {fit!r}")
     return fit
@@ -171,6 +177,8 @@ class ExpertPlacement:
     def slot_ids(self, ids: torch.Tensor) -> torch.Tensor:
         """The placement slots of the routed ``ids``: the one gather a layer's forward pays. The table is copied to
         each device once, not on every call (a pageable host to device copy per layer and step)."""
+        if os.environ.get(ENV_SLOT_CACHE) != "1":
+            return self._slots.to(ids.device)[ids]
         table = self._slots_on.get(ids.device)
         if table is None:
             table = self._slots_on[ids.device] = self._slots.to(ids.device)

@@ -10,7 +10,12 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import finalize_expert_placement
-from halo.distributed.expert_parallel.placement import ExpertPlacement, place_greedily, placement_memory_plan
+from halo.distributed.expert_parallel.placement import (
+    ENV_SLOT_CACHE,
+    ExpertPlacement,
+    place_greedily,
+    placement_memory_plan,
+)
 from tests.common.parallelism import single_process_ep_config
 from tests.cpu.parallelism.test_ep_vs_reference_equivalence_cpu import E, _block_inputs, _gpt_oss
 
@@ -123,7 +128,8 @@ def test_expert_placement_maps_slots_to_ids_and_back():
     assert placement.local_rows(4) == (1, 2, 4, 6)
 
 
-def test_slot_ids_copies_its_table_once_per_device():
+def test_slot_ids_copies_its_table_once_per_device(monkeypatch):
+    monkeypatch.setenv(ENV_SLOT_CACHE, "1")
     placement = ExpertPlacement((0, 3, 5, 7, 1, 2, 4, 6), 2)
     ids = torch.tensor([[1, 2], [4, 6]])
     first = placement.slot_ids(ids)
@@ -131,6 +137,14 @@ def test_slot_ids_copies_its_table_once_per_device():
     assert placement.slot_ids(ids).tolist() == first.tolist() == [[4, 5], [6, 7]]
     assert placement._slots_on[ids.device] is table and len(placement._slots_on) == 1
     assert placement.slot_ids(torch.arange(8)).tolist() == placement._slots.tolist()
+
+
+def test_slot_ids_copies_every_call_unless_the_cache_switch_is_on(monkeypatch):
+    monkeypatch.delenv(ENV_SLOT_CACHE, raising=False)
+    placement = ExpertPlacement((0, 3, 5, 7, 1, 2, 4, 6), 2)
+    ids = torch.tensor([[1, 2], [4, 6]])
+    assert placement.slot_ids(ids).tolist() == [[4, 5], [6, 7]]
+    assert placement._slots_on == {}
 
 
 @pytest.mark.parametrize("dtype", list(_DTYPE_IDS), ids=lambda d: _DTYPE_IDS[d])
