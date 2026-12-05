@@ -15,10 +15,12 @@ from transformers import NemotronHConfig, NemotronHForCausalLM
 import halo.models.gradient_checkpointing as gradient_checkpointing
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import (
+    count_unread_output_linears,
     enable_scoped_gradient_checkpointing,
     install_unread_output_linears,
     scoped_checkpoint_func,
 )
+from halo.models.gradient_checkpointing_plan import apply_checkpointing_policy
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 
 
@@ -181,25 +183,73 @@ def _tail_weights(model: NemotronHForCausalLM) -> list[torch.Tensor]:
     return [tails[layer.block_type](layer.mixer).weight for layer in model.model.layers]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_nemotron_h_trains_to_the_same_bits_with_its_block_tails_skipped(monkeypatch, dtype):
+def _nemotron_h_step(monkeypatch, dtype: torch.dtype, armed: bool, kept: frozenset[int] = frozenset()):
+    """One checkpointed training step of the tiny model, ``armed`` or with the install a no-op as before the lever.
+    Returns the loss, the gradients by name, the model, and the ``F.linear`` calls in order, named by their weight."""
     apply_nemotron_h_patches()
     ids = torch.randint(0, 128, (2, 16), generator=torch.Generator().manual_seed(5))
-    runs = {}
-    for arm, install in (("full", lambda layer: 0), ("skipping", install_unread_output_linears)):
-        monkeypatch.setattr(gradient_checkpointing, "install_unread_output_linears", install)
-        model = _nemotron_h(dtype)
+    monkeypatch.setattr(
+        gradient_checkpointing,
+        "install_unread_output_linears",
+        install_unread_output_linears if armed else lambda layer: 0,
+    )
+    model = _nemotron_h(dtype)
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    apply_checkpointing_policy(model, kept)
+    names = {id(parameter): name for name, parameter in model.named_parameters()}
+    trace, real = [], F.linear
+
+    def spy(x, weight, bias=None):
+        trace.append(names.get(id(weight)))
+        return real(x, weight, bias)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(F, "linear", spy)
+        loss = model(input_ids=ids, labels=ids).loss
+        loss.backward()
+    return loss.detach(), {name: parameter.grad for name, parameter in model.named_parameters()}, model, trace
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("kept", [frozenset(), frozenset({0, 3, 4})], ids=["all_checkpointed", "plan_keeps_three"])
+def test_nemotron_h_trains_to_the_same_bits_with_its_block_tails_skipped(monkeypatch, dtype, kept):
+    full_loss, full_grads, full_model, full_trace = _nemotron_h_step(monkeypatch, dtype, armed=False, kept=kept)
+    loss, grads, model, trace = _nemotron_h_step(monkeypatch, dtype, armed=True, kept=kept)
+    assert torch.equal(full_loss, loss) and full_grads.keys() == grads.keys()
+    assert all(_same_bits(full_grads[name], grads[name]) for name in grads)
+    # A recomputed block runs its tail twice in full and once skipping, a kept block once either way.
+    tail_ids = {id(weight) for weight in _tail_weights(model)}
+    tails = [name for name, parameter in model.named_parameters() if id(parameter) in tail_ids]
+    assert len(tails) == len(model.model.layers)
+    for name in tails:
+        recomputed = int(name.split(".layers.")[1].split(".")[0]) not in kept
+        assert (full_trace.count(name), trace.count(name)) == ((2, 1) if recomputed else (1, 1))
+    assert all(layer.gradient_checkpointing == (index not in kept) for index, layer in enumerate(model.model.layers))
+    assert (count_unread_output_linears(full_model), count_unread_output_linears(model)) == (0, len(tails))
+
+
+def test_the_enable_log_counts_the_linears_that_skip_their_recompute(monkeypatch, caplog):
+    apply_nemotron_h_patches()
+    model = _nemotron_h(torch.float32)
+    with caplog.at_level("INFO", logger=gradient_checkpointing.logger.name):
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
-        tails = _tail_weights(model)
-        with monkeypatch.context() as patch:
-            counts = _count_linear_calls(patch, tails)
-            loss = model(input_ids=ids, labels=ids).loss
-            loss.backward()
-        runs[arm] = (loss.detach(), dict(model.named_parameters()), {counts[id(weight)] for weight in tails})
-    assert runs["full"][2] == {2} and runs["skipping"][2] == {1}
-    assert torch.equal(runs["full"][0], runs["skipping"][0])
-    assert runs["full"][1].keys() == runs["skipping"][1].keys()
-    assert all(_same_bits(runs["full"][1][name].grad, runs["skipping"][1][name].grad) for name in runs["full"][1])
+    assert f"{len(model.model.layers)} linears skip their recompute matmul" in caplog.text
+    caplog.clear()
+    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
+    model = _nemotron_h(torch.float32)
+    with caplog.at_level("INFO", logger=gradient_checkpointing.logger.name):
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    assert "skip their recompute" not in caplog.text
+
+
+def test_with_the_switch_off_the_step_trace_is_the_one_before_the_lever(monkeypatch):
+    monkeypatch.delenv("HALO_RECOMPUTE_DEAD_TAILS")
+    before = _nemotron_h_step(monkeypatch, torch.float32, armed=False)
+    after = _nemotron_h_step(monkeypatch, torch.float32, armed=True)
+    assert after[3] == before[3]
+    assert torch.equal(after[0], before[0])
+    assert all(_same_bits(after[1][name], before[1][name]) for name in before[1])
+    assert not any("forward" in vars(module) for module in after[2].modules())
 
 
 if __name__ == "__main__":

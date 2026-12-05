@@ -197,6 +197,10 @@ def install_unread_output_linears(layer: nn.Module) -> int:
     return installed
 
 
+def count_unread_output_linears(model: nn.Module) -> int:
+    return sum(getattr(module.forward, "__func__", None) is _forward_with_unread_output for module in model.modules())
+
+
 def install_recompute_scopes(model) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
@@ -297,8 +301,10 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
     _rescope_on_reenable(model)
+    skipping = count_unread_output_linears(model)
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
+        + (f", {skipping} linears skip their recompute matmul" if skipping else "")
     )
 
 
