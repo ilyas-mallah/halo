@@ -31,7 +31,7 @@ track: "opt-mistral"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Offline GRPO scores a ragged Mistral 4 batch in one variable-length FlashAttention 4 forward"
+title: "Packed one-forward offline GRPO scoring and a bf16 remainder-master expert step for Mistral Small 4"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
@@ -46,7 +46,14 @@ description: >-
   pipeline parallelism and RDMA paths. halo/trainers/grpo/logprob_scoring.py builds the segment markers, runs the
   backbone and gathers the completion outputs, the offline trainer routes the training policy loss through it,
   and evaluation and reference scoring keep their existing paths. Measured 5.30306x at the row's single point,
-  6144x8, with peak allocated memory down from 240.81 to 233.20 GiB.
+  6144x8, with peak allocated memory down from 240.81 to 233.20 GiB (the entry commit's pair, section 3).
+  On top of that head the branch keeps each fp32 expert master as the bf16 weight the grouped GEMM reads plus an int16
+  remainder owned by the AdamW step, which drops the per use expert cast and the fp32 expert gradient; retains the
+  last layers' attention and gate-up activations when the memory a step left free allows it; schedules the next
+  FSDP unit's all-gather and the lm_head gradient reduce earlier; launches the router and shared expert gradient
+  all-reduces asynchronously; and memoizes the parameter walk of the gradient sweep and skips the gradient presence agreement
+  on a text only run. All of these are code defaults, switchable off with the HALO_ variable of each set
+  to 0, each with a loud fallback, and none changes the arithmetic of the forward by design.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -195,27 +202,35 @@ notes: >-     # free form: anything else the judges should know
   d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6
   AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch, reconstructed from
   that run's judged point and notes rather than text the tool printed.
-  The head this branch submits is not that entry commit. Above it sit seven commits, each with its own CPU tests:
-  fused fp32 AdamW on CUDA, in two commits that run the fp32 master step through torch's fused implementation and pin
-  its rounding, and five startup cuts that prepare the offline GRPO chat render and the tokenized splits once and read
-  them back, drop the eval split and the generation pass a run without an evaluation never fires, fold the generation
-  prompt into that one render pass, set HALO_DATASET_NUM_PROC=8 on the run command, and import the generation callback
-  where it is built instead of at module scope. None of them touches the hashed kit, so this tree hashes all 74 kit
-  entries as 12fac07e1 does, 72 files identical and 2 absent from both, and a rerun of this branch reads kit_modified
-  false where the entry run's own record still says true. The base_commit is the competition commit 12fac07e1, which
-  this branch merged once; its 74 commits over db5cca3f2 change no kit file, so the section 3 pair, measured against
-  db5cca3f2, compares the same kit and the same row config.
+  The head this branch submits is not that entry commit. Above it sit two groups of commits, each with its own CPU
+  tests. The first is seven commits: fused fp32 AdamW on CUDA, in two commits that run the fp32 master step through
+  torch's fused implementation and pin its rounding, and five startup cuts that prepare the offline GRPO chat render
+  and the tokenized splits once and read them back, drop the eval split and the generation pass a run without an
+  evaluation never fires, fold the generation prompt into that one render pass, set HALO_DATASET_NUM_PROC=8 on the run
+  command, and import the generation callback where it is built instead of at module scope. The second is the stack:
+  the bf16 remainder master for the fp32 expert masters (HALO_BF16_REMAINDER_MASTER), the retention gate
+  (HALO_MISTRAL_SPLIT_CHECKPOINT_MIB, 24576 MiB), the async hook reduce (HALO_ASYNC_HOOK_REDUCE), the forward prefetch
+  (HALO_FSDP_FORWARD_PREFETCH), the lm_head own FSDP unit (HALO_LM_HEAD_OWN_FSDP_UNIT), the memoized gradient sweep
+  (HALO_MEMO_GRAD_SWEEP), the skipped presence agreement (HALO_SKIP_PRESENCE_AGREEMENT) and loud fallbacks for the
+  fused AdamW. The seven switches are the code defaults of this branch (each set to 0 restores the stock path), so the
+  run command above reaches them with no variable, and the base, which reads none of them, runs the same command
+  unchanged. Kept off by default: the native RMSNorm (HALO_MISTRAL_NATIVE_RMSNORM), HALO_SHARED_EXPERT_AFTER_ROUTED,
+  HALO_BF16_MOMENTS and HALO_FUSED_CLIP_NORM. None of the commits touches the hashed kit, so this tree hashes all 74 kit
+  entries as 12fac07e1 does and a rerun of this branch reads kit_modified false where the entry run's own record still
+  says true. The base_commit is the competition commit 12fac07e1; its 74 commits over db5cca3f2 change no kit file, so
+  the section 3 pair, measured against db5cca3f2, compares the same kit and the same row config.
   The rerun clock: the admins said the 30 minutes count the test only, per repeat, and that process startup, the torch
   launch, the one time FP8 download and the one time bf16 conversion are out of it (statements S0018 and S0019). The
   row loads the bf16 copy of the release, converted once from the FP8 download, so run.minutes counts one launch of
   the test and not that conversion.
-  Section 3 still reports the entry commit's pair because this head has not been measured. The planned re-measure
-  runs the base and this head in one job at 6144x8, three interleaved repeats a side with one discarded warm-up a
-  side, and its numbers replace the section 3 block before the cutoff, notes included. That run is also where the
-  end to end before and after comes from: today the entry pair's launch to the end of step 1 is 162.7/162.4 s, and
-  its whole launch is 652.6/254.6 s with load, tokenization and the dataset build inside the first of those and not
-  recorded apart. The CPU import trim measured here takes process startup from 8.97 s and 6823 modules to 6.19 s and
-  6579 modules, and the other four cuts have no GPU seconds recorded yet.
+  Section 3 still reports the entry commit's pair, the only recorded kit pair, because this head has no pair yet. One
+  B300 job measured the stack, and it is not a kit pair: run 20261205-092735-mistral-b300-job2-b300, three launches of
+  compare.py measure at 6144x8, the previous head twice and the stack once, one launch each. The median step over steps
+  6 to 100 was 0.6106 s for the stack against 0.7487 s and 0.7543 s for the two previous-head launches, and the peak
+  allocated memory 206.19 against 233.18 and 233.19 GiB. That stack launch also ran the native RMSNorm, which this head
+  leaves off because it is the one lever that is not bit equal to the stock forward (the launch's step 1 loss was
+  -0.11510 against -0.11589 for both previous-head launches), so this head's own step time is TODO: the block. The 3
+  repeat block of this head against the base, which gives the result block: TODO, not run yet.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
@@ -223,7 +238,10 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   win is large at this batch layout and small when a batch holds few rows. The section 3 numbers are the entry
   commit's, not this head's: they hold for the packed forward, the fused optimizer step has CPU parity evidence only,
   and four of the five startup cuts have no GPU seconds recorded, so the head's own gain is unmeasured until the
-  re-measure. The prepared copies key on the dataset and the tokenizer, so a changed dataset or another tokenizer
+  re-measure. The stack is measured by one launch with the native RMSNorm on, which this head does not run, so its
+  step time with the norm off is not measured either. The remainder master refuses expert LoRA, gradient accumulation
+  above 1 and any optimizer but AdamWBF16, and a model only resume from its bf16 half loses the remainder; the row
+  needs none of these, and HALO_BF16_REMAINDER_MASTER=0 restores the fp32 master. The prepared copies key on the dataset and the tokenizer, so a changed dataset or another tokenizer
   maps again instead of reusing them, and a launch that asks for generated eval examples without an evaluation
   prepares none. Some of what the run recorded is a range across repeats rather than a median, and load, tokenization
   and the dataset build sit inside the time to the first step, both as conditions says.

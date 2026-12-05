@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): mistral-small-4-offline-grpo-ep8
 - Best-use tracks: none
 - Team lead: @ilyas-mallah
-- Branch of the public fork that holds the final code: opt-mistral-final-r2
+- Branch of the public fork that holds the final code: opt-mistral-final-r3
 
 ## What changed and why
 
@@ -24,7 +24,12 @@ sequence lengths. On top of that head the branch runs the fp32 AdamW step throug
 rounding pinned, and cuts five startup costs of the offline GRPO launch (the chat render and tokenized splits are
 prepared once and read back, the eval split and generation pass a run without an evaluation never fires are dropped,
 the generation prompt is folded into the one render pass, eight map workers, and the generation callback is imported
-where it is built).
+where it is built). The stack then keeps each fp32 expert master as the bf16 weight the grouped GEMM reads plus an
+int16 remainder the AdamW step owns, retains the last layers' activations when the free memory allows it, schedules the
+next FSDP unit's all-gather and the lm_head gradient reduce earlier, launches the router and shared expert gradient
+all-reduces asynchronously, memoizes the gradient sweep's parameter walk and skips the presence agreement on a text only
+run. These seven switches are the code defaults of this branch: the run command below reaches them with no variable,
+the base reads none of them, and each variable set to 0 restores the stock path.
 
 ## Result
 
@@ -33,6 +38,12 @@ tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one dis
 memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
 `d44716cd`; the head this branch submits adds the fused AdamW and the startup cuts, has not been measured, and its
 numbers replace this block before the cutoff, as `submission.yaml` notes says.
+
+One B300 job measured the stack, not as a kit pair (run `20261205-092735-mistral-b300-job2-b300`, three launches of
+`compare.py measure` at 6144x8, the previous head twice and the stack once): median step over steps 6 to 100 0.6106 s
+for the stack against 0.7487 s and 0.7543 s for the previous head, peak allocated 206.19 against 233.18 and 233.19 GiB.
+That stack launch also ran the native RMSNorm, which this head leaves off, so this head's own step time is TODO: the
+block. The 3 repeat result block of this head against the base: TODO, not run yet.
 
 - seq 6k, batch 8: 1.55 to 8.23 samples/s/GPU
 
@@ -60,6 +71,8 @@ reused as they are.
 - The gain is large at this batch layout and small when a batch holds few rows.
 - The section 3 numbers are the entry commit's, not this head's: the fused optimizer step has CPU parity evidence only
   and four of the five startup cuts have no GPU seconds recorded until the re-measure.
+- The remainder master refuses expert LoRA, gradient accumulation above 1 and any optimizer but AdamWBF16 (the row needs
+  none of them; `HALO_BF16_REMAINDER_MASTER=0` restores the fp32 master).
 
 ## Acknowledgment
 
