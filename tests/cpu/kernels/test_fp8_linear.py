@@ -223,16 +223,10 @@ def test_a_replayed_run_prices_a_cast_as_kernels_and_not_as_launches(monkeypatch
         assert fp8_linear.eligible(1024, 2560, 9728, x)
         assert fp8_linear.eligible(1024, 2560, 4096, x)
         assert fp8_linear.eligible(1024, 9728, 2560, x)
-        assert not fp8_linear.eligible(1024, 2560, 1024, x), "the 1024 column kv pair misses on its GEMM rate"
+        assert not fp8_linear.eligible(1024, 2560, 1024, x), "a 1024 column projection misses on its GEMM rate"
     finally:
         fp8_linear.set_launch_free(False)
     assert not fp8_linear.launch_free() and not fp8_linear.eligible(1024, 2560, 9728, x)
-
-
-def test_narrow_projection_cost_uses_the_measured_kv_rate():
-    assert not fp8_linear._cost_wins(4096, 2560, 1024, True, use_kv_cost=True)
-    assert fp8_linear._cost_wins(16384, 2560, 1024, True, use_kv_cost=True)
-    assert not fp8_linear._cost_wins(16384, 2560, 1024, True)
 
 
 def test_a_device_without_the_scaled_matmul_is_declined():

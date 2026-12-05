@@ -19,7 +19,6 @@ from halo.kernels.lowp.spec import ATTENTION_PROJECTIONS, MLP_PROJECTIONS, OUTLI
 from halo.models.introspection.module_tree import decoder_layers
 
 GROUPS = ("off", "auto", "attention", "mlp", "all")
-KV_PROJECTIONS = ("k_proj", "v_proj")
 
 
 def _projections(module: nn.Module | None, names: Sequence[str], where: str) -> list[nn.Linear]:
@@ -39,7 +38,6 @@ def install_fp8_linears(
     *,
     fp8_backward: bool,
     include_boundary_blocks: bool = False,
-    include_kv: bool = False,
     outlier_share: float = 0.0,
     outlier_roles: Sequence[str] = OUTLIER_SPLIT_PROJECTIONS,
     exact_projections: Sequence[str] = (),
@@ -59,7 +57,7 @@ def install_fp8_linears(
     if not 0.0 <= outlier_share < 1.0:
         raise ValueError(f"The FP8 outlier share must be in [0, 1), got {outlier_share}.")
     implicit = group == "auto"
-    if group == "off" and not include_kv:
+    if group == "off":
         return 0
     decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
     layers = decoder_layers(decoder) if decoder is not None else None
@@ -68,32 +66,21 @@ def install_fp8_linears(
         if implicit:
             return 0
         raise ValueError("SFT FP8 linears require a decoder with at least one selected block.")
-    projections: dict[nn.Linear, bool] = {}
+    projections: set[nn.Linear] = set()
     split: set[nn.Linear] = set()
     try:
         for layer in selected:
-            attention = mlp = None
-            if group in ("attention", "all", "auto") or include_kv:
+            if group in ("attention", "all", "auto"):
                 attention = layer.get_submodule("self_attn")
-                if group in ("attention", "all", "auto"):
-                    names = tuple(
-                        name
-                        for name in ATTENTION_PROJECTIONS
-                        if (not include_kv or name not in KV_PROJECTIONS) and name not in exact_projections
-                    )
-                    found = _projections(attention, names, "self_attn")
-                    projections.update(dict.fromkeys(found, False))
-                    split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
-                if include_kv:
-                    kv = tuple(name for name in KV_PROJECTIONS if name not in exact_projections)
-                    found = _projections(attention, kv, "self_attn")
-                    projections.update(dict.fromkeys(found, True))
-                    split.update(linear for name, linear in zip(kv, found, strict=True) if name in outlier_roles)
+                names = tuple(name for name in ATTENTION_PROJECTIONS if name not in exact_projections)
+                found = _projections(attention, names, "self_attn")
+                projections.update(found)
+                split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
             if group in ("mlp", "all", "auto"):
                 mlp = layer.get_submodule("mlp")
                 names = tuple(name for name in MLP_PROJECTIONS if name not in exact_projections)
                 found = _projections(mlp, names, "mlp")
-                projections.update(dict.fromkeys(found, False))
+                projections.update(found)
                 split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
     except (AttributeError, TypeError):
         # Automatic selection declines a decoder whose blocks do not expose these projections, and a run that asked
@@ -101,11 +88,10 @@ def install_fp8_linears(
         if implicit:
             return 0
         raise
-    for linear, use_kv_cost in projections.items():
+    for linear in projections:
         FP8Linear.convert_(
             linear,
             fp8_backward=fp8_backward,
-            use_kv_cost=use_kv_cost,
             outlier_share=outlier_share if linear in split else 0.0,
         )
     return len(projections)

@@ -68,16 +68,6 @@ def test_sft_fp8_selects_compatible_decoders_by_default():
     assert SFTScriptArguments.__dataclass_fields__["sft_fp8_linears"].default == "auto"
 
 
-def test_kv_can_be_selected_without_the_other_projections():
-    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
-    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
-    assert install_fp8_linears(model, "off", fp8_backward=True, include_kv=True) == 2
-    attention = model.model.layers[1].self_attn
-    assert type(attention.k_proj) is FP8Linear and attention.k_proj.use_kv_cost
-    assert type(attention.v_proj) is FP8Linear and attention.v_proj.use_kv_cost
-    assert type(attention.q_proj) is nn.Linear
-
-
 def _declines(**overrides):
     """A run this conversion can take, with one fact changed at a time."""
     facts = {
@@ -142,14 +132,6 @@ def test_the_outlier_split_reaches_every_named_role_and_exact_projections_stay_b
             assert all(getattr(owner, name).outlier_share == 0.01 for name in names)
 
 
-def test_exact_projections_leave_kv_alone_when_it_is_selected_by_name():
-    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
-    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
-    assert install_fp8_linears(model, "off", fp8_backward=True, include_kv=True, exact_projections=("k_proj",)) == 1
-    assert type(model.model.layers[1].self_attn.k_proj) is nn.Linear
-    assert type(model.model.layers[1].self_attn.v_proj) is FP8Linear
-
-
 def _split_names(model):
     """Per block, the projections that carry a split, by name."""
     return [
@@ -181,16 +163,6 @@ def test_naming_every_role_splits_every_converted_projection_and_an_empty_list_s
     model = Qwen3ForCausalLM(config).to(torch.bfloat16)
     install_fp8_linears(model, "all", fp8_backward=True, outlier_share=0.0016, outlier_roles=())
     assert _split_names(model) == [set(), set()]
-
-
-def test_roles_apply_to_the_kv_projections_selected_by_name():
-    config = Qwen3Config(hidden_size=32, intermediate_size=64, num_hidden_layers=3, vocab_size=128)
-    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
-    install_fp8_linears(
-        model, "off", fp8_backward=True, include_kv=True, outlier_share=0.0016, outlier_roles=("k_proj",)
-    )
-    attention = model.model.layers[1].self_attn
-    assert (attention.k_proj.outlier_share, attention.v_proj.outlier_share) == (0.0016, 0.0)
 
 
 @pytest.mark.parametrize(

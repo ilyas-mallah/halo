@@ -392,12 +392,11 @@ def main():
     )
     parallelism_config = context.parallelism_config
     fp8_group = args.sft_fp8_linears
-    fp8_kv = args.sft_fp8_kv
-    if fp8_group != "off" or fp8_kv:
+    if fp8_group != "off":
         auto_fp8 = fp8_group == "auto"
         # Automatic selection is the run saying "use FP8 where this run can": it declines to BF16 where an explicit
         # request would be an error.
-        asked = not auto_fp8 or fp8_kv
+        asked = not auto_fp8
         if fp8_group not in ("auto", "attention", "mlp", "all") or args.sft_fp8_backward not in ("bf16", "fp8"):
             raise ValueError(f"Unknown SFT FP8 group or backward precision: {fp8_group!r}, {args.sft_fp8_backward!r}.")
         capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
@@ -419,7 +418,6 @@ def main():
             # projections' own gate declines on the same capability, so a config written for a Hopper GPU still trains.
             logger.warning("SFT FP8 declined. Training in BF16: %s.", "; ".join(declined))
             fp8_group = "off"
-            fp8_kv = False
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.
         args.tree_full_attention = resolve_tree_full_form(checkpoint_config, planned_attn, args.tree_full_attention)
@@ -498,20 +496,19 @@ def main():
     mark_startup_phase("weights")
     model = policy.model
     converted = 0
-    if fp8_group != "off" or fp8_kv:
+    if fp8_group != "off":
         converted = install_fp8_linears(
             model,
             fp8_group,
             fp8_backward=args.sft_fp8_backward == "fp8",
             include_boundary_blocks=args.sft_fp8_boundary_blocks,
-            include_kv=fp8_kv,
             outlier_share=args.sft_fp8_outlier_share,
             outlier_roles=args.sft_fp8_outlier_roles,
             exact_projections=args.sft_fp8_exact_projections,
         )
         if converted:
             logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)
-    if fp8_group != "off" or fp8_kv:
+    if fp8_group != "off":
         install_fp8_gemm_plans()
     # The table names Qwen3-4B's decoder shapes, so another family asks for nothing and loads as it did.
     if getattr(model.config, "model_type", None) == "qwen3":

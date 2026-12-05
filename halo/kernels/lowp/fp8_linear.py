@@ -41,9 +41,6 @@ _LAUNCH_SECONDS = 2e-6
 # The sweep's narrow projections underfill the FP8 tiles relative to its wide ones: every shape below 2048 columns lost
 # more of its FP8 advantage than its GEMM size predicts, and above it the loss is flat.
 _FULL_RATE_WIDTH = 16 * 128
-# The opt-in K/V path uses the narrowest measured width. At that width the measured GEMM gain was 1.60x at 4096 rows.
-_KV_RATE_WIDTH = 8 * 128
-_KV_FP8_FLOPS = 1.60 * _BF16_FLOPS
 # The saving a call has to clear by, above the sweep's 3 percent run to run spread.
 _COST_MARGIN = 0.10
 # torch._scaled_mm's operand alignment.
@@ -161,7 +158,6 @@ def _cost_wins(
     cols: int,
     fp8_backward: bool,
     *,
-    use_kv_cost: bool = False,
     launches_paid: bool = True,
     outlier_share: float = 0.0,
 ) -> bool:
@@ -185,9 +181,8 @@ def _cost_wins(
     padded_gradients = padded * cols
     flops = (6 if fp8_backward else 2) * rows * weights
     bf16_time = flops / _BF16_FLOPS
-    rate, full_width = (_KV_FP8_FLOPS, _KV_RATE_WIDTH) if use_kv_cost else (_FP8_FLOPS, _FULL_RATE_WIDTH)
-    width_efficiency = min(contraction, cols, full_width) / full_width
-    fp8_time = (6 if fp8_backward else 2) * padded * weights / (rate * width_efficiency)
+    width_efficiency = min(contraction, cols, _FULL_RATE_WIDTH) / _FULL_RATE_WIDTH
+    fp8_time = (6 if fp8_backward else 2) * padded * weights / (_FP8_FLOPS * width_efficiency)
     # A cast reads BF16 and writes one FP8 layout, and the weight's amax reads it once more.
     if fp8_backward:
         cast_bytes = 8 * weights + 6 * padded_inputs + 4 * padded_gradients
@@ -308,7 +303,6 @@ def eligible(
     like: torch.Tensor,
     *,
     fp8_backward: bool = True,
-    use_kv_cost: bool = False,
     pad_rows: bool = False,
     outlier_share: float = 0.0,
 ) -> bool:
@@ -323,7 +317,6 @@ def eligible(
         contraction,
         cols,
         fp8_backward,
-        use_kv_cost=use_kv_cost,
         launches_paid=not _LAUNCH_FREE,
         outlier_share=outlier_share,
     )
@@ -844,7 +837,6 @@ class FP8Linear(nn.Linear):
     """Retype an existing linear without replacing any parameters or adding checkpoint state."""
 
     fp8_backward: bool = False
-    use_kv_cost: bool = False
     # The share of the contraction a call multiplies in BF16 instead of FP8, the channels that carry the most output;
     # zero keeps every channel in FP8.
     outlier_share: float = 0.0
@@ -866,7 +858,6 @@ class FP8Linear(nn.Linear):
             cols,
             flat,
             fp8_backward=self.fp8_backward,
-            use_kv_cost=self.use_kv_cost,
             outlier_share=self.outlier_share,
             pad_rows=True,
         ):
@@ -928,12 +919,10 @@ class FP8Linear(nn.Linear):
         linear: nn.Linear,
         *,
         fp8_backward: bool,
-        use_kv_cost: bool = False,
         outlier_share: float = 0.0,
     ) -> None:
         if type(linear) is not nn.Linear or "forward" in vars(linear) or linear.bias is not None:
             raise TypeError("FP8 requires an unmodified bias free nn.Linear.")
         linear.__class__ = cls
         linear.fp8_backward = fp8_backward  # type: ignore[union-attr]
-        linear.use_kv_cost = use_kv_cost  # type: ignore[union-attr]
         linear.outlier_share = outlier_share  # type: ignore[union-attr]
