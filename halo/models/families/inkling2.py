@@ -20,6 +20,14 @@ from halo.kernels.block_residual import (
     supports_fused_block_attention_residual,
     warm_fused_block_attention_residual_kernels,
 )
+from halo.kernels.block_residual_read import (
+    KERNEL_FAILURE,
+    fused_block_residual_read,
+    one_query_read_enabled,
+    read_shape_message,
+    supports_fused_block_residual_read,
+    warm_fused_block_residual_read_kernels,
+)
 from halo.kernels.gate_input import (
     fused_message_gate_input,
     supports_fused_gate_input,
@@ -389,13 +397,54 @@ def _fuses_residual_read(
     return False
 
 
+# The reads whose one-program kernel failed to build, which keep the eager chain for the rest of the run.
+_failed_reads: set[str] = set()
+
+
+def _fused_few_query_read(
+    name: FusedKernel, block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor
+) -> torch.Tensor | None:
+    """The one-program-per-token read of ``[..., queries, hidden]`` when ``HALO_INKLING2_ONE_QUERY_READ`` is on and the
+    kernel takes these tensors; ``None`` keeps the eager chain. A CUDA read it cannot take, or a kernel that fails to
+    build or launch, warns once with the reason before the eager chain stands in, and a failed kernel is not retried."""
+    if not (one_query_read_enabled() and is_kernel_fused(name)) or name in _failed_reads:
+        return None
+    if not supports_fused_block_residual_read(block_states, partial_block_states, query):
+        if block_states.is_cuda:
+            _warn_eager_residual_read(name, str(read_shape_message(block_states, partial_block_states, query)))
+        return None
+    try:
+        return fused_block_residual_read(block_states, partial_block_states, query)
+    except KERNEL_FAILURE as error:
+        _failed_reads.add(name)
+        _warn_eager_residual_read(name, f"the kernel failed to build or launch ({type(error).__name__}: {error})")
+        return None
+
+
+def _warm_few_query_reads(device: torch.device, x_dtype: torch.dtype, hidden: int, num_queries: int) -> None:
+    """Compile the one-program kernels at one width and query count; one that cannot build leaves its read on the eager
+    chain for the run, with the warning of :func:`_fused_few_query_read`."""
+    name = "block_residual"
+    try:
+        warm_fused_block_residual_read_kernels(device, x_dtype, hidden, num_queries)
+    except KERNEL_FAILURE as error:
+        _failed_reads.add(name)
+        _warn_eager_residual_read(name, f"the kernel failed to build or launch ({type(error).__name__}: {error})")
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls. On CUDA the whole chain (cat, fp32 cast, unweighted norm, both matmuls and the block softmax) is one launch
     per position with its own analytic backward; CPU and any shape the fused kernel's tiles do not hold keep the eager
-    chain."""
+    chain. With ``HALO_INKLING2_ONE_QUERY_READ`` on, a one-query read takes the one-program-per-token kernel of
+    ``halo/kernels/block_residual_read.py``, whose closed-form backward reads each position's states twice. The
+    three-query reads keep their own kernel."""
+    if self.query.dim() == 1:
+        read = _fused_few_query_read("block_residual", block_states, partial_block_states, self.query)
+        if read is not None:
+            return read.unbind(-2)
     if _fuses_residual_read("block_residual", block_states, partial_block_states, self.query):
         return fused_block_attention_residual(block_states, partial_block_states, self.query)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
@@ -437,7 +486,8 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads. The read stays on
+    the eager chain: the one-program kernel ran it at 0.43x to 0.62x of eager on an H200."""
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -874,6 +924,24 @@ def _block_attention_residual_layouts(model) -> set[tuple]:
     }
 
 
+_BLOCK_RESIDUAL_CLASSES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+)
+
+
+def _block_residual_read_layouts(model) -> set[tuple]:
+    """``(device, x dtype, hidden, num_queries)`` of each read ``HALO_INKLING2_ONE_QUERY_READ`` sends to the one-program
+    kernel: a one-query block residual. Empty with the switch off, so the default run compiles nothing extra."""
+    if not one_query_read_enabled():
+        return set()
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, _BLOCK_RESIDUAL_CLASSES) and module.query.dim() == 1:
+            layouts.add((module.query.device, model.dtype, module.query.shape[-1], 1))
+    return layouts
+
+
 _ATTENTION_CLASSES = (
     inkling2_modeling.Inkling2SlidingAttention,
     inkling2_modeling.Inkling2FullAttention,
@@ -938,6 +1006,7 @@ def _warm_inkling2_kernels(model) -> None:
         (_gated_output_layouts, warm_fused_gated_output_kernels),
         (_residual_add_layouts, warm_fused_residual_add_kernels),
         (_block_attention_residual_layouts, warm_fused_block_attention_residual_kernels),
+        (_block_residual_read_layouts, _warm_few_query_reads),
         (_sink_rescale_layouts, warm_fused_sink_rescale_kernels),
         (_short_convolution_layouts, warm_fused_short_convolution_kernels),
         (_dynamic_short_convolution_layouts, warm_fused_dynamic_short_convolution_kernels),

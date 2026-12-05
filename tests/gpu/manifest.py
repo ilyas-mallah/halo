@@ -660,6 +660,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_inkling2_block_residual.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300
     ),
+    "kernels/test_inkling2_block_residual_read.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=600
+    ),
     "kernels/test_inkling2_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
     "kernels/test_inkling2_l2_clip.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
     "kernels/test_inkling2_softcapped_swiglu.py": TestSpec(
