@@ -1101,8 +1101,8 @@ def test_the_warm_up_step_returns_the_bf16_linear_and_reaches_no_scaled_matmul(w
 
 
 def test_the_warm_up_step_dequantizes_an_emitted_operand_and_reaches_no_scaled_matmul(warm_up):
-    """The operand path holds its channels in E4M3, so its bf16 step is the linear on the operand dequantized, the way a
-    projection that declines the operand runs it."""
+    """The operand path holds its channels in E4M3, so its bf16 step is the linear on the operand dequantized, the
+    way a projection that declines the operand runs it."""
     linear = nn.Linear(32, 64, bias=False).to(torch.bfloat16)
     fp8_linear.FP8Linear.convert_(linear, fp8_backward=True)
     x = torch.randn(16, 32, generator=torch.Generator().manual_seed(6)).to(torch.bfloat16)

@@ -11,6 +11,7 @@ from halo.config_validation import (
     present,
     reject_non_default_args,
     require_finite,
+    require_int,
     require_text,
 )
 from halo.configs.script_arguments import (
@@ -381,6 +382,13 @@ class SFTScriptArguments(
             "captured it inside the step graph."
         },
     )
+    sft_fp8_warmup_steps: int = field(
+        default=1,
+        metadata={
+            "help": "Steps run in bf16 before the FP8 linears arm: step 1 has no delayed amax history and its FP8 "
+            "forward is primed from the tensor itself; 0 arms FP8 from step 1"
+        },
+    )
     sft_fp8_exact_projections: list[str] = field(
         default_factory=list,
         metadata={"help": "Projection names (for example o_proj) that stay BF16 in every block."},
@@ -405,6 +413,8 @@ class SFTScriptArguments(
         super()._validate_fields()
         # Below one: a split that took every channel would leave nothing for the FP8 GEMM.
         require_finite(type(self).__name__, ge=0, lt=1, sft_fp8_outlier_share=self.sft_fp8_outlier_share)
+        # A warm up counts optimizer steps, so a float or a negative would stand in for one that never ends.
+        require_int(type(self).__name__, ge=0, sft_fp8_warmup_steps=self.sft_fp8_warmup_steps)
         unknown = sorted(set(self.sft_fp8_outlier_roles) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
         if unknown:
             raise ValueError(

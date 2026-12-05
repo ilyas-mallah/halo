@@ -502,6 +502,7 @@ def main():
             readahead.stop()
     mark_startup_phase("weights")
     model = policy.model
+    converted = 0
     if fp8_group != "off" or fp8_kv:
         converted = install_fp8_linears(
             model,
@@ -625,6 +626,9 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    # Only a run whose projections converted arms the warm up; every other path leaves the trainer's zero in place.
+    if converted:
+        trainer.fp8_warmup_steps = args.sft_fp8_warmup_steps
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

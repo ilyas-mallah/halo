@@ -22,6 +22,7 @@ from halo.data.collators.supervised_capacity import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.fp8_linear import set_fp8_warmup
 from halo.model_loading.liger.cross_entropy import (
     declare_folded_bf16_loss_unit_upstream_scale,
     takes_shift_labels,
@@ -206,6 +207,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
     # The SFT step reads no host value between forward and optimizer, so the step graph may capture it.
     SUPPORTS_STEP_GRAPH = True
+    # The steps this run's FP8 linears run in bf16 before they arm, set from ``sft_fp8_warmup_steps`` by the script
+    # that installs them. Zero for a run without them, and for every other trainer.
+    fp8_warmup_steps: int = 0
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -482,3 +486,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         ):
             inputs = {**inputs, "skip_logits": True}
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        """Hold the FP8 linears in bf16 for the run's first steps: step 1 has no delayed amax history, so its FP8
+        forward primes every scale from the tensor it reads."""
+        # Read at forward time in Python, so the step a graph captures sees the flag it was left with.
+        set_fp8_warmup(self.state.global_step < self.fp8_warmup_steps)
+        return super().training_step(model, inputs, num_items_in_batch)

@@ -295,5 +295,17 @@ def test_sft_refuses_an_outlier_share_that_leaves_no_fp8_channel(share):
         SFTScriptArguments(sft_fp8_outlier_share=share)
 
 
+def test_sft_warms_the_fp8_linears_up_for_one_step_by_default_and_can_turn_it_off():
+    assert SFTScriptArguments.__dataclass_fields__["sft_fp8_warmup_steps"].default == 1
+    assert SFTScriptArguments().sft_fp8_warmup_steps == 1
+    assert SFTScriptArguments(sft_fp8_warmup_steps=0).sft_fp8_warmup_steps == 0
+
+
+@pytest.mark.parametrize("steps", [-1, 1.5, True])
+def test_sft_refuses_a_warm_up_that_is_not_a_step_count(steps):
+    with pytest.raises(ValueError, match="sft_fp8_warmup_steps"):
+        SFTScriptArguments(sft_fp8_warmup_steps=steps)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
