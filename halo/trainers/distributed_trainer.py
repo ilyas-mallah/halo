@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Literal
 import torch
 import torch.nn as nn
 
+from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback, micro_batch_refusals
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
@@ -21,6 +22,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import micro_batch_tokens
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -83,6 +85,7 @@ from halo.trainers.construction.training_args_overrides import (
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
+from halo.trainers.loop.micro_batches import UnsplittableBatchError, split_batch_rows
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
@@ -218,6 +221,11 @@ class DistributedTrainerMixin(
     ROUTER_AUX_LOSS_ADDED_BY: ClassVar[Literal["model_forward", "trl_loss"] | None] = None
     # compute_loss returns the batch's own mean: HF must neither rescale it nor drop its /grad_accum division.
     LOSS_IS_OWN_MEAN: ClassVar[bool] = False
+    # compute_loss divides a token sum by ``num_items_in_batch``, so slices of a step's rows add up to the step's loss.
+    SPLITS_BATCH_ROWS: ClassVar[bool] = False
+    # Rows of a micro-batch when the step splits (0: whole), and why a run that asked for the split keeps it whole.
+    _micro_batch_rows: int = 0
+    _micro_batch_off: str | None = None
     # A trainer's way around holding a frozen reference, named by every reference warning and refusal.
     REFERENCE_ALTERNATIVES: ClassVar[ReferenceAlternatives] = PREFERENCE_REFERENCE_ALTERNATIVES
 
@@ -438,6 +446,7 @@ class DistributedTrainerMixin(
         reject_expert_lora_peft_conflicts(self._top_level_model(), config.expert_lora)
         self._warn_on_zeroed_lora_dropout()
         self._configure_wrapped_model()
+        self._configure_micro_batches()
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.
@@ -627,7 +636,11 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            micro_rows = self._micro_batch_row_count(inputs, num_items_in_batch)
+            if micro_rows is None:
+                loss = super().training_step(model, inputs, num_items_in_batch)
+            else:
+                loss = self._training_step_in_micro_batches(model, inputs, num_items_in_batch, micro_rows)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -641,6 +654,75 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _configure_micro_batches(self) -> None:
+        """Take the micro-batch rows the call plan's context priced; say once why a run that asked for a split keeps its
+        steps whole. Only a looped decoder's call plan gains from smaller micro-batches."""
+        plan = next(
+            (cb for cb in self.callback_handler.callbacks if isinstance(cb, GradientCheckpointingPlanCallback)), None
+        )
+        batch_rows = self.args.per_device_train_batch_size
+        if plan is None or not plan.context.num_calls or batch_rows <= 1 or micro_batch_tokens() <= 0:
+            return
+        reasons = micro_batch_refusals(self.args, self.parallelism_config, type(self))
+        if getattr(self, "aux_loss_enabled", False):
+            reasons.append("a router aux loss is added per forward")
+        if self.label_smoother is not None or self.compute_loss_func is not None:
+            reasons.append("the loss is not the model's token sum")
+        if not self.model_accepts_loss_kwargs:
+            reasons.append("the model's forward takes no num_items_in_batch")
+        if reasons:
+            self._turn_micro_batches_off("; ".join(reasons))
+            return
+        rows = plan.context.max_step_tokens // self.args.max_length
+        if rows >= batch_rows:
+            return
+        self._micro_batch_rows = rows
+        if is_global_main_process():
+            logger.info(
+                f"  Micro-batches: each step's {batch_rows} rows run as slices of up to {rows} rows "
+                f"(HALO_MICRO_BATCH_TOKENS={micro_batch_tokens()}), one loss over the step's token count"
+            )
+
+    def _turn_micro_batches_off(self, reason: str) -> None:
+        self._micro_batch_off = reason
+        if is_global_main_process():
+            logger.warning(f"Micro-batch split off for the run, each step runs whole: {reason}.")
+
+    def _micro_batch_row_count(self, inputs, num_items_in_batch) -> int | None:
+        """Rows of this step's micro-batches, or None to run the step whole (one row, or rows inside the plan's)."""
+        if not self._micro_batch_rows or self._micro_batch_off is not None:
+            return None
+        input_ids = inputs.get("input_ids")
+        if (
+            not isinstance(input_ids, torch.Tensor)
+            or input_ids.dim() != 2
+            or input_ids.shape[0] <= self._micro_batch_rows
+        ):
+            return None
+        if num_items_in_batch is None:
+            self._turn_micro_batches_off("the step carries no token count (num_items_in_batch)")
+            return None
+        return self._micro_batch_rows
+
+    def _training_step_in_micro_batches(self, model, inputs, num_items_in_batch, rows: int):
+        """One optimizer step as consecutive slices of ``rows`` rows, each backward under the step's whole token count:
+        the summed loss and gradient are the whole step's up to float summation order."""
+        try:
+            slices = split_batch_rows(inputs, rows)
+        except UnsplittableBatchError as error:
+            self._turn_micro_batches_off(str(error))
+            return super().training_step(model, inputs, num_items_in_batch)
+        # A slice may hold no completion token, which only the whole batch's check should warn about.
+        self._warn_once_on_empty_labels(inputs)
+        warned, self._warned_empty_labels = self._warned_empty_labels, True
+        losses = []
+        try:
+            for part in slices:
+                losses.append(super().training_step(model, part, num_items_in_batch))
+        finally:
+            self._warned_empty_labels = warned
+        return sum(losses[1:], losses[0])
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

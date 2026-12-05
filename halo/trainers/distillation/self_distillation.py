@@ -90,6 +90,7 @@ class DistributedSelfDistillationTrainer(
     SUPPORTS_LOWP_PRECISION = False
     # Unlike the SFT parent's CP-only opt-out, the SDPG objective is its own mean on every axis.
     LOSS_IS_OWN_MEAN = True
+    SPLITS_BATCH_ROWS = False
     # Unlike its SFT base, this trainer forwards without labels and builds the CE itself.
     ROUTER_AUX_LOSS_ADDED_BY = None
     # compute_loss reads outputs.logits, so eval must not take the base's skip_logits path.
