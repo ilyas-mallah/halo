@@ -6,9 +6,27 @@ from typing import Any
 
 import torch
 
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+
 
 class UnsplittableBatchError(ValueError):
     """The batch holds an entry that does not slice by row."""
+
+
+def slice_token_weights(inputs: Mapping[str, Any], rows: int) -> list[float]:
+    """The share of the step's supervised tokens each slice of ``rows`` rows holds, in slice order: a slice's token mean
+    times its share sums to the whole step's token mean. Raises :class:`UnsplittableBatchError` on a batch without
+    labels or with no supervised token."""
+    targets = inputs.get("shift_labels")
+    if targets is None and inputs.get("labels") is not None:
+        targets = inputs["labels"][..., 1:]
+    if not isinstance(targets, torch.Tensor):
+        raise UnsplittableBatchError("the batch carries no labels to count its supervised tokens by")
+    per_row = (targets != LABEL_IGNORE_INDEX).flatten(1).sum(dim=1).tolist()
+    total = sum(per_row)
+    if total == 0:
+        raise UnsplittableBatchError("the step holds no supervised token")
+    return [sum(per_row[start : start + rows]) / total for start in range(0, len(per_row), rows)]
 
 
 def split_batch_rows(inputs: Mapping[str, Any], rows: int) -> list[dict[str, Any]]:
