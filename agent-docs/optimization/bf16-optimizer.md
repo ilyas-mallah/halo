@@ -120,6 +120,10 @@ At the default bucket size of 256 MB with 2 buckets in flight, that is about 1.5
 
 `fp32_non_ep_params` implies `fp32_grad_reduce` only for the FSDP2 reduce dtype. The EP router hooks, the deferred sweep and the TP and QLoRA sweeps read `fp32_grad_reduce` directly, so set it explicitly to cover them. Enable it for runs over many ranks or nodes. It applies only on the mixin-managed (torchrun) path. An `accelerate launch` that manages FSDP or DDP itself takes its reduce dtype from Accelerate's plugin, and the trainer warns that the knob is unapplied.
 
+### bf16 moments
+
+`HALO_BF16_MOMENTS=1` (off by default) stores both moments of every fp32 CUDA shard in bf16, 4 B per parameter fewer than fp32 moments, as DeepSeek-V3 section 3.3.3 trained. The weight and gradient stay fp32 and the update reads the moments widened to fp32. Both stores round stochastically, seeded from the parameter name and step as the bf16 path is (`sr_seed_pair`): a second moment's per-step increment `(1 - beta2) * (g^2 - v)` is under half a bf16 step of `v` whenever `g^2` is within about 2 to 4 times `v`, so rounded to nearest `v` would stop moving. A restored state dict is narrowed to bf16 again after `load_state_dict`, which casts floating state to its parameter's dtype.
+
 ## Compatibility
 
 AdamWBF16 auto-enables in every distributed trainer, under FSDP, EP, TP, CP and their combinations, on rank-local experts and per-rank DTensor shards alike.
