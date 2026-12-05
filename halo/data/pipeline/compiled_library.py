@@ -24,6 +24,16 @@ _BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on a CPU host
 _POLL_S = 0.02  # how often a build looks for a helper that failed
 _IDLE_S = 0.002  # how often it looks at the compilers when it has no helper to watch
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
+_groups: list[int] = []  # the compiler process groups a build in this process runs, so a stop ends them
+
+
+def _stop(signum, frame) -> None:
+    """A SIGTERM while a build runs kills its compilers, in their own groups, then dies the default way."""
+    for group in _groups:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _run_extras(send, extras: Callable[[Path], list[Path]], library: Path) -> None:
@@ -94,9 +104,11 @@ def build_library(
         cc = Path(os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "cc")
         objects = {path: work / f"{path.stem}.o" for path in sources}
         deadline = time.monotonic() + _BUILD_S
+        signal.signal(signal.SIGTERM, _stop)  # a stop reaches the compilers this build runs, in their own groups
         for path, target in objects.items():  # each in its own process group, so a stop also reaches cc1 and as
             command = [cc, *compile_flags, "-c", "-o", target, path]
-            running[path] = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
+            running[path] = process = Popen(command, stdout=DEVNULL, stderr=PIPE, text=True, start_new_session=True)
+            _groups.append(process.pid)
         written, made = [], None
         if extras:  # made beside the compilers
             try:
@@ -151,6 +163,7 @@ def build_library(
         for process in running.values():
             process.wait()
             process.stderr.close()
+        _groups.clear()
         shutil.rmtree(work, ignore_errors=True)
     announce(key, {"mode": "compiled", "reason": "built", "artifact": str(library)})
     return library
