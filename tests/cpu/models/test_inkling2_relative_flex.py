@@ -51,6 +51,16 @@ def patched_family():
     register_inkling2_relative_flex()
 
 
+@pytest.fixture(autouse=True)
+def dynamo_cache_limit():
+    """Dynamo's graph limit, present and as the file found it for every test: a warm-up raises it, and a
+    ``monkeypatch.setattr`` on the config module used to leave the attribute deleted for the tests after it."""
+    saved = getattr(torch._dynamo.config, "cache_size_limit", 8)
+    torch._dynamo.config.cache_size_limit = saved
+    yield
+    torch._dynamo.config.cache_size_limit = saved
+
+
 @pytest.fixture
 def fresh_dynamo():
     torch._dynamo.reset()
@@ -938,7 +948,7 @@ def _record_compiles(monkeypatch, signature, lengths: list, resolved: list, fail
 def test_the_warm_up_compiles_one_pair_per_distinct_option_set(monkeypatch, forward_tiles, mode):
     """A short and a long row; where the switch is off the two share the stock options and one pair compiles."""
     monkeypatch.setenv(kernel.FORWARD_TILES_ENV, mode)
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 8)
+    torch._dynamo.config.cache_size_limit = 8
     lengths: list = []
     resolved: list = []
     _record_compiles(monkeypatch, forward_tiles, lengths, resolved)

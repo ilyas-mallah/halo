@@ -77,7 +77,12 @@ from halo.kernels.softcapped_swiglu import (
 )
 from halo.kernels.unfused_kernels import FusedKernel, is_kernel_fused, resolve_unfused_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.families.inkling2_message_read import form_messages_in_call, shared_message_read, shares_the_read
+from halo.models.families.inkling2_message_read import (
+    form_messages_in_call,
+    link_message_layers,
+    shared_message_read,
+    shares_the_read,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -500,9 +505,21 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
 def _message_read_forward(self, block_states, partial_block_states, loop_layer_idx):
     """:func:`_message_attention_residual_forward`, or under the shared read the pass's normed stack, which each looped
     layer forms its own messages from inside its checkpoint (see ``inkling2_message_read``)."""
-    if shares_the_read(block_states):
+    if shares_the_read(self, block_states):
         return shared_message_read(self, block_states, partial_block_states)
     return _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx)
+
+
+def _linking_text_model_init(upstream):
+    """Inkling-2-Mini's text model with each looped layer linked to its message module once the model is built."""
+
+    @functools.wraps(upstream)
+    def __init__(self, *args, **kwargs):
+        upstream(self, *args, **kwargs)
+        link_message_layers(self)
+
+    __init__._links_message_layers = True
+    return __init__
 
 
 def _relative_distance_forward(upstream):
@@ -1035,6 +1052,9 @@ def apply_inkling2_patches() -> None:
         "Inkling2Loop",
         ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
     )
+    text_model = inkling2_loop_modeling.Inkling2LoopTextModel
+    if not getattr(text_model.__init__, "_links_message_layers", False):
+        text_model.__init__ = _linking_text_model_init(text_model.__init__)
     if message_residual.forward is not _message_read_forward:
         patch_layer_forward(message_residual, _message_read_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
