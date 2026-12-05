@@ -46,10 +46,6 @@ logger = logging.getLogger(__name__)
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
 
-# Moves a step's head embedding gathers onto the tail of the step before it (``hoist_embedding_gathers``). Off unless
-# ``1``, so a launch's environment picks the arm of a pair.
-EMBEDDING_GATHER_HOIST = "HALO_EMBED_GATHER_HOIST"
-
 
 class IdentityParamSet:
     """id()-based membership: FSDP2's ``param not in ignored_params`` falls back to tensor ``__eq__``
@@ -598,65 +594,6 @@ def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
     """Each ``fully_shard`` module's parameter group, once each (a multi-layer unit's layers share one)."""
     groups = (module._get_fsdp_state()._fsdp_param_group for module in fsdp2_modules(model))
     return list({id(group): group for group in groups if group is not None}.values())
-
-
-def _head_embedding_tables(model: nn.Module) -> list[nn.Module]:
-    """The embedding modules a step reads by row before any decoder layer runs: the input embedding, and the per-layer
-    one a model declares (Gemma 4's ``embed_tokens_per_layer``), whose step work is a row gather and a projection."""
-    tables: list[nn.Module] = []
-    for accessor in ("get_input_embeddings", "get_per_layer_input_embeddings"):
-        getter = getattr(model, accessor, None)
-        try:
-            table = getter() if callable(getter) else None
-        except AttributeError:
-            # Gemma 4's accessor reads ``embed_tokens_per_layer``, which a config with no per layer width never builds.
-            table = None
-        if isinstance(table, nn.Module) and not any(table is seen for seen in tables):
-            tables.append(table)
-    return tables
-
-
-def _holds_param(group: FSDPParamGroup, param: torch.Tensor) -> bool:
-    """Whether ``group`` gathers ``param``, whichever of its two forms the owner module holds right now."""
-    return any(
-        fsdp_param.sharded_param is param or getattr(fsdp_param, "_unsharded_param", None) is param
-        for fsdp_param in group.fsdp_params
-    )
-
-
-def head_embedding_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
-    """The FSDP2 group that gathers each embedding table of the step's head path. Found by the parameter, never by the
-    module that holds it: a tied table is reserved for the root group (``_tied_parameters``), so Gemma 4 gathers its
-    token table with ``lm_head`` in the root group and its per-layer table in the embedding backbone's."""
-    tables = [
-        table.weight
-        for table in _head_embedding_tables(model)
-        if isinstance(getattr(table, "weight", None), torch.Tensor)
-    ]
-    groups: dict[int, FSDPParamGroup] = {}
-    for group in fsdp2_param_groups(model):
-        if any(_holds_param(group, table) for table in tables):
-            groups.setdefault(id(group), group)
-    return list(groups.values())
-
-
-def hoist_embedding_gathers(model: nn.Module, optimizer: torch.optim.Optimizer) -> int:
-    """Issue those groups' all-gathers on every optimizer step's tail, returning how many groups are hoisted. FSDP2
-    gathers a group at its first use, which on the head path is the forward's first kernel, so the step waits for the
-    head tables' transfer with nothing in front of it. Issued from a step post-hook, that transfer is under way while
-    the step's host work runs (logging, the next batch's hand-off), and the forward's own pre-forward hook then only
-    waits for it (``FSDPParamGroup.wait_for_unshard``) instead of issuing it. The arithmetic is untouched: the gather
-    reads the shards the step it follows has already written, and it fills the copy-out buffers the run holds anyway."""
-    groups = head_embedding_param_groups(model)
-    if not groups:
-        return 0
-
-    def hoist_after_step(*_unused: object) -> None:
-        for group in groups:
-            group.unshard()
-
-    optimizer.register_step_post_hook(hoist_after_step)
-    return len(groups)
 
 
 def _holds_unsharded_grad(group: FSDPParamGroup) -> bool:

@@ -1,4 +1,4 @@
-"""The levers stacked on the Gemma entry (KH1, the embedding gather hoist, the fused norm and add chain and the dense MLP overlap)
+"""The levers stacked on the Gemma entry (KH1, the fused norm and add chain and the dense MLP overlap)
 are each behind a switch that is off unless a launch sets it, and with all four off the model load leaves transformers'
 Gemma 4 layer, the kernel warm-up registry, the module graph, the logits and the allocator conf
 as they were. The load's own entry point runs in a fresh interpreter because a patch replaces a class's forward for
@@ -7,20 +7,15 @@ every instance in the process.
 
 import ast
 import os
-import types
 
 import pytest
-import torch
 
-from halo.distributed.fsdp import EMBEDDING_GATHER_HOIST
 from halo.env import ALLOCATOR_CONF_NAMES, ALLOCATOR_GUARD_ENV, apply_expandable_segments
 from halo.models.families import gemma4
-from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.repo import REPO_ROOT, probe_findings
 
 SWITCHES = (
     ALLOCATOR_GUARD_ENV,
-    EMBEDDING_GATHER_HOIST,
     "HALO_GEMMA4_FUSED_CHAINS",
     "HALO_EP_SHARED_OVERLAP",
     "HALO_CUDA_MAX_CONNECTIONS",
@@ -104,14 +99,6 @@ def test_the_allocator_guard_writes_nothing_with_its_switch_off(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     assert apply_expandable_segments() is False
     assert not any(name in os.environ for name in ALLOCATOR_CONF_NAMES)
-
-
-def test_the_hoist_installs_no_hook_with_its_switch_off(monkeypatch):
-    monkeypatch.delenv(EMBEDDING_GATHER_HOIST, raising=False)
-    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1)
-    trainer = types.SimpleNamespace(model=torch.nn.Linear(1, 1), optimizer=optimizer)
-    DistributedTrainerMixin._install_embedding_gather_hoist(trainer)
-    assert len(optimizer._optimizer_step_post_hooks) == 0
 
 
 def test_the_model_load_reaches_the_gemma_levers_through_one_entry_point():
