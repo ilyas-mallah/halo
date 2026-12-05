@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 import pytest
+from huggingface_hub import constants
 
 import halo.model_loading.checkpoint_readahead as readahead
 from halo.model_loading.checkpoint_readahead import (
@@ -127,6 +128,7 @@ def test_a_failing_read_is_reported_by_stop_and_never_raised(tmp_path, local_ran
     monkeypatch.setattr(os, "preadv", broken)
     sweep = CheckpointReadahead(paths, 0, 1)
     sweep.start()
+    sweep._thread.join(30)
     with caplog.at_level("WARNING"):
         sweep.stop()
     assert isinstance(sweep.failure, OSError)
@@ -163,6 +165,18 @@ def test_a_hub_snapshot_in_the_cache_is_read_from_its_snapshot_directory(tmp_pat
     monkeypatch.setattr(readahead, "try_to_load_from_cache", cached)
     assert cached_weight_files("org/m", "abc") == paths
     assert asked[0] == ("org/m", "model.safetensors.index.json", "abc")
+
+
+@pytest.mark.parametrize("revision", ["a1b2c3", None])
+def test_the_real_hub_cache_layout_resolves_a_pinned_commit_and_main(tmp_path, monkeypatch, revision):
+    repo = tmp_path / "models--org--m"
+    snapshot = repo / "snapshots" / "a1b2c3"
+    snapshot.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text("a1b2c3")
+    paths = _checkpoint(snapshot, shards=2, size=1024)
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    assert cached_weight_files("org/m", revision) == paths
 
 
 def test_a_single_file_snapshot_is_read_whole(tmp_path, monkeypatch):
