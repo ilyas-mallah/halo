@@ -18,6 +18,7 @@ from datasets import Dataset, DatasetDict, concatenate_datasets
 
 from halo.data.pipeline.compiled_library import build_library, load_library, report_unavailable
 from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
+from halo.data.pipeline.direct_artifact import DirectArtifactRefused, pages_into_artifact
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
@@ -284,6 +285,7 @@ class ParquetPages:
         beside=None,
         window: int = 1,
         finish=None,
+        artifact: tuple[str, str] | None = None,
     ) -> Dataset | None:
         """Map pages in row order (:func:`_forked_map`), or return None after opening the stock dataset. Every worker
         holds whole windows of ``window`` rows, and ``finish`` turns its table into the rows the map stores. With
@@ -317,14 +319,25 @@ class ParquetPages:
             )
             run = _encode_pages(self.path, self.identity, column, optional, tuple(words), process, finish)
             extras = {**cache_key_extras, "parquet_pages": [self.path, *self.identity, column]}
+            cache_file_name = map_cache_file_name("map", run, work, desc, {}, cache_key_extras=extras)
+            if artifact is not None:  # the workers write the artifact at ``artifact``, (directory, split), themselves
+                return pages_into_artifact(
+                    run,
+                    work.to_list(),
+                    beside,
+                    artifact[0],
+                    split=artifact[1],
+                    key=cache_file_name,
+                    operation=f"map operation ({desc})",
+                )
             return coordinated_dataset_operation(
                 functools.partial(_forked_map, run, work.to_list(), beside),
                 dataset=work,
                 operation_name=f"map operation ({desc})",
                 num_proc=len(work),
-                cache_file_name=map_cache_file_name("map", run, work, desc, {}, cache_key_extras=extras),
+                cache_file_name=cache_file_name,
             )
-        except (PageError, OSError, MemoryError, pa.ArrowException) as error:
+        except (PageError, DirectArtifactRefused, OSError, MemoryError, pa.ArrowException) as error:
             if beside is None and finish is None:
                 self.stock(str(error))
             return None

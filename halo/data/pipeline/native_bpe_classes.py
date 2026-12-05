@@ -1,15 +1,23 @@
 """The class table of the native encoder: one byte of regex classes per code point, from the regex engine the
 stock split runs on, and the NFC stop bit."""
 
+import base64
 import functools
 import hashlib
+import sys
 import unicodedata
+import zlib
 from pathlib import Path
 
 import numpy as np
 import tokenizers
 from tokenizers import Regex
 from tokenizers.pre_tokenizers import Split
+
+try:  # absent until ``python -m halo.data.pipeline.native_bpe_classes`` writes it
+    from halo.data.pipeline import native_bpe_class_table as _TABLE
+except ImportError:
+    _TABLE = None
 
 # Class bits of native_bpe.c, each read from the regex engine the stock pre-tokenizer runs on.
 CLASSES = (r"\p{L}", r"\p{N}", r"\s", r"[\r\n]")
@@ -21,6 +29,12 @@ _SCAN_CHARS = 1 << 13  # the splitter costs more than it gains per char on a lon
 _SOURCE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]  # a generator edit builds a new table
 
 
+_TABLE_FILE = Path(__file__).with_name("native_bpe_class_table.py")
+# The releases whose regex engine gave the checked in table byte for byte (each built the table: 0.23.1, 0.23.2 and
+# 0.23.3 all hash to the table's digest; the lock pins 0.23.1). A later release is added once it does.
+VERIFIED_TOKENIZERS = ("0.23.1", "0.23.2", "0.23.3")
+
+
 def save_classes(library: Path) -> list[Path]:
     unicode_classes(None).tofile(saved := classes_file(library))
     return [saved]
@@ -30,9 +44,29 @@ def classes_file(library: Path) -> Path:
     return library.with_name(f"classes-{tokenizers.__version__}-{unicodedata.unidata_version}-{_SOURCE}.bin")
 
 
+@functools.lru_cache(maxsize=1)
+def static_classes() -> np.ndarray | None:
+    """The table checked in at ``native_bpe_class_table.py``, a few milliseconds from the source, when this
+    ``tokenizers`` is one of :data:`VERIFIED_TOKENIZERS`, this ``unicodedata`` is the one it was generated for and its
+    bytes hash as they did then; else None, and the table is built from them as before. A test holds the file equal to
+    :func:`build_classes`."""
+    table = _TABLE
+    if table is None:
+        return None
+    if tokenizers.__version__ not in VERIFIED_TOKENIZERS or unicodedata.unidata_version != table.UNIDATA:
+        return None
+    classes = np.frombuffer(zlib.decompress(base64.b85decode("".join(table.DATA))), dtype=np.uint8)
+    if classes.size != 0x110000 or hashlib.sha256(classes).hexdigest() != table.SHA256:
+        return None
+    return classes
+
+
 @functools.lru_cache(maxsize=2)
 def unicode_classes(library: Path | None) -> np.ndarray:
-    """Reads or builds one byte of stock regex classes per code point."""
+    """The checked in table when it is for this environment, else one byte of stock regex classes per code point,
+    read or built."""
+    if (static := static_classes()) is not None:
+        return static
     saved = classes_file(library) if library is not None else None
     if saved is not None and saved.exists():
         classes = np.fromfile(saved, dtype=np.uint8)
@@ -97,3 +131,24 @@ def _nfc_stop_points() -> np.ndarray:
         if len(parts) == 2 and not parts[0].startswith("<"):
             stop.add(int(parts[1], 16))
     return np.fromiter(stop, dtype=np.int64, count=len(stop))
+
+
+def write_table_module() -> None:
+    """Regenerates ``native_bpe_class_table.py`` from the regex engine and unicodedata of this environment."""
+    classes = build_classes()
+    packed = base64.b85encode(zlib.compress(classes.tobytes(), 9)).decode()
+    lines = [packed[i : i + 100] for i in range(0, len(packed), 100)]
+    body = "\n".join(f'    "{line}",' for line in lines)
+    _TABLE_FILE.write_text(
+        '"""The class table of native_bpe_classes.py as generated, with what it was generated for. Rewritten by\n'
+        '``python -m halo.data.pipeline.native_bpe_classes``; a test holds it equal to ``build_classes()``."""\n\n'
+        f'TOKENIZERS = "{tokenizers.__version__}"\n'
+        f'UNIDATA = "{unicodedata.unidata_version}"\n'
+        f'SHA256 = "{hashlib.sha256(classes).hexdigest()}"\n'
+        f"DATA = (\n{body}\n)\n"
+    )
+
+
+if __name__ == "__main__":
+    write_table_module()
+    sys.stdout.write(f"wrote {_TABLE_FILE}\n")

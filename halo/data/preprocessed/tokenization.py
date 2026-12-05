@@ -408,11 +408,16 @@ def tokenize_dataset(
 
 
 def tokenize_packed(
-    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str = "train"
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str = "train",
+    output_dir: str | None = None,
 ) -> Dataset | None:
     """The packed rows of a raw text split read by pages, each map worker packing the whole pack windows it holds: the
     rows the tokenize and pack stages give in turn. None leaves the split to those stages: another input or mode, or
-    a rejected row, which moves every later window."""
+    a rejected row, which moves every later window. With ``output_dir`` the map workers write the artifact there
+    themselves (:func:`halo.data.pipeline.direct_artifact.pages_into_artifact`)."""
     plain_text = config.mode == "text" and not (config.is_vlm or config.train_on_completions_only)
     if not (config.pack_sequences and plain_text and isinstance(dataset, ParquetPages)):
         return None
@@ -420,8 +425,9 @@ def tokenize_packed(
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     finish = functools.partial(pack_whole_windows, seq_length=config.max_length, strategy=config.packing_strategy)
     desc = f"tokenizing and packing {split_name}"
+    page_map = {} if output_dir is None else {"artifact": (output_dir, split_name)}
     packed = _map_split(
-        dataset, tokenizer, config, None, desc, refuse_rejected=True, window=PACK_BATCH_ROWS, finish=finish
+        dataset, tokenizer, config, None, desc, refuse_rejected=True, window=PACK_BATCH_ROWS, finish=finish, **page_map
     )
     # The pack stage's own format: the columns named, as its restore of the input's format leaves them.
     return None if packed is None else packed.with_format(columns=packed.column_names)
