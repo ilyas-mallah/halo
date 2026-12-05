@@ -501,10 +501,8 @@ def main():
             model,
             fp8_group,
             fp8_backward=args.sft_fp8_backward == "fp8",
-            include_boundary_blocks=args.sft_fp8_boundary_blocks,
             outlier_share=args.sft_fp8_outlier_share,
             outlier_roles=args.sft_fp8_outlier_roles,
-            exact_projections=args.sft_fp8_exact_projections,
         )
         if converted:
             logger.info("Using FP8 for %d decoder projections with %s backward.", converted, args.sft_fp8_backward)

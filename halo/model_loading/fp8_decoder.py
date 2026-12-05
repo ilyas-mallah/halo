@@ -37,23 +37,21 @@ def install_fp8_linears(
     group: str,
     *,
     fp8_backward: bool,
-    include_boundary_blocks: bool = False,
     outlier_share: float = 0.0,
     outlier_roles: Sequence[str] = OUTLIER_SPLIT_PROJECTIONS,
-    exact_projections: Sequence[str] = (),
 ) -> int:
-    """Retype the requested projections and return their count. The first and last blocks are opt-in.
+    """Retype the requested projections and return their count. The first and last blocks stay BF16.
 
     ``outlier_share`` is the share of each projection's contraction whose channels multiply in BF16 inside an FP8
     call, for the projections ``outlier_roles`` names; the others convert without a split.
-    ``exact_projections`` names projections that stay BF16 in every block.
     """
     if group not in GROUPS:
         raise ValueError(f"Unknown FP8 decoder projection group {group!r}.")
-    for label, names in (("exact projections", exact_projections), ("outlier roles", outlier_roles)):
-        unknown = sorted(set(names) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
-        if unknown:
-            raise ValueError(f"Unknown FP8 {label} {unknown}: choose from {ATTENTION_PROJECTIONS + MLP_PROJECTIONS}.")
+    unknown = sorted(set(outlier_roles) - {*ATTENTION_PROJECTIONS, *MLP_PROJECTIONS})
+    if unknown:
+        raise ValueError(
+            f"Unknown FP8 outlier roles {unknown}: choose from {ATTENTION_PROJECTIONS + MLP_PROJECTIONS}."
+        )
     if not 0.0 <= outlier_share < 1.0:
         raise ValueError(f"The FP8 outlier share must be in [0, 1), got {outlier_share}.")
     implicit = group == "auto"
@@ -61,7 +59,7 @@ def install_fp8_linears(
         return 0
     decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
     layers = decoder_layers(decoder) if decoder is not None else None
-    selected = layers if include_boundary_blocks or layers is None else layers[1:-1]
+    selected = layers[1:-1] if layers is not None else None
     if selected is None or not len(selected):
         if implicit:
             return 0
@@ -72,13 +70,13 @@ def install_fp8_linears(
         for layer in selected:
             if group in ("attention", "all", "auto"):
                 attention = layer.get_submodule("self_attn")
-                names = tuple(name for name in ATTENTION_PROJECTIONS if name not in exact_projections)
+                names = ATTENTION_PROJECTIONS
                 found = _projections(attention, names, "self_attn")
                 projections.update(found)
                 split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)
             if group in ("mlp", "all", "auto"):
                 mlp = layer.get_submodule("mlp")
-                names = tuple(name for name in MLP_PROJECTIONS if name not in exact_projections)
+                names = MLP_PROJECTIONS
                 found = _projections(mlp, names, "mlp")
                 projections.update(found)
                 split.update(linear for name, linear in zip(names, found, strict=True) if name in outlier_roles)

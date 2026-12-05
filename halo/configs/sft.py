@@ -338,11 +338,6 @@ class SFTScriptArguments(
         metadata={"help": "Backward GEMM precision for projections selected by sft_fp8_linears."},
     )
 
-    sft_fp8_boundary_blocks: bool = field(
-        default=False,
-        metadata={"help": "Include the first and last decoder blocks in the selected FP8 projection groups."},
-    )
-
     sft_fp8_outlier_share: float = field(
         default=0.0016,
         metadata={
@@ -365,10 +360,6 @@ class SFTScriptArguments(
             "help": "Steps run in bf16 before the FP8 linears arm: step 1 has no delayed amax history and its FP8 "
             "forward is primed from the tensor itself; 0 arms FP8 from step 1"
         },
-    )
-    sft_fp8_exact_projections: list[str] = field(
-        default_factory=list,
-        metadata={"help": "Projection names (for example o_proj) that stay BF16 in every block."},
     )
 
     # SFT does not generate during eval by default (the preference/GRPO trainers do).

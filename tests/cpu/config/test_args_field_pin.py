@@ -167,8 +167,6 @@ _EXPECTED = {
         "mtp_train_scope": "'joint'",
         "num_eval_examples": "50",
         "sft_fp8_backward": "'fp8'",
-        "sft_fp8_boundary_blocks": "False",
-        "sft_fp8_exact_projections": "factory:[]",
         "sft_fp8_linears": "'auto'",
         "sft_fp8_outlier_roles": "factory:['q_proj', 'o_proj', 'down_proj']",
         "sft_fp8_outlier_share": "0.0016",
