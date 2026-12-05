@@ -51,7 +51,8 @@ STACK_ON = {
     "HALO_MEMO_GRAD_SWEEP": "1",
     "HALO_SKIP_PRESENCE_AGREEMENT": "1",
 }
-# HALO_MISTRAL_NATIVE_RMSNORM is not here: it is not bit equal to Liger's norm, so a job runs it as its own launch.
+# HALO_MISTRAL_NATIVE_RMSNORM is in neither dict: on by default since B300 run 20261205-135656, it is not bit
+# equal to Liger's, so it never rides a bit exact launch. Both runs here leave it alone and take the same kernel.
 STACK_OFF = {name: "0" for name in STACK_ON}
 # The retention gate is installed by the trainer under HALO_MISTRAL_SPLIT_CHECKPOINT_MIB; here it is installed as that
 # switch does (a budget in bytes), and it has no device reading on CPU, so every layer retains.

@@ -42,8 +42,8 @@ numbers replace this block before the cutoff, as `submission.yaml` notes says.
 One B300 job measured the stack, not as a kit pair (run `20261205-092735-mistral-b300-job2-b300`, three launches of
 `compare.py measure` at 6144x8, the previous head twice and the stack once): median step over steps 6 to 100 0.6106 s
 for the stack against 0.7487 s and 0.7543 s for the previous head, peak allocated 206.19 against 233.18 and 233.19 GiB.
-That stack launch also ran the native RMSNorm, which this head leaves off, so this head's own step time is TODO: the
-block. The 3 repeat result block of this head against the base: TODO, not run yet.
+That stack launch also ran the native RMSNorm, which this head now leaves on by default (`HALO_MISTRAL_NATIVE_RMSNORM=0`
+restores Liger), so this head's own step time is TODO: the block. The 3 repeat result block of this head against the base: TODO, not run yet.
 
 - seq 6k, batch 8: 1.55 to 8.23 samples/s/GPU
 

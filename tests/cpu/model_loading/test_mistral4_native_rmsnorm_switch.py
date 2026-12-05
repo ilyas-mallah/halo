@@ -1,6 +1,7 @@
 """``HALO_MISTRAL_NATIVE_RMSNORM`` serves Mistral4RMSNorm through torch's fused ``F.rms_norm`` instead of Liger's Triton
-kernel, which costs the host 456 us a call on the forward's main thread. Off by default, loud when on, and the native
-norm agrees with the eager norm to bf16 rounding."""
+kernel, which costs the host 456 us a call on the forward's main thread: on by default since B300 job
+20261205-135656-mistral-b300-job2-b300 measured 1.166x on it, loud when on, and ``0``/``off`` restores Liger. The
+native norm agrees with the eager norm to bf16 rounding, not to the bit."""
 
 import dataclasses
 import importlib
@@ -36,32 +37,34 @@ def _spec_kernel_in_a_fresh_process(value: str | None) -> str:
     return done.stdout.strip().splitlines()[-1]
 
 
+# ``""`` takes the default: ``env_flag`` reads a blank value as unset, which compose's ``${HALO_FOO:-}`` exports.
 @pytest.mark.parametrize(
     ("value", "kernel"),
-    [(None, "liger"), ("", "liger"), ("0", "liger"), ("off", "liger"), ("1", "native"), ("true", "native")],
+    [(None, "native"), ("", "native"), ("0", "liger"), ("off", "liger"), ("1", "native"), ("true", "native")],
 )
-def test_the_spec_takes_the_native_norm_only_when_the_switch_is_on(value, kernel):
+def test_the_spec_takes_the_native_norm_unless_the_switch_is_off(value, kernel):
     assert _spec_kernel_in_a_fresh_process(value) == kernel
 
 
-def test_the_default_spec_is_the_liger_one():
+def test_the_default_spec_is_the_native_one():
     """The suite runs with the switch unset, so the shipped spec must be the one every other family test reads."""
     assert MISTRAL4_NATIVE_RMSNORM_ENV not in os.environ
     spec = next(s for s in family_specs.LIGER_FAMILY_SPECS if "mistral4" in s.model_types)
-    assert spec.rms_norm_kernel == "liger"
+    assert spec.rms_norm_kernel == "native"
     assert spec.rms_norm == ("Mistral4RMSNorm",)
 
 
-def test_switching_on_is_loud_and_off_is_silent(monkeypatch, caplog):
+def test_the_default_is_loud_and_switching_off_is_silent(monkeypatch, caplog):
     monkeypatch.delenv(MISTRAL4_NATIVE_RMSNORM_ENV, raising=False)
-    with caplog.at_level(logging.WARNING, logger=family_specs.logger.name):
-        assert mistral4_rms_norm_kernel() == "liger"
-    assert not caplog.records
-    monkeypatch.setenv(MISTRAL4_NATIVE_RMSNORM_ENV, "1")
     with caplog.at_level(logging.WARNING, logger=family_specs.logger.name):
         assert mistral4_rms_norm_kernel() == "native"
     assert len(caplog.records) == 1
-    assert f"{MISTRAL4_NATIVE_RMSNORM_ENV}=1" in caplog.text and "F.rms_norm" in caplog.text
+    assert MISTRAL4_NATIVE_RMSNORM_ENV in caplog.text and "F.rms_norm" in caplog.text
+    caplog.clear()
+    monkeypatch.setenv(MISTRAL4_NATIVE_RMSNORM_ENV, "0")
+    with caplog.at_level(logging.WARNING, logger=family_specs.logger.name):
+        assert mistral4_rms_norm_kernel() == "liger"
+    assert not caplog.records
 
 
 def test_a_torch_without_the_fused_norm_keeps_liger_and_says_so(monkeypatch, caplog):

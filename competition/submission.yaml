@@ -212,9 +212,10 @@ notes: >-     # free form: anything else the judges should know
   (HALO_MISTRAL_SPLIT_CHECKPOINT_MIB, 24576 MiB), the async hook reduce (HALO_ASYNC_HOOK_REDUCE), the forward prefetch
   (HALO_FSDP_FORWARD_PREFETCH), the lm_head own FSDP unit (HALO_LM_HEAD_OWN_FSDP_UNIT), the memoized gradient sweep
   (HALO_MEMO_GRAD_SWEEP), the skipped presence agreement (HALO_SKIP_PRESENCE_AGREEMENT) and loud fallbacks for the
-  fused AdamW. The seven switches are the code defaults of this branch (each set to 0 restores the stock path), so the
-  run command above reaches them with no variable, and the base, which reads none of them, runs the same command
-  unchanged. Kept off by default: the native RMSNorm (HALO_MISTRAL_NATIVE_RMSNORM), HALO_SHARED_EXPERT_AFTER_ROUTED,
+  fused AdamW. The seven switches are the code defaults of this branch (each set to 0 restores the stock path), and so
+  is the native RMSNorm (HALO_MISTRAL_NATIVE_RMSNORM) since run 20261205-135656-mistral-b300-job2-b300 measured it at
+  1.166x, with =0 as its off switch, so the run command above reaches them with no variable, and the base, which reads
+  none of them, runs the same command unchanged. Kept off by default: HALO_SHARED_EXPERT_AFTER_ROUTED,
   HALO_BF16_MOMENTS and HALO_FUSED_CLIP_NORM. None of the commits touches the hashed kit, so this tree hashes all 74 kit
   entries as 12fac07e1 does and a rerun of this branch reads kit_modified false where the entry run's own record still
   says true. The base_commit is the competition commit 12fac07e1; its 74 commits over db5cca3f2 change no kit file, so
@@ -228,8 +229,10 @@ notes: >-     # free form: anything else the judges should know
   compare.py measure at 6144x8, the previous head twice and the stack once, one launch each. The median step over steps
   6 to 100 was 0.6106 s for the stack against 0.7487 s and 0.7543 s for the two previous-head launches, and the peak
   allocated memory 206.19 against 233.18 and 233.19 GiB. That stack launch also ran the native RMSNorm, which this head
-  leaves off because it is the one lever that is not bit equal to the stock forward (the launch's step 1 loss was
-  -0.11510 against -0.11589 for both previous-head launches), so this head's own step time is TODO: the block. The 3
+  keeps on by default although it is the one lever that is not bit equal to the stock forward (that launch's step 1
+  loss was -0.11510 against -0.11589 for both previous-head launches); B300 job 20261205-135656-mistral-b300-job2-b300
+  measured it on the r4 head, one launch a side, at a median step of 0.6171 s against 0.7194 s (1.166x),
+  HALO_MISTRAL_NATIVE_RMSNORM=0 restoring Liger. This head's own step time is TODO: the block. The 3
   repeat block of this head against the base, which gives the result block: TODO, not run yet.
   This head also carries the shared compiled encoder core (the Tekken grammar only), the compiled packer and the native
   Parquet decode, as this entry's own claims for the tokenization and data processing rows.
@@ -240,8 +243,9 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   win is large at this batch layout and small when a batch holds few rows. The section 3 numbers are the entry
   commit's, not this head's: they hold for the packed forward, the fused optimizer step has CPU parity evidence only,
   and four of the five startup cuts have no GPU seconds recorded, so the head's own gain is unmeasured until the
-  re-measure. The stack is measured by one launch with the native RMSNorm on, which this head does not run, so its
-  step time with the norm off is not measured either. The remainder master refuses expert LoRA, gradient accumulation
+  re-measure. The stack is measured by one launch with the native RMSNorm on, which this head now runs by default
+  (HALO_MISTRAL_NATIVE_RMSNORM=0 restores Liger; the norm measured 0.6171 s against 0.7194 s on r4 in run
+  20261205-135656-mistral-b300-job2-b300). The remainder master refuses expert LoRA, gradient accumulation
   above 1 and any optimizer but AdamWBF16, and a model only resume from its bf16 half loses the remainder; the row
   needs none of these, and HALO_BF16_REMAINDER_MASTER=0 restores the fp32 master. The prepared copies key on the dataset and the tokenizer, so a changed dataset or another tokenizer
   maps again instead of reusing them, and a launch that asks for generated eval examples without an evaluation

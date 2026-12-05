@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""The final Mistral head's code defaults. With none of the seven stack switches set, the tree takes the stack's all on
+"""The final Mistral head's code defaults. With none of the eight stack switches set, the tree takes the stack's all on
 path: the same losses, gradient norms and gradient sums as the run that sets each switch to its stack value, and the same
 optimizer build lines. Each switch set to ``0`` restores the stock path of its own lever and leaves the others on; all
-seven ``0`` is the earlier r2 path, whose step 1 loss is bit equal. Two gloo ranks, the tiny Mistral4 config, three steps,
-every launch a fresh process pair so each module reads its switch at import as a run would."""
+eight ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
+equal to its stock path, so the comparisons that assert bit equal arithmetic hold it off on both sides and cover the
+other seven. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
+reads its switch at import as a run would."""
 
 from __future__ import annotations
 
@@ -54,11 +56,16 @@ STACK_VALUES = {
     "HALO_LM_HEAD_OWN_FSDP_UNIT": "1",
     "HALO_MEMO_GRAD_SWEEP": "1",
     "HALO_SKIP_PRESENCE_AGREEMENT": "1",
+    "HALO_MISTRAL_NATIVE_RMSNORM": "1",
 }
 SWITCH_OFF = {name: "0" for name in STACK_VALUES}
+# The one default on lever whose path is not bit equal to its stock path: the native norm shifts the step 1 forward, so
+# a comparison of the bit exact levers pins it off on both sides rather than pretending the two agree.
+NOT_BIT_EQUAL = ("HALO_MISTRAL_NATIVE_RMSNORM",)
+BIT_EXACT = tuple(name for name in STACK_VALUES if name not in NOT_BIT_EQUAL)
+LIGER_NORM = {name: "0" for name in NOT_BIT_EQUAL}
 # Levers the final head keeps off by default; a developer's shell must not turn them on under these tests.
 OFF_BY_DEFAULT = (
-    "HALO_MISTRAL_NATIVE_RMSNORM",
     "HALO_SHARED_EXPERT_AFTER_ROUTED",
     "HALO_BF16_MOMENTS",
     "HALO_FAST_DW_CAST",
@@ -74,6 +81,7 @@ MARKERS = {
     "HALO_LM_HEAD_OWN_FSDP_UNIT": "head_reduce_said",
     "HALO_MEMO_GRAD_SWEEP": "memo",
     "HALO_SKIP_PRESENCE_AGREEMENT": "skip_presence",
+    "HALO_MISTRAL_NATIVE_RMSNORM": "native_norm",
 }
 NEEDS_FSDP = ("HALO_FSDP_FORWARD_PREFETCH", "HALO_LM_HEAD_OWN_FSDP_UNIT")
 
@@ -231,6 +239,7 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         "head_reduce_said": "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said and "not armed" not in said,
         "memo": memo_grad_sweep_enabled(),
         "skip_presence": _presence_skip_media(model) is not None,
+        "native_norm": mistral4_rms_norm_kernel() == "native",
     }
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
 
@@ -279,17 +288,19 @@ def test_the_default_tree_takes_the_stack_all_on_path(tmp_path_factory, fsdp):
 
 
 @pytest.mark.parametrize("name", list(STACK_VALUES))
-def test_a_switch_set_to_zero_restores_its_own_r2_path(tmp_path_factory, name):
+def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name):
     fsdp = name in NEEDS_FSDP
-    default = _launch(tmp_path_factory, "default", {}, fsdp)
-    run = _launch(tmp_path_factory, f"off-{name}", {name: "0"}, fsdp)
+    # The norm is held off on both sides, so every lever compared here is one of the bit exact seven.
+    default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
+    run = _launch(tmp_path_factory, f"off-{name}", {**LIGER_NORM, name: "0"}, fsdp)
     for rank in range(WORLD):
         assert not _switch_is_on(run[rank], name), f"{name}=0 left its lever on (rank {rank})"
-        for other in STACK_VALUES:
+        for other in BIT_EXACT:
             if other != name and (fsdp or other not in NEEDS_FSDP):
                 assert _switch_is_on(run[rank], other), f"{name}=0 also turned {other} off (rank {rank})"
-        # Step 1's forward is the default's, whichever lever is off; later steps stay close.
-        assert run[rank]["losses"][0] == default[rank]["losses"][0]
+        # Step 1's forward is the default's, whichever bit exact lever is off; later steps stay close.
+        if name in BIT_EXACT:
+            assert run[rank]["losses"][0] == default[rank]["losses"][0]
         assert run[rank]["losses"] == pytest.approx(default[rank]["losses"], rel=5e-2)
     if name == "HALO_BF16_REMAINDER_MASTER":
         assert run[0]["expert_dtypes"] == [str(torch.float32)]
@@ -297,8 +308,8 @@ def test_a_switch_set_to_zero_restores_its_own_r2_path(tmp_path_factory, name):
 
 
 @pytest.mark.parametrize("fsdp", [False, True], ids=["replicas", "fsdp2-dense"])
-def test_all_seven_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
-    default = _launch(tmp_path_factory, "default", {}, fsdp)
+def test_all_eight_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
+    default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     r2 = _launch(tmp_path_factory, "r2", SWITCH_OFF, fsdp)
     for rank in range(WORLD):
         assert not any(_switch_is_on(r2[rank], name) for name in STACK_VALUES)
@@ -329,7 +340,9 @@ def test_the_unset_defaults_and_the_levers_kept_off(monkeypatch):
     assert split_checkpoint_budget_mib() == 24576
     monkeypatch.setenv("HALO_MISTRAL_SPLIT_CHECKPOINT_MIB", "0")
     assert split_checkpoint_budget_mib() == 0
-    assert mistral4_rms_norm_kernel() == "liger", "the native RMSNorm must stay off by default"
+    assert mistral4_rms_norm_kernel() == "native", "the native RMSNorm is on with nothing set"
+    monkeypatch.setenv("HALO_MISTRAL_NATIVE_RMSNORM", "0")
+    assert mistral4_rms_norm_kernel() == "liger", "HALO_MISTRAL_NATIVE_RMSNORM=0 must restore Liger"
 
 
 if __name__ == "__main__":

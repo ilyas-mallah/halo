@@ -126,24 +126,28 @@ MISTRAL4_NATIVE_RMSNORM_ENV = "HALO_MISTRAL_NATIVE_RMSNORM"
 
 
 def mistral4_rms_norm_kernel() -> _RmsNormKernel:
-    """The norm kernel of the Mistral 4 spec: Liger's, unless ``HALO_MISTRAL_NATIVE_RMSNORM=1``, which serves it
-    through torch's fused ``F.rms_norm`` (``native``) under the same llama casting mode. Off by default and kept off
-    on the final step time head: it shifts the step 1 forward (a few activations one ulp apart reroute top 4 of 128
-    experts) and with it the step 1 loss, so it is not bit equal to the stock path. The two agree to bf16 rounding,
-    not to the bit: Liger and torch reduce the fp32 sum of squares and take the reciprocal root in their own order, so
-    a few activations land one bf16 ulp apart. The native norm costs the host an aten launch where Liger's Triton
-    launch costs the main thread 456 us a call. Read once, when this module imports; torch without ``F.rms_norm``
-    keeps Liger and says so."""
-    if not env_flag(MISTRAL4_NATIVE_RMSNORM_ENV):
+    """The norm kernel of the Mistral 4 spec: torch's fused ``F.rms_norm`` (``native``) under the same llama casting
+    mode, on by default on the final step time head, and Liger's Triton kernel where ``HALO_MISTRAL_NATIVE_RMSNORM=0``.
+    On by default because B300 job 20261205-135656-mistral-b300-job2-b300 measured it on the r4 head, one launch a side,
+    at a median step of 0.6171 s against 0.7194 s (1.166x): the Triton launch costs the main thread 456 us a call where
+    the native norm costs an aten launch. It is not bit equal to Liger's path: it shifts the step 1 forward (a few
+    activations one ulp apart reroute top 4 of 128 experts) and with it the step 1 loss, +0.0008 there with the grad
+    norm 2.2778 against 2.8662, so a run on it needs its own loss band check. The two agree to bf16 rounding, not to
+    the bit: Liger and torch reduce the fp32 sum of squares and take the reciprocal root in their own order, so a few
+    activations land one bf16 ulp apart. Read once, when this module imports; torch without ``F.rms_norm`` keeps
+    Liger and says so."""
+    if not env_flag(MISTRAL4_NATIVE_RMSNORM_ENV, default=True):
         return "liger"
     if not hasattr(functional, "rms_norm"):
         logger.warning(
-            f"{MISTRAL4_NATIVE_RMSNORM_ENV}=1 ignored: this torch has no F.rms_norm, so Mistral4RMSNorm keeps Liger's kernel."
+            f"{MISTRAL4_NATIVE_RMSNORM_ENV} on but ignored: this torch has no F.rms_norm, so Mistral4RMSNorm keeps "
+            f"Liger's kernel."
         )
         return "liger"
     logger.warning(
-        f"{MISTRAL4_NATIVE_RMSNORM_ENV}=1: Mistral4RMSNorm runs on torch's fused F.rms_norm (llama casting mode) "
-        f"instead of Liger's kernel; activations differ from Liger's by up to one bf16 ulp."
+        f"{MISTRAL4_NATIVE_RMSNORM_ENV}: Mistral4RMSNorm runs on torch's fused F.rms_norm (llama casting mode) "
+        f"instead of Liger's kernel; activations differ from Liger's by up to one bf16 ulp, so the step 1 loss is not "
+        f"Liger's. Set {MISTRAL4_NATIVE_RMSNORM_ENV}=0 to restore Liger."
     )
     return "native"
 
