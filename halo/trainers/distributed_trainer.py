@@ -7,7 +7,11 @@ from typing import Any, ClassVar, Literal
 import torch
 import torch.nn as nn
 
-from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback, micro_batch_refusals
+from halo.callbacks.gradient_checkpointing_plan import (
+    GradientCheckpointingPlanCallback,
+    micro_batch_refusals,
+    micro_batch_rows,
+)
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
@@ -22,7 +26,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import micro_batch_tokens
+from halo.env import micro_batch_min_row_tokens, micro_batch_split_rows
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -662,7 +666,12 @@ class DistributedTrainerMixin(
             (cb for cb in self.callback_handler.callbacks if isinstance(cb, GradientCheckpointingPlanCallback)), None
         )
         batch_rows = self.args.per_device_train_batch_size
-        if plan is None or not plan.context.num_calls or batch_rows <= 1 or micro_batch_tokens() <= 0:
+        if plan is None or not plan.context.num_calls or batch_rows <= 1:
+            return
+        wanted = micro_batch_rows(
+            batch_rows, self.args.max_length, micro_batch_split_rows(), micro_batch_min_row_tokens()
+        )
+        if wanted >= batch_rows:
             return
         reasons = micro_batch_refusals(self.args, self.parallelism_config, type(self))
         if getattr(self, "aux_loss_enabled", False):
@@ -675,13 +684,11 @@ class DistributedTrainerMixin(
             self._turn_micro_batches_off("; ".join(reasons))
             return
         rows = plan.context.max_step_tokens // self.args.max_length
-        if rows >= batch_rows:
-            return
         self._micro_batch_rows = rows
         if is_global_main_process():
             logger.info(
-                f"  Micro-batches: each step's {batch_rows} rows run as slices of up to {rows} rows "
-                f"(HALO_MICRO_BATCH_TOKENS={micro_batch_tokens()}), one loss over the step's token count"
+                f"  Micro-batches: each step's {batch_rows} rows of {self.args.max_length} tokens run as slices of "
+                f"{rows} (HALO_MICRO_BATCH_ROWS, HALO_MICRO_BATCH_MIN_ROW_TOKENS), one loss over the step's token count"
             )
 
     def _turn_micro_batches_off(self, reason: str) -> None:

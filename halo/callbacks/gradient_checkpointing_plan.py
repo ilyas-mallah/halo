@@ -19,7 +19,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import micro_batch_tokens
+from halo.env import micro_batch_min_row_tokens, micro_batch_split_rows
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -276,12 +276,12 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int,
     return world_floor
 
 
-def micro_batch_rows(batch_rows: int, row_tokens: int, budget_tokens: int) -> int:
-    """Rows of one micro-batch: the whole rows that fit ``budget_tokens``, at least one. A budget of 0 and a batch of
-    one row keep the batch whole."""
-    if budget_tokens <= 0 or batch_rows <= 1 or row_tokens <= 0:
+def micro_batch_rows(batch_rows: int, row_tokens: int, split_rows: int, min_row_tokens: int) -> int:
+    """Rows of one micro-batch: ``split_rows`` where the rows are at least ``min_row_tokens`` long, else the whole batch.
+    A split of 0 and a batch of one row keep the batch whole."""
+    if split_rows <= 0 or batch_rows <= 1 or row_tokens < min_row_tokens:
         return batch_rows
-    return max(1, min(batch_rows, budget_tokens // row_tokens))
+    return min(batch_rows, split_rows)
 
 
 def micro_batch_refusals(training_config, parallelism_config, trainer_cls) -> list[str]:
@@ -306,7 +306,9 @@ def planned_micro_batch_rows(training_config, parallelism_config, trainer_cls) -
     batch_rows = training_config.per_device_train_batch_size
     if micro_batch_refusals(training_config, parallelism_config, trainer_cls):
         return batch_rows
-    return micro_batch_rows(batch_rows, training_config.max_length, micro_batch_tokens())
+    return micro_batch_rows(
+        batch_rows, training_config.max_length, micro_batch_split_rows(), micro_batch_min_row_tokens()
+    )
 
 
 def build_plan_context(
