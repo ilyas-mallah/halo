@@ -52,14 +52,9 @@ def pack_gate_reason(args, parallelism_config, config) -> str | None:
     return None
 
 
-def packs_mistral_fa4_rows(args, parallelism_config, config) -> bool:
-    """Whether training can merge the per-row forwards of a Mistral4 text tower into one FA4 varlen call."""
-    return pack_gate_reason(args, parallelism_config, config) is None
-
-
 def decide_mistral_fa4_packing(args, parallelism_config, config, *, chunked_scoring: bool = True) -> bool:
-    """:func:`packs_mistral_fa4_rows`, and for a Mistral4 tower that is refused, one log line per process saying why
-    the dense per-row forward runs instead."""
+    """Whether training can merge the per-row forwards of a Mistral4 text tower into one FA4 varlen call, and for a
+    Mistral4 tower that is refused, one log line per process saying why the dense per-row forward runs instead."""
     reason = pack_gate_reason(args, parallelism_config, config)
     if reason is None and not chunked_scoring:
         reason = "use_chunked_grpo_logprobs is off"

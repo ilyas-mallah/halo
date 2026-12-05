@@ -15,11 +15,7 @@ from transformers.models.mistral4.modeling_mistral4 import Mistral4Attention, Mi
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.offline import offline_rules
-from halo.trainers.grpo.offline.offline_rules import (
-    decide_mistral_fa4_packing,
-    pack_gate_reason,
-    packs_mistral_fa4_rows,
-)
+from halo.trainers.grpo.offline.offline_rules import decide_mistral_fa4_packing, pack_gate_reason
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.offline_grpo import (
     ROW_POSITION_FAMILIES,
@@ -38,7 +34,7 @@ ROWS = ((40, 8), (6, 4), (32, 6), (12, 4), (37, 5), (11, 3), (25, 4), (9, 2))
     [None, "batch_one", "cp", "pp", "rdma", "sdpa", "other_tower", "dropout", "dynamic_rope", "legacy_dynamic_rope"],
 )
 def test_pack_gate(change):
-    assert packs_mistral_fa4_rows(*_gate_inputs(change)) is (change is None)
+    assert decide_mistral_fa4_packing(*_gate_inputs(change)) is (change is None)
 
 
 def _gate_inputs(change, *, batch=8):
