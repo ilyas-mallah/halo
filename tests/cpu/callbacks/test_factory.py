@@ -39,6 +39,8 @@ def _every_callback_args() -> SimpleNamespace:
         profiler_active=1,
         profiler_ranks="0",
         profiler_record_memory_snapshot=False,
+        profiler_with_stack=False,
+        profiler_profile_memory=False,
     )
 
 

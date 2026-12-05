@@ -309,7 +309,7 @@ def test_callback_log_every_n_resets_without_emit() -> None:
 
     cb._model_output_hook(_Mod(), None, _make_output((torch.tensor([[9.0, 0.0]] * 3),)))
     cb.on_step_end(args=None, state=_State(global_step=2), control=None)
-    assert cb._pending == {}
+    assert cb._pending is None
     assert (cb._counters[0] == 0).all()
 
 
@@ -350,7 +350,7 @@ def test_callback_warns_once_when_no_router_logits() -> None:
     assert len(calls) == 1, f"expected exactly one warning, got {len(calls)}"
     assert "captured no routing" in calls[0]
     assert "moe_balancing=bias_update" in calls[0]
-    assert cb._pending == {}
+    assert cb._pending is None
 
 
 def test_on_train_begin_enables_router_logits_when_permitted() -> None:
