@@ -19,6 +19,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import micro_batch_tokens
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -275,6 +276,39 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int,
     return world_floor
 
 
+def micro_batch_rows(batch_rows: int, row_tokens: int, budget_tokens: int) -> int:
+    """Rows of one micro-batch: the whole rows that fit ``budget_tokens``, at least one. A budget of 0 and a batch of
+    one row keep the batch whole."""
+    if budget_tokens <= 0 or batch_rows <= 1 or row_tokens <= 0:
+        return batch_rows
+    return max(1, min(batch_rows, budget_tokens // row_tokens))
+
+
+def micro_batch_refusals(training_config, parallelism_config, trainer_cls) -> list[str]:
+    """Why this run cannot split its rows; empty when it can. Every reason is rank-uniform."""
+    reasons = []
+    if not trainer_cls.SPLITS_BATCH_ROWS:
+        reasons.append(f"{trainer_cls.__name__} does not normalize its loss over the step's token count")
+    if training_config.gradient_accumulation_steps != 1:
+        reasons.append("gradient_accumulation_steps is not 1")
+    if parallelism_config.has_custom_parallelism:
+        reasons.append("a parallel axis (EP, CP, TP, ETP or PP)")
+    if get_global_world_size() != 1:
+        reasons.append("more than one rank")
+    if not isinstance(getattr(training_config, "max_length", None), int):
+        reasons.append("max_length does not bound a row")
+    return reasons
+
+
+def planned_micro_batch_rows(training_config, parallelism_config, trainer_cls) -> int:
+    """Rows of the largest micro-batch a run's steps hold, as the budget and the refusals above decide before the
+    trainer exists; the batch's own row count when nothing splits."""
+    batch_rows = training_config.per_device_train_batch_size
+    if micro_batch_refusals(training_config, parallelism_config, trainer_cls):
+        return batch_rows
+    return micro_batch_rows(batch_rows, training_config.max_length, micro_batch_tokens())
+
+
 def build_plan_context(
     training_config,
     model,
@@ -302,7 +336,9 @@ def build_plan_context(
         num_calls=sum(layer_passes(model.config)) if is_looped(model.config) else 0,
         world_size=get_global_world_size(),
         max_step_tokens=(
-            training_config.per_device_train_batch_size * max_length if isinstance(max_length, int) else None
+            planned_micro_batch_rows(training_config, parallelism_config, trainer_cls) * max_length
+            if isinstance(max_length, int)
+            else None
         ),
     )
 
@@ -315,9 +351,11 @@ def build_plan_fingerprint(
     num_layers: int,
     num_calls: int = 0,
     total_device_bytes: int,
+    max_step_tokens: int | None = None,
 ) -> dict:
     """The run inputs an unfinished plan's record must match to floor this run's: model shape and layer calls, row
-    shape, parallel layout, device, attention backend, and the torch and transformers versions."""
+    shape and the largest micro-batch, parallel layout, device, attention backend, and the torch and transformers
+    versions."""
     text_config = model.config.get_text_config()
     return {
         "model_type": text_config.model_type,
@@ -329,6 +367,7 @@ def build_plan_fingerprint(
         "max_length": getattr(training_config, "max_length", None),
         "per_device_train_batch_size": training_config.per_device_train_batch_size,
         "gradient_accumulation_steps": training_config.gradient_accumulation_steps,
+        "max_step_tokens": max_step_tokens,
         "world_size": get_global_world_size(),
         "parallel_mode": parallelism_config.mode_string or "standard",
         "ep_size": parallelism_config.ep_size,
@@ -478,6 +517,7 @@ def build_gradient_checkpointing_plan_callback(
         num_layers=context.num_layers,
         num_calls=context.num_calls,
         total_device_bytes=total_device_bytes,
+        max_step_tokens=context.max_step_tokens,
     )
     context = replace(context, fingerprint=fingerprint)
     reject_divergent_settings(

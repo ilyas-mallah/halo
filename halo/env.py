@@ -21,6 +21,8 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+# Tokens a micro-batch of a multi-row SFT step may hold: the Inkling row's best measured step rate is at 4096 a call.
+DEFAULT_MICRO_BATCH_TOKENS = 4096
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -135,6 +137,26 @@ def store_timeout() -> timedelta:
 def fs_probe_timeout() -> timedelta:
     """How long a shared-storage rank polls for the filesystem probe's sentinel: at least the attribute-cache bound."""
     return timedelta(seconds=env_positive_int("DIST_FS_PROBE_TIMEOUT_SECONDS", DEFAULT_FS_PROBE_TIMEOUT_SECONDS))
+
+
+def micro_batch_tokens() -> int:
+    """``HALO_MICRO_BATCH_TOKENS``: the token budget of a micro-batch of a multi-row step; ``0``/``off`` splits nothing.
+    Any malformed value warns and splits nothing, so a typo never changes the step's memory."""
+    raw = os.environ.get("HALO_MICRO_BATCH_TOKENS")
+    if not _is_set(raw):
+        return DEFAULT_MICRO_BATCH_TOKENS
+    if parse_flag(raw) is False:
+        return 0
+    try:
+        tokens = int(raw)
+    except ValueError:
+        tokens = -1
+    if tokens < 0:
+        logger.warning(
+            f"Ignoring invalid HALO_MICRO_BATCH_TOKENS={raw!r} (expected tokens or off); splitting nothing."
+        )
+        return 0
+    return tokens
 
 
 @overload
