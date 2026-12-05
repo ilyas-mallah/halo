@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import functools
 import importlib
+import logging
+import os
 from collections.abc import Callable
 
 import torch
@@ -21,6 +23,9 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
@@ -134,6 +139,43 @@ _DELEGATED_LOSS_MODULE = "liger_kernel.transformers.model.{}"
 _UNANCHORED_LOSS = "_halo_unanchored_fused_loss"
 
 
+# `0` never gathers, `1` raises where the gather cannot apply for a reason that holds on every call, `auto` (the default)
+# gathers where it can and says once, on rank 0, which path each call site took.
+ROWS_GATHER_ENV = "HALO_LOSS_ROWS_GATHER"
+_ROWS_GATHER_MODES = ("0", "1", "auto")
+_reported_paths: set[tuple[str, str, str]] = set()
+
+
+def rows_gather_mode() -> str:
+    """``HALO_LOSS_ROWS_GATHER``: ``0``, ``1`` or ``auto`` (unset). Anything else raises."""
+    raw = os.environ.get(ROWS_GATHER_ENV)
+    if raw is None:
+        return "auto"
+    mode = raw.strip().lower()
+    if mode not in _ROWS_GATHER_MODES:
+        raise ValueError(f"{ROWS_GATHER_ENV}={raw!r} is not one of {', '.join(_ROWS_GATHER_MODES)}.")
+    return mode
+
+
+def _report_path(site: str, path: str, detail) -> None:
+    """Log once per call site, path and reason, on rank 0, which path the loss head took. ``detail`` is a string or a
+    callable returning one, evaluated only on the first report (the gather's row count costs a host sync)."""
+    key = (site, path, detail if isinstance(detail, str) else "")
+    if key in _reported_paths:
+        return
+    _reported_paths.add(key)
+    if is_global_main_process():
+        logger.info(f"Fused loss head ({site}): {path}; {detail() if callable(detail) else detail}")
+
+
+def _stock_rows(site: str, mode: str, reason: str, *, always: bool) -> None:
+    """The stock call runs. Reports why, and raises under ``HALO_LOSS_ROWS_GATHER=1`` where ``always`` says the reason
+    holds on every call (a masked batch on one rank is data, not a reason to stop a run)."""
+    if mode == "1" and always:
+        raise RuntimeError(f"{ROWS_GATHER_ENV}=1 asks for the supervised rows gather at {site}, which {reason}.")
+    _report_path(site, "stock call, all rows reach the head", reason)
+
+
 def _supervised_rows(
     hidden_states: torch.Tensor,
     labels,
@@ -142,31 +184,52 @@ def _supervised_rows(
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_predicted_tokens: bool = False,
     return_z_loss: bool = False,
+    site: str = "halo fused loss",
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``(hidden_states, shift_labels)`` holding only the rows the loss scores, or ``None`` where the stock call has
     to run as it stands. About a quarter of the tokens an SFT batch of this corpus carries are masked, and a masked
     row enters neither the loss nor the head's gradient, so projecting it through ``[V, H]`` only costs the head's
-    chunk time: the gather is the same arithmetic over the same supervised rows, with the zeros removed. The stock
+    chunk time: the gather is the same arithmetic over the same supervised rows, with the zeros removed. It is the
+    same value, not the same bits: the kernel's chunks hold other rows, so bf16 rounding differs. The stock
     call stays for a forward with no labels to mask by, tensors the row mask cannot index, a batch with nothing
     supervised (the kernel divides by its length), a per-row return whose shape the caller indexes (predicted
-    tokens), and a z loss whose own sum spans the masked rows."""
+    tokens), and a z loss whose own sum spans the masked rows. Each way out is reported once under ``site``."""
+    mode = rows_gather_mode()
+    if mode == "0":
+        _stock_rows(site, mode, f"switched off by {ROWS_GATHER_ENV}=0", always=False)
+        return None
     if return_predicted_tokens or return_z_loss:
+        wanted = "predicted tokens" if return_predicted_tokens else "the z loss"
+        _stock_rows(site, mode, f"the call asks for {wanted}, whose rows the gather would change", always=True)
         return None
     if shift_labels is None:
         if labels is None:
+            _stock_rows(site, mode, "got no labels to mask by", always=False)
             return None
         shift_labels = nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
     rows = hidden_states.reshape(-1, hidden_states.shape[-1])
     targets = shift_labels.reshape(-1).to(rows.device)
     if targets.numel() != rows.shape[0]:
+        _stock_rows(
+            site,
+            mode,
+            f"holds {targets.numel()} targets for {rows.shape[0]} hidden rows, which no row mask indexes",
+            always=True,
+        )
         return None
     supervised = targets != ignore_index
     if not bool(supervised.any()):
+        _stock_rows(site, mode, "got a batch with nothing supervised", always=False)
         return None
+    _report_path(
+        site,
+        f"supervised rows gather, {ROWS_GATHER_ENV}={mode}",
+        lambda: f"{int(supervised.sum())} of {supervised.numel()} rows reach the head (first call)",
+    )
     return rows[supervised], targets[supervised]
 
 
-def _gathered_fused_loss(loss_fn: Callable) -> Callable:
+def _gathered_fused_loss(loss_fn: Callable, site: str) -> Callable:
     """``loss_fn`` with only the supervised rows reaching the head. Re-anchoring unwraps the previous wrapper, so two
     applications do not stack. The parameters mirror ``LigerForCausalLMLoss``, which is how Liger's own forward calls
     it."""
@@ -193,6 +256,7 @@ def _gathered_fused_loss(loss_fn: Callable) -> Callable:
             ignore_index=ignore_index,
             return_predicted_tokens=return_predicted_tokens,
             return_z_loss=kwargs.get("return_z_loss", False),
+            site=site,
         )
         if rows is not None:
             hidden_states, shift_labels = rows
@@ -218,15 +282,19 @@ def _gathered_fused_loss(loss_fn: Callable) -> Callable:
 def anchor_delegated_fused_head(model_type: str) -> bool:
     """Rebind the fused loss Liger's own training forward for ``model_type`` calls, so the supervised rows gather
     reaches the head on a family whose forward comes from upstream. Idempotent, re-anchoring from the original loss
-    each time. Returns whether Liger's forward for ``model_type`` was found."""
+    each time. Returns whether Liger's forward for ``model_type`` was found; where it was not, the rows gather is not
+    installed, which is reported and raises under ``HALO_LOSS_ROWS_GATHER=1``."""
+    mode = rows_gather_mode()
+    site = f"liger {model_type} forward"
     try:
         module = importlib.import_module(_DELEGATED_LOSS_MODULE.format(model_type))
     except ModuleNotFoundError:
-        return False
+        module = None
     loss_fn = getattr(module, "LigerForCausalLMLoss", None)
     if loss_fn is None:
+        _stock_rows(site, mode, "found no Liger forward for this model type to rebind", always=True)
         return False
-    module.LigerForCausalLMLoss = _gathered_fused_loss(loss_fn)
+    module.LigerForCausalLMLoss = _gathered_fused_loss(loss_fn, site)
     return True
 
 
@@ -255,6 +323,7 @@ def _fused_causal_lm_loss(
         ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
         return_predicted_tokens=kwargs.get("return_predicted_tokens", False),
         return_z_loss=kwargs.get("return_z_loss", False),
+        site="halo fused loss",
     )
     if rows is not None:
         fused_hidden_states, shift_labels = rows
