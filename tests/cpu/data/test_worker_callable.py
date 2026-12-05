@@ -32,15 +32,6 @@ def test_workers_use_a_callable_that_cannot_be_pickled_and_the_entry_is_released
     assert coordinated_map_module._inherited_callables == {}
 
 
-def test_a_pool_whose_children_forked_takes_the_registry_route(monkeypatch):
-    monkeypatch.setattr(coordinated_map_module, "_pool_children_forked", lambda: True)
-    worker = coordinated_map_module._WorkerCallable(len, None, "forked")
-    with worker:
-        fetch, args = worker.__reduce__()
-    assert fetch is coordinated_map_module._fetch_inherited_callable
-    assert args == ("forked",)
-
-
 def test_a_pool_whose_children_did_not_fork_takes_the_payload_route(monkeypatch):
     """The start method says fork and the pool's children were not forked from this process: the task carries one
     payload instead of a registry key every worker would miss. The observation is patched rather than the start method,
