@@ -25,7 +25,6 @@ Each variable's row in the [configuration reference](../reference/configuration-
 | `HALO_EP_SLOT_TABLE_CACHE` | unset, `0`, `1` | unset (copy on every `slot_ids` call, the head) | copy the placement slot table to each device once | `1` |
 | `HALO_EP_QUACK_GEMM` | `auto`, `hybrid`, `off` | `auto` (quack on Hopper where it imports at 0.6.4 and every rank warms it) | expert FFN on quack 0.6.4 varlen GEMMs, gate and up bias, clamp and GLU fused in the forward epilogue | `off` for the control (the stock expert GEMMs) |
 | `HALO_EP_QUACK_RECOMPUTE` | `0`, `1` | `1` | the quack hybrid layer runs with the expert activation recompute where it is on | `0` for the control (recompute takes the layer, quack off) |
-| `HALO_EP_FOLD_EXPERT_BIAS` | `0`, `1` | off (in the head) | expert bias folded into the packed GLU and the unpermute | `1` |
 | `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True` | unset | allocator setting on both sides, no code | the allocator arm only |
 
 Notes on the rows.

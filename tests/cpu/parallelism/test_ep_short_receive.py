@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""A rank of the 8 EP ranks receives zero or one token at a 1 to 3 token input. Its expert compute, folded bias or not,
-returns the right shape and dtype with finite values, and the placement fit stays a permutation on zero loads."""
+"""A rank of the 8 EP ranks receives zero or one token at a 1 to 3 token input. Its expert compute returns the right
+shape and dtype with finite values, and the placement fit stays a permutation on zero loads."""
 
 import pytest
 import torch
@@ -8,8 +8,6 @@ import torch
 from halo.distributed.expert_parallel.placement import place_greedily
 from tests.common.ep_reference import dispatched_receive_counts
 from tests.common.grouped_gemm_layers import gemm_layer
-
-ENV = "HALO_EP_FOLD_EXPERT_BIAS"
 
 
 def _receive(layer, rows: int):
@@ -21,11 +19,9 @@ def _receive(layer, rows: int):
     return tokens, experts, weights, dispatched_receive_counts(layer, experts)
 
 
-@pytest.mark.parametrize("fold", ("0", "1"))
 @pytest.mark.parametrize("layout", ("ep1", "ep2"))
 @pytest.mark.parametrize("rows", (0, 1, 3))
-def test_the_expert_compute_of_a_short_receive_is_finite_in_shape_and_dtype(monkeypatch, fold, layout, rows):
-    monkeypatch.setenv(ENV, fold)
+def test_the_expert_compute_of_a_short_receive_is_finite_in_shape_and_dtype(layout, rows):
     layer = gemm_layer("gpt_oss", layout, "defaults")
     tokens, experts, weights, counts = _receive(layer, rows)
     out = layer._compute_experts(tokens, experts, weights, torch.bfloat16, recv_counts=counts)

@@ -18,12 +18,7 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import (
-    MoEExpertBiasGather,
-    MoEGatherPermute,
-    MoEWeightedUnpermute,
-    warm_permute_kernels,
-)
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -214,14 +209,7 @@ class EPExpertComputeMixin:
                     self._prepare_expert_backend(device, dtype, hidden)
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(
-                        _WARMUP_TOKENS,
-                        hidden,
-                        top_k,
-                        device,
-                        dtype,
-                        expert_bias=self._unpermute_bias(dtype) is not None,
-                    )
+                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -256,9 +244,6 @@ class EPExpertComputeMixin:
                     expert_ids = torch.arange(rows, device=device) // rows_per_expert
                     with torch.amp.autocast("cuda", dtype=dtype):
                         out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
-                    if (bias := self._unpermute_bias(dtype)) is not None:
-                        # The folded bias's gradient GEMM runs in the unpermute's backward, at these row counts too.
-                        out = out + MoEExpertBiasGather.apply(bias, expert_ids)
                     torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
             if self._lowp is not None and self._lowp.native and self._lowp.backward_precision == "fp8":
                 for _, bank in self._base_expert_named_params():
@@ -308,14 +293,8 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        bias = self._unpermute_bias(output_dtype)
-        folded = () if bias is None else (bias, sorted_expert_ids)
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(),
-            sorted_weights.to(output_dtype),
-            sorted_token_idx,
-            inv_map,
-            *folded,
+            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
 
     def _unpermute_bias(self, dtype: torch.dtype) -> torch.Tensor | None:

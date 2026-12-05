@@ -69,8 +69,8 @@ description: >-
   plain varlen GEMMs around the Triton GLU backward, and the layer runs with the expert activation recompute where
   that is on. Every rank warms the kernels before the first step (the first rank of a node compiles, the others load
   the cache); quack missing, another version, or a kernel that fails on any rank logs one ERROR and every rank keeps
-  the stock grouped GEMMs, and HALO_EP_QUACK_GEMM=off turns it off. The expert bias fold (HALO_EP_FOLD_EXPERT_BIAS)
-  and the expert layout selector (HALO_EP_LAYOUT) are in the code and off by default. The data path carries the
+  the stock grouped GEMMs, and HALO_EP_QUACK_GEMM=off turns it off. The expert layout selector (HALO_EP_LAYOUT)
+  is in the code and off by default. The data path carries the
   compiled raw text encoder carved to the o200k grammar with its in process packer, which the SFT row does not reach.
 
   The command below sets HALO_EP_PLACEMENT_WARMUP, because the code reads 0 (placement off) when it is unset, and
@@ -223,8 +223,8 @@ notes: >-          # free form: anything else the judges should know
   and recompute 0.405 GiB per 1,024 tokens a rank, 80 percent of the measured savings), HALO_EP_RECOMPUTE_EXPERT_ACT=auto,
   the Hopper AdamW many tensor launch, the fused linear cross entropy, the supervised row gather and the quack GEMMs
   (HALO_EP_QUACK_GEMM=auto, HALO_EP_QUACK_RECOMPUTE=1). Off by default and in the code: the expert layout selector
-  HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383), the expert bias fold HALO_EP_FOLD_EXPERT_BIAS,
-  the ZeRO-2 shard group HALO_FSDP2_LAYERS_PER_UNIT and the slot table cache.
+  HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383), the ZeRO-2 shard group
+  HALO_FSDP2_LAYERS_PER_UNIT and the slot table cache.
 
   Quack GEMMs, single launch diagnostics, not a result: HF Jobs h200x8 job  on gptoss-final-c6
   8adf0ca0 with HALO_EP_QUACK_GEMM=hybrid beside the twin with it off (the code path auto takes on Hopper), one launch a

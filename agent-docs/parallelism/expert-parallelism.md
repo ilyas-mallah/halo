@@ -445,9 +445,7 @@ which follow the routing; the small tile serves 128 rows or fewer
 expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
-receive sizes ([Limitations](#limitations)). Under `HALO_EP_FOLD_EXPERT_BIAS` the pass adds the down bias the
-folded unpermute leaves out, so its one-hot GEMM warms at the same sizes, and the permute warm-up runs the folded
-unpermute. Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
+receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
 also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's
