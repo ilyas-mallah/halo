@@ -493,7 +493,7 @@ static const uint8_t *apostrophe(const uint8_t *at, const uint8_t *end) {
 static int letters_ascii(const uint8_t *p, const uint8_t *end, const uint8_t **lower, const uint8_t **upper) {
     const uint8_t *u = p;
     if (p < end && *p >= 'A' && *p <= 'Z')
-        u = skip_range(p, end, 'A', 'Z');
+        u = p + 1 < end && p[1] >= 'a' && p[1] <= 'z' ? p + 1 : skip_range(p, end, 'A', 'Z'); /* one capital, the usual case */
     if (u < end && *u >= 0x80)
         return 0;
     *upper = u;
