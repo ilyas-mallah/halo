@@ -32,6 +32,9 @@ typedef struct {
     const uint8_t *classes;
     Merge *merges;
     size_t merge_mask;
+    struct Pair {
+        int32_t rank, joined; /* the merge of two byte tokens: rank INT32_MAX when there is none */
+    } *byte_pairs;            /* 65536 entries, by the two bytes */
     int merge_shift; /* 64 - log2 of the merge table's size: the table slot is the top bits of one multiply */
     Word *words; /* whole piece lookup, only when the model skips merges for known words */
     size_t word_mask;
@@ -123,6 +126,7 @@ static uint64_t piece_hash(const uint8_t *text, size_t n) {
 }
 
 void native_bpe_free(Model *model) {
+    free(model->byte_pairs);
     free(model->merges);
     free(model->words);
     free(model);
@@ -172,6 +176,19 @@ Model *native_bpe_open(const void *const *t, const int64_t *n, const uint8_t *cl
         while (model->merges[slot].rank >= 0 && model->merges[slot].key != key)
             slot = (slot + 1) & model->merge_mask;
         model->merges[slot] = (Merge){key, (int32_t)rank, merges[3 * rank + 2]}; /* a repeated pair: its last rank */
+    }
+    model->byte_pairs = calloc(65536, sizeof(*model->byte_pairs));
+    if (!model->byte_pairs)
+        goto fail;
+    for (unsigned pair = 0; pair < 65536; ++pair) {
+        uint64_t key = pair_key(model->byte_ids[pair >> 8], model->byte_ids[pair & 255]);
+        model->byte_pairs[pair].rank = INT32_MAX;
+        for (size_t slot = merge_slot(model, key); model->merges[slot].rank >= 0; slot = (slot + 1) & model->merge_mask)
+            if (model->merges[slot].key == key) {
+                model->byte_pairs[pair].rank = model->merges[slot].rank;
+                model->byte_pairs[pair].joined = model->merges[slot].id;
+                break;
+            }
     }
     if (n[WORD_COUNT]) {
         size_t word_size = table_size((size_t)n[WORD_COUNT]);
@@ -274,9 +291,13 @@ static int merge_piece(const Model *model, Symbol *symbols, const uint8_t *text,
     if (n > MAX_PIECE)
         return -1;
     for (size_t i = 0; i < n; ++i)
-        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1};
-    for (size_t i = 0; i < n; ++i)
-        link(model, &symbols[i], symbols);
+        symbols[i] = (Symbol){.id = model->byte_ids[text[i]], .prev = (int32_t)i - 1, .next = i + 1 < n ? (int32_t)i + 1 : -1,
+                              .rank = INT32_MAX};
+    for (size_t i = 0; i + 1 < n; ++i) { /* the links between byte tokens are in a table of every pair of bytes */
+        const struct Pair *pair = &model->byte_pairs[text[i] << 8 | text[i + 1]];
+        symbols[i].rank = pair->rank;
+        symbols[i].joined = pair->joined;
+    }
     return merge_symbols(model, symbols, out);
 }
 
