@@ -19,6 +19,7 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.optimizers.remainder_master import REMAINDER_MASTER_ENV, announce, mark_remainder_master
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,9 @@ class EPExpertComputeMixin:
         LoRA-frozen base stays frozen); skipped where FSDP2 manages the experts and casts them to bf16."""
         if not self.fp32_experts:
             return
+        if self.ep_config.remainder_master_experts:
+            self._keep_experts_as_remainder_masters()
+            return
         if self.ep_config.experts_fsdp_managed:
             logger.warning(
                 f"{type(self).__name__}: fp32_experts has NO effect with fsdp_shard_ep1_experts at "
@@ -150,6 +154,23 @@ class EPExpertComputeMixin:
             setattr(self, name, nn.Parameter(param.data.float(), requires_grad=param.requires_grad))
         if is_global_main_process():
             logger.info(f"{type(self).__name__}: FP32 experts (compute stays BF16)")
+
+    def _keep_experts_as_remainder_masters(self) -> None:
+        """``HALO_BF16_REMAINDER_MASTER``: the experts stay the bf16 parameters the GEMM reads and the optimizer keeps
+        the low half of their fp32 master. Refused beside expert LoRA, whose adapters are fp32 masters of their own."""
+        if self._expert_lora_attrs:
+            raise RuntimeError(
+                f"{type(self).__name__}: {REMAINDER_MASTER_ENV}=1 does not support expert LoRA adapters; unset it."
+            )
+        params = [param for _, param in self._base_expert_named_params() if param.requires_grad]
+        for param in params:
+            if param.dtype != torch.bfloat16:
+                raise RuntimeError(
+                    f"{type(self).__name__}: {REMAINDER_MASTER_ENV}=1 expects bf16 expert parameters from the load, "
+                    f"got {param.dtype}; the loader keeps fp32 masters only without the switch."
+                )
+            mark_remainder_master(param)
+        announce()
 
     def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
         """Launch this layer's expert kernels, forward and backward, before its first dispatch: a kernel's first launch

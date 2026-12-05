@@ -159,3 +159,11 @@ CUDA_VISIBLE_DEVICES=0 python tests/gpu/optimizers/bench_adamw_bf16.py
 
 - [Stochastic Rounding for BF16 Training](https://arxiv.org/abs/2010.06192)
 - [DeepSeek V3 Technical Report](https://arxiv.org/abs/2412.19437), which keeps the AdamW moments in bf16 at 671B scale
+
+## Remainder master weights
+
+`HALO_BF16_REMAINDER_MASTER=1` stores an `fp32_experts` master as the bf16 expert parameter the grouped GEMM reads plus an int16 `remainder` in the optimizer state (`halo/optimizers/remainder_master.py`). The fused step (`_adam_fp32_remainder_kernel`) rebuilds the fp32 value from the two, updates it with the fp32 kernel's arithmetic and writes the bf16 round to nearest even and the remainder back, so no per use cast runs and the expert weight gradient is bf16. The moments stay fp32.
+
+The bf16 half equals `fp32.to(bfloat16)`, with one exception: the remainder of a tie that rounds down is 32768 and an int16 holds 32767, so a master whose low half is exactly 0x8000 under an even bf16 value (one fp32 value in 2**17) is stored one fp32 ulp lower, and the bf16 half still rounds that stored value to itself. No split of fp32 into a nearest-even bf16 half and an int16 avoids it, as an even bf16 value is the round of 65,537 fp32 values.
+
+Resume: `Optimizer.load_state_dict` casts floating state to the parameter's dtype, so `AdamWBF16` registers load hooks that put a remainder master's saved state back unchanged. A model-only load reads the bf16 half and starts the remainder at zero.
