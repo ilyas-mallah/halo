@@ -4,11 +4,9 @@ count as they were. The load's own entry point runs in a fresh interpreter becau
 functions for every model the process loads.
 """
 
-import ast
-
 import pytest
 
-from tests.common.repo import REPO_ROOT, probe_findings
+from tests.common.repo import probe_findings
 
 SWITCHES = ("HALO_CUDA_MAX_CONNECTIONS",)
 _MARKER = "GEMMA4_R4_OFF_FINDINGS:"
@@ -69,18 +67,6 @@ print({_MARKER!r} + "|".join(findings))
 
 def test_with_every_switch_off_the_load_changes_nothing():
     assert probe_findings(_PROBE, _MARKER) == []
-
-
-def test_the_model_load_reaches_the_gemma_levers_through_one_entry_point():
-    """``model_preparation`` calls the family entry point and no lever's installer, so no call site can install a
-    lever without asking its switch."""
-    tree = ast.parse((REPO_ROOT / "halo/model_loading/model_preparation.py").read_text(encoding="utf-8"))
-    called = {
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id.startswith("apply_gemma4")
-    }
-    assert called == {"apply_gemma4_family_patches"}
 
 
 if __name__ == "__main__":

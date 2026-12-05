@@ -99,19 +99,6 @@ The KV-repeat override is not what makes the global layers legal, since transfor
 
 Gemma 4's resolved implementation is never a flash label, so `select_data_collator` rejects `padding_free` for it; the sliding layers' own varlen call is the window's, not a packed-row one. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
 
-## Exact rotary kernel
-
-`HALO_GEMMA4_FUSED_QKV=1` replaces upstream's `apply_rotary_pos_emb` for the query and the key of every attention layer
-with one Triton kernel a direction (`halo/kernels/rotary_exact.py`), where upstream runs five launches and writes three
-planes. A program takes a token and up to eight heads and reads that token's `cos` and `sin` once. The result equals
-upstream's bit for bit, forward and backward: each product is rounded to bf16 on the integer bits before the add, so
-the compiler has no multiply and add to contract into an FMA, and the backward adds no negative zero, as autograd's
-zero padded halves do not. The router's margins are thin and a one ulp change in a hidden state can flip a route, which
-is why the kernel keeps upstream's arithmetic instead of its own. Only bf16 `[batch, seq, heads, dim]` planes with bf16
-tables on CUDA take it; any other call, and the knob off, runs upstream's function
-(`halo/models/families/gemma4_attention.py`). `tests/cpu/kernels/test_rotary_exact.py` runs the kernel in Triton's
-interpreter against upstream and compiles it for sm_90 and sm_100 to check that no FMA appears.
-
 ## Tool-call rows
 
 Gemma 4's `generation_config.json` lists `<|tool_response>` beside `<eos>` and `<turn|>`, so a served turn
