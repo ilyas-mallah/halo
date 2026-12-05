@@ -198,15 +198,13 @@ def random_receive(layer, rows_per_expert: int, seed: int = 0, scale: float = 8.
 
 def layer_saved_bytes_findings() -> list[str]:
     """Through the real GptOss layer on the kernel branch, switched on it keeps exactly the combined activation's bytes
-    less for backward than switched off, bias folded or not, and ``HALO_EP_RECOMPUTE_EXPERT_ACT=0`` keeps the stock."""
+    less for backward than switched off, and ``HALO_EP_RECOMPUTE_EXPERT_ACT=0`` keeps the stock."""
     found = []
     with kernels_on():
-        for layout, fold in product(("ep1", "ep2"), ("0", "1")):
+        for layout in ("ep1", "ep2"):
             measured = {}
             for knob in ("0", "1"):
-                with mock.patch.dict(
-                    "os.environ", {"HALO_EP_FOLD_EXPERT_BIAS": fold, "HALO_EP_RECOMPUTE_EXPERT_ACT": knob}
-                ):
+                with mock.patch.dict("os.environ", {"HALO_EP_RECOMPUTE_EXPERT_ACT": knob}):
                     layer = gemm_layer("gpt_oss", layout, "defaults")
                 tokens, experts, weights, counts = random_receive(layer, 64)
                 measured[knob] = _saved_bytes(
@@ -215,7 +213,5 @@ def layer_saved_bytes_findings() -> list[str]:
             width = layer.down_proj.shape[1]
             expected = tokens.shape[0] * layer.top_k * width * torch.bfloat16.itemsize
             if measured["0"] - measured["1"] != expected:
-                found.append(
-                    f"layer {layout} fold={fold}: off {measured['0']} on {measured['1']} want diff {expected}"
-                )
+                found.append(f"layer {layout}: off {measured['0']} on {measured['1']} want diff {expected}")
     return found

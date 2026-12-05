@@ -125,18 +125,6 @@ def test_hybrid_trains_as_the_default_path_to_bf16_rounding(monkeypatch, quack, 
         assert _rel_fro(got[name], value) < 0.03, name
 
 
-def test_the_folded_down_bias_stays_with_the_unpermute(monkeypatch, quack):
-    """Under HALO_EP_FOLD_EXPERT_BIAS the quack FFN returns the bias free output, as the default one does."""
-    monkeypatch.setenv("HALO_EP_FOLD_EXPERT_BIAS", "1")
-    default = _layer(monkeypatch, "off")
-    hybrid = _layer(monkeypatch, "hybrid")
-    _warm(hybrid)
-    assert hybrid._quack_active
-    expected, got = _step(default, 16), _step(hybrid, 16)
-    assert _rel_fro(got["out"], expected["out"]) < 0.03
-    assert _rel_fro(got["down_proj_bias"], expected["down_proj_bias"]) < 0.03
-
-
 def test_the_warm_up_launches_forward_and_backward_at_three_group_size_sets(monkeypatch, quack):
     """One row a group, 129 a group (past the 128 tile) and an uneven set with an empty group, so the compile cache
     holds every variant before the first dispatch."""

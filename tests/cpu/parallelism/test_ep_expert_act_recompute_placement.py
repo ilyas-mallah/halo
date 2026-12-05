@@ -48,7 +48,7 @@ def _assert_equal_experts(a: _Trainer, b: _Trainer, *, state: bool = False) -> N
 
 
 def _trainer(block, knob: str) -> _Trainer:
-    with patch.dict("os.environ", {KNOB: knob, "HALO_EP_FOLD_EXPERT_BIAS": "1"}):
+    with patch.dict("os.environ", {KNOB: knob}):
         return _Trainer(_layer(block, WARMUP))
 
 

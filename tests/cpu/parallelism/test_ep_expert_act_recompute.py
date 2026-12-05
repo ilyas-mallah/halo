@@ -24,8 +24,7 @@ print({marker!r} + "|".join(layer_saved_bytes_findings()))
 """
 
 
-def _layer(monkeypatch, knob: str | None, fold: bool, layout: str, variant: str):
-    monkeypatch.setenv("HALO_EP_FOLD_EXPERT_BIAS", "1" if fold else "0")
+def _layer(monkeypatch, knob: str | None, layout: str, variant: str):
     if knob is None:
         monkeypatch.delenv(KNOB, raising=False)
     else:
@@ -50,14 +49,13 @@ def _spy_calls(monkeypatch) -> list[int]:
     return calls
 
 
-@pytest.mark.parametrize("fold", (False, True))
 @pytest.mark.parametrize("layout", ("ep1", "ep2", "etp2"))
 @pytest.mark.parametrize("variant", ("defaults", "fp32_experts"))
-def test_the_recomputing_layer_trains_bit_for_bit_as_the_stock_one(monkeypatch, layout, variant, fold):
-    """Every output and gradient, expert and bias banks included, with the bias folded or added by the projections."""
-    stock = _step(_layer(monkeypatch, "0", fold, layout, variant))
+def test_the_recomputing_layer_trains_bit_for_bit_as_the_stock_one(monkeypatch, layout, variant):
+    """Every output and gradient, expert and bias banks included, with the bias added by the projections."""
+    stock = _step(_layer(monkeypatch, "0", layout, variant))
     calls = _spy_calls(monkeypatch)
-    recomputed = _step(_layer(monkeypatch, "1", fold, layout, variant))
+    recomputed = _step(_layer(monkeypatch, "1", layout, variant))
     assert calls, "the switch ran no recompute"
     assert stock.keys() == recomputed.keys() and any(name.endswith("_bias") for name in stock)
     for name, value in stock.items():
@@ -67,7 +65,7 @@ def test_the_recomputing_layer_trains_bit_for_bit_as_the_stock_one(monkeypatch, 
 @pytest.mark.parametrize("knob", (None, "0", "off"))
 def test_the_stock_path_runs_untouched_unless_switched_on(monkeypatch, knob):
     calls = _spy_calls(monkeypatch)
-    _step(_layer(monkeypatch, knob, False, "ep2", "defaults"))
+    _step(_layer(monkeypatch, knob, "ep2", "defaults"))
     assert calls == []
 
 
@@ -76,9 +74,9 @@ def test_the_switch_declines_where_the_down_projection_saves_more(monkeypatch, c
     """An adapter or a fake-quantized GEMM saves the activation itself, so the layer runs stock and says why."""
     gpt_oss._announced.clear()
     calls = _spy_calls(monkeypatch)
-    stock = _step(_layer(monkeypatch, "0", False, "ep2", variant))
+    stock = _step(_layer(monkeypatch, "0", "ep2", variant))
     with caplog.at_level(logging.WARNING, logger=gpt_oss.logger.name):
-        declined = _step(_layer(monkeypatch, "1", False, "ep2", variant))
+        declined = _step(_layer(monkeypatch, "1", "ep2", variant))
     assert calls == []
     assert any(KNOB in r.message and reason in r.message for r in caplog.records)
     for name, value in stock.items():
@@ -89,7 +87,7 @@ def test_the_switch_announces_itself_once(monkeypatch, caplog):
     gpt_oss._announced.clear()
     with caplog.at_level(logging.WARNING, logger=gpt_oss.logger.name):
         for _ in range(2):
-            _step(_layer(monkeypatch, "1", False, "ep1", "defaults"))
+            _step(_layer(monkeypatch, "1", "ep1", "defaults"))
     assert [r.message for r in caplog.records if KNOB in r.message and "recomputed in backward" in r.message] != []
     assert sum(KNOB in r.message for r in caplog.records) == 1
 
@@ -97,8 +95,8 @@ def test_the_switch_announces_itself_once(monkeypatch, caplog):
 def test_the_placement_step_can_turn_the_recompute_on_for_a_layer_built_off_and_rearms_its_warmup(monkeypatch):
     """``auto`` builds the layer off; ``enable_expert_act_recompute`` is what the gate's decision calls, and the layer
     then trains bit for bit as the stock one through the recompute path."""
-    stock = _step(_layer(monkeypatch, None, False, "ep2", "defaults"))
-    layer = _layer(monkeypatch, None, False, "ep2", "defaults")
+    stock = _step(_layer(monkeypatch, None, "ep2", "defaults"))
+    layer = _layer(monkeypatch, None, "ep2", "defaults")
     layer._expert_kernels_warmed = True
     assert layer.expert_act_recompute_blocker() is None and not layer._recompute_expert_act
     layer.enable_expert_act_recompute()
