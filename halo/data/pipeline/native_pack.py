@@ -46,6 +46,12 @@ def _library() -> ctypes.CDLL | None:
     return None if path is None else _load(str(path))
 
 
+def native_pack_library() -> Path | None:
+    """The packer's library built (or found built) in this launch's temp directory, None when it is switched off or does not
+    build: what a process that builds ahead of the pack calls, the pack then finds it ready."""
+    return None if env_str(LIBRARY_ENV) == "0" else build_native_pack_library()
+
+
 def library_for(strategy: str) -> bool:
     """Whether :func:`pack_column` packs ``strategy`` with a compiled library here, loading (building) it once."""
     return strategy in _STRATEGIES and _library() is not None
