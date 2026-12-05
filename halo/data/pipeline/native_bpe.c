@@ -532,6 +532,14 @@ static const uint8_t *piece_end_ascii(const Model *model, const uint8_t *start, 
             return NULL;
         return model->contractions ? apostrophe(at, end) : at;
     }
+    /* A capital and lowercase letters, with or without the space before it. */
+    const uint8_t *capital = *start == ' ' ? after : start;
+    if (capital + 1 < end && *capital >= 'A' && *capital <= 'Z' && capital[1] >= 'a' && capital[1] <= 'z') {
+        const uint8_t *at = skip_range(capital + 1, end, 'a', 'z');
+        if (at < end && *at >= 0x80)
+            return NULL;
+        return model->contractions ? apostrophe(at, end) : at;
+    }
     unsigned first = classes[*start];
     if (!(first & (SPACE | LETTER | NUMBER)) && after < end && *after == ' ')
         return after; /* one mark before a space: the run of marks ends there and no newline or slash follows */
