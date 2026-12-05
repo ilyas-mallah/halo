@@ -155,7 +155,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "shared_message_read", test_shared_message_read_is_bit_identical_and_lowers_the_checkpointed_forward
     )
-    return checks
+    return {"checks": checks}
 
 
 if __name__ == "__main__":
