@@ -633,7 +633,7 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         ep_config = getattr(self, "_ep_config", None)
-        if ep_config is not None and ep_config.warmup_placement_steps > 0 and not self._ep_placement_finalized:
+        if getattr(ep_config, "warmup_placement_steps", 0) > 0 and not self._ep_placement_finalized:
             self._advance_expert_placement(ep_config, inputs)
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)

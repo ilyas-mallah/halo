@@ -65,6 +65,10 @@ class EPMoELayerBase(
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
 
+    # Routing counted while the placement fit is open: this rank's per expert load, in fp32 on the device.
+    _placement_fit_open: bool = False
+    _placement_loads: torch.Tensor | None = None
+
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
     _shared_expert_attr: str = "shared_experts"
@@ -148,8 +152,7 @@ class EPMoELayerBase(
         self.expert_start = ep_config.expert_start_idx
         self.expert_end = ep_config.expert_end_idx
         self.hidden_dim = hidden_dim
-        # Warm-up routing accumulators: the per expert load this rank dispatched, filled while the fit is still open.
-        self._placement_loads: torch.Tensor | None = None
+        self._placement_fit_open = ep_config.warmup_placement_steps > 0
 
         self.expert_tp_size = ep_config.expert_tp_size
         self.expert_tp_rank = ep_config.expert_tp_rank
@@ -205,6 +208,11 @@ class EPMoELayerBase(
             return
         self.redistribute_expert_rows(placement, optimizer)
         self._placement = placement
+        self.close_placement_fit()
+
+    def close_placement_fit(self) -> None:
+        """Stop counting routing and free what was counted."""
+        self._placement_fit_open = False
         self._placement_loads = None
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
@@ -338,7 +346,7 @@ class EPMoELayerBase(
 
         self._record_expert_load(experts)
 
-        if self._placement is None and self.ep_config.warmup_placement_steps > 0 and counts_toward_expert_load():
+        if self._placement is None and self._placement_fit_open and counts_toward_expert_load():
             # The fit counts the router's own ids, before the remap below moves them.
             self._placement_loads = accumulate_bincount(self._placement_loads, experts, self.num_experts)
 
@@ -447,4 +455,4 @@ def apply_expert_placement(fits: list[LayerFit], optimizer) -> None:
 def drop_expert_placement_fit(layers: list[EPMoELayerBase]) -> None:
     """Free the recorded loads of layers that stay contiguous."""
     for layer in layers:
-        layer._placement_loads = None
+        layer.close_placement_fit()
