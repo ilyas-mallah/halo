@@ -227,25 +227,6 @@ def test_a_bf16_descriptor_sets_no_scale_attribute(monkeypatch):
     cublaslt_gemm.reset()
 
 
-def test_the_scale_addresses_are_set_before_every_launch_in_the_slot_order(monkeypatch):
-    library = _RecordingLibrary()
-    monkeypatch.setattr(cublaslt_gemm, "_load", lambda: library)
-    cublaslt_gemm.reset()
-    shape = cublaslt_gemm._shape(_call())
-    library.attributes.clear()
-    cublaslt_gemm._bind_scales(library, shape, _call(scale_a=5, scale_b=6))  # type: ignore[arg-type]
-    assert [(attr, int.from_bytes(raw, sys.byteorder)) for _, attr, raw in library.attributes] == [
-        (cublaslt_gemm._DESC_A_SCALE_POINTER, 6),
-        (cublaslt_gemm._DESC_B_SCALE_POINTER, 5),
-    ]
-    cublaslt_gemm.reset()
-
-
-def test_an_fp8_call_without_both_scales_is_refused_before_any_launch():
-    with pytest.raises(cublaslt_gemm.CublasLtError, match="both tensor scales"):
-        cublaslt_gemm._bind_scales(None, None, _call(scale_b=0))  # type: ignore[arg-type]
-
-
 def test_the_fp8_inventory_is_one_memory_order_and_the_middle_blocks():
     counts = gemm_plans.fp8_inventory((16384,))
     assert {key.split("|")[0] for key in counts} == {"NT"}
@@ -256,7 +237,7 @@ def test_the_fp8_inventory_is_one_memory_order_and_the_middle_blocks():
 
 
 def test_a_weight_gradient_belongs_to_the_token_count_that_made_it():
-    belongs = gemm_plans.fp8_tokens_per_shape((4096, 16384))
+    belongs = gemm_plans.tokens_per_shape((4096, 16384), keys=gemm_plans._fp8_projection_keys)
     assert belongs["NT|4096|4096|2560"] == 4096
     assert belongs["NT|9728|2560|16384"] == 16384
 

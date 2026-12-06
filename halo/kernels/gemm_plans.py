@@ -424,15 +424,6 @@ def tokens_per_shape(
     return found
 
 
-def fp8_tokens_per_shape(
-    tokens_per_step: Sequence[int] = QWEN3_4B_TOKENS_PER_STEP,
-    *,
-    projections: Sequence[Projection] = QWEN3_4B_PROJECTIONS,
-) -> dict[str, int]:
-    """:func:`tokens_per_shape` for the FP8 inventory."""
-    return tokens_per_shape(tokens_per_step, projections=projections, keys=_fp8_projection_keys)
-
-
 def _projection_keys(projection: Projection, tokens: int) -> tuple[str, str, str]:
     """The forward, input-gradient and weight-gradient keys of one projection at ``tokens`` in one row."""
     out_features, in_features = projection.out_features, projection.in_features

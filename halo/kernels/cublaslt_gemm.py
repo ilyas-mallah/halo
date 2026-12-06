@@ -362,18 +362,6 @@ def _set_descriptor(
     )
 
 
-def _bind_scales(library: ctypes.CDLL, shape: _Shape, call: GemmCall) -> None:
-    """Point the shared descriptor at this call's scales. A descriptor is built once per geometry and its scale
-    addresses change with every call, so they are set again before each launch or heuristic."""
-    if not call.scaled:
-        return
-    if not (call.scale_a and call.scale_b):
-        raise CublasLtError("an FP8 GEMM needs the device addresses of both tensor scales")
-    for attr, address in scale_pairs(call):
-        _set_descriptor(library, shape.desc, attr, ctypes.c_void_p(address))
-    shape.bound[0], shape.bound[1] = call.scale_b, call.scale_a
-
-
 def _shape(call: GemmCall) -> _Shape:
     """The descriptors for this geometry, built once: they carry the compute type, the two memory orders and the
     leading dimensions, which the extents and the training dtype already determine."""
