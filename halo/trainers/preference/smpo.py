@@ -57,6 +57,7 @@ from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
 from halo.trainers.preference.preference_rules import (
+    padding_free_refusal,
     reject_smpo_options,
     reject_smpo_pp_options,
     reject_smpo_vlm_options,
@@ -385,6 +386,12 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
 
+        if args.padding_free is None:
+            attn_impl = effective_attn_implementation(model.config)
+            refused = padding_free_refusal(model.config, parallelism_config, is_vlm=self.is_vlm, attn_impl=attn_impl)
+            args.padding_free = refused is None
+            if is_global_main_process():
+                logger.info(f"padding_free unset, {'on' if refused is None else 'off: ' + refused} ({attn_impl})")
         if args.padding_free:
             reject_multi_document_rows(
                 model.config,

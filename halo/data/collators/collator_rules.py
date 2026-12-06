@@ -4,6 +4,7 @@ FlashAttention's varlen kernel."""
 import logging
 
 from halo.data.turn_markers import reject_unusable_response_marker
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import (
     VARLEN_ATTN_IMPLEMENTATIONS,
     declares_flash_attention,
@@ -77,7 +78,7 @@ def has_dense_kernel_row_refusal(model_config, *, padding_free: bool, packing: b
 def reject_dense_attention_rows(model_config, attn_impl: str | None, *, padding_free: bool, packing: bool) -> None:
     """Refuse the multi-document rows a dense ``attn_impl`` cannot serve; it is the loaded model's backend, or the one
     a script resolves before the load."""
-    if is_flash_attn_implementation(attn_impl) or not has_dense_kernel_row_refusal(
+    if is_flash_attn_implementation(attn_impl) or attn_impl == SDPA_FLEX_SLIDING or not has_dense_kernel_row_refusal(
         model_config, padding_free=padding_free, packing=packing
     ):
         return

@@ -3,8 +3,16 @@
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
+from halo.models.attention.selection import is_flash_attn_implementation
+from halo.models.segment_markers import segment_markers_for
 from halo.trainers.parallelism.pipeline_rules import reject_pp_peft
+
+# "0" keeps the padded forward of a run that leaves ``padding_free`` unset, for an A/B against the flattened one.
+PADDING_FREE_ENV = "HALO_SMPO_PADDING_FREE"
 
 # Why each DPO loss type that couples the whole batch cannot be split into pipeline microbatches.
 _PP_BATCH_COUPLED_DPO_LOSSES = {
@@ -24,6 +32,33 @@ def reject_smpo_options(args, parallelism_config: ParallelismConfig | None) -> N
             "CP requires fixed-length sequences for collective synchronization. "
             "Please disable padding_free when using CP."
         )
+
+
+def padding_free_refusal(model_config, parallelism_config, *, is_vlm: bool, attn_impl: str | None) -> str | None:
+    """Why an unset ``padding_free`` stays off, or ``None`` when it turns on: a text run without CP or PP, on a flash
+    backend, of a family whose conv / scan mixers read ``seq_idx``, that no multi-document refusal stops."""
+    if not env_flag(PADDING_FREE_ENV, True):
+        return f"{PADDING_FREE_ENV}=0"
+    if is_vlm or (parallelism_config and (parallelism_config.cp_size > 1 or parallelism_config.is_pp_mode)):
+        return "a VLM, CP or PP run"
+    # Gemma 4's 512-wide global heads fit no flash kernel: its `sdpa_flex_sliding` reads each document off the restarted
+    # position_ids, and its attention reads no seq_idx marker.
+    flex = attn_impl == SDPA_FLEX_SLIDING
+    if not (flex or is_flash_attn_implementation(attn_impl)):
+        return f"attention is {attn_impl!r}, not a flash backend or sdpa_flex_sliding"
+    if not flex and not segment_markers_for(model_config).seq_idx:
+        return "the family reads no seq_idx segment marker"
+    try:
+        reject_multi_document_rows(
+            model_config,
+            "padding_free",
+            attn_impl=attn_impl,
+            allow_cross_document_linear_attention=False,
+            keeps_packed_rows=False,
+            varlen_rows=True,
+        )
+    except ValueError as error:
+        return str(error)
 
 
 def reject_smpo_vlm_options(args, parallelism_config: ParallelismConfig | None, *, is_vlm: bool) -> None:
