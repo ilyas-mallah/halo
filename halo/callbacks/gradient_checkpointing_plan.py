@@ -271,7 +271,14 @@ def agree_plan(plan: GradientCheckpointingPlan) -> None:
 
 def install_token_bound_guard(model, token_bound: int) -> torch.utils.hooks.RemovableHandle:
     """Raise on a training forward whose micro-batch feeds the decoder more tokens than the plan priced: the kept
-    layers would outgrow the budget the plan fits them in."""
+    layers would outgrow the budget the plan fits them in.
+
+    The raise is deliberate and rank-local: this rank fails with this message, where it would otherwise run out of
+    memory somewhere in the step. The bound a trainer prices (SMPO's replayed batches) is exact only while the order it
+    replayed is the order the sampler yields, so a rank that sees a larger batch is one whose order differed. Degrading
+    to full checkpointing instead is not possible from here: a layer's policy is a world decision (kept and
+    checkpointed layers run FSDP's gathers and the EP collectives at different times), and a rank cannot flip it inside
+    its own forward without hanging the others; a step-begin collective would have to know the next batch first."""
 
     def guard(_module, args, kwargs):
         hidden = _decoder_input(args, kwargs)

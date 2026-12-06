@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from datasets import Dataset
+from torch.utils.data import RandomSampler, SequentialSampler
 
 from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.configs.parser import HaloArgumentParser
@@ -18,14 +20,23 @@ from halo.configs.preference import SMPOConfig, SMPOScriptArguments
 from halo.data.collators.smpo import DataCollatorForSMPO, concatenate_pairs
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
-from halo.models.gradient_checkpointing_plan import PlanContext, plan_layers
+from halo.models.gradient_checkpointing_plan import (
+    PlanContext,
+    StepMemory,
+    plan_layers,
+    price_at_token_bound,
+    resolve_kept_layers,
+)
 from halo.models.segment_markers import segment_markers_for
 from halo.trainers.preference import checkpointing_plan as smpo_plan
 from halo.trainers.preference.checkpointing_plan import (
     CHECKPOINT_PLAN_ENV,
     add_smpo_checkpointing_plan,
     flat_token_bound,
+    largest_pairs_tokens,
+    replayed_batch_tokens,
     smpo_plan_enabled,
+    smpo_row_token_bound,
 )
 from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.smpo_trainer import smpo_trainer
@@ -76,23 +87,217 @@ def test_the_script_arguments_tell_an_unset_setting_from_an_explicit_one():
     }
 
 
-def test_the_bound_is_two_sequences_a_pair_at_the_row_batch_and_length():
+def _pairs(*lengths: tuple[int, int, int]) -> Dataset:
+    """Tokenized pairs of the given (prompt, chosen, rejected) lengths."""
+    return Dataset.from_dict(
+        {
+            "prompt_input_ids": [[1] * p for p, _, _ in lengths],
+            "chosen_input_ids": [[2] * c for _, c, _ in lengths],
+            "rejected_input_ids": [[3] * r for _, _, r in lengths],
+        }
+    )
+
+
+# Flat tokens 2 * prompt + chosen + rejected: 13, 15, 15, 13 and 20.
+PAIR_LENGTHS = ((3, 4, 3), (5, 2, 3), (2, 6, 5), (4, 3, 2), (9, 1, 1))
+
+
+def _trainer(*, padding_free: bool = True, dataset=None, order: type = SequentialSampler, size: int = BATCH, **args):
+    """A trainer as a one-rank run builds it: batches of ``size`` pairs drawn by ``order`` from ``dataset``."""
+    added = []
+    args = {"gradient_accumulation_steps": 1, "dataloader_num_workers": 0, "dataloader_in_order": True, **args}
+    trainer = smpo_trainer(padding_free=padding_free, per_device_train_batch_size=size, max_length=MAX_LENGTH, **args)
+    trainer.add_callback = added.append
+    trainer.train_dataset = dataset
+    trainer._train_batch_size = size
+    trainer._dataset_presharded = False
+    trainer._get_train_sampler = lambda: order(dataset)
+    return trainer, added
+
+
+def test_the_worst_case_is_two_sequences_a_pair_at_the_row_batch_and_length():
     args = SimpleNamespace(per_device_train_batch_size=4, max_length=4096)
     assert flat_token_bound(smpo_trainer(**vars(args))) == 32_768
 
 
-def _trainer(*, padding_free: bool = True):
-    added = []
-    trainer = smpo_trainer(padding_free=padding_free, per_device_train_batch_size=BATCH, max_length=MAX_LENGTH)
-    trainer.add_callback = added.append
-    return trainer, added
+@pytest.mark.parametrize(("pairs", "tokens"), [(1, 20), (2, 35), (4, 63), (5, 76), (9, 76)])
+def test_the_data_bound_is_the_flat_tokens_of_the_largest_pairs(pairs, tokens):
+    assert largest_pairs_tokens(_pairs(*PAIR_LENGTHS), pairs) == tokens
+
+
+def test_the_data_bound_scans_a_split_in_several_chunks(monkeypatch):
+    monkeypatch.setattr(smpo_plan, "SCAN_BATCH", 2)
+    assert largest_pairs_tokens(_pairs(*PAIR_LENGTHS), 3) == 50
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        None,
+        _pairs(),
+        _pairs(*PAIR_LENGTHS).remove_columns("rejected_input_ids"),
+        _pairs(*PAIR_LENGTHS).to_iterable_dataset(),
+        {"train": _pairs(*PAIR_LENGTHS)},
+    ],
+    ids=["none", "empty", "untokenized", "iterable", "split-dict"],
+)
+def test_a_split_without_readable_lengths_has_no_data_bound_and_prices_the_worst_case(dataset):
+    assert largest_pairs_tokens(dataset, BATCH) is None
+    trainer, _ = _trainer(dataset=dataset)
+    assert smpo_row_token_bound(trainer, resumed=False) == BOUND
+
+
+def test_the_row_bound_is_the_data_bound_and_never_exceeds_the_worst_case():
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS), order=RandomSampler)
+    assert smpo_row_token_bound(trainer, resumed=False) == 63 < BOUND
+    long_rows = _pairs(*[(MAX_LENGTH, MAX_LENGTH, MAX_LENGTH)] * BATCH)
+    assert largest_pairs_tokens(long_rows, BATCH) == 4 * 40 > BOUND
+    for order in (RandomSampler, SequentialSampler):
+        trainer, _ = _trainer(dataset=long_rows, order=order)
+        assert smpo_row_token_bound(trainer, resumed=False) == BOUND
+
+
+def test_the_row_bound_is_the_largest_over_ranks_and_falls_back_when_any_rank_cannot_read(monkeypatch):
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS), order=RandomSampler)
+    monkeypatch.setattr(smpo_plan, "rank_max", lambda values: [max(values[0], 70)])
+    assert smpo_row_token_bound(trainer, resumed=False) == 70
+    monkeypatch.setattr(smpo_plan, "rank_max", lambda values: [max(values[0], 10**6)])
+    assert smpo_row_token_bound(trainer, resumed=False) == BOUND
+    monkeypatch.setattr(smpo_plan, "rank_min", lambda values: [0])
+    assert smpo_row_token_bound(trainer, resumed=False) == BOUND
+
+
+@pytest.mark.parametrize(
+    ("size", "replayed", "largest"), [(1, 20, 20), (2, 28, 35), (3, 43, 50), (4, 56, 63), (5, 76, 76)]
+)
+def test_the_exact_bound_is_the_largest_batch_of_the_sequential_order_and_under_the_largest_pairs_bound(
+    size, replayed, largest
+):
+    """Batches of 13 15 | 15 13 | 20 at size 2 sum to 28, 28 and 20; the largest pairs (20, 15) sum to 35."""
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS), size=size)
+    assert replayed_batch_tokens(trainer, resumed=False) == replayed
+    assert largest_pairs_tokens(trainer.train_dataset, size) == largest
+    assert smpo_row_token_bound(trainer, resumed=False) == min(replayed, largest, 2 * size * MAX_LENGTH)
+
+
+def test_the_exact_bound_follows_the_hidden_points_batch_sizes_over_the_same_pairs():
+    pairs = _pairs(*PAIR_LENGTHS)
+    bounds = {size: smpo_row_token_bound(_trainer(dataset=pairs, size=size)[0], resumed=False) for size in (1, 2, 3)}
+    assert bounds == {1: 20, 2: 28, 3: 43}
+
+
+def test_the_exact_bound_is_agreed_as_the_largest_over_ranks_and_is_never_above_the_largest_pairs_bound(monkeypatch):
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS))
+    monkeypatch.setattr(smpo_plan, "rank_max", lambda values: [max(values[0], 60)])
+    assert smpo_row_token_bound(trainer, resumed=False) == 60
+    monkeypatch.setattr(smpo_plan, "rank_max", lambda values: [max(values[0], 10**6)])
+    assert smpo_row_token_bound(trainer, resumed=False) == BOUND
+
+
+def _sampled_by(order):
+    return lambda trainer: setattr(trainer, "_get_train_sampler", lambda: order(trainer.train_dataset))
+
+
+def _set(**attributes):
+    return lambda trainer: [setattr(trainer.args, name, value) for name, value in attributes.items()]
+
+
+def _dealt_across_ranks(trainer):
+    trainer.parallelism_config = SimpleNamespace(data_parallel_size=2)
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (_sampled_by(RandomSampler), "RandomSampler"),
+        (_sampled_by(type("Reordered", (SequentialSampler,), {})), "Reordered"),
+        (lambda trainer: setattr(trainer, "_get_train_sampler", lambda: 1 / 0), "division by zero"),
+        (_set(gradient_accumulation_steps=2), "gradient_accumulation_steps"),
+        (_set(dataloader_num_workers=2, dataloader_in_order=False), "workers"),
+        (lambda trainer: setattr(trainer, "_train_batch_size", 3), "per_device_train_batch_size"),
+        (_dealt_across_ranks, "unsharded"),
+    ],
+    ids=["shuffled", "subclass", "sampler-raises", "accumulation", "workers", "batch-size", "dealt-across-ranks"],
+)
+def test_a_run_whose_batches_are_not_known_exactly_keeps_the_largest_pairs_bound_and_says_why(caplog, change, why):
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS))
+    change(trainer)
+    with caplog.at_level(logging.INFO, logger=smpo_plan.__name__):
+        assert smpo_row_token_bound(trainer, resumed=False) == 63
+    assert why in caplog.text and caplog.text.count("prices 63") == 1
+
+
+def test_a_resumed_run_keeps_the_largest_pairs_bound(caplog):
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS))
+    with caplog.at_level(logging.INFO, logger=smpo_plan.__name__):
+        assert smpo_row_token_bound(trainer, resumed=True) == 63
+    assert "resumes from a checkpoint" in caplog.text
+
+
+def test_presharded_ranks_replay_their_own_shard_and_an_untokenized_split_replays_nothing():
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS))
+    trainer.parallelism_config, trainer._dataset_presharded = SimpleNamespace(data_parallel_size=8), True
+    assert smpo_row_token_bound(trainer, resumed=False) == 56
+    trainer.train_dataset = _pairs(*PAIR_LENGTHS).remove_columns("rejected_input_ids")
+    with pytest.raises(ValueError, match="no readable pair lengths"):
+        replayed_batch_tokens(trainer, resumed=False)
+
+
+def test_a_rank_that_cannot_replay_makes_every_rank_keep_the_largest_pairs_bound(monkeypatch):
+    trainer, _ = _trainer(dataset=_pairs(*PAIR_LENGTHS))
+    calls = []
+
+    def one_rank_cannot_replay(values):
+        calls.append(values)
+        return [0] if len(calls) == 2 else values
+
+    monkeypatch.setattr(smpo_plan, "rank_min", one_rank_cannot_replay)
+    assert smpo_row_token_bound(trainer, resumed=False) == 63
+
+
+def _measured_step() -> StepMemory:
+    """A step measured at 1000 tokens: 90 static, 8 layers whose kept activations grow 1.5 a token."""
+    layers = 8
+    return StepMemory(
+        peak=100,
+        head_phase_peak=95,
+        layer_backward_peaks=(100,) * layers,
+        optimizer_peak=90,
+        layer_recompute_bytes=(1501,) * layers,
+        layer_recompute_us=(5,) * layers,
+        layer_input_bytes=1,
+        reserved_peak=100,
+        non_torch_bytes=0,
+        static_bytes=90,
+        tokens=1000,
+    )
+
+
+def test_the_plan_keeps_layers_at_the_data_bound_where_the_worst_case_bound_kept_none():
+    step, budget = _measured_step(), 40_000
+    worst, data = BOUND * 400, 3_200
+    at_worst, _ = resolve_kept_layers(price_at_token_bound(step, step.tokens, worst), budget, 8)
+    at_data, predicted = resolve_kept_layers(price_at_token_bound(step, step.tokens, data), budget, 8)
+    assert (len(at_worst), len(at_data)) == (0, 8) and predicted <= budget
+
+
+def test_the_plan_keeps_a_layer_at_the_exact_bound_where_the_largest_pairs_bound_kept_none():
+    """The same measured step and budget, priced at a hundred times each bound (56 exact, 63 largest pairs)."""
+    step, budget, pairs = _measured_step(), 9_000, _pairs(*PAIR_LENGTHS)
+    exact = smpo_row_token_bound(_trainer(dataset=pairs)[0], resumed=False)
+    largest = smpo_row_token_bound(_trainer(dataset=pairs, order=RandomSampler)[0], resumed=False)
+    kept = [
+        len(resolve_kept_layers(price_at_token_bound(step, step.tokens, 100 * bound), budget, 8)[0])
+        for bound in (largest, exact)
+    ]
+    assert (largest, exact, kept) == (63, 56, [0, 1])
 
 
 @pytest.mark.parametrize(
     ("setting", "padding_free", "built"),
     [("auto", True, True), ("off", True, False), ("auto", False, False), (None, True, False)],
 )
-def test_the_plan_is_added_with_the_flat_bound_for_a_padding_free_run_that_asks_for_it(
+def test_the_plan_is_added_with_the_data_bound_for_a_padding_free_run_that_asks_for_it(
     monkeypatch, caplog, setting, padding_free, built
 ):
     monkeypatch.delenv(CHECKPOINT_PLAN_ENV, raising=False)
@@ -103,8 +308,8 @@ def test_the_plan_is_added_with_the_flat_bound_for_a_padding_free_run_that_asks_
         return "plan"
 
     monkeypatch.setattr(smpo_plan, "build_gradient_checkpointing_plan_callback", build)
-    trainer, added = _trainer(padding_free=padding_free)
-    context = SimpleNamespace(parallelism_config=SimpleNamespace(), trainer_cls=SMPOTrainer)
+    trainer, added = _trainer(padding_free=padding_free, dataset=_pairs(*PAIR_LENGTHS))
+    context = SimpleNamespace(parallelism_config=SimpleNamespace(), trainer_cls=SMPOTrainer, resume_checkpoint=None)
     config = SimpleNamespace(gradient_checkpointing=False)
     with caplog.at_level(logging.INFO, logger=smpo_plan.__name__):
         add_smpo_checkpointing_plan(
@@ -116,7 +321,7 @@ def test_the_plan_is_added_with_the_flat_bound_for_a_padding_free_run_that_asks_
             gradient_checkpointing=True,
         )
     assert (seen, added) == (
-        ({"bound": BOUND, "multimodal": False, "checkpointing": True}, ["plan"]) if built else ({}, [])
+        ({"bound": 56, "multimodal": False, "checkpointing": True}, ["plan"]) if built else ({}, [])
     )
     assert ("padded forward" in caplog.text) is (setting == "auto" and not padding_free)
     assert config.gradient_checkpointing is False, "the trainer's own config stays as its constructor set it"
@@ -144,8 +349,8 @@ def _model():
     return model
 
 
-def _flat_inputs(vocab_size: int, step: int, pairs: int = BATCH):
-    """The collator's pairs of unequal lengths, concatenated and ready for the flat forward."""
+def _rows(vocab_size: int, step: int, pairs: int = BATCH) -> list[dict[str, list[int]]]:
+    """The step's pairs of unequal lengths."""
     generator = torch.Generator().manual_seed(step)
 
     def ids(low, high):
@@ -153,7 +358,7 @@ def _flat_inputs(vocab_size: int, step: int, pairs: int = BATCH):
             3, vocab_size, (int(torch.randint(low, high, (1,), generator=generator)),), generator=generator
         )
 
-    rows = [
+    return [
         {
             "prompt_input_ids": ids(2, 5).tolist(),
             "chosen_input_ids": ids(1, 6).tolist(),
@@ -161,6 +366,11 @@ def _flat_inputs(vocab_size: int, step: int, pairs: int = BATCH):
         }
         for _ in range(pairs)
     ]
+
+
+def _flat_inputs(vocab_size: int, step: int, pairs: int = BATCH):
+    """The collator's pairs, concatenated and ready for the flat forward."""
+    rows = _rows(vocab_size, step, pairs)
     concat = concatenate_pairs(DataCollatorForSMPO(pad_token_id=PAD).torch_call(rows), PAD, 1)
     return concat["input_ids"], concat["attention_mask"], concat["labels"], concat["num_chosen"]
 
@@ -207,7 +417,7 @@ def _train(tmp_path, *, callback=None, steps: int = STEPS):
     return model, trainer, trace
 
 
-def _callback(num_layers: int, total_device_bytes: int) -> GradientCheckpointingPlanCallback:
+def _callback(num_layers: int, total_device_bytes: int, bound: int = BOUND) -> GradientCheckpointingPlanCallback:
     context = PlanContext(
         num_layers=num_layers,
         gradient_checkpointing=True,
@@ -217,7 +427,7 @@ def _callback(num_layers: int, total_device_bytes: int) -> GradientCheckpointing
         torch_compile=False,
         trains_on_generated_rollouts=False,
         auto_find_batch_size=False,
-        row_token_bound=BOUND,
+        row_token_bound=bound,
         multimodal_rows=False,
         ep_group_size=1,
         looped_layers=False,
@@ -239,6 +449,30 @@ def test_a_plan_that_keeps_layers_leaves_every_loss_logp_and_weight_where_full_c
         planned_model.named_parameters(), reference_model.parameters(), strict=True
     ):
         torch.testing.assert_close(weight, reference_weight, atol=1e-5, rtol=1e-5, msg=name)
+
+
+def test_a_plan_at_the_data_bound_keeps_layers_and_leaves_losses_logps_and_weights_where_full_checkpointing_has_them(
+    tmp_path,
+):
+    reference_model, _, reference = _train(tmp_path / "full")
+    vocab = reference_model.config.vocab_size
+    rows = [row for step in range(STEPS) for row in _rows(vocab, step)]
+    trainer, _ = _trainer(dataset=Dataset.from_list(rows))
+    bound = smpo_row_token_bound(trainer, resumed=False)
+    step_tokens = [int(_flat_inputs(vocab, step)[1].sum()) for step in range(STEPS)]
+    assert max(step_tokens) == bound < BOUND, "the exact bound is the largest real micro-batch, under the worst case"
+    assert bound < largest_pairs_tokens(trainer.train_dataset, BATCH)
+    callback = _callback(len(plan_layers(reference_model)), 2**40, bound)
+    planned_model, _, planned = _train(tmp_path / "plan", callback=callback)
+    assert callback.plan.kept_layers
+    for (loss, logps), (ref_loss, ref_logps) in zip(planned, reference, strict=True):
+        torch.testing.assert_close(loss, ref_loss, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(logps, ref_logps, atol=1e-5, rtol=1e-5)
+    for (name, weight), reference_weight in zip(
+        planned_model.named_parameters(), reference_model.parameters(), strict=True
+    ):
+        torch.testing.assert_close(weight, reference_weight, atol=1e-5, rtol=1e-5, msg=name)
+    callback.on_train_end(_Args(tmp_path / "plan"), SimpleNamespace(), None)
 
 
 def test_the_guard_raises_on_a_flat_micro_batch_past_the_bound_while_a_layer_is_kept(tmp_path):
