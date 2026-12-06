@@ -77,9 +77,9 @@ class SMPOScriptArguments(VisionTrainingArguments, GenerationEvalArguments, Comm
         default=None,
         metadata={
             "help": "auto: the checkpointing plan of the padding-free forward, priced at the flat tokens of the "
-            "per_device_train_batch_size largest tokenized pairs, at most 2 * per_device_train_batch_size * "
-            "max_length (see CommonScriptArguments); a padded run keeps its configured checkpointing. Unset: off, "
-            "unless HALO_SMPO_CHECKPOINT_PLAN=1."
+            "largest micro-batch of a sequential sampler's epoch, else of the per_device_train_batch_size largest "
+            "tokenized pairs, at most 2 * per_device_train_batch_size * max_length (see CommonScriptArguments); a "
+            "padded run keeps its configured checkpointing. Unset: off, unless HALO_SMPO_CHECKPOINT_PLAN=1."
         },
     )
 

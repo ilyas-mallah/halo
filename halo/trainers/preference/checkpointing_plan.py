@@ -3,9 +3,12 @@ read from the tokenized pairs, and the plan callback added once the trainer has 
 
 import copy
 import heapq
+import itertools
 import logging
+from collections.abc import Iterator
 
 from datasets import Dataset
+from torch.utils.data import SequentialSampler
 
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
 from halo.env import env_flag
@@ -34,37 +37,78 @@ def flat_token_bound(trainer) -> int:
     return trainer.FORWARD_ROWS_PER_EXAMPLE * args.per_device_train_batch_size * args.max_length
 
 
-def largest_pairs_tokens(dataset, pairs: int) -> int | None:
-    """The flat tokens of the ``pairs`` largest pairs of the tokenized split, a pair being its prompt twice (once with
-    the chosen, once with the rejected completion) plus both completions; one pass over the length columns. ``None``
-    for a split that is not a map-style dataset with the tokenized columns, or is empty."""
+def _readable(dataset) -> bool:
+    """A non-empty map-style dataset with the tokenized columns."""
+    columns = {PROMPT_COLUMN, CHOSEN_COLUMN, REJECTED_COLUMN}
+    return isinstance(dataset, Dataset) and len(dataset) > 0 and columns <= set(dataset.column_names)
+
+
+def _pair_tokens(dataset: Dataset) -> Iterator[int]:
+    """The flat tokens of each pair in dataset order, a pair being its prompt twice (once with the chosen, once with
+    the rejected completion) plus both completions; one pass over the length columns in chunks."""
     columns = [PROMPT_COLUMN, CHOSEN_COLUMN, REJECTED_COLUMN]
-    if not isinstance(dataset, Dataset) or len(dataset) == 0 or not set(columns) <= set(dataset.column_names):
-        return None
-    largest: list[int] = []
     for chunk in dataset.select_columns(columns).iter(batch_size=SCAN_BATCH):
-        tokens = (
-            2 * len(prompt) + len(chosen) + len(rejected)
-            for prompt, chosen, rejected in zip(chunk[PROMPT_COLUMN], chunk[CHOSEN_COLUMN], chunk[REJECTED_COLUMN])
-        )
-        largest = heapq.nlargest(pairs, [*largest, *tokens])
-    return sum(largest)
+        for prompt, chosen, rejected in zip(chunk[PROMPT_COLUMN], chunk[CHOSEN_COLUMN], chunk[REJECTED_COLUMN]):
+            yield 2 * len(prompt) + len(chosen) + len(rejected)
 
 
-def smpo_row_token_bound(trainer) -> int:
+def largest_pairs_tokens(dataset, pairs: int) -> int | None:
+    """The flat tokens of the ``pairs`` largest pairs of the tokenized split; ``None`` for a split that is not a
+    readable map-style dataset (see :func:`_readable`)."""
+    return sum(heapq.nlargest(pairs, _pair_tokens(dataset))) if _readable(dataset) else None
+
+
+def replayed_batch_tokens(trainer, *, resumed: bool) -> int:
+    """The most flat tokens one micro-batch of this rank's training epoch holds, replayed from the batches the sampler
+    builds. Only a plain sequential sampler is a pure function of the dataset: its batches are consecutive runs of
+    ``per_device_train_batch_size`` pairs, the same in every epoch, and a shorter split (the rank equalizer's cut) only
+    drops the tail. Raises ``ValueError`` naming the reason for any run whose batches are not known exactly."""
+    args, size = trainer.args, trainer.args.per_device_train_batch_size
+    refusals = {
+        "the run resumes from a checkpoint": resumed,
+        "gradient_accumulation_steps is above 1": args.gradient_accumulation_steps != 1,
+        "the batch size is not per_device_train_batch_size": trainer._train_batch_size != size,
+        "the loader's workers do not keep the order": args.dataloader_num_workers > 0 and not args.dataloader_in_order,
+        "accelerate deals the batches of an unsharded dataset across ranks": (
+            trainer.parallelism_config.data_parallel_size > 1 and not trainer._dataset_presharded
+        ),
+        "the split has no readable pair lengths": not _readable(trainer.train_dataset),
+    }
+    if reasons := [reason for reason, refused in refusals.items() if refused]:
+        raise ValueError(reasons[0])
+    sampler = trainer._get_train_sampler()
+    if type(sampler) is not SequentialSampler:
+        raise ValueError(f"the sampler is {type(sampler).__name__}, not a sequential one")
+    return max(sum(batch) for batch in itertools.batched(_pair_tokens(trainer.train_dataset), size))
+
+
+def smpo_row_token_bound(trainer, *, resumed: bool) -> int:
     """COLLECTIVE: the most flat tokens any micro-batch of any rank can hold, every rank's agreed value. A micro-batch
     is ``per_device_train_batch_size`` distinct pairs of the rank's split, so it holds at most the tokens of that
-    split's largest pairs; the worst case of :func:`flat_token_bound` caps it, and stands when a rank cannot read."""
+    split's largest pairs; the worst case of :func:`flat_token_bound` caps it, and stands when a rank cannot read.
+    Below that, :func:`replayed_batch_tokens` prices the exact batches of a sequential sampler; when any rank cannot
+    replay its own, every rank keeps the largest pairs' bound."""
     worst = flat_token_bound(trainer)
     largest = largest_pairs_tokens(trainer.train_dataset, trainer.args.per_device_train_batch_size)
     if not rank_min([int(largest is not None)])[0]:
         if is_global_main_process():
             logger.info(f"The SMPO checkpointing plan keeps the worst-case bound of {worst} tokens: a split is unread")
         return worst
-    # The plan's token guard checks this bound: a micro-batch built from this data cannot pass it, only foreign rows.
-    bound = min(rank_max([largest])[0], worst)
+    bound, why = min(rank_max([largest])[0], worst), ""
+    try:
+        replayed = replayed_batch_tokens(trainer, resumed=resumed)
+    except Exception as error:  # a replay must never stop a run: the largest pairs' bound is always safe
+        replayed, why = None, str(error) or type(error).__name__
+    if not rank_min([int(replayed is not None)])[0]:
+        if is_global_main_process():
+            logger.info(
+                f"The SMPO checkpointing plan prices {bound} tokens a micro-batch, from its largest pairs: "
+                f"{why or 'another rank cannot replay its batches'}."
+            )
+        return bound
+    bound = min(rank_max([replayed])[0], bound)
     if is_global_main_process():
-        logger.info(f"The SMPO checkpointing plan prices {bound} tokens a micro-batch, from its largest pairs.")
+        logger.info(f"The SMPO checkpointing plan prices {bound} tokens a micro-batch: its largest exact batch.")
     return bound
 
 
@@ -87,7 +131,7 @@ def add_smpo_checkpointing_plan(trainer, script_args, config, model, context, *,
         model,
         context.parallelism_config,
         context.trainer_cls,
-        row_token_bound=smpo_row_token_bound(trainer),
+        row_token_bound=smpo_row_token_bound(trainer, resumed=context.resume_checkpoint is not None),
         multimodal_rows=False,
     )
     if plan is not None:
