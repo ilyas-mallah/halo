@@ -1,7 +1,8 @@
 """Inkling 2's fused softcapped SwiGLU: the patch reaches both modeling modules (Inkling 2 and Mini's looped copy),
 keeps the eager forward on CPU bit-identical to upstream, and gates the fused kernel to CUDA. The Triton kernel's own
 forward and both gradients against upstream are proven under Triton's interpreter on CPU
-(``tests/cpu/kernels/test_inkling2_softcapped_swiglu.py``) and on GPU (``tests/gpu/kernels/test_inkling2_softcapped_swiglu.py``)."""
+(``tests/cpu/kernels/test_inkling2_softcapped_swiglu.py``) and on GPU (``tests/gpu/kernels/test_inkling2_softcapped_swiglu.py``).
+The expert-parallel layer dispatches the experts' packed ``[gate | up]`` projection to the packed kernel (build A)."""
 
 import importlib.util
 from pathlib import Path
@@ -13,10 +14,15 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.configuration_inkling2_loop as inkling2_loop_config
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
 from halo.kernels.softcapped_swiglu import supports_fused_softcapped_swiglu
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
+from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+import halo.distributed.expert_parallel.families.inkling2 as ep_family
 
 _MODULES = [
     (inkling2_modeling, inkling2_config, "Inkling2", "inkling2_text", "Inkling2TextConfig"),
@@ -99,6 +105,37 @@ def test_a_training_step_dispatches_every_swiglu_to_the_fused_kernel(
     ids = torch.randint(3, 500, (1, 40))
     model(input_ids=ids, labels=ids).loss.backward()
     assert all(count > 0 for count in reached.values()), reached
+
+
+def test_the_ep_layer_dispatches_the_packed_projection_to_the_packed_kernel(monkeypatch):
+    """The experts' MoE stores ``gate_up_proj`` packed; on a fused run the combine must go through the packed kernel
+    with the whole projection, not the chunked fallback (build A's routing). The stand-in chunks and calls the layer's
+    own ``act_fn``, so the packed dispatch stays value-identical to the chunked combine."""
+    apply_inkling2_patches()
+    config = inkling2_loop_config.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    torch.manual_seed(0)
+    layer = EPInkling2LoopMoELayer(
+        inkling2_loop_modeling.Inkling2LoopSparseMoeBlock(config), single_process_ep_config(config.n_routed_experts)
+    ).cpu()
+    x = torch.randn(5, config.hidden_size)
+    weights = {attr: getattr(layer, attr)[0] for attr in ("gate_up_proj", "down_proj")}
+    proj = lambda t, attr: t @ weights[attr]
+
+    out_chunked = layer._glu_ffn(x, proj)
+
+    reached: list[tuple[int, ...]] = []
+
+    def packed(gate_up, gate_softcap, up_softcap):
+        reached.append(tuple(gate_up.shape))
+        gate, up = gate_up.chunk(2, dim=-1)
+        return layer.act_fn(gate, up)
+
+    monkeypatch.setattr(ep_family, "supports_fused_softcapped_swiglu", lambda t: True)
+    monkeypatch.setattr(ep_family, "fused_softcapped_swiglu_packed", packed)
+    out_packed = layer._glu_ffn(x, proj)
+
+    assert reached == [(x.shape[0], 2 * config.moe_intermediate_size)]
+    assert torch.equal(out_packed, out_chunked)
 
 
 def test_apply_is_idempotent():

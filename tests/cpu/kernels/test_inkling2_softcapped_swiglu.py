@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Inkling 2's fused softcapped SwiGLU under Triton's interpreter on CPU (``tests/common/softcapped_swiglu_reference.py``):
 forward and both gradients against the eager fp32 chain, and the exact fp64 body against the eager chain in the linear
-region. A control proves the comparison catches a dropped softcap chain rule."""
+region. A control proves the comparison catches a dropped softcap chain rule. The packed form (the MoE's
+``cat([gate, up], -1)`` layout, build A) is bit-identical to the unpacked kernel, with a swapped-halves control."""
 
 import pytest
 
@@ -36,6 +37,18 @@ def test_the_comparison_catches_a_backward_that_drops_a_softcap():
         "gate gradient",
         "up gradient",
     ], findings
+
+
+@pytest.mark.parametrize(("rows", "width"), SHAPES, ids=_IDS)
+def test_the_packed_swiglu_is_bit_identical_to_the_unpacked_kernel(rows, width):
+    probe = _PROBE.format(check="packed_findings", marker=_MARKER, args=f"{rows}, {width}")
+    assert probe_findings(probe, _MARKER) == []
+
+
+def test_the_packed_comparison_catches_swapped_halves():
+    probe = _PROBE.format(check="packed_control_findings", marker=_MARKER, args="")
+    findings = probe_findings(probe, _MARKER)
+    assert [finding.split(": ")[1].split(" differs")[0] for finding in findings] == ["forward"], findings
 
 
 if __name__ == "__main__":

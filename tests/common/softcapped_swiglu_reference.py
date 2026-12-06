@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import torch
 
-from halo.kernels.softcapped_swiglu import fused_softcapped_swiglu
+from halo.kernels.softcapped_swiglu import fused_softcapped_swiglu, fused_softcapped_swiglu_packed
 from tests.common.numerics import fro_rel_err
 
 # The GPU test's fp32 bound: the only differences are tanh's rounding and the product order.
@@ -142,3 +142,47 @@ def control_findings() -> list[str]:
     dgate_wrong = dout * softcapped_up * sigmoid_gate * (softcapped_gate * (1.0 - sigmoid_gate))
     dup_wrong = dout * softcapped_gate * sigmoid_gate
     return _differences("control", (("gate gradient", dgate_wrong, dgate), ("up gradient", dup_wrong, dup)))
+
+
+def _packed_differences(label: str, pairs: tuple[tuple[str, torch.Tensor, torch.Tensor], ...]) -> list[str]:
+    return [
+        f"{label}: {name} differs between the packed and unpacked kernels by {fro_rel_err(actual, reference):.2e} (must be 0)"
+        for name, actual, reference in pairs
+        if not torch.equal(actual, reference)
+    ]
+
+
+def packed_findings(rows: int, width: int) -> list[str]:
+    """Empty when the packed kernel is bit-identical to the unpacked kernel on the same values, forward and backward.
+
+    The production MoE stores ``cat([gate, up], -1)``; the unpacked kernel reads the two chunk views of that buffer, so
+    ``torch.cat`` of the two leaf gradients is the exact backward the chunk views' autograd performs."""
+    gate, up = _inputs(rows, width, 1)
+    packed = torch.cat((gate, up), dim=-1).detach().clone().requires_grad_(True)
+    out_packed = fused_softcapped_swiglu_packed(packed, _GATE_SOFTCAP, _UP_SOFTCAP)
+    grad = _grad(rows, width)
+    out_packed.backward(grad)
+
+    gate_leaf = gate.clone().requires_grad_(True)
+    up_leaf = up.clone().requires_grad_(True)
+    out_views = fused_softcapped_swiglu(gate_leaf, up_leaf, _GATE_SOFTCAP, _UP_SOFTCAP)
+    out_views.backward(grad)
+    return _packed_differences(
+        f"packed swiglu {rows}x{width}",
+        (
+            ("forward", out_packed, out_views),
+            ("packed gradient", packed.grad, torch.cat((gate_leaf.grad, up_leaf.grad), dim=-1)),
+        ),
+    )
+
+
+def packed_control_findings() -> list[str]:
+    """The packed comparison on inputs with the two halves swapped; SwiGLU is not symmetric, so it is caught."""
+    rows, width = SHAPES[0]
+    gate, up = _inputs(rows, width, 5)
+    swapped = torch.cat((up, gate), dim=-1).requires_grad_(True)
+    out_swapped = fused_softcapped_swiglu_packed(swapped, _GATE_SOFTCAP, _UP_SOFTCAP)
+    out = fused_softcapped_swiglu(
+        gate.clone().requires_grad_(True), up.clone().requires_grad_(True), _GATE_SOFTCAP, _UP_SOFTCAP
+    )
+    return _packed_differences("packed control", (("forward", out_swapped, out),))

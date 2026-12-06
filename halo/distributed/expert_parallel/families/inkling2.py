@@ -9,6 +9,9 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.softcapped_swiglu import fused_softcapped_swiglu_packed, supports_fused_softcapped_swiglu
+from halo.kernels.unfused_kernels import is_kernel_fused
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -35,6 +38,22 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         the module would register it as a submodule and leave the class-level ``None`` latch in place."""
         self.act_fn = experts.act_fn
         self._fused_glu_mul = experts.act_fn.forward
+
+    def _glu_combine_packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """The softcapped SwiGLU over the packed ``[gate | up]`` projection through the fused packed kernel: both
+        halves are read in place (no ``.contiguous()`` copies) and the gradient comes back as the one packed buffer
+        the ``gate_up`` projection's backward takes (no ``cat``). Bit-identical to the chunked combine — the copies
+        the unpacked path makes move values unchanged. A ``GluCombine`` latch or an unfused or non-CUDA run keeps
+        the chunked combine."""
+        if (
+            not isinstance(self._fused_glu_mul, GluCombine)
+            and supports_fused_softcapped_swiglu(gate_up)
+            and is_kernel_fused("softcapped_swiglu")
+        ):
+            return fused_softcapped_swiglu_packed(
+                gate_up, self.act_fn.gate_softcap.softcap, self.act_fn.up_softcap.softcap
+            )
+        return super()._glu_combine_packed(gate_up)
 
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):
