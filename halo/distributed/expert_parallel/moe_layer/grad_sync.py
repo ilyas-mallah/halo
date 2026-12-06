@@ -1,6 +1,7 @@
 """Gradient sync for EP MoE layers: post-accumulate hooks on the FSDP-ignored router and replicated params. Expert
 grads take no hook; their divide and cross-replica sum run once per optimizer step in the trainer's post-backward
-sweep, which every rank enters."""
+sweep, which every rank enters. With ``HALO_EP_DEFER_DP_PARAMS=1`` the hooks sit out and the same sweep reduces the
+router and replicated params too, in a few flat buckets after the backward."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.grad_reduce import reduce_grad
 
 
+
 def should_sync_gradients() -> bool:
     """True on the final accumulation step; also True when GradientState is uninitialized (no Accelerator)."""
     return GradientState().sync_gradients
@@ -25,6 +27,8 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
 
     def router_grad_hook(param):
+        if ep_config.defers_dp_params:
+            return
         if param.grad is not None and should_sync_gradients():
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
@@ -52,6 +56,10 @@ class EPGradSyncMixin:
         ids |= {id(p) for _n, p in self._dp_averaged_named_params() if p.requires_grad}
         return ids
 
+    def dp_averaged_trainable_params(self) -> list:
+        """The trainable params the router hook syncs, or the sweep under ``defers_dp_params``, in a fixed order."""
+        return [param for _name, param in self._dp_averaged_named_params() if param.requires_grad]
+
     def _install_gradient_sync_hooks(self) -> None:
         self._hook_dp_averaged_params()
 
@@ -61,7 +69,7 @@ class EPGradSyncMixin:
         if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
-        trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
+        trainable = self.dp_averaged_trainable_params()
         for param in trainable:
             self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))
         return len(trainable)
