@@ -5,6 +5,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import math
 import os
 import shutil
 import types
@@ -106,6 +107,23 @@ def _resolve_dataset_num_proc() -> int:
 
 
 DATASET_NUM_PROC = _resolve_dataset_num_proc()
+
+
+# A map of few rows pays each worker's start and hand-back for no speed: a 4096 row chunk measured flat from 8 to 16
+# workers and 1.5x slower at 64 on the head, 2.4x slower on the base. Rows per worker the default count keeps, and the
+# floor under it so a map of a few heavy rows still gets its workers.
+_ROWS_PER_WORKER = 512
+_MIN_DEFAULT_WORKERS = 8
+
+
+def fit_default_workers(num_proc: int, dataset: Dataset | DatasetDict) -> int:
+    """``num_proc`` when it is not the toolkit default (a configured count or the HALO_DATASET_NUM_PROC override is the
+    caller's choice), else the default cut to the rows the map has: at most ``max(8, ceil(rows / 512))``, rows of the
+    largest split."""
+    if num_proc != DATASET_NUM_PROC or dataset_num_proc_override() is not None:
+        return num_proc
+    rows = max(map(len, dataset.values())) if isinstance(dataset, DatasetDict) else len(dataset)
+    return min(num_proc, max(_MIN_DEFAULT_WORKERS, math.ceil(rows / _ROWS_PER_WORKER)))
 
 
 def resolve_map_num_proc(configured: int | None) -> int:
@@ -348,6 +366,7 @@ def _cached_map_or_filter(
             f"execution knobs, so the value would be ignored. Drop them; the worker count is the "
             f"op's own num_proc parameter."
         )
+    num_proc = fit_default_workers(num_proc, dataset)
     reject_self_capturing_fn(fn, num_proc, operation_name)
     # A map given ``features`` types every column by them.
     pinned = op_kwargs.get("features") if operation == "map" else None
