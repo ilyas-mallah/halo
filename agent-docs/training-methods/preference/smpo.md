@@ -51,7 +51,7 @@ output_dir: checkpoints/smpo-gptoss-20b-tulu3-prefmix-ep
 
 `max_length` is the total budget, and `null` or a non-positive value resolves it to the context window. [SMPOConfig](../../reference/configuration-reference.md#smpoconfig) gives how it splits into the prompt and completion shares and how each one truncates.
 
-`padding_free` is SMPO's one multi-document row, so `allow_cross_document_linear_attention` without it raises. It needs a varlen Flash Attention kernel and raises on anything else, including the `sdpa` the script defaults to off Blackwell (and for a remote-code checkpoint) under `reset_sinks: true` outside CP. It is also incompatible with CP, PP and VLM runs.
+Left unset, `padding_free` turns on for a text run without CP or PP on a flash backend whose family reads `seq_idx` segment markers (Nemotron-H, LFM2, GatedDeltaNet) and that no refusal below stops, and the script loads the loader's flash pick in place of `sdpa` for it; `HALO_SMPO_PADDING_FREE=0` or an explicit `padding_free: false` keeps the padded forward. `padding_free` is SMPO's one multi-document row, so `allow_cross_document_linear_attention` without it raises. It needs a varlen Flash Attention kernel and raises on anything else, including the `sdpa` the script defaults to off Blackwell (and for a remote-code checkpoint) under `reset_sinks: true` outside CP. It is also incompatible with CP, PP and VLM runs.
 
 Under PP the percentile clips are refused, since a quantile over the whole batch half changes with the microbatch split: set `lower_clip_percentile: null` and leave `upper_clip_percentile` unset; `min_log_prob` stays. PP also rejects VLM runs and PEFT ([Rejected combinations](../../parallelism/pipeline-parallelism.md#rejected-combinations)).
 

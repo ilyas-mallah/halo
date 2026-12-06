@@ -32,8 +32,11 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
+from halo.models.attention.selection import preferred_flash_impl
 from halo.runtime.collectives import barrier
+from halo.trainers.preference.preference_rules import padding_free_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 
 
@@ -63,16 +66,22 @@ def main():
         # The VLM collator refuses an over-length prompt instead of cutting one.
         reject_non_default_args("SMPO VLM mode", smpo_config, "truncation_mode")
 
-    # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP).
+    # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP); a run whose
+    # unset padding_free may turn on takes the loader's flash pick, as sdpa cannot isolate its documents.
+    attn_default = default_padded_attn_implementation(
+        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    )
+    if attn_default == "sdpa" and smpo_config.padding_free is None and not model_config.attn_implementation:
+        config = fetch_checkpoint_config(model_config, tag="smpo_padding_free")
+        if not padding_free_refusal(config, parallelism_config, is_vlm=is_vlm, attn_impl=preferred_flash_impl()):
+            attn_default = None
     policy = load_policy_model(
         context,
         smpo_config,
         model_config,
         args,
         vlm_run=is_vlm,
-        attn_default=default_padded_attn_implementation(
-            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
-        ),
+        attn_default=attn_default,
     )
     model = policy.model
     tokenizer = apply_max_length(smpo_config, args, model, policy.tokenizer)

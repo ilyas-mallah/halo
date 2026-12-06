@@ -121,12 +121,14 @@ class SMPOConfig(
     min_log_prob: float | None = field(
         default=-2.3, metadata={"help": "Absolute min log prob threshold for rejected tokens."}
     )
-    padding_free: bool = field(
-        default=False,
+    padding_free: bool | None = field(
+        default=None,
         metadata={
             "help": "Flatten the batch into one varlen sequence instead of padding it. Needs a "
             "varlen Flash Attention kernel (FA2/FA3/FA4) and raises on any other implementation, "
-            "the sdpa the script defaults to under reset_sinks: true included. Incompatible with CP, PP and VLM runs."
+            "the sdpa the script defaults to under reset_sinks: true included. Incompatible with CP, PP and VLM runs. "
+            "Unset, it turns on for a text run without CP or PP on a flash backend whose family reads seq_idx "
+            "segment markers (Nemotron-H, LFM2, GatedDeltaNet); HALO_SMPO_PADDING_FREE=0 keeps the padded forward."
         },
     )
     max_length: int | None = field(
