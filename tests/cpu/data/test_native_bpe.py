@@ -839,9 +839,6 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     assert "stock fallback" not in caplog.text
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
 
 def test_a_cold_build_in_a_thread_still_builds_and_leaves_the_handler_as_it_was(monkeypatch, tmp_path):
     monkeypatch.delenv(native_bpe.LIBRARY_ENV, raising=False)
@@ -853,3 +850,7 @@ def test_a_cold_build_in_a_thread_still_builds_and_leaves_the_handler_as_it_was(
     assert signal.getsignal(signal.SIGTERM) == before
     native_bpe.build_native_bpe(_tokenizer(_O200K, True))  # on the main thread the handler goes back too
     assert signal.getsignal(signal.SIGTERM) == before
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
