@@ -3,6 +3,7 @@ to plain autograd. Exact live bytes come from the ledger the layer plan's tests 
 
 import dataclasses
 import json
+from unittest import mock
 
 import pytest
 import torch
@@ -14,14 +15,17 @@ from halo.callbacks.gradient_checkpointing_plan import (
     restore_recompute_floor,
 )
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.models import gradient_checkpointing_plan
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    DENSE_BUDGET_FRACTION,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_call_policy,
     call_floor_index,
     candidate_call_policies,
+    plan_budget_bytes,
     plan_layers,
     predict_call_peak,
     resolve_call_policy,
@@ -145,8 +149,69 @@ def test_the_call_ladder_runs_from_every_call_unchecked_to_none():
         ladder = candidate_call_policies(calls)
         assert ladder[0] == calls and ladder[-1] == 0
         assert ladder == sorted(set(ladder), reverse=True) and len(ladder) > 8
-    assert candidate_call_policies(48)[:3] == [48, 44, 40]
+    assert candidate_call_policies(48)[:3] == [48, 47, 46]
     assert candidate_call_policies(1) == [1, 0]
+
+
+def _plan_arms_16384x1_step() -> StepMemory:
+    """The 16384x1 measured step behind the plan-arms read (HF job 6b157f355f905d980061424a,
+    `reports/2026-12-06-plan-arms-result.md`): 48 calls, 16384 tokens a micro-batch, fully checkpointed peak
+    62.81 GiB, one call's activations 3.292 to 7.290 GiB, on the job's 140.4 GiB device. The tail calls cost what
+    the job's own predictions pin down (92.96 GiB at 8 unchecked, 111.70 at 11, 118.16 at 12: a call 6.24 GiB, the
+    12th-from-end 6.46); the 13th-from-end call sits over the 0.90-budget margin, as the job resolving 12 rather
+    than 13 calls implies (its exact bytes are not printed). The non-torch bytes are not printed either: 1.24 GiB
+    lands the budgets the printed plan lines show, inside the launch-to-launch reserve variation."""
+    gib = 2**30
+    per_call = round((111.70 - 92.96) / 3 * gib)
+    inputs = round(0.50 * gib)
+    deltas = [per_call] * 48
+    deltas[48 - 12] = round(6.46 * gib)
+    deltas[48 - 13] = round(6.90 * gib)
+    recomputes = [inputs + delta for delta in deltas]
+    recomputes[0], recomputes[1] = round(3.292 * gib), round(7.290 * gib)
+    return StepMemory(
+        peak=round(62.81 * gib),
+        head_phase_peak=round(92.96 * gib) - 8 * per_call,
+        backward_peak=round(45.0 * gib),
+        layer_recompute_bytes=round(7.290 * gib),
+        layer_input_bytes=inputs,
+        reserved_peak=round(63.03 * gib),
+        non_torch_bytes=round(1.24 * gib),
+        call_recompute_bytes=tuple(recomputes),
+        call_input_bytes=tuple([inputs] * 48),
+        step_tokens=16384,
+    )
+
+
+def test_the_16384x1_plan_arms_numbers_keep_11_to_12_of_48_calls_unchecked():
+    """The defaults the plan-arms read measured (ladder 48, budget fraction 0.90): the old defaults left 8 of the
+    16384x1 point's 48 calls unchecked against a 117.68 GiB budget, the finer ladder keeps 11 under the same
+    fraction, and the 0.90 fraction's 124.76 GiB budget keeps 12 (HF job 6b157f355f905d980061424a,
+    `reports/2026-12-06-plan-arms-result.md`)."""
+    step = _plan_arms_16384x1_step()
+    total_device_bytes = round(140.4 * 2**30)
+    assert gradient_checkpointing_plan.CALL_LADDER_STEPS == 48
+    assert gradient_checkpointing_plan.DENSE_BUDGET_FRACTION == pytest.approx(0.90)
+    assert candidate_call_policies(48) == list(range(48, -1, -1))
+    assert predict_call_peak(step, 0) / 2**30 == pytest.approx(62.81, abs=0.005)
+    with (
+        mock.patch.object(gradient_checkpointing_plan, "CALL_LADDER_STEPS", 12),
+        mock.patch.object(gradient_checkpointing_plan, "DENSE_BUDGET_FRACTION", 0.85),
+    ):
+        assert candidate_call_policies(48) == [48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0]
+        budget = plan_budget_bytes(step, total_device_bytes, ep_group_size=1)
+        assert budget / 2**30 == pytest.approx(117.68, abs=0.1)
+        unchecked, predicted = resolve_call_policy(step, budget)
+        assert (unchecked, predicted / 2**30) == pytest.approx((8, 92.96), abs=0.005)
+    with mock.patch.object(gradient_checkpointing_plan, "DENSE_BUDGET_FRACTION", 0.85):
+        budget = plan_budget_bytes(step, total_device_bytes, ep_group_size=1)
+        assert budget / 2**30 == pytest.approx(117.68, abs=0.1)
+        unchecked, predicted = resolve_call_policy(step, budget)
+        assert (unchecked, predicted / 2**30) == pytest.approx((11, 111.70), abs=0.005)
+    budget = plan_budget_bytes(step, total_device_bytes, ep_group_size=1)
+    assert budget / 2**30 == pytest.approx(124.76, abs=0.1)
+    unchecked, predicted = resolve_call_policy(step, budget)
+    assert (unchecked, predicted / 2**30) == pytest.approx((12, 118.16), abs=0.005)
 
 
 def test_a_measured_step_prices_every_call_and_the_prediction_holds_at_each_rung():
@@ -321,7 +386,7 @@ def test_an_unfinished_call_plan_floors_the_next_launch_one_rung_tighter():
     last = dataclasses.replace(record, unchecked_calls=0)
     assert call_floor_index(last, FINGERPRINT, CALLS) == len(ladder) - 1
     with pytest.raises(ValueError, match="not one of the policies"):
-        call_floor_index(dataclasses.replace(record, unchecked_calls=5), FINGERPRINT, CALLS)
+        call_floor_index(dataclasses.replace(record, unchecked_calls=CALLS + 1), FINGERPRINT, CALLS)
 
 
 def _drive_calls(callback, tracker, output_dir: str, steps: int, *, seq: int = SEQ, finish: bool = True):
@@ -367,7 +432,7 @@ def test_a_tight_budget_leaves_the_calls_the_prediction_fits_and_the_measured_pe
     tracker = LiveBytes()
     _, _, reading = _measured(LiveBytes())
     half = (predict_call_peak(reading, 0) + predict_call_peak(reading, CALLS)) // 2
-    callback = _callback(tracker, str(tmp_path), total_device_bytes=int(half / 0.85))
+    callback = _callback(tracker, str(tmp_path), total_device_bytes=int(half / DENSE_BUDGET_FRACTION))
     _, peaks = _drive_calls(callback, tracker, str(tmp_path), steps=4)
     chosen = callback.plan.unchecked_calls
     assert 0 < chosen < CALLS

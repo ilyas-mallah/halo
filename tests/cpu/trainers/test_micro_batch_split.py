@@ -28,7 +28,7 @@ from halo.env import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
-from halo.models.gradient_checkpointing_plan import candidate_call_policies, predict_call_peak
+from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION, candidate_call_policies, predict_call_peak
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.micro_batches import UnsplittableBatchError, split_batch_rows
 from halo.trainers.sft import DistributedSFTTrainer
@@ -518,7 +518,7 @@ def test_the_call_plan_prices_the_micro_batch_the_split_runs_and_leaves_more_cal
     reading = probe.close()
     assert reading.step_tokens == ROWS * SEQ
     half = (predict_call_peak(reading, 0) + predict_call_peak(reading, CALLS)) // 2
-    total_device_bytes = int(half / 0.85)
+    total_device_bytes = int(half / DENSE_BUDGET_FRACTION)
 
     whole = _unchecked_calls(tmp_path, monkeypatch, 0, total_device_bytes)
     split = _unchecked_calls(tmp_path, monkeypatch, 1, total_device_bytes)
