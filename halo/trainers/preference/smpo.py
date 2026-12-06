@@ -12,6 +12,7 @@
 """SMPO: reference-free margin loss plus an optional SFT term. EP/CP/TP and PP (:class:`SMPOPipelineLoss`). ``is_vlm``
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, Literal
@@ -38,11 +39,13 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
+from halo.env import env_flag
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import (
     SegmentMarkers,
     document_ids,
@@ -57,6 +60,7 @@ from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
 from halo.trainers.preference.preference_rules import (
+    PROMPT_SKIP_ENV,
     padding_free_refusal,
     reject_smpo_options,
     reject_smpo_pp_options,
@@ -492,20 +496,35 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         flat_labels = labels[attention_mask.bool()].unsqueeze(0)
         position_ids = flattened_document_positions(attention_mask)
 
+        # A document's first token is not predicted from inside its document.
+        shift_labels = flat_labels[0, 1:]
+        flat_mask = (shift_labels != LABEL_IGNORE_INDEX) & (position_ids[0, 1:] != 0)
+        shift_seq_idx = document_ids(position_ids[0])[1:]
+        # Where the head takes ``logits_to_keep``, the lm_head and the log-softmax run over the scored positions alone,
+        # not the prompt: the count is one host read, as the boolean index above already is.
+        keep = None
+        if env_flag(PROMPT_SKIP_ENV, True) and "logits_to_keep" in inspect.signature(
+            base_transformers_model(model).forward
+        ).parameters:
+            keep = flat_mask.nonzero().squeeze(1)
         flat_logits = model(
             input_ids=flat_input_ids,
             position_ids=position_ids,
             use_cache=False,
+            **({} if keep is None else {"logits_to_keep": keep}),
             **segment_marker_kwargs(position_ids, self._segment_markers),
         ).logits
 
-        token_logps, loss_mask = token_logprobs(flat_logits, flat_labels)
-        # A document's first token is not predicted from inside its document.
-        flat_mask = loss_mask[0] & (position_ids[0, 1:] != 0)
-        flat_logps = token_logps[0].masked_fill(~flat_mask, 0)
+        if keep is None:
+            token_logps, _ = token_logprobs(flat_logits, flat_labels)
+            flat_logps = token_logps[0].masked_fill(~flat_mask, 0)
+            shift_logits_flat = flat_logits[0, :-1]
+        else:
+            flat_logps = selective_logprobs(flat_logits, shift_labels[keep].unsqueeze(0))[0]
+            flat_mask, shift_seq_idx = torch.ones_like(keep, dtype=torch.bool), shift_seq_idx[keep]
+            shift_logits_flat = flat_logits[0]
         flat_nll = -flat_logps
 
-        shift_seq_idx = document_ids(position_ids[0])[1:]
         is_chosen = shift_seq_idx < num_chosen
         flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
 
@@ -516,7 +535,6 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # padding_free is refused under CP, so these means are rank-local.
         seq_logps = cp_global_mean(logp_sums, token_counts, None)
 
-        shift_logits_flat = flat_logits[0, :-1]
         chosen_valid, rejected_valid = flat_mask & is_chosen, flat_mask & ~is_chosen
         return _side_statistics(
             seq_logps,

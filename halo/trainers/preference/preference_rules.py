@@ -12,6 +12,8 @@ from halo.trainers.parallelism.pipeline_rules import reject_pp_peft
 
 # "0" keeps the padded forward of a run that leaves ``padding_free`` unset, for an A/B against the flattened one.
 PADDING_FREE_ENV = "HALO_SMPO_PADDING_FREE"
+# "0" scores the flattened forward over every position, for an A/B against the head run on the scored ones alone.
+PROMPT_SKIP_ENV = "HALO_SMPO_PROMPT_SKIP"
 
 # Why each DPO loss type that couples the whole batch cannot be split into pipeline microbatches.
 _PP_BATCH_COUPLED_DPO_LOSSES = {
