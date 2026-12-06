@@ -5,6 +5,8 @@ checkpoint, the data path the run, so a multimodal checkpoint on text-only pairs
 A VLM run passes raw rows through: the trainer templates them and auto-selects ``DataCollatorForVLMSMPO``. It supports
 none of CP, PP or padding_free."""
 
+import copy
+
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import SMPOConfig, SMPOScriptArguments
@@ -36,6 +38,7 @@ from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.models.attention.selection import preferred_flash_impl
 from halo.runtime.collectives import barrier
+from halo.trainers.preference.checkpointing_plan import add_smpo_checkpointing_plan
 from halo.trainers.preference.preference_rules import padding_free_refusal
 from halo.trainers.preference.smpo import SMPOTrainer
 
@@ -104,12 +107,17 @@ def main():
         generation_max_prompt_length=smpo_config.max_prompt_length,
     )
 
+    # The checkpointing plan needs the trainer's resolved padding_free, so it is added after the trainer.
+    plan_later = copy.copy(args)
+    plan_later.gradient_checkpointing_plan = "off"
     callbacks = configure_balancing_and_build_callbacks(
-        args, smpo_config, model, context, generate_callback=generate_callback
+        plan_later, smpo_config, model, context, generate_callback=generate_callback
     )
 
     barrier()
 
+    # Read before the trainer: an EP trainer clears the flag in its constructor, and the plan prices the user's setting.
+    gradient_checkpointing = bool(smpo_config.gradient_checkpointing)
     trainer = SMPOTrainer(
         model=model,
         args=smpo_config,
@@ -120,6 +128,9 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
         is_vlm=is_vlm,
+    )
+    add_smpo_checkpointing_plan(
+        trainer, args, smpo_config, model, context, gradient_checkpointing=gradient_checkpointing
     )
     run_trainer(
         trainer,
