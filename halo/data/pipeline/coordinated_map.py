@@ -479,14 +479,15 @@ def scratch_dataset_maps(staging_dir: str):
 
 
 def coordinated_dataset_transform(
-    dataset: Dataset,
-    transform: Callable[[], Dataset],
+    dataset: Dataset | DatasetDict,
+    transform: Callable[[], Dataset | DatasetDict],
     operation_name: str,
     cache_key_extras: dict,
-) -> Dataset:
+) -> Dataset | DatasetDict:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
-    fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
-    load rank alone, so it issues no collective."""
+    fingerprints; a row pipeline's whole prep) once per filesystem scope, publishing it for other ranks and later
+    runs, which then read the prepared copy back instead of remapping. ``transform`` runs on the load rank alone, so
+    it issues no collective: map plainly inside it, which stages into the publication's own scratch directory."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
         ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
@@ -497,7 +498,7 @@ def coordinated_dataset_transform(
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
             transform().save_to_disk(tmp_path)
 
-    def publish_and_load() -> Dataset:
+    def publish_and_load() -> Dataset | DatasetDict:
         publish_cached_download(
             target,
             f"{target}.lock",
@@ -509,7 +510,11 @@ def coordinated_dataset_transform(
         return load_from_disk(target)
 
     result = run_load_rank_first(publish_and_load, operation_name)
-    stamp_cache_key(result, os.path.basename(target))
+    if isinstance(result, DatasetDict):
+        for split, split_ds in result.items():
+            stamp_cache_key(split_ds, f"{os.path.basename(target)}|{split}")
+    else:
+        stamp_cache_key(result, os.path.basename(target))
     return result
 
 

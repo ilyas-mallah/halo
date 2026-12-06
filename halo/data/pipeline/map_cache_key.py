@@ -334,6 +334,19 @@ def carry_cache_key(source: Dataset, derived: Dataset, step: str) -> Dataset:
     return derived
 
 
+def keyed_by_fingerprint(dataset: Dataset) -> Dataset:
+    """``dataset`` where it carries a stamp, else a view of it stamped with its ``_fingerprint``, which ``datasets``
+    derives anew for each transform: unstamped, a coordinated map keys on its file paths and row count, which a
+    selection of one file shares with any other of its length. The caller's object stays unstamped, so a split later
+    derived from it is not keyed as it is."""
+    if getattr(dataset, CACHE_KEY_ATTR, None) is not None:
+        return dataset
+    form = dataset.format
+    view = dataset.with_format(form["type"], form["columns"], form["output_all_columns"], **form["format_kwargs"])
+    stamp_cache_key(view, dataset._fingerprint)
+    return view
+
+
 def dataset_identity_key(dataset: Dataset | DatasetDict) -> str:
     if isinstance(dataset, DatasetDict):
         parts = [
@@ -369,10 +382,19 @@ def map_cache_file_name(
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 
 
-def transform_cache_name(operation_name: str, dataset: Dataset, cache_key_extras: dict, run_token: str) -> str:
+def names_content(dataset: Dataset | DatasetDict) -> bool:
+    """Whether every split's rows are named by their content: the toolkit's stamp, or the cache file paths HF wrote
+    them to. A DatasetDict counts when all its splits do, so a prepared copy of it is reusable across runs."""
+    splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
+    return all(getattr(split, CACHE_KEY_ATTR, None) or getattr(split, "cache_files", None) for split in splits)
+
+
+def transform_cache_name(
+    operation_name: str, dataset: Dataset | DatasetDict, cache_key_extras: dict, run_token: str
+) -> str:
     """Keyed like :func:`map_cache_file_name`. An input without the toolkit's stamp keys on ``run_token`` too: its file
     paths name neither content nor an in-memory selection, so no later run may trust a match."""
-    scope = "" if getattr(dataset, CACHE_KEY_ATTR, None) else f"_run{run_token}"
+    scope = "" if names_content(dataset) else f"_run{run_token}"
     key = (
         f"{operation_name}_{dataset_identity_key(dataset)}_{kwargs_fingerprint(cache_key_extras)}"
         f"_{_RENDER_LIBRARY_VERSIONS}{scope}"

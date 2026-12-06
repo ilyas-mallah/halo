@@ -17,14 +17,14 @@ from halo.env import env_str
 LIBRARY_ENV = "HALO_NATIVE_PACK_LIBRARY"  # a built library to use; 0 packs the stock way
 _SOURCE = Path(__file__).with_suffix(".c")
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
-_FLAGS = ("-std=c11", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra", "-Wl,-z,defs")
+_FLAGS = (("-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"), ("-shared", "-Wl,-z,defs"))  # compile, then link
 _STRATEGIES = ("bfd", "bfd_split")
 _IDS = pa.list_(pa.int32())
 _MAX_BYTES = 1 << 30  # a larger corpus stays in memory-mapped cache files
 
 
 def build_native_pack_library(scratch: Path | None = None) -> Path | None:
-    return build_library(_SOURCE, _FLAGS, scratch)
+    return build_library((_SOURCE,), _FLAGS, scratch)
 
 
 @functools.lru_cache(maxsize=1)
@@ -32,6 +32,10 @@ def _load(path: str) -> ctypes.CDLL:
     lib = load_library(Path(path))
     p, i32, i64 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64
     lib.native_pack_bfd.restype, lib.native_pack_bfd.argtypes = i64, [p, p, i64, i32, p, p, p]
+    lib.native_pack_plan.restype, lib.native_pack_plan.argtypes = i64, [p, i64, i32, p, p]
+    lib.native_pack_write.restype = i64
+    lib.native_pack_write.argtypes = [ctypes.c_int, p, p, p, p, i64, p, i64]
+    lib.native_pack_copy.restype, lib.native_pack_copy.argtypes = None, [p, p, p, p, p, i64, p]
     return lib
 
 
@@ -41,6 +45,12 @@ def _library() -> ctypes.CDLL | None:
         return None
     path = Path(configured) if configured else build_native_pack_library()
     return None if path is None else _load(str(path))
+
+
+def native_pack_library() -> Path | None:
+    """The packer's library built (or found built) in this launch's temp directory, None when it is switched off or does not
+    build: what a process that builds ahead of the pack calls, the pack then finds it ready."""
+    return None if env_str(LIBRARY_ENV) == "0" else build_native_pack_library()
 
 
 def library_for(strategy: str) -> bool:
