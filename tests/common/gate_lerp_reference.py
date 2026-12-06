@@ -133,3 +133,91 @@ def control_findings() -> list[str]:
         "control",
         (("forget gradient", dforget_wrong, dforget), ("hidden gradient", dhidden_wrong, dhidden)),
     )
+
+
+def _bitwise_differences(label: str, pairs: tuple[tuple[str, torch.Tensor, torch.Tensor], ...]) -> list[str]:
+    return [
+        f"{label}: {name} differs between the strided and contiguous launches by {fro_rel_err(actual, reference):.2e} (must be 0)"
+        for name, actual, reference in pairs
+        if not torch.equal(actual, reference)
+    ]
+
+
+def _strided_inputs(rows: int, width: int, seed: int) -> tuple:
+    gen = torch.Generator().manual_seed(seed)
+    forget = torch.randn(rows, width, generator=gen)
+    gain = torch.randn(rows, width, generator=gen)
+    hidden = torch.randn(rows, width, generator=gen)
+    passes = torch.randn(rows, 4, width, generator=gen)
+    grad = _grad(rows, width)
+    return forget, gain, hidden, passes, grad
+
+
+def strided_findings(rows: int, width: int) -> list[str]:
+    """Empty when the strided-message launch is bit-identical to the contiguous one on the same values (build B1):
+    the message as one picked pass of a ``[rows, 4, width]`` buffer against its ``.contiguous()`` copy, forward and
+    all four gradients."""
+    forget, gain, hidden, passes, grad = _strided_inputs(rows, width, 6)
+    strided = tuple(t.clone().requires_grad_(True) for t in (forget, gain, hidden))
+    strided_passes = passes.clone().requires_grad_(True)
+    out_strided = fused_gate_lerp(*strided, strided_passes[:, 1, :])
+    out_strided.backward(grad)
+
+    copies = tuple(t.clone().requires_grad_(True) for t in (forget, gain, hidden))
+    copy_message = passes[:, 1, :].contiguous().requires_grad_(True)
+    out_copy = fused_gate_lerp(*copies, copy_message)
+    out_copy.backward(grad)
+
+    return _bitwise_differences(
+        f"strided gate_lerp {rows}x{width}",
+        (
+            ("forward", out_strided, out_copy),
+            ("forget gradient", strided[0].grad, copies[0].grad),
+            ("gain gradient", strided[1].grad, copies[1].grad),
+            ("hidden gradient", strided[2].grad, copies[2].grad),
+            ("message gradient", strided_passes.grad[:, 1, :], copy_message.grad),
+        ),
+    )
+
+
+def strided3d_findings() -> list[str]:
+    """The batched case the decoder runs: the pass's message buffer is ``[batch, rows, 4, width]`` and the picked
+    message keeps the batch axis, so the flattened rows ride one uniform stride across both leading axes."""
+    batch, rows, width = 2, 5, 16
+    gen = torch.Generator().manual_seed(7)
+    forget = torch.randn(batch, rows, width, generator=gen)
+    gain = torch.randn(batch, rows, width, generator=gen)
+    hidden = torch.randn(batch, rows, width, generator=gen)
+    passes = torch.randn(batch, rows, 4, width, generator=gen)
+    grad = torch.randn(batch, rows, width, generator=torch.Generator().manual_seed(3))
+
+    strided = tuple(t.clone().requires_grad_(True) for t in (forget, gain, hidden))
+    strided_passes = passes.clone().requires_grad_(True)
+    out_strided = fused_gate_lerp(*strided, strided_passes[:, :, 1, :])
+    out_strided.backward(grad)
+
+    copies = tuple(t.clone().requires_grad_(True) for t in (forget, gain, hidden))
+    copy_message = passes[:, :, 1, :].contiguous().requires_grad_(True)
+    out_copy = fused_gate_lerp(*copies, copy_message)
+    out_copy.backward(grad)
+
+    return _bitwise_differences(
+        f"strided gate_lerp {batch}x{rows}x{width}",
+        (
+            ("forward", out_strided, out_copy),
+            ("forget gradient", strided[0].grad, copies[0].grad),
+            ("gain gradient", strided[1].grad, copies[1].grad),
+            ("hidden gradient", strided[2].grad, copies[2].grad),
+            ("message gradient", strided_passes.grad[:, :, 1, :], copy_message.grad),
+        ),
+    )
+
+
+def strided_control_findings() -> list[str]:
+    """The strided comparison on the wrong pass of the buffer; it is caught, so a kernel that read the picked pass's
+    neighbors cannot pass."""
+    rows, width = SHAPES[0]
+    forget, gain, hidden, passes, _ = _strided_inputs(rows, width, 6)
+    wrong = fused_gate_lerp(forget, gain, hidden, passes[:, 2, :])
+    right = fused_gate_lerp(forget, gain, hidden, passes[:, 1, :].contiguous())
+    return _bitwise_differences("strided control", (("forward", wrong, right),))

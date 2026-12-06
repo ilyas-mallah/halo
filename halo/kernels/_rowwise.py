@@ -24,6 +24,19 @@ def validate_same_shape(first: torch.Tensor, *others: torch.Tensor) -> None:
             raise ValueError(f"rowwise input shape {tuple(tensor.shape)} does not match {tuple(first.shape)}")
 
 
+def row_stride(t: torch.Tensor) -> int | None:
+    """The element stride from one row to the next when a tensor's last axis is unit-stride and its leading axes sit
+    at their contiguous offsets, so the flattened rows are uniformly spaced; ``None`` when only a copy can feed the
+    rows to a kernel. An ``unbind``/``select`` view of a row-major buffer (the message gate's picked message) keeps
+    its base's spacing."""
+    if t.dim() < 2 or t.stride(-1) != 1:
+        return None
+    for i in range(t.dim() - 3, -1, -1):
+        if t.stride(i) != t.shape[i + 1] * t.stride(i + 1):
+            return None
+    return t.stride(-2)
+
+
 @dataclass(frozen=True)
 class RowwiseSpec:
     forward: Any
@@ -36,6 +49,9 @@ class RowwiseSpec:
     finish: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None
     # One ``[rows, 2 * width]`` input whose halves are read in place and whose gradient is one packed buffer.
     packed_halves: bool = False
+    # Input indices whose rows may stay a uniformly strided view (:func:`row_stride`): each rides one extra scalar,
+    # the row stride in elements, appended after the scalars, so no ``.contiguous()`` copy materializes the view.
+    strided_inputs: tuple[int, ...] = ()
     # Launch options riding every kernel this spec runs: ``enable_fp_fusion=False`` (TR-41) keeps Triton from
     # contracting ``a * b + c`` into one fma where eager rounds twice, so the kernel matches eager's rounding.
     launch_options: Mapping[str, Any] = field(default_factory=dict)
@@ -60,7 +76,17 @@ class Rowwise(torch.autograd.Function):
     def forward(
         ctx, spec: RowwiseSpec, scalars: tuple[int | float, ...], out_dtype: torch.dtype | None, *inputs: torch.Tensor
     ) -> torch.Tensor:
-        tensors = tuple(t.contiguous() for t in inputs)
+        tensors = []
+        strided: tuple[int, ...] = ()
+        for index, t in enumerate(inputs):
+            if index in spec.strided_inputs:
+                stride = row_stride(t) if t.dim() >= 2 else None
+                if stride is not None:
+                    tensors.append(t)
+                    strided += (stride,)
+                    continue
+            tensors.append(t.contiguous())
+            strided += (t.shape[-1],) if index in spec.strided_inputs else ()
         x = tensors[0]
         grid, block, width = spec.launch(x)
         if spec.packed_halves:
@@ -74,9 +100,9 @@ class Rowwise(torch.autograd.Function):
             spec.forward[grid](x, parameter, out, stats, width, *scalars, *spec.reduction, BLOCK=block, **spec.launch_options)
             saved = (*tensors, stats)
         else:
-            spec.forward[grid](*tensors, out, width, *scalars, BLOCK=block, **spec.launch_options)
+            spec.forward[grid](*tensors, out, width, *scalars, *strided, BLOCK=block, **spec.launch_options)
         ctx.save_for_backward(*(saved if spec.save_inputs else ()))
-        ctx.spec, ctx.scalars = spec, scalars
+        ctx.spec, ctx.scalars, ctx.strided = spec, scalars, strided
         ctx.input_dtypes = tuple(t.dtype for t in tensors)
         return out
 
@@ -105,5 +131,5 @@ class Rowwise(torch.autograd.Function):
                 grads = spec.finish(grad_out, x, parameter, stats, dx, ctx.needs_input_grad[-1])
         else:
             grads = tuple(torch.empty_like(grad_out, dtype=dtype) for dtype in ctx.input_dtypes)
-            spec.backward[grid](grad_out, *saved, *grads, width, *scalars, BLOCK=block, **spec.launch_options)
+            spec.backward[grid](grad_out, *saved, *grads, width, *scalars, *ctx.strided, BLOCK=block, **spec.launch_options)
         return None, None, None, *grads

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's fused gate lerp under Triton's interpreter on CPU (``tests/common/gate_lerp_reference.py``): forward
 and four gradients against the eager fp32 mix, and the exact fp64 body against the eager mix. A control proves the
-comparison catches a dropped ``(1 - forget)`` factor and a dropped sign."""
+comparison catches a dropped ``(1 - forget)`` factor and a dropped sign. The strided-message launch (build B1) is
+bit-identical to the contiguous one, with a wrong-pass control."""
 
 import pytest
 
@@ -36,6 +37,23 @@ def test_the_comparison_catches_a_backward_that_drops_a_factor_and_a_sign():
         "forget gradient",
         "hidden gradient",
     ], findings
+
+
+@pytest.mark.parametrize(("rows", "width"), SHAPES, ids=_IDS)
+def test_the_strided_message_is_bit_identical_to_the_contiguous_one(rows, width):
+    probe = _PROBE.format(check="strided_findings", marker=_MARKER, args=f"{rows}, {width}")
+    assert probe_findings(probe, _MARKER) == []
+
+
+def test_the_batched_strided_message_is_bit_identical_to_the_contiguous_one():
+    probe = _PROBE.format(check="strided3d_findings", marker=_MARKER, args="")
+    assert probe_findings(probe, _MARKER) == []
+
+
+def test_the_strided_comparison_catches_the_wrong_pass():
+    probe = _PROBE.format(check="strided_control_findings", marker=_MARKER, args="")
+    findings = probe_findings(probe, _MARKER)
+    assert [finding.split(": ")[1].split(" differs")[0] for finding in findings] == ["forward"], findings
 
 
 if __name__ == "__main__":

@@ -163,3 +163,81 @@ def control_findings() -> list[str]:
         ),
         _FP32,
     )
+
+
+def _bitwise_differences(label: str, pairs: tuple[tuple[str, torch.Tensor, torch.Tensor], ...]) -> list[str]:
+    return [
+        f"{label}: {name} differs between the strided and contiguous launches by {fro_rel_err(actual, reference):.2e} (must be 0)"
+        for name, actual, reference in pairs
+        if not torch.equal(actual, reference)
+    ]
+
+
+def strided_findings(rows: int, width: int) -> list[str]:
+    """Empty when the strided-message launch is bit-identical to the contiguous one on the same values (build B1):
+    the message as one picked pass of a ``[rows, 4, width]`` buffer against its ``.contiguous()`` copy, forward and
+    both gradients."""
+    gen = torch.Generator().manual_seed(6)
+    hidden_states = torch.randn(rows, width, generator=gen)
+    passes = torch.randn(rows, 4, width, generator=gen)
+    grad = torch.randn(rows, 2 * width, generator=torch.Generator().manual_seed(3))
+
+    strided_hidden = hidden_states.clone().requires_grad_(True)
+    strided_passes = passes.clone().requires_grad_(True)
+    out_strided = fused_message_gate_input(strided_hidden, strided_passes[:, 2, :], _EPS, torch.float32)
+    out_strided.backward(grad)
+
+    copy_hidden = hidden_states.clone().requires_grad_(True)
+    copy_message = passes[:, 2, :].contiguous().requires_grad_(True)
+    out_copy = fused_message_gate_input(copy_hidden, copy_message, _EPS, torch.float32)
+    out_copy.backward(grad)
+
+    return _bitwise_differences(
+        f"strided gate_input {rows}x{width}",
+        (
+            ("forward", out_strided, out_copy),
+            ("hidden gradient", strided_hidden.grad, copy_hidden.grad),
+            ("message gradient", strided_passes.grad[:, 2, :], copy_message.grad),
+        ),
+    )
+
+
+def strided3d_findings() -> list[str]:
+    """The batched case the decoder runs: the pass's message buffer is ``[batch, rows, 4, width]`` and the picked
+    message keeps the batch axis, so the flattened rows ride one uniform stride across both leading axes."""
+    batch, rows, width = 2, 5, 16
+    gen = torch.Generator().manual_seed(7)
+    hidden_states = torch.randn(batch, rows, width, generator=gen)
+    passes = torch.randn(batch, rows, 4, width, generator=gen)
+    grad = torch.randn(batch, rows, 2 * width, generator=torch.Generator().manual_seed(3))
+
+    strided_hidden = hidden_states.clone().requires_grad_(True)
+    strided_passes = passes.clone().requires_grad_(True)
+    out_strided = fused_message_gate_input(strided_hidden, strided_passes[:, :, 2, :], _EPS, torch.float32)
+    out_strided.backward(grad)
+
+    copy_hidden = hidden_states.clone().requires_grad_(True)
+    copy_message = passes[:, :, 2, :].contiguous().requires_grad_(True)
+    out_copy = fused_message_gate_input(copy_hidden, copy_message, _EPS, torch.float32)
+    out_copy.backward(grad)
+
+    return _bitwise_differences(
+        f"strided gate_input {batch}x{rows}x{width}",
+        (
+            ("forward", out_strided, out_copy),
+            ("hidden gradient", strided_hidden.grad, copy_hidden.grad),
+            ("message gradient", strided_passes.grad[:, :, 2, :], copy_message.grad),
+        ),
+    )
+
+
+def strided_control_findings() -> list[str]:
+    """The strided comparison on the wrong pass of the buffer; it is caught, so a kernel that read the picked pass's
+    neighbors cannot pass."""
+    rows, width = SHAPES[0]
+    gen = torch.Generator().manual_seed(6)
+    hidden_states = torch.randn(rows, width, generator=gen)
+    passes = torch.randn(rows, 4, width, generator=gen)
+    wrong = fused_message_gate_input(hidden_states, passes[:, 0, :], _EPS, torch.float32)
+    right = fused_message_gate_input(hidden_states, passes[:, 2, :].contiguous(), _EPS, torch.float32)
+    return _bitwise_differences("strided control", (("forward", wrong, right),))
