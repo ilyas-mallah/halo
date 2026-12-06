@@ -47,11 +47,6 @@ def join_fp32(high: Tensor, remainder: Tensor) -> Tensor:
     return bits.view(torch.float32)
 
 
-def canonical_fp32(value: Tensor) -> Tensor:
-    """What an fp32 master becomes once stored: itself, or one ulp below at the lone tie of :func:`split_fp32`."""
-    return join_fp32(*split_fp32(value))
-
-
 def mark_remainder_master(param: Tensor) -> None:
     """Tag a bf16 expert parameter whose fp32 master the optimizer keeps as an int16 remainder."""
     if param.dtype != torch.bfloat16:
@@ -72,11 +67,6 @@ def new_remainder_state(param: Tensor) -> dict[str, Tensor]:
         "exp_avg_sq": torch.zeros(local.shape, dtype=torch.float32, device=local.device),
         REMAINDER_KEY: torch.zeros(local.shape, dtype=torch.int16, device=local.device),
     }
-
-
-def master_fp32(param: Tensor, state: dict) -> Tensor:
-    """The fp32 master of a remainder master: what a checkpoint of an fp32 expert parameter would hold."""
-    return join_fp32(param.detach(), state[REMAINDER_KEY])
 
 
 _announced = False

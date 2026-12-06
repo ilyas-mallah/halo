@@ -18,11 +18,9 @@ from halo.optimizers import adamw_bf16, remainder_master
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.remainder_master import (
     REMAINDER_KEY,
-    canonical_fp32,
     is_remainder_master,
     join_fp32,
     mark_remainder_master,
-    master_fp32,
     reject_unsupported_run,
     remainder_master_enabled,
     split_fp32,
@@ -49,6 +47,16 @@ def _fp32_from_halves(high_patterns: torch.Tensor, lows: torch.Tensor) -> torch.
 
 def _finite(value: torch.Tensor) -> torch.Tensor:
     return torch.isfinite(value)
+
+
+def canonical_fp32(value: torch.Tensor) -> torch.Tensor:
+    """What an fp32 master becomes once stored: itself, or one ulp below at the lone tie of split_fp32."""
+    return join_fp32(*split_fp32(value))
+
+
+def master_fp32(param: torch.Tensor, state: dict) -> torch.Tensor:
+    """The fp32 master of a remainder master: what a checkpoint of an fp32 expert parameter would hold."""
+    return join_fp32(param.detach(), state[REMAINDER_KEY])
 
 
 def test_bf16_half_is_round_to_nearest_even_and_the_rest_rebuilds_but_one_tie():
@@ -317,7 +325,10 @@ os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update, _launch_fused, _launch_tables
-from halo.optimizers.remainder_master import canonical_fp32, join_fp32, mark_remainder_master, split_fp32
+from halo.optimizers.remainder_master import join_fp32, mark_remainder_master, split_fp32
+
+def canonical_fp32(value):
+    return join_fp32(*split_fp32(value))
 
 gen = torch.Generator().manual_seed(11)
 sizes = (1025, 3001, 2048)

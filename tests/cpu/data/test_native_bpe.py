@@ -1036,6 +1036,17 @@ def test_more_pieces_than_the_piece_cache_holds_keep_the_stock_ids(library):
     assert table["input_ids"].combine_chunks().values.to_numpy().tolist() == stock
 
 
+def _class_points(bit: int) -> np.ndarray:
+    """The code points of one class bit, scanned over the whole range."""
+    points = np.arange(0x110000, dtype=np.uint32)
+    points = points[(points < 0xD800) | (points >= 0xE000)]
+    found = [
+        points[begin:end]
+        for begin, end in native_bpe_classes._spans(native_bpe_classes.CLASSES[bit] + "+", native_bpe_classes._text(points))
+    ]
+    return np.concatenate(found) if found else np.zeros(0, np.uint32)
+
+
 @pytest.mark.parametrize("shards", [1, 3, 4])
 def test_the_class_table_is_the_one_a_whole_range_scan_gives(shards):
     """The union scan covers every class and blocks of code points are independent, so a sharded table is the one six
@@ -1043,7 +1054,7 @@ def test_the_class_table_is_the_one_a_whole_range_scan_gives(shards):
     built = native_bpe_classes.build_classes(shards)
     direct = np.zeros(0x110000, dtype=np.uint8)
     for bit in range(len(native_bpe_classes.CLASSES)):
-        direct[native_bpe_classes._class_points(bit)] |= 1 << bit
+        direct[_class_points(bit)] |= 1 << bit
     assert np.array_equal(built, direct)
 
 
