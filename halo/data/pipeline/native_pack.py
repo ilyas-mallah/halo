@@ -16,6 +16,7 @@ from halo.env import env_str
 
 LIBRARY_ENV = "HALO_NATIVE_PACK_LIBRARY"  # a built library to use; 0 packs the stock way
 _SOURCE = Path(__file__).with_suffix(".c")
+_PREBUILT = Path(__file__).parent / "prebuilt"  # the packer committed beside the encoder, when it loads
 _stock = functools.partial(report_unavailable, _SOURCE.stem)  # one STOCK line per reason
 _FLAGS = (("-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"), ("-shared", "-Wl,-z,defs"))  # compile, then link
 _STRATEGIES = ("bfd", "bfd_split")
@@ -24,7 +25,7 @@ _MAX_BYTES = 1 << 30  # a larger corpus stays in memory-mapped cache files
 
 
 def build_native_pack_library(scratch: Path | None = None) -> Path | None:
-    return build_library((_SOURCE,), _FLAGS, scratch)
+    return build_library((_SOURCE,), _FLAGS, scratch, shipped=(_PREBUILT, lambda: True))
 
 
 @functools.lru_cache(maxsize=1)

@@ -13,7 +13,7 @@ import pytest
 from datasets import Dataset
 from trl.data_utils import pack_dataset as trl_pack_dataset
 
-from halo.data.pipeline import native_pack
+from halo.data.pipeline import compiled_library, native_pack
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
@@ -155,6 +155,27 @@ def test_a_failed_build_packs_the_stock_way(monkeypatch):
     monkeypatch.delenv(native_pack.LIBRARY_ENV)
     monkeypatch.setattr(native_pack, "build_native_pack_library", lambda scratch=None: None)
     assert native_pack.pack_column(_chunked(np.array([3, 1])), 8, "bfd", 10, 1) is None
+
+
+def test_the_committed_packer_is_the_one_this_source_builds():
+    name = compiled_library.library_name((native_pack._SOURCE,), native_pack._FLAGS)
+    committed = sorted(path.name for path in native_pack._PREBUILT.glob("native_pack-*.so"))
+    assert committed == [f"{name}.so"], (
+        "rebuild it: python -m halo.data.pipeline.native_bpe_ship, and commit prebuilt/"
+    )
+
+
+def test_a_committed_packer_is_loaded_instead_of_built_and_packs_trls_rows(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_pack.LIBRARY_ENV)
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    native_pack._load.cache_clear()
+    assert native_pack.library_for("bfd")
+    assert '"reason": "committed"' in capfd.readouterr().err
+    assert not (tmp_path / "scratch").exists(), "nothing was built"
+    column = _chunked(np.random.default_rng(5).integers(1, 50, 300), (100,))
+    table = native_pack.pack_column(column, 64, "bfd", 150, 2)
+    assert table is not None
+    _assert_same_rows(table, _trl(column, 64, "bfd", 150))
 
 
 if __name__ == "__main__":
