@@ -40,7 +40,8 @@ _COMMON_KERNELS = {
 }
 _LOOP_KERNELS = _COMMON_KERNELS | {"gate", "gate_input"}
 # The recorded kernels each ``HALO_UNFUSED_KERNELS`` name turns off; the sink rescale runs in the attention kernel and
-# the far attention is CUDA only, so naming one of them turns nothing off on CPU.
+# the far attention is CUDA only and the LoRA epilogue is installed on the adapters by the trainer, so naming one of
+# them turns nothing off on CPU.
 _UNFUSED_REACH = {
     "block_residual": {"read_3"},
     "dynamic_short_convolution": set(),
@@ -49,6 +50,7 @@ _UNFUSED_REACH = {
     "gate_lerp": {"gate"},
     "gated_output": {"gated_output"},
     "l2_clip": {"l2", "scaled_l2"},
+    "lora_epilogue": set(),
     "residual_add": {"residual", "downcast"},
     "rms_norm": {"rms"},
     "short_convolution": set(),

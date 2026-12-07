@@ -27,6 +27,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import micro_batch_min_row_tokens, micro_batch_split_rows
+from halo.kernels.lora_epilogue import install_lora_epilogue
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -427,6 +428,7 @@ class DistributedTrainerMixin(
         reject_unsaved_grown_vocabulary(self._top_level_model(), accelerate_manages_fsdp=self._accelerate_manages_fsdp)
         # FSDP2 needs one dtype per group; before the fp32_non_ep upcast so that mode wins.
         self._cast_peft_params_to_compute_dtype()
+        install_lora_epilogue(self._top_level_model())
         # FP32 master weights before FSDP2 wrapping so it sees fp32 params and produces fp32 grads.
         if config.fp32_non_ep_params:
             self._upcast_non_ep_params_to_fp32()
