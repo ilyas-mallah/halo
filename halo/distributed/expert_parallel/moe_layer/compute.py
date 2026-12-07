@@ -297,11 +297,6 @@ class EPExpertComputeMixin:
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
 
-    def _unpermute_bias(self, dtype: torch.dtype) -> torch.Tensor | None:
-        """A per-expert output bias the weighted unpermute adds to each row in place of :meth:`_grouped_expert_ffn`;
-        none by default."""
-        return None
-
     def _grouped_expert_ffn(
         self,
         sorted_tokens: torch.Tensor,

@@ -31,7 +31,6 @@ from halo.distributed.pipeline_parallel.groups import build_pipeline_group
 from halo.distributed.pipeline_parallel.runner import PipelineRunner
 from halo.distributed.pipeline_parallel.stage import build_pipeline_stage
 from halo.distributed.pipeline_parallel.stage_losses import TokenLoss
-from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.expert_layout import to_hub_expert_tensors
 from halo.runtime.dtensor import materialize_dtensor
 from halo.trainers.sft import DistributedSFTTrainer
@@ -419,9 +418,7 @@ class _UnfusedWeightedUnpermute:
     them."""
 
     @staticmethod
-    def apply(expert_out, weights, sorted_token_idx, inv_map, *expert_bias):
-        if expert_bias:
-            expert_out = expert_out + MoEExpertBiasGather.apply(*expert_bias)
+    def apply(expert_out, weights, sorted_token_idx, inv_map):
         weighted = expert_out * weights.unsqueeze(-1)
         return weighted.new_zeros((inv_map.shape[0], weighted.shape[-1])).index_add(0, sorted_token_idx, weighted)
 
