@@ -3,7 +3,7 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -133,27 +133,6 @@ def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
-
-
-def scale_step_memory(step: StepMemory, static: int, tokens: int, token_bound: int) -> StepMemory:
-    """A step of ``tokens`` decoder tokens priced at ``token_bound``: what it allocated above ``static`` (the step's
-    starting allocation) and the per-layer bytes grow in proportion, the reserved peak keeps its ratio to the peak."""
-    if not 0 < tokens < token_bound:
-        return step
-
-    def grown(nbytes: int) -> int:
-        return static + -(-(nbytes - static) * token_bound // tokens)
-
-    peak = grown(step.peak)
-    return replace(
-        step,
-        peak=peak,
-        head_phase_peak=grown(step.head_phase_peak),
-        backward_peak=grown(step.backward_peak),
-        layer_recompute_bytes=-(-step.layer_recompute_bytes * token_bound // tokens),
-        layer_input_bytes=step.layer_input_bytes * token_bound // tokens,
-        reserved_peak=-(-step.reserved_peak * peak // max(step.peak, 1)),
-    )
 
 
 def candidate_policies(num_layers: int) -> list[int]:
