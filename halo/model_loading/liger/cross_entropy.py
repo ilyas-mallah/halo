@@ -16,6 +16,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.model_loading.liger.aligned_head import aligned_head_loss, supports_aligned_head
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -154,6 +155,18 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    if supports_aligned_head(fused_hidden_states, model.lm_head, transform.vocab_size, kwargs):
+        result = aligned_head_loss(
+            fused_hidden_states,
+            model.lm_head,
+            transform.vocab_size,
+            labels,
+            shift_labels,
+            final_logit_softcapping=transform.softcap,
+            **kwargs,
+        )
+        loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
+        return loss, token_accuracy
     weight, _ = transform.kept_rows(model.lm_head.weight, None)
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
