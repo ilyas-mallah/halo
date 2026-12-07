@@ -109,9 +109,14 @@ class BucketedStepGraphMixin(StepGraphMixin):
     _bucket_key: int | None = None
 
     def _install_step_graph(self) -> None:
+        """A run the buckets do not reproduce is refused before the base installs anything, so it keeps the stock clip,
+        zero_grad and loss exactly as with the graph off."""
+        if self.SUPPORTS_STEP_GRAPH and (reason := self._bucket_refusal()) is not None:
+            self._step_graph_off = reason
+            if is_global_main_process():
+                logger.warning(f"Step graph off: {reason}")
+            return
         super()._install_step_graph()
-        if self._step_graph_off is None and (reason := self._bucket_refusal()) is not None:
-            self._turn_step_graph_off(reason)
 
     def _bucket_refusal(self) -> str | None:
         """Why this run's step is not the padded dense per row step the buckets reproduce."""

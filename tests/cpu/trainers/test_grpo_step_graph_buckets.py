@@ -11,10 +11,9 @@ import types
 
 import pytest
 import torch
-import torch.nn.functional as F
-from trl.trainer.utils import selective_log_softmax
 from torch import nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
+from trl.trainer.utils import selective_log_softmax
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -25,9 +24,9 @@ from halo.trainers.grpo.offline import step_graph_buckets as buckets
 from halo.trainers.grpo.offline.step_graph_buckets import (
     BUCKETS,
     IDS,
+    MIN_LOGP,
     POS,
     TARGETS,
-    MIN_LOGP,
     BucketedStepGraphMixin,
     bucket_batch,
     bucket_for,
@@ -406,15 +405,17 @@ def test_a_live_reference_the_per_row_path_and_other_attention_are_declined(cuda
     assert "flash_attention_3" in trainer._bucket_refusal()
 
 
-def test_the_flag_is_off_by_default_and_the_head_keeps_its_own_reason(monkeypatch):
+def test_the_flag_is_on_by_default_and_the_head_keeps_its_own_reason(monkeypatch):
     stub = object.__new__(OfflineGRPOTrainer)
-    assert OfflineGRPOTrainer.SUPPORTS_STEP_GRAPH is False
-    assert "does not declare SUPPORTS_STEP_GRAPH" in unreplayable_reason(stub)
-    monkeypatch.setattr(OfflineGRPOTrainer, "SUPPORTS_STEP_GRAPH", True)
+    assert OfflineGRPOTrainer.SUPPORTS_STEP_GRAPH is True
     assert "does not declare" not in (unreplayable_reason(stub) or "")
+    monkeypatch.setattr(OfflineGRPOTrainer, "SUPPORTS_STEP_GRAPH", False)
+    assert "does not declare SUPPORTS_STEP_GRAPH" in unreplayable_reason(stub)
 
 
-@pytest.mark.parametrize(("value", "expected"), [(None, "False"), ("0", "False"), ("1", "True")])
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, "True"), ("0", "False"), ("off", "False"), ("1", "True"), ("typo", "True")]
+)
 def test_the_flag_reads_the_process_env_when_the_trainer_is_imported(value, expected):
     env = {k: v for k, v in os.environ.items() if k != "HALO_GRPO_STEP_GRAPH"} | (
         {} if value is None else {"HALO_GRPO_STEP_GRAPH": value}

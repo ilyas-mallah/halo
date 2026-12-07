@@ -3,6 +3,8 @@ scheduled min_log_prob, gradient checkpointing, ``use_chunked_grpo_logprobs`` un
 of ``test_grpo_step_graph_buckets`` claimed the dense per row scorer; the real run scores through the full logits. No
 CUDA graph on CPU: ``_capture_step_graph`` is a recording stub, everything around it is the real code."""
 
+import inspect
+import os
 import types
 
 import pytest
@@ -12,11 +14,14 @@ from datasets import Dataset
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.lowp import fp8_linear
 from halo.model_loading.liger import sync_free_cross_entropy
+from halo.trainers import sft as sft_module
 from halo.trainers.grpo.offline import step_graph_buckets as buckets
+from halo.trainers.grpo.offline import trainer as trainer_module
 from halo.trainers.grpo.offline.step_graph_buckets import BUCKETS, IDS, MIN_LOGP, POS, TARGETS, bucket_batch
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.loop import step_graph
 from halo.trainers.loop.step_graph import EAGER_STEPS, StepGraphMixin
+from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.offline_grpo import make_offline_tokenizer, offline_grpo_config
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
@@ -30,10 +35,9 @@ def _data() -> Dataset:
     )
 
 
-@pytest.fixture
-def trainer(tmp_path, monkeypatch):
-    """The kit row's own values: ``qwen3-4b-offline-grpo-1gpu.yaml`` at batch 1 (loss dapo, initial_min_log_prob -0.5
-    toward min_log_prob -3.0, checkpointing non reentrant, no chunked log-probs, sdpa), on a tiny model."""
+def _build(tmp_path, batch_size: int):
+    """The kit row's own values: ``qwen3-4b-offline-grpo-1gpu.yaml`` at ``batch_size`` (loss dapo, initial_min_log_prob
+    -0.5 toward min_log_prob -3.0, checkpointing non reentrant, no chunked log-probs, sdpa), on a tiny model."""
     tokenizer = make_offline_tokenizer()
     torch.manual_seed(0)
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], tokenizer).float()
@@ -51,7 +55,7 @@ def trainer(tmp_path, monkeypatch):
         policy_gradient_formulation="prob_weighted",
         initial_min_log_prob=-0.5,
         min_log_prob=-3.0,
-        per_device_train_batch_size=1,
+        per_device_train_batch_size=batch_size,
         per_device_eval_batch_size=1,
         gradient_accumulation_steps=1,
         gradient_checkpointing=True,
@@ -63,8 +67,7 @@ def trainer(tmp_path, monkeypatch):
         bf16=False,
         max_completion_length=16,
     )
-    monkeypatch.setattr(OfflineGRPOTrainer, "SUPPORTS_STEP_GRAPH", True)
-    instance = OfflineGRPOTrainer(
+    return OfflineGRPOTrainer(
         model=model,
         args=args,
         train_dataset=_data(),
@@ -74,6 +77,11 @@ def trainer(tmp_path, monkeypatch):
         moe_balancing="none",
         resume_checkpoint=None,
     )
+
+
+@pytest.fixture
+def trainer(tmp_path):
+    instance = _build(tmp_path, 1)
     instance.create_optimizer()
     yield instance
     sync_free_cross_entropy.configure_sync_free_cross_entropy(False)
@@ -109,6 +117,42 @@ def test_the_install_keeps_the_graph_on_for_the_real_trainer(trainer, cuda):
     assert trainer._step_graph_off is None
 
 
+def test_the_graph_is_on_by_default_for_the_offline_grpo_trainer_at_batch_one(trainer, cuda):
+    """No flag set (a code default, the judged command exports none), no monkeypatch: the class declares it and a batch
+    of one row at the kit's values installs it."""
+    assert os.environ.get("HALO_GRPO_STEP_GRAPH") is None
+    assert vars(OfflineGRPOTrainer)["SUPPORTS_STEP_GRAPH"] is True
+    trainer._install_step_graph()
+    assert trainer._step_graph_off is None and trainer._step_graph_clip is not None
+
+
+def test_a_batch_of_eight_declines_before_installing_anything_and_keeps_the_stock_step(tmp_path):
+    """6144x8 runs as before: the refusal comes ahead of the base install, so the clip, zero_grad and the sync-free
+    loss are untouched, and the checkpoint relief keeps the margin of a run with no graph."""
+    wide = _build(tmp_path, 8)
+    stock_clip = wide.accelerator.clip_grad_norm_
+    wide.create_optimizer()
+    assert "batch of one" in wide._step_graph_off
+    assert wide.accelerator.clip_grad_norm_ is stock_clip and wide._step_graph_clip is None
+    assert all("zero_grad" not in vars(m) for m in (wide.model, wide.model_wrapped) if m is not None)
+    assert not sync_free_cross_entropy.uses_sync_free_cross_entropy()
+
+
+def test_the_checkpoint_relief_reserves_the_graphs_margin_only_for_a_batch_of_one(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(trainer_module, "install_checkpoint_relief", lambda *a, **k: seen.append(k["step_graph"]))
+    _build(tmp_path, 1)
+    _build(tmp_path, 8)
+    assert seen == [True, False]
+
+
+def test_the_sft_trainer_is_not_touched_by_the_offline_grpo_flag():
+    """The SFT trainer declares its own constant, read from no env flag; the offline GRPO mixin is not among its bases."""
+    assert vars(DistributedSFTTrainer)["SUPPORTS_STEP_GRAPH"] is True
+    assert "HALO_GRPO_STEP_GRAPH" not in inspect.getsource(sft_module)
+    assert not issubclass(DistributedSFTTrainer, buckets.BucketedStepGraphMixin)
+
+
 @pytest.mark.parametrize("floor", [-0.5, -1.25, -3.0])
 def test_the_padded_row_trains_as_the_raw_row_at_every_floor_of_the_schedule(trainer, floor):
     """The real ``compute_loss`` on the raw row against the same on its bucket row: the loss and every gradient, with the
@@ -138,7 +182,9 @@ def test_a_bucket_step_runs_through_the_mixin_with_static_inputs_in_the_buckets_
 
     def capture(model, inputs, num_items):
         seen.append({k: (tuple(v.shape), v.dtype) for k, v in inputs.items()})
-        trainer._step_graph = types.SimpleNamespace(replay=lambda: replays.append(trainer._bucket_key), reset=lambda: None)
+        trainer._step_graph = types.SimpleNamespace(
+            replay=lambda: replays.append(trainer._bucket_key), reset=lambda: None
+        )
         trainer._step_graph_layout = step_graph._layout(inputs, num_items)
         trainer._step_graph_inputs = {k: v.clone() for k, v in inputs.items()}
         trainer._step_graph_loss = torch.tensor(0.0)
@@ -171,4 +217,6 @@ def test_a_bucket_step_runs_through_the_mixin_with_static_inputs_in_the_buckets_
         assert shapes[IDS] == ((1, size), torch.int64) and shapes[POS] == ((1, size), torch.int64)
         assert shapes[TARGETS] == ((1, size), torch.int64) and shapes[MIN_LOGP] == ((), torch.float32)
         assert shapes["completion_attention_mask"][0] == (1, size) and shapes["advantage"][0] == (1,)
-    assert len(replays) == 1 and replays[0] == buckets.bucket_for(batch["prompt_input_ids"].size(1) + batch["completion_input_ids"].size(1))
+    assert len(replays) == 1 and replays[0] == buckets.bucket_for(
+        batch["prompt_input_ids"].size(1) + batch["completion_input_ids"].size(1)
+    )

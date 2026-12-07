@@ -112,9 +112,10 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
-    # Off unless HALO_GRPO_STEP_GRAPH is set in the process env: a batch of one row then replays one CUDA graph per
-    # padded length bucket (step_graph_buckets.py).
-    SUPPORTS_STEP_GRAPH = env_flag("HALO_GRPO_STEP_GRAPH")
+    # On unless HALO_GRPO_STEP_GRAPH=0 is in the process env: a batch of one row scored through the full logits then
+    # replays one CUDA graph per padded length bucket (step_graph_buckets.py). Any other run (a larger batch, the chunked
+    # or unpadded head, another attention) is refused there once, loudly, and runs eager as before.
+    SUPPORTS_STEP_GRAPH = env_flag("HALO_GRPO_STEP_GRAPH", True)
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -244,7 +245,7 @@ class OfflineGRPOTrainer(
             self.model,
             parallelism_config=self.parallelism_config,
             peft=peft_config is not None,
-            step_graph=self.SUPPORTS_STEP_GRAPH,
+            step_graph=self.SUPPORTS_STEP_GRAPH and self._bucket_refusal() is None,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
 
