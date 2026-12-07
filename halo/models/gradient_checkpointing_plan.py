@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -74,8 +74,8 @@ class PlanContext:
 
 @dataclass(frozen=True)
 class GradientCheckpointingPlan:
-    """``unchecked_calls`` counts the last layer calls of a looped decoder's forward that run unchecked, under every
-    layer checkpointed (``every_n_layers`` 1)."""
+    """``unchecked_calls`` counts the layer calls of a looped decoder's forward that run unchecked, under every layer
+    checkpointed (``every_n_layers`` 1); :func:`unchecked_call_set` says which."""
 
     every_n_layers: int
     fingerprint: dict[str, Any]
@@ -194,19 +194,37 @@ def candidate_call_policies(num_calls: int) -> list[int]:
     return sorted(rungs, reverse=True)
 
 
+def _held_bytes(step: StepMemory) -> list[int]:
+    """What each call holds through the forward when unchecked, beyond its checkpoint input."""
+    return [
+        recompute - inputs for recompute, inputs in zip(step.call_recompute_bytes, step.call_input_bytes, strict=True)
+    ]
+
+
+def unchecked_call_set(step: StepMemory, unchecked_calls: int) -> frozenset[int]:
+    """The calls the plan leaves unchecked: those holding the fewest bytes (:func:`_held_bytes`), as a recompute costs
+    about the same whatever its bytes, so the budget buys the most skipped recomputes. Equal bytes keep the later call,
+    so a step of equal calls gets the last ``unchecked_calls``; each count's set holds the smaller counts' sets."""
+    held = _held_bytes(step)
+    return frozenset(sorted(range(len(held)), key=lambda call: (held[call], -call))[:unchecked_calls])
+
+
 def predict_call_peak(step: StepMemory, unchecked_calls: int) -> int:
-    """:func:`predict_peak` by call. The last ``unchecked_calls`` calls each hold their recompute bytes less their
-    checkpoint input through the forward, which the prediction charges at the forward's end, and the backward starts
-    on them: its first call's saved set is already held, so it adds no recompute of its own to the fully checkpointed
-    backward peak, which sits at that last call, where the most checkpoint inputs are live."""
+    """:func:`predict_peak` by call, for the calls :func:`unchecked_call_set` picks. Each holds its held bytes through
+    the forward, which the prediction charges at the forward's end. The backward visits the calls last to first and at
+    each holds every unchecked set up to it, on what the fully checkpointed backward peak holds besides its last call's
+    recompute; a checkpointed call adds its own recompute (at most that last one's, the measured peak bounding it), an
+    unchecked one's is already held. The last of a tail is where that peaks, as before."""
     calls = len(step.call_recompute_bytes)
     if not 0 <= unchecked_calls <= calls:
         raise ValueError(f"unchecked_calls={unchecked_calls} is outside the {calls} calls the measured step made.")
-    tail = range(calls - unchecked_calls, calls)
-    extra = sum(step.call_recompute_bytes[call] - step.call_input_bytes[call] for call in tail)
-    head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.call_recompute_bytes[-1] if unchecked_calls else 0)
-    return max(head_phase, backward, step.peak)
+    held, kept = _held_bytes(step), unchecked_call_set(step, unchecked_calls)
+    last = step.call_recompute_bytes[-1] if calls else 0
+    backward = live = 0
+    for call, recompute in enumerate(step.call_recompute_bytes):
+        live += held[call] if call in kept else 0
+        backward = max(backward, step.backward_peak - last + live + (0 if call in kept else min(recompute, last)))
+    return max(step.head_phase_peak + sum(held[call] for call in kept), backward, step.peak)
 
 
 def resolve_call_policy(step: StepMemory, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
@@ -277,12 +295,12 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
 
 
 class _CallTail:
-    """Counts a forward's checkpointed layer calls and says which are the last ``unchecked`` of ``total``; a call past
-    ``total`` is checkpointed, so a forward making more calls than planned never leaves one more unchecked."""
+    """Counts a forward's checkpointed layer calls and says which are among the ``unchecked`` ones of ``total``; a call
+    past ``total`` is checkpointed, so a forward making more calls than planned never leaves one more unchecked."""
 
     __slots__ = ("index", "total", "unchecked")
 
-    def __init__(self, total: int, unchecked: int):
+    def __init__(self, total: int, unchecked: Collection[int]):
         self.total, self.unchecked, self.index = total, unchecked, 0
 
     def reset(self, *_) -> None:
@@ -291,7 +309,7 @@ class _CallTail:
     def take(self) -> bool:
         index = self.index
         self.index += 1
-        return self.total - self.unchecked <= index < self.total
+        return index < self.total and index in self.unchecked
 
 
 def _tail_dispatching(inner: Callable, tail: _CallTail) -> Callable:
@@ -307,9 +325,11 @@ def _tail_dispatching(inner: Callable, tail: _CallTail) -> Callable:
     return dispatch
 
 
-def apply_call_policy(model: torch.nn.Module, unchecked_calls: int, num_calls: int) -> int:
-    """Run the last ``unchecked_calls`` of a forward's ``num_calls`` layer calls as plain autograd and every earlier
-    call under its layer's installed checkpoint function, which each call reaches in forward order from the
+def apply_call_policy(
+    model: torch.nn.Module, unchecked_calls: int, num_calls: int, calls: Collection[int] | None = None
+) -> int:
+    """Run ``unchecked_calls`` of a forward's ``num_calls`` layer calls as plain autograd, the ``calls`` given (the
+    last ones by default), and every other call under its layer's installed checkpoint function, which each call reaches in forward order from the
     backbone's loop. Only the checkpoint functions move, behind a counter the backbone's forward resets, so the
     layers' flags and the scoped function stay as the enable left them; ``0`` restores them. Replaces an earlier
     call policy. Returns ``unchecked_calls``."""
@@ -323,7 +343,7 @@ def apply_call_policy(model: torch.nn.Module, unchecked_calls: int, num_calls: i
     if previous_hook is not None:
         previous_hook.remove()
         backbone._call_tail_hook = None
-    tail = _CallTail(num_calls, unchecked_calls)
+    tail = _CallTail(num_calls, range(num_calls - unchecked_calls, num_calls) if calls is None else calls)
     for layer in layers:
         installed = layer._gradient_checkpointing_func
         inner = getattr(installed, "_call_tail_inner", installed)

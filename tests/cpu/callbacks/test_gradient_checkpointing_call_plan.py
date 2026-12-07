@@ -29,6 +29,7 @@ from halo.models.gradient_checkpointing_plan import (
     plan_layers,
     predict_call_peak,
     resolve_call_policy,
+    unchecked_call_set,
 )
 from halo.models.introspection.loops import layer_passes
 from tests.common.inkling2 import excite_messages
@@ -92,10 +93,10 @@ def _train_step(model, optimizer, tracker: LiveBytes, before_optimizer=None, *, 
     return tracker.peak
 
 
-def _layer_order(model, unchecked: int, planned_calls: int = CALLS) -> tuple[list[int], list[int]]:
+def _layer_order(model, unchecked: int, planned_calls: int = CALLS, calls=None) -> tuple[list[int], list[int]]:
     """Which layer each call of one forward and backward ran, the forward's and the recompute's, in order. Hooks run
     outside the checkpoint, so each call is read from the function the checkpoint runs, beyond the plan's dispatcher."""
-    apply_call_policy(model, unchecked, planned_calls)
+    apply_call_policy(model, unchecked, planned_calls, calls)
     forward_order, recompute_order = [], []
     installed = [(layer, layer._gradient_checkpointing_func) for layer in plan_layers(model)]
 
@@ -159,19 +160,22 @@ def _plan_arms_16384x1_step() -> StepMemory:
     62.81 GiB, one call's activations 3.292 to 7.290 GiB, on the job's 140.4 GiB device. The tail calls cost what
     the job's own predictions pin down (92.96 GiB at 8 unchecked, 111.70 at 11, 118.16 at 12: a call 6.24 GiB, the
     12th-from-end 6.46); the 13th-from-end call sits over the 0.90-budget margin, as the job resolving 12 rather
-    than 13 calls implies (its exact bytes are not printed). The non-torch bytes are not printed either: 1.24 GiB
-    lands the budgets the printed plan lines show, inside the launch-to-launch reserve variation."""
+    than 13 calls implies (the 13th and every earlier call 6.90, its exact bytes are not printed). The per-call list
+    is not printed either: the cheapest call (3.292) is placed last and the rest cost more toward the front, so the
+    job's last-N tail is also the cheapest set. The non-torch bytes are not
+    printed: 1.24 GiB lands the budgets the printed plan lines show, inside the launch-to-launch reserve variation."""
     gib = 2**30
     per_call = round((111.70 - 92.96) / 3 * gib)
-    inputs = round(0.50 * gib)
-    deltas = [per_call] * 48
+    inputs = round(0.10 * gib)
+    deltas = [round(6.90 * gib)] * 48
+    deltas[48 - 11 : 47] = [per_call] * 10
     deltas[48 - 12] = round(6.46 * gib)
-    deltas[48 - 13] = round(6.90 * gib)
     recomputes = [inputs + delta for delta in deltas]
-    recomputes[0], recomputes[1] = round(3.292 * gib), round(7.290 * gib)
+    recomputes[0], recomputes[-1] = round(7.290 * gib), round(3.292 * gib)
+    tail = sum(recomputes[-8:]) - 8 * inputs
     return StepMemory(
         peak=round(62.81 * gib),
-        head_phase_peak=round(92.96 * gib) - 8 * per_call,
+        head_phase_peak=round(92.96 * gib) - tail,
         backward_peak=round(45.0 * gib),
         layer_recompute_bytes=round(7.290 * gib),
         layer_input_bytes=inputs,
@@ -214,6 +218,72 @@ def test_the_16384x1_plan_arms_numbers_keep_11_to_12_of_48_calls_unchecked():
     assert (unchecked, predicted / 2**30) == pytest.approx((12, 118.16), abs=0.005)
 
 
+def _tail_peak(step: StepMemory, unchecked: int) -> int:
+    """The prediction of the last-N plan before the cost order, kept as the reference a tail set must still give."""
+    calls = len(step.call_recompute_bytes)
+    extra = sum(
+        step.call_recompute_bytes[call] - step.call_input_bytes[call] for call in range(calls - unchecked, calls)
+    )
+    backward = step.backward_peak + extra - (step.call_recompute_bytes[-1] if unchecked else 0)
+    return max(step.head_phase_peak + extra, backward, step.peak)
+
+
+def _four_calls(recompute=(2, 5, 3, 6), *, head=15, backward=40, peak=41) -> StepMemory:
+    return StepMemory(
+        peak=peak,
+        head_phase_peak=head,
+        backward_peak=backward,
+        layer_recompute_bytes=max(recompute),
+        layer_input_bytes=1,
+        reserved_peak=peak,
+        non_torch_bytes=0,
+        call_recompute_bytes=recompute,
+        call_input_bytes=(1, 1, 1, 1),
+        step_tokens=1,
+    )
+
+
+def test_the_unchecked_calls_are_the_cheapest_and_equal_calls_keep_the_tail():
+    step = _four_calls()  # bytes held beyond the checkpoint input: 1, 4, 2, 5
+    assert [unchecked_call_set(step, n) for n in range(5)] == [
+        frozenset(),
+        {0},
+        {0, 2},
+        {0, 1, 2},
+        {0, 1, 2, 3},
+    ]
+    uniform = _four_calls((3, 3, 3, 3))
+    assert [unchecked_call_set(uniform, n) for n in range(5)] == [
+        frozenset(),
+        {3},
+        {2, 3},
+        {1, 2, 3},
+        {0, 1, 2, 3},
+    ]
+
+
+def test_a_set_that_is_not_a_tail_is_priced_where_its_backward_peaks():
+    step = _four_calls()
+    # Calls 0 and 2 stay unchecked (1 + 2 held): the forward's end holds both, and the backward reaches the checkpointed
+    # last call, which recomputes (6) on the fully checkpointed peak less that recompute (40 - 6) and both held sets.
+    assert predict_call_peak(step, 2) == 34 + 3 + 6
+    # Calls 0, 2 and 3 stay unchecked, the last of them one byte to recompute: the backward holds the 40 - 1 beside it,
+    # and the checkpointed call 1 adds at most that last recompute.
+    step = _four_calls((2, 5, 3, 1))
+    assert unchecked_call_set(step, 3) == {0, 2, 3}
+    assert predict_call_peak(step, 3) == 42
+    # With the head phase over it the forward's end decides, as for a tail.
+    assert predict_call_peak(_four_calls(head=60), 2) == 60 + 3
+
+
+def test_a_tail_set_keeps_the_prediction_of_the_last_n_plan():
+    for step in (_plan_arms_16384x1_step(), _four_calls((9, 8, 7, 6)), _four_calls((9, 8, 7, 6), head=80)):
+        calls = len(step.call_recompute_bytes)
+        for unchecked in range(calls + 1):
+            assert unchecked_call_set(step, unchecked) == set(range(calls - unchecked, calls))
+            assert predict_call_peak(step, unchecked) == _tail_peak(step, unchecked), unchecked
+
+
 def test_a_measured_step_prices_every_call_and_the_prediction_holds_at_each_rung():
     tracker = LiveBytes()
     model, optimizer, reading = _measured(tracker)
@@ -225,8 +295,10 @@ def test_a_measured_step_prices_every_call_and_the_prediction_holds_at_each_rung
         for recompute, inputs in zip(reading.call_recompute_bytes, reading.call_input_bytes, strict=False)
     )
     assert _train_step(model, optimizer, tracker) == reading.peak
+    # The bytes a call holds differ 2.3x here, so the plan's cheapest set is no tail for most counts.
+    assert any(unchecked_call_set(reading, n) != set(range(CALLS - n, CALLS)) for n in range(1, CALLS))
     for unchecked in candidate_call_policies(CALLS):
-        apply_call_policy(model, unchecked, CALLS)
+        apply_call_policy(model, unchecked, CALLS, unchecked_call_set(reading, unchecked))
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_call_peak(reading, unchecked)
         assert measured <= predicted <= 1.15 * measured, (unchecked, predicted, measured)
@@ -241,6 +313,25 @@ def test_the_backward_reruns_only_the_checkpointed_calls_last_to_first():
         # Every layer runs once per pass: the looped four three times, in the order of the loop.
         assert forward_order == [0, 1, *([2, 3, 4, 5] * 3), 6, 7]
         assert recompute_order == forward_order[: CALLS - unchecked][::-1], unchecked
+
+
+def test_the_backward_reruns_only_the_calls_outside_the_set_last_to_first():
+    model = _looped_model()
+    for kept in ({0, 5, 11}, {2, 3, 4, 15}, set(range(CALLS)), {7}):
+        forward_order, recompute_order = _layer_order(model, len(kept), calls=kept)
+        assert forward_order == [0, 1, *([2, 3, 4, 5] * 3), 6, 7]
+        assert recompute_order == [forward_order[call] for call in reversed(range(CALLS)) if call not in kept], kept
+
+
+def test_the_cheapest_set_resolves_more_calls_than_the_tail_on_the_same_budget():
+    """The two sets fill the same budget: the cheapest calls first leave at least as many unchecked as the last ones."""
+    tracker = LiveBytes()
+    _, _, reading = _measured(tracker)
+    budget = (predict_call_peak(reading, 0) + predict_call_peak(reading, CALLS)) // 2
+    unchecked, predicted = resolve_call_policy(reading, budget)
+    assert predicted <= budget
+    tail = max(n for n in range(CALLS + 1) if _tail_peak(reading, n) <= budget)
+    assert unchecked > tail, (unchecked, tail)
 
 
 def _worst_relative_gap(grads: dict, reference: dict) -> float:
@@ -268,6 +359,22 @@ def test_every_rung_gives_the_loss_of_full_checkpointing_exactly_and_its_gradien
         assert _worst_relative_gap(grads, grads_full) < 1e-5, unchecked
         if unchecked == 0:
             assert all(torch.equal(grads[name], grads_full[name]) for name in grads_full)
+
+
+def test_different_unchecked_sets_give_the_loss_exactly_and_the_gradients_to_summation_order():
+    """Which calls run plain changes no recompute's policy, only where saved sets live, so five calls chosen three ways
+    (the early plain ones, a spread of looped ones, the last ones) match full checkpointing and each other."""
+    model = _looped_model()
+    loss_full, grads_full = _grads(model)
+    results = []
+    for kept in ({0, 1, 2, 12, 13}, {4, 7, 9, 10, 14}, {11, 12, 13, 14, 15}):
+        assert apply_call_policy(model, len(kept), CALLS, kept) == 5
+        results.append(_grads(model))
+    for loss, grads in results:
+        assert loss == loss_full
+        assert _worst_relative_gap(grads, grads_full) < 1e-5
+    assert results[0][0] == results[1][0] == results[2][0]
+    assert _worst_relative_gap(results[0][1], results[1][1]) < 1e-5
 
 
 def _training_losses(unchecked: int, steps: int, lr: float = 1e-3) -> list[float]:
@@ -370,10 +477,14 @@ def test_the_resolver_takes_the_most_unchecked_calls_that_fit_and_full_checkpoin
         predict_call_peak(step, 5)
 
 
-def test_a_dearer_call_costs_its_own_bytes_and_only_the_tail_is_charged():
+def test_a_dearer_call_is_left_checkpointed_and_the_cheaper_ones_are_charged_their_own_bytes():
     step = _memory(call_recompute_bytes=(11, 11, 11, 31), call_input_bytes=(1, 1, 1, 1))
-    assert predict_call_peak(step, 1) == 90 + 30
-    assert predict_call_peak(step, 2) == 90 + 30 + 10
+    assert _tail_peak(step, 1) == 90 + 30
+    assert unchecked_call_set(step, 1) == {2}
+    # The last call, checkpointed, recomputes on the full backward peak (100) and the one call held (10).
+    assert predict_call_peak(step, 1) == 100 + 10
+    assert unchecked_call_set(step, 2) == {1, 2}
+    assert predict_call_peak(step, 2) == 100 + 20 < _tail_peak(step, 2) == 90 + 30 + 10
 
 
 def test_an_unfinished_call_plan_floors_the_next_launch_one_rung_tighter():

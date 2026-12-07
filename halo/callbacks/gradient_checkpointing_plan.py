@@ -41,6 +41,7 @@ from halo.models.gradient_checkpointing_plan import (
     reject_unplannable_run,
     resolve_call_policy,
     resolve_policy,
+    unchecked_call_set,
 )
 from halo.models.introspection.loops import is_looped, layer_passes
 from halo.runtime.consensus import (
@@ -460,15 +461,16 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             every_n_layers=1, fingerprint=self.context.fingerprint, unchecked_calls=unchecked
         )
         agree_plan(self.plan)
-        apply_call_policy(model, unchecked, num_calls)
+        kept = unchecked_call_set(world, unchecked) if unchecked else frozenset()
+        apply_call_policy(model, unchecked, num_calls, kept)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
             floor = f", floored at {candidate_call_policies(num_calls)[self.floor_index]}" if self.floor_index else ""
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: the last {unchecked} of {num_calls} layer calls "
-                f"unchecked{floor}, predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} "
-                f"GiB budget (fully checkpointed: peak {world.peak / gib:.2f} GiB, reserved "
+                f"Checkpointing plan at step {state.global_step}: {unchecked} of {num_calls} layer calls unchecked "
+                f"(calls {sorted(kept)}){floor}, predicted peak {predicted / gib:.2f} GiB allocated against a "
+                f"{budget / gib:.2f} GiB budget (fully checkpointed: peak {world.peak / gib:.2f} GiB, reserved "
                 f"{world.reserved_peak / gib:.2f} GiB, {world.step_tokens} tokens a micro-batch, one call's "
                 f"activations {min(world.call_recompute_bytes) / gib:.3f} to {max(world.call_recompute_bytes) / gib:.3f}"
                 f" GiB)."
