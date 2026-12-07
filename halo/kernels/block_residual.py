@@ -15,7 +15,7 @@ from torch.autograd.function import once_differentiable
 from triton.runtime.jit import JITFunction
 
 # The finished blocks of Inkling-2-Small's 48 layers in blocks of 6 peak at 8, so 9 stacked states; the tile is a power
-# of two as ``tl.arange`` takes.
+# of two as ``tl.arange`` takes, and a call's own tile is the power of two over its slots (``_slot_tile``).
 _MAX_SLOTS = 16
 # One and three queries cover the attention and MLP inputs and the full layer's q/k/v.
 _MAX_QUERIES = 4
@@ -34,6 +34,11 @@ _QUERY_REDUCE_BLOCK = 32
 
 def _block(hidden: int) -> int:
     return min(_MAX_BLOCK, cast(int, triton.next_power_of_2(hidden)))
+
+
+def _slot_tile(blocks: int) -> int:
+    """The finished blocks and the partial state, padded to a power of two: a masked row adds an exact zero."""
+    return cast(int, triton.next_power_of_2(blocks + 1))
 
 
 def _query_grid(positions: int, hidden: int, num_queries: int) -> tuple[int, int, int]:
@@ -418,7 +423,7 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
             float(hidden**-0.5),
             _NORM_EPS,
             BLOCK_HIDDEN=_block(hidden),
-            BLOCK_SLOTS=_MAX_SLOTS,
+            BLOCK_SLOTS=_slot_tile(blocks),
             BLOCK_QUERIES=_MAX_QUERIES,
         )
         ctx.save_for_backward(block_states, partial, query, rstd, weights)
@@ -457,7 +462,7 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
             float(hidden**-0.5),
             _NORM_EPS,
             BLOCK_HIDDEN=_block(hidden),
-            BLOCK_SLOTS=_MAX_SLOTS,
+            BLOCK_SLOTS=_slot_tile(blocks),
             BLOCK_QUERIES=_MAX_QUERIES,
         )
         dquery = None
@@ -485,7 +490,7 @@ class _FusedBlockAttentionResidual(torch.autograd.Function):
                 num_queries,
                 float(hidden**-0.5),
                 BLOCK_HIDDEN=_block(hidden),
-                BLOCK_SLOTS=_MAX_SLOTS,
+                BLOCK_SLOTS=_slot_tile(blocks),
                 QUERY_CHUNK=_QUERY_CHUNK,
             )
             if not single_stage:

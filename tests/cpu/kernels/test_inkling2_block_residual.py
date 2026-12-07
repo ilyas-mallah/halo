@@ -56,6 +56,19 @@ def test_the_gradients_match_the_eager_chain(positions, blocks, hidden, num_quer
     assert probe_findings(probe, _MARKER) == []
 
 
+@pytest.mark.parametrize(("slots", "tile"), [(1, 1), (2, 2), (3, 4), (5, 8), (8, 8), (9, 16), (16, 16)])
+def test_the_slot_tile_is_the_power_of_two_over_the_call_s_slots(slots, tile):
+    assert block_residual._slot_tile(slots - 1) == tile
+    assert tile <= block_residual._MAX_SLOTS
+
+
+@pytest.mark.parametrize("slots", [2, 3, 5, 9, 16])
+def test_a_right_sized_slot_tile_matches_the_full_tile(slots):
+    """Forward and the three gradients at the call's own tile against the old 16 slots, ``_FP32`` bound."""
+    probe = _PROBE.format(check="slot_tile_findings", marker=_MARKER, args=str(slots - 1))
+    assert probe_findings(probe, _MARKER) == []
+
+
 def test_the_query_gradient_keeps_small_contributions_when_large_terms_cancel():
     probe = _PROBE.format(check="query_accumulation_findings", marker=_MARKER, args="")
     assert probe_findings(probe, _MARKER) == []
@@ -108,12 +121,13 @@ def _signature(kernel, constexprs: dict, floats: tuple[str, ...]) -> dict:
     return signature
 
 
+@pytest.mark.parametrize("slot_tile", [8, block_residual._MAX_SLOTS])
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
-def test_the_kernels_compile_for_every_target(target):
+def test_the_kernels_compile_for_every_target(target, slot_tile):
     block_hidden = 128
     shared = {
         "BLOCK_HIDDEN": block_hidden,
-        "BLOCK_SLOTS": block_residual._MAX_SLOTS,
+        "BLOCK_SLOTS": slot_tile,
         "BLOCK_QUERIES": block_residual._MAX_QUERIES,
     }
     kernels = (
@@ -123,7 +137,7 @@ def test_the_kernels_compile_for_every_target(target):
             block_residual._block_residual_dquery_partial_kernel,
             {
                 "BLOCK_HIDDEN": block_hidden,
-                "BLOCK_SLOTS": block_residual._MAX_SLOTS,
+                "BLOCK_SLOTS": slot_tile,
                 "QUERY_CHUNK": block_residual._QUERY_CHUNK,
             },
             ("scale",),

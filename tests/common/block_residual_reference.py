@@ -158,6 +158,24 @@ def _query_gradient(blocks, partial, rstd, dscores, positions, hidden, num_queri
     return gradient
 
 
+def slot_tile_findings(blocks: int, positions: int = 20, hidden: int = 130, num_queries: int = 3) -> list[str]:
+    """Empty when the forward and the three gradients at the call's own slot tile match the old full 16-slot tile within
+    ``_FP32``: a masked slot adds an exact zero, only the order of the sum and max tree can move the last bit."""
+    right_sized = _forward_and_gradients(positions, blocks, hidden, num_queries)[0]
+    original = block_residual._slot_tile
+    block_residual._slot_tile = lambda _: block_residual._MAX_SLOTS
+    try:
+        full = _forward_and_gradients(positions, blocks, hidden, num_queries)[0]
+    finally:
+        block_residual._slot_tile = original
+    names = ("forward", "block gradient", "partial gradient", "query gradient")
+    return [
+        f"{blocks} blocks: {name} at tile {original(blocks)} differs from tile {block_residual._MAX_SLOTS} by {error:.2e}"
+        for name, actual, reference in zip(names, right_sized, full, strict=True)
+        if (error := _rel_err(actual, reference)) > _FP32
+    ]
+
+
 def query_accumulation_findings() -> list[str]:
     """Keep contributions below one ULP of the running sum when the large terms cancel."""
     tiny = 2.0**-26
