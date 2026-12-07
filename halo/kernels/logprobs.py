@@ -24,25 +24,26 @@ def at_least_fp32(logits: torch.Tensor) -> torch.Tensor:
 
 
 def checkpointed_chunks(
-    fn: Callable[..., torch.Tensor], *tensors: torch.Tensor, chunk_rows: int
+    fn: Callable[..., torch.Tensor], *tensors: torch.Tensor, chunk_rows: int, keep: bool = False
 ) -> Iterator[torch.Tensor]:
-    """Each chunk under a non-reentrant checkpoint, so backward holds no chunk's fp32 state. One ``split`` per input,
-    as its backward concatenates gradients once; a slice per chunk zero-fills a whole-input gradient each time."""
+    """Each chunk under a non-reentrant checkpoint, so backward holds no chunk's fp32 state; ``keep`` holds it instead,
+    for a caller with the memory. One ``split`` per input, as its backward concatenates gradients once; a slice per
+    chunk zero-fills a whole-input gradient each time."""
     for chunk in zip(*(tensor.split(chunk_rows) for tensor in tensors), strict=True):
-        yield checkpoint(fn, *chunk, use_reentrant=False)
+        yield fn(*chunk) if keep else checkpoint(fn, *chunk, use_reentrant=False)
 
 
-def map_token_chunks(fn: Callable[..., torch.Tensor], *tensors: torch.Tensor) -> torch.Tensor:
+def map_token_chunks(fn: Callable[..., torch.Tensor], *tensors: torch.Tensor, keep: bool = False) -> torch.Tensor:
     """``fn`` over aligned ``[T, ...]`` or ``[B, T, ...]`` tensors, the first a logits plane whose width sizes the
     chunks. Rows go one sequence at a time, so a non-contiguous ``logits[..., :-1, :]`` is never copied whole."""
     first = tensors[0]
     if first.dim() == 2:
         chunk_rows = logit_chunk_rows(first.size(-1))
-        return torch.cat(list(checkpointed_chunks(fn, *tensors, chunk_rows=chunk_rows)))
+        return torch.cat(list(checkpointed_chunks(fn, *tensors, chunk_rows=chunk_rows, keep=keep)))
     if first.size(0) == 0:
         # One empty chunk keeps the result's dtype.
-        return map_token_chunks(fn, *(tensor.flatten(0, 1) for tensor in tensors)).view(first.shape[:2])
-    return torch.stack([map_token_chunks(fn, *row) for row in zip(*tensors, strict=True)])
+        return map_token_chunks(fn, *(tensor.flatten(0, 1) for tensor in tensors), keep=keep).view(first.shape[:2])
+    return torch.stack([map_token_chunks(fn, *row, keep=keep) for row in zip(*tensors, strict=True)])
 
 
 def chunked_token_sum(
@@ -70,10 +71,11 @@ def _logprob_chunk(chunk_logits: torch.Tensor, chunk_labels: torch.Tensor) -> to
 
 
 def selective_logprobs(
-    logits: torch.Tensor, index: torch.Tensor, row_mask: torch.Tensor | None = None
+    logits: torch.Tensor, index: torch.Tensor, row_mask: torch.Tensor | None = None, keep: bool = False
 ) -> torch.Tensor:
     """``[B, T]`` log-probs of ``index`` under aligned ``[B, T, V]`` logits. TRL's ``selective_log_softmax`` contract
-    minus its bf16 branch, which returns bf16 log-probs; a ``row_mask`` zero yields a zero log-prob."""
+    minus its bf16 branch, which returns bf16 log-probs; a ``row_mask`` zero yields a zero log-prob. ``keep`` holds each
+    chunk's fp32 state for backward (see :func:`checkpointed_chunks`)."""
     if logits.dim() != 3 or index.shape != logits.shape[:-1]:
         raise ValueError(
             f"selective_logprobs takes [B, T, V] logits and one index per position ([B, T]), got "
@@ -81,7 +83,7 @@ def selective_logprobs(
         )
     if row_mask is not None and row_mask.shape != index.shape:
         raise ValueError(f"row_mask {tuple(row_mask.shape)} must match index {tuple(index.shape)}.")
-    logps = map_token_chunks(_logprob_chunk, logits, index)
+    logps = map_token_chunks(_logprob_chunk, logits, index, keep=keep)
     return logps if row_mask is None else logps.masked_fill(row_mask == 0, 0.0)
 
 
@@ -97,7 +99,7 @@ def next_token_targets(labels: torch.Tensor, start: int = 0, length: int | None 
 
 
 def next_token_logprobs(
-    logits: torch.Tensor, labels: torch.Tensor, start: int = 0
+    logits: torch.Tensor, labels: torch.Tensor, start: int = 0, keep: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Log-prob each position of ``logits`` gives its next token in ``labels``, plus the non-ignored mask. ``logits``
     starts at ``start`` of the full labels, so a CP rank's last position scores against the next chunk's first token.
@@ -110,12 +112,14 @@ def next_token_logprobs(
         )
     targets = next_token_targets(labels, start, logits.size(1))
     mask = targets != LABEL_IGNORE_INDEX
-    return selective_logprobs(logits, targets.masked_fill(~mask, 0)), mask
+    return selective_logprobs(logits, targets.masked_fill(~mask, 0), keep=keep), mask
 
 
-def token_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def token_logprobs(
+    logits: torch.Tensor, labels: torch.Tensor, keep: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The final position is dropped here, as slicing it off the logits would rebuild a full plane in backward."""
-    logps, mask = next_token_logprobs(logits, labels)
+    logps, mask = next_token_logprobs(logits, labels, keep=keep)
     return logps[:, :-1], mask[:, :-1]
 
 
