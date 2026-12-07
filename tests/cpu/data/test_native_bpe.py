@@ -377,6 +377,13 @@ def test_a_replacement_model_that_cannot_be_opened_leaves_the_working_one(librar
     assert ids.tolist() == [token for row in stock for token in row]
 
 
+def test_a_chat_bake_says_that_the_compiled_encoder_does_not_serve_it(caplog):
+    config = PreprocessingConfig(model_name_or_path="local", mode="chat", num_proc=1)
+    with caplog.at_level("INFO", logger=tokenization.logger.name):
+        assert tokenization._tokenize_arrow_dataset(Dataset.from_dict({"text": ["a"]}), None, config, 1) is None
+    assert "compiled encoder serves text bakes only: this chat bake tokenizes the stock way" in caplog.text
+
+
 def test_the_prebuild_saves_the_tables_a_launch_looks_up_and_exits_nonzero_on_a_stock_fallback(tmp_path):
     folder = tmp_path / "tokenizer"
     PreTrainedTokenizerFast(tokenizer_object=_tokenizer(_O200K, True)).save_pretrained(folder)

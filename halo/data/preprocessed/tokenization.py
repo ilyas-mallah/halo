@@ -249,10 +249,12 @@ def _tokenize_arrow_dataset(
     workers: int,
     stop_at_max_length: bool = False,
 ) -> Dataset | None:
+    if config.mode != "text":
+        logger.info(f"The compiled encoder serves text bakes only: this {config.mode} bake tokenizes the stock way.")
+        return None
     # Indexed or formatted rows and distributed cache transport go through the coordinated map.
     if (
-        config.mode != "text"
-        or launcher_global_world_size() != 1
+        launcher_global_world_size() != 1
         or dataset._indices is not None
         or dataset.format["type"] is not None
         or dataset.format["columns"] != dataset.column_names
