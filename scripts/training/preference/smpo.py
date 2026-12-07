@@ -34,6 +34,7 @@ from halo.entrypoints.script import (
 )
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.runtime.collectives import barrier
+from halo.trainers.preference.checkpointing_plan import add_smpo_checkpointing_plan
 from halo.trainers.preference.smpo import SMPOTrainer
 
 
@@ -101,6 +102,8 @@ def main():
 
     barrier()
 
+    # Read before the trainer, which clears it under EP once its own scoped checkpointing is on.
+    gradient_checkpointing = bool(smpo_config.gradient_checkpointing)
     trainer = SMPOTrainer(
         model=model,
         args=smpo_config,
@@ -112,6 +115,7 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
         is_vlm=is_vlm,
     )
+    add_smpo_checkpointing_plan(trainer, smpo_config, model, context, gradient_checkpointing=gradient_checkpointing)
     run_trainer(
         trainer,
         context,
