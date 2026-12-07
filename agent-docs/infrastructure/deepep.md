@@ -165,8 +165,9 @@ retired arenas once the optimizer step's last backward is done, on every rank of
 grew, the group holds the sum of the capacities it grew through (about 4 GiB per generation at `ep64` with 8k
 tokens per rank), and from the next step only the live arena.
 
-A build or grow takes the tokens per rank the forward needs times 1.5 (`ARENA_HEADROOM`, a constant so every rank
-sizes alike), rounded up to 256. Across NVLink domains it is held to the largest aligned capacity the Gin ceiling
+A build or grow takes the tokens per rank the forward needs times 1.5 (`ARENA_HEADROOM`; `HALO_DEEPEP_ARENA_HEADROOM`
+overrides it, and every rank must agree), rounded up to 256. A padding-free SMPO run defaults it to 3.0, as its tokens a
+rank change from step to step. Across NVLink domains it is held to the largest aligned capacity the Gin ceiling
 allows; a group within one domain has no ceiling. So a rising high-water mark rebuilds the arena a few times per run,
 and an arena already at the Gin ceiling takes no headroom. The capacity dedup still caches the exact need, and the
 legacy arena is never grown.

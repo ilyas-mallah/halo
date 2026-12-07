@@ -9,7 +9,7 @@ from halo.checkpoint.writing import (
     validate_checkpoint_write_threads,
     validate_checkpoint_writers_per_node,
 )
-from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK
+from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK, arena_headroom
 from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
@@ -39,6 +39,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
+        "HALO_DEEPEP_ARENA_HEADROOM": arena_headroom(),
         # In the operator's unit, so a divergence message names a value they can grep for.
         "HALO_GRAD_BUCKET_MB": GRAD_BUCKET_MB,
         "HALO_CHECKPOINT_WRITE_THREADS": resolve_checkpoint_write_threads(),
@@ -68,7 +69,8 @@ def agree_rank_uniform_env() -> None:
         rank_uniform_settings(),
         "Rank-uniform toolkit environment",
         "Every rank of the job must agree on these — the check is world-wide, because "
-        "HALO_EP_CAPACITY_DEDUP changes how many collectives a rank runs, HALO_GRAD_BUCKET_MB sets "
+        "HALO_EP_CAPACITY_DEDUP changes how many collectives a rank runs, HALO_DEEPEP_ARENA_HEADROOM the size of "
+        "the arena every rank builds together, HALO_GRAD_BUCKET_MB sets "
         "the chunk boundaries of the bucketed gradient reductions (EP, TP and QLoRA sweeps alike), "
         "HALO_CHECKPOINT_WRITE_THREADS whether a rank refuses a save its peers have entered, "
         "HALO_CHECKPOINT_WRITERS_PER_NODE which ranks retain which chunks of a gathered save, "

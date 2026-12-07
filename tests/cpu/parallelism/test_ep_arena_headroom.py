@@ -15,11 +15,14 @@ from halo.distributed.expert_parallel.deepep.capacity import (
     EP_CAPACITY_ALIGN,
     aligned_dispatch_ceiling,
     arena_capacity,
+    arena_headroom,
     capacity_scope,
     ep_dispatch_capacity,
     max_dispatch_capacity,
     reject_oversized_dispatch,
+    set_arena_headroom_default,
 )
+from halo.distributed.rank_uniform_env import rank_uniform_settings
 
 # Qwen3.5-35B-A3B wire shape; the logged grow sequence of a batch-32 run on it.
 HIDDEN, TOP_K = 2048, 8
@@ -140,6 +143,61 @@ def test_a_forward_past_the_gin_ceiling_is_refused_before_an_arena_is_built(back
     assert _Buffer.built == []
     _replay(backend, (limit,))
     assert _Buffer.built == [limit]
+
+
+@pytest.fixture
+def unset_headroom(monkeypatch):
+    """No override in the environment and the module default as the toolkit ships it."""
+    monkeypatch.delenv("HALO_DEEPEP_ARENA_HEADROOM", raising=False)
+    monkeypatch.setattr(capacity_mod, "_default_arena_headroom", ARENA_HEADROOM)
+
+
+def test_the_headroom_is_one_and_a_half_unless_set(unset_headroom, monkeypatch):
+    assert ARENA_HEADROOM == 1.5 and arena_headroom() == 1.5
+    assert _capacity(4608) == 6912
+    monkeypatch.setenv("HALO_DEEPEP_ARENA_HEADROOM", "")
+    assert arena_headroom() == 1.5
+
+
+def test_a_trainer_default_applies_until_the_environment_overrides_it(unset_headroom, monkeypatch):
+    set_arena_headroom_default(3.0)
+    assert arena_headroom() == 3.0 and _capacity(4608) == 13824
+    monkeypatch.setenv("HALO_DEEPEP_ARENA_HEADROOM", "2")
+    assert arena_headroom() == 2.0 and _capacity(4608) == 9216
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "fast"])
+def test_a_headroom_that_is_not_positive_falls_back_to_the_default(unset_headroom, monkeypatch, bad):
+    monkeypatch.setenv("HALO_DEEPEP_ARENA_HEADROOM", bad)
+    assert arena_headroom() == 1.5
+
+
+def test_the_headroom_is_one_of_the_rank_uniform_settings(unset_headroom, monkeypatch):
+    assert rank_uniform_settings()["HALO_DEEPEP_ARENA_HEADROOM"] == 1.5
+    monkeypatch.setenv("HALO_DEEPEP_ARENA_HEADROOM", "3")
+    assert rank_uniform_settings()["HALO_DEEPEP_ARENA_HEADROOM"] == 3.0
+
+
+# Per-forward capacities of the final1 arms on the Nemotron-H 4096 x 4 row: the first dispatch of each arm and the
+# grows its log shows (balance 6912 -> 11520 at step 59, control 10752 -> 16640 at step 91), as the capacity needed.
+BALANCE_NEEDS = (4608, 5632, 7680)
+CONTROL_NEEDS = (7168, 9216, 11008)
+
+
+@pytest.mark.parametrize(
+    ("needs", "default_builds"), [(BALANCE_NEEDS, [6912, 11520]), (CONTROL_NEEDS, [10752, 16640])]
+)
+def test_the_logged_regrows_are_one_build_with_the_smpo_headroom(backend, unset_headroom, needs, default_builds):
+    _replay(backend, needs)
+    assert _Buffer.built == default_builds, "the 1.5 default regrows mid-run, as the logs show"
+    _Buffer.built.clear()
+    backend._arena.release(free_buffer=True)
+    backend._arena = None
+    backend._num_topk = 0
+    set_arena_headroom_default(3.0)
+    _replay(backend, needs)
+    assert _Buffer.built == [ep_dispatch_capacity(math.ceil(needs[0] * 3.0))]
+    assert max(needs) <= backend._arena.capacity
 
 
 if __name__ == "__main__":

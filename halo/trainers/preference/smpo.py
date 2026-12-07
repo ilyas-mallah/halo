@@ -39,6 +39,7 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.deepep.capacity import set_arena_headroom_default
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs, token_logprobs
@@ -90,6 +91,12 @@ _TEXT_COLUMNS = ("prompt_input_ids", "chosen_input_ids", "rejected_input_ids")
 _VLM_COLUMNS = tuple(VLM_SMPO_FEATURES)
 # The raw columns both tokenize maps read; a dataset without them cannot be tokenized again.
 _RAW_PAIR_COLUMNS = ("chosen", "rejected")
+# The padding-free forward's tokens a rank, so the DeepEP arena a step needs, vary from step to step (the first
+# dispatch of the Nemotron-H 4096 x 4 row needs 4,608 to 7,168 tokens a rank, a later step up to 11,008), and each
+# regrow stalls the whole group for seconds. The default 1.5 regrew once a run; 3.0 holds the largest need seen
+# (11,008) from the first dispatch of either run (4,608 x 3 = 13,824; 7,168 x 3 = 21,504) at about 0.9 GiB an arena
+# (ep_size x tokens x (2 x 2816 + 4 x 6) bytes). ``HALO_DEEPEP_ARENA_HEADROOM`` overrides it.
+PADDING_FREE_ARENA_HEADROOM = 3.0
 
 
 def resolve_vlm_mode(processing_class, is_vlm: bool | None) -> bool:
@@ -229,6 +236,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
         self._rank_balance = rank_balance_applies(self.args, self.parallelism_config, ranks=get_global_world_size())
+        if self.args.padding_free:
+            set_arena_headroom_default(PADDING_FREE_ARENA_HEADROOM)
 
     def compute_loss(
         self,

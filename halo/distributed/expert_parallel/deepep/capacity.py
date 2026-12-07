@@ -7,7 +7,7 @@ import math
 import torch
 
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
-from halo.env import env_non_negative_int
+from halo.env import env_non_negative_int, env_positive_float
 
 # DeepEP V1 (legacy) drives its CUDA-IPC buffer over at most this many NVLink peers; its NVSHMEM
 # internode path is not wired up here, hence ``num_rdma_bytes=0``.
@@ -23,8 +23,10 @@ DEEPEP_HIDDEN_ALIGN = 256
 # Boundary and fault signatures: agent-docs/infrastructure/deepep.md#expert-parallelism-over-aws-efa.
 GIN_MAX_TOKENS_PER_RANK = env_non_negative_int("HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK", 8192)
 # A build or grow sizes the elastic arena to this multiple of the capacity needed, so a slowly rising high-water
-# mark does not rebuild it mid-step. A constant, not a knob: the size feeds a collective every rank must agree on.
+# mark does not rebuild it mid-step. ``HALO_DEEPEP_ARENA_HEADROOM`` overrides it. The size feeds a collective every
+# rank must agree on, so the resolved value is one of the rank-uniform settings.
 ARENA_HEADROOM = 1.5
+_default_arena_headroom = ARENA_HEADROOM
 
 
 class CapacityScope:
@@ -140,12 +142,25 @@ def aligned_dispatch_ceiling(*, spans_domains: bool) -> int | None:
     return None if limit is None else limit // EP_CAPACITY_ALIGN * EP_CAPACITY_ALIGN
 
 
+def set_arena_headroom_default(headroom: float) -> None:
+    """The headroom a build or grow takes while ``HALO_DEEPEP_ARENA_HEADROOM`` is unset: a trainer whose first dispatch
+    must hold the run's largest forward sets it at construction, on every rank."""
+    global _default_arena_headroom
+    _default_arena_headroom = headroom
+
+
+def arena_headroom() -> float:
+    """The multiple of the needed capacity an arena is built or grown to: ``HALO_DEEPEP_ARENA_HEADROOM``, else the
+    default (:data:`ARENA_HEADROOM`, or what a trainer set). Read on each build or grow, not per dispatch."""
+    return env_positive_float("HALO_DEEPEP_ARENA_HEADROOM", _default_arena_headroom)
+
+
 def arena_capacity(needed: int, *, spans_domains: bool) -> int:
-    """The tokens/rank to build or grow an elastic arena to: ``needed`` times :data:`ARENA_HEADROOM` rounded up to
+    """The tokens/rank to build or grow an elastic arena to: ``needed`` times :func:`arena_headroom` rounded up to
     :data:`EP_CAPACITY_ALIGN`, held to :func:`aligned_dispatch_ceiling` where there is one and never below ``needed``.
     A function of group-uniform inputs, so every rank of the group builds the same size."""
     ceiling = aligned_dispatch_ceiling(spans_domains=spans_domains)
-    headroom = ep_dispatch_capacity(math.ceil(needed * ARENA_HEADROOM))
+    headroom = ep_dispatch_capacity(math.ceil(needed * arena_headroom()))
     return max(needed, headroom if ceiling is None else min(headroom, ceiling))
 
 
