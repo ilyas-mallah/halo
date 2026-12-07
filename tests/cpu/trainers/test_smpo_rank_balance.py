@@ -96,7 +96,10 @@ def _worker(rank: int) -> None:
     base_grads, base = _step(trainer, model, local, None)
     regrouped, shares = regroup_pairs(local, PAD, ranks=WORLD, rank=rank)
     assert shares is not None
-    grads, balanced = _step(trainer, model, regrouped, shares)
+    # The prompt skip is on by default: the regrouped step scores the kept positions alone, with the chunks held.
+    with patch.object(smpo, "selective_logprobs", wraps=smpo.selective_logprobs) as scored:
+        grads, balanced = _step(trainer, model, regrouped, shares)
+    assert scored.call_count == 1 and scored.call_args.kwargs == {"keep": True}
 
     # Every rank took its own pairs, and together they are the step's pairs, each once, held in the deal's order.
     held = [row for row in range(len(rows)) if any(_same_pair(rows[row], regrouped, i) for i in range(PAIRS))]
