@@ -5,6 +5,7 @@ import os
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
+from halo.callbacks.step_garbage_collection import StepGarbageCollection
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
@@ -32,6 +33,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import env_flag
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
@@ -202,6 +204,9 @@ def main():
         context,
         generate_callback=GenerateExamplesCallback.from_config(args, offline_grpo_config, generate_dataset, tokenizer),
     )
+
+    if env_flag("HALO_GC_FREEZE", True):
+        callbacks.append(StepGarbageCollection())
 
     barrier()
 
