@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
-import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,8 +78,6 @@ FORWARD_VARIANTS = {
 # Grouped path only: the per-expert loop's fp32-expert matmul relies on CUDA autocast, which does nothing on CPU.
 GROUPED_VARIANT_FIELDS = {"fp32_masters": {"fp32_experts": True}}
 SHARED_OVERLAP_ENV = "HALO_EP_SHARED_OVERLAP"
-# The construction variants record the in-backward router hooks, which the DP-param sweep default leaves out.
-DEFER_DP_PARAMS_ENV = "HALO_EP_DEFER_DP_PARAMS"
 GPU_EP_MODES = {"ep2": {"ep_size": 2}, "ep2_etp2": {"ep_size": 2, "expert_tp_size": 2}}
 
 
@@ -126,7 +123,7 @@ class Launch:
 
 
 LAUNCHES = {
-    "cpu": (Launch("cpu", "cpu", env={DEFER_DP_PARAMS_ENV: "0"}),),
+    "cpu": (Launch("cpu", "cpu"),),
     "gpu": (
         Launch("grouped", "grouped", nproc=1),
         Launch("ep2-overlap0", "ep2", nproc=2, env={SHARED_OVERLAP_ENV: "0"}),
@@ -329,12 +326,10 @@ def produce(output: Path, launch: Launch, families, variants, *, perturb: bool =
     """Record ``launch``'s cases under ``output/<launch label>/<family>/<variant>``."""
     with quiet_logs():
         if launch.mode == "cpu":
-            # The launcher exports ``launch.env`` to its GPU runs; this one is in process.
-            with patch.dict(os.environ, launch.env):
-                for family in families:
-                    for variant in launch_variants(launch, variants):
-                        body = functools.partial(_cpu_case, family, variant, perturb=perturb)
-                        record_case(output, f"{launch.label}/{family}/{variant}", 0, body)
+            for family in families:
+                for variant in launch_variants(launch, variants):
+                    body = functools.partial(_cpu_case, family, variant, perturb=perturb)
+                    record_case(output, f"{launch.label}/{family}/{variant}", 0, body)
             return
         rank, _, local_rank = init_distributed()
         device = torch.device("cuda", local_rank)

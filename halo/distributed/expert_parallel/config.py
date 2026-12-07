@@ -21,6 +21,15 @@ EPBufferBackend = Literal["auto", "elastic", "legacy"]
 
 DEFER_DP_PARAMS_ENV = "HALO_EP_DEFER_DP_PARAMS"
 
+_default_defers_dp_params = False
+
+
+def set_defers_dp_params_default(defers: bool) -> None:
+    """The value ``defers_dp_params`` takes while ``HALO_EP_DEFER_DP_PARAMS`` is unset: a trainer whose row measured
+    the sweep gain sets it at construction, on every rank. Every other trainer keeps the backward hooks."""
+    global _default_defers_dp_params
+    _default_defers_dp_params = defers
+
 
 def _build_member_group(rank_lists: list[list[int]], rank: int, what: str) -> dist.ProcessGroup:
     """COLLECTIVE: build every group in ``rank_lists`` and return the one holding ``rank``."""
@@ -137,9 +146,10 @@ class EPConfig:
     @property
     def defers_dp_params(self) -> bool:
         """Whether the router and replicated EP params' DP average runs in the post-backward sweep (the ``dp`` lever,
-        ``HALO_EP_DEFER_DP_PARAMS``, on unless ``0``) instead of the backward hooks. Read at every call so the hook and
-        the sweep of a step see one value."""
-        return env_flag(DEFER_DP_PARAMS_ENV, True)
+        ``HALO_EP_DEFER_DP_PARAMS``; unset it is off, or what a trainer set through
+        :func:`set_defers_dp_params_default`) instead of the backward hooks. Read at every call so the hook and the
+        sweep of a step see one value."""
+        return env_flag(DEFER_DP_PARAMS_ENV, _default_defers_dp_params)
 
     @property
     def keeps_fp32_experts(self) -> bool:

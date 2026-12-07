@@ -39,6 +39,7 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.config import set_defers_dp_params_default
 from halo.distributed.expert_parallel.deepep.capacity import set_arena_headroom_default
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
@@ -238,6 +239,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self._rank_balance = rank_balance_applies(self.args, self.parallelism_config, ranks=get_global_world_size())
         if self.args.padding_free:
             set_arena_headroom_default(PADDING_FREE_ARENA_HEADROOM)
+            set_defers_dp_params_default(True)
 
     def compute_loss(
         self,

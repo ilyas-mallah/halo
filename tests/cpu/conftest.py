@@ -35,6 +35,15 @@ def _gloo_work_loop_threads() -> int:
     return count
 
 
+@pytest.fixture(autouse=True)
+def _ep_defers_dp_params_default_off(monkeypatch):
+    """The SMPO trainer constructor turns the W26 default on process wide: a test starts with it off, as every other
+    trainer runs, and gives back whatever it set. Read from ``sys.modules``: the hosted conventions job has no ``halo``."""
+    module = sys.modules.get("halo.distributed.expert_parallel.config")
+    if module is not None:
+        monkeypatch.setattr(module, "_default_defers_dp_params", False)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Collect garbage after a test that left more gloo work-loop threads than it started with, once pytest has dropped

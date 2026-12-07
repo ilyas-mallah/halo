@@ -119,7 +119,7 @@ def sweep_ep_grads(model: torch.nn.Module) -> None:
         _ep_layers=lambda: layers,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
-    # The router and replicated EP params' average is the sweep's, as it is unless HALO_EP_DEFER_DP_PARAMS=0.
+    # With HALO_EP_DEFER_DP_PARAMS on (SMPO's default) the router and replicated EP params' average is the sweep's.
     host._sweep_dp_averaged_params = MethodType(DistributedTrainerMixin._sweep_dp_averaged_params, host)
     host._defer_expert_grad_divide = lambda params, divisor: False
     DistributedTrainerMixin._run_deferred_grad_sweep(host)

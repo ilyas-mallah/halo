@@ -129,7 +129,7 @@ def _fill_grads(model: nn.ModuleList, rank: int, step: int) -> None:
 def _hook_path(model: nn.ModuleList, ep_config) -> list:
     """The shipped path: every param's hook fires inside the backward."""
     hook = build_dp_average_grad_hook(ep_config)
-    with _env("0"), patch(f"{_GS_MOD}.should_sync_gradients", return_value=True):
+    with _env(None), patch(f"{_GS_MOD}.should_sync_gradients", return_value=True):
         for layer in model:
             for param in layer.dp_averaged_trainable_params():
                 hook(param)
@@ -210,22 +210,21 @@ def test_the_switch_is_read_when_the_hook_fires():
         patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
     ):
         with _env(None):
-            assert config.defers_dp_params
+            assert not config.defers_dp_params
             hook(param)
         with _env("1"):
             assert config.defers_dp_params
             hook(param)
         with _env("0"):
-            assert not config.defers_dp_params
             hook(param)
-    assert len(seen) == 1, "the hook sits out with the switch unset or on and syncs with 0"
+    assert len(seen) == 2, "the hook syncs with the switch unset or 0 and sits out with it on"
 
 
-def test_the_sweep_leaves_the_params_to_the_hooks_when_the_switch_is_zero():
+def test_the_sweep_leaves_the_params_to_the_hooks_when_the_switch_is_off():
     model = _model(1, ((EXPERTS, 8), (6, 8), (8, 6)))
     _fill_grads(model, 0, 0)
     before = [p.grad.clone() for p in model.parameters()]
-    with _env("0"), patch.object(dist, "all_reduce") as reduce:
+    with _env(None), patch.object(dist, "all_reduce") as reduce:
         DistributedTrainerMixin._run_deferred_grad_sweep(_sweep_host(model, _ep_config(world=8)))
     assert not reduce.called
     assert all(torch.equal(a, p.grad) for a, p in zip(before, model.parameters(), strict=True) if p.numel() != 4)
@@ -282,7 +281,7 @@ def _judged_shapes_run(path):
 
 def _meta_hook_path(model, ep_config):
     hook = build_dp_average_grad_hook(ep_config)
-    with _env("0"):
+    with _env(None):
         for layer in model:
             for param in layer.dp_averaged_trainable_params():
                 hook(param)
