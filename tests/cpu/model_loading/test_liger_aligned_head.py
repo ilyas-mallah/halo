@@ -31,6 +31,7 @@ class _TorchKernel:
 
     def __init__(self):
         self.n_cols = []
+        self.planes = []
 
     def __getitem__(self, grid):
         return lambda **kw: self._run(grid[0], **kw)
@@ -38,6 +39,7 @@ class _TorchKernel:
     def _run(self, rows, *, X_ptr, X_stride, Y_ptr, loss_ptr, token_accuracy_ptr, n_cols, n_non_ignore, ignore_index,
              reduction, softcap, **_):  # fmt: skip
         self.n_cols.append(n_cols)
+        self.planes.append(tuple(X_ptr.shape))
         for row in range(rows):
             x = X_ptr.as_strided((n_cols,), (1,), row * X_stride).float()  # a view, as the kernel's pointer is
             y = int(Y_ptr[row])
@@ -61,6 +63,7 @@ class _TorchKernel:
 def kernel(monkeypatch):
     stand_in = _TorchKernel()
     monkeypatch.setattr(aligned_head, "liger_cross_entropy_kernel", stand_in)
+    monkeypatch.setattr(aligned_head, "CHUNK_ROWS", 4)  # the 22 test tokens in 6 chunks
     return stand_in
 
 
@@ -111,6 +114,30 @@ def test_padded_loss_and_hidden_gradient_equal_the_cut_heads(kernel, softcap, it
     with torch.no_grad():
         picked = (hidden @ head.weight[:VOCAB].T).argmax(-1)
     assert accuracy == ((picked == shifted) & (shifted != -100)).sum() / (shifted != -100).sum()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_the_chunk_rows_move_neither_the_loss_nor_the_gradient(kernel, monkeypatch, dtype):
+    """1,024 rows a chunk against 256: 2,500 tokens are 3 chunks or 10, the same loss and gradient to ``assert_close``'s
+    default tolerance (the CPU's GEMM rows do not depend on the chunk, so 0 elements differ here; a GPU may move ulps)."""
+    generator = torch.Generator().manual_seed(2)
+    head = _head().to(dtype)
+    hidden = torch.randn(2500, WIDTH, generator=generator).to(dtype)
+    labels = torch.randint(0, VOCAB, (2500,), generator=generator)
+    labels[::7] = -100
+    results = {}
+    for rows in (256, 1024):
+        monkeypatch.setattr(aligned_head, "CHUNK_ROWS", rows)
+        kernel.planes.clear()
+        h = hidden.clone().requires_grad_()
+        loss, _, accuracy, _ = aligned_head.aligned_head_loss(h, head, VOCAB, None, labels, num_items_in_batch=1700)
+        loss.backward()
+        results[rows] = (loss.detach(), h.grad, accuracy, len(kernel.planes), max(p[0] for p in kernel.planes))
+    (loss_a, grad_a, acc_a, calls_a, rows_a), (loss_b, grad_b, acc_b, calls_b, rows_b) = results.values()
+    assert (calls_a, rows_a, calls_b, rows_b) == (10, 256, 3, 1024), "the premise: 10 chunks, then 3"
+    torch.testing.assert_close(loss_a, loss_b)
+    torch.testing.assert_close(grad_a, grad_b)
+    assert acc_a == acc_b
 
 
 def test_the_padded_weight_is_zero_past_the_cut_and_cached_until_the_weight_moves():

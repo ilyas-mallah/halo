@@ -12,6 +12,9 @@ from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
 from liger_kernel.ops.fused_linear_cross_entropy import MAX_FUSED_SIZE
 
 ALIGN = 64
+# Rows a chunk scores: each chunk reads the 0.92 GiB head twice, so 1,024 rows (a 410 MB logits plane) take 16 chunk
+# GEMM pairs at 16,384 tokens where Liger's rule takes 64 at 256 rows, at the cost of 307 MB more transient.
+CHUNK_ROWS = 1024
 
 
 def aligned_rows(vocab: int) -> int:
@@ -48,13 +51,14 @@ def supports_aligned_head(hidden, head: nn.Linear, vocab: int | None, kwargs: di
 
 class _AlignedHeadCE(torch.autograd.Function):
     """Liger's chunk loop (head GEMM, cross-entropy kernel writing the logit gradient in place, dX GEMM) with the
-    kernel's ``n_cols`` the cut and its row stride the padded width. No dW: the head is frozen."""
+    kernel's ``n_cols`` the cut, its row stride the padded width and ``CHUNK_ROWS`` rows a chunk. No dW: the head is
+    frozen."""
 
     @staticmethod
     def forward(ctx, hidden, weight, targets, vocab, softcap, ignore_index, reduction):
-        n, width = hidden.shape
+        n = hidden.shape[0]
         rows = weight.shape[0]
-        chunk = min(triton.next_power_of_2(triton.cdiv(n, triton.cdiv(rows, width))), n)
+        chunk = min(CHUNK_ROWS, n)
         grad = torch.empty_like(hidden)
         loss = torch.zeros(n, dtype=torch.float32, device=hidden.device)
         hits = torch.zeros_like(loss)
