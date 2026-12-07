@@ -523,7 +523,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             **segment_marker_kwargs(position_ids, self._segment_markers),
         ).logits
 
-        token_logps, loss_mask = token_logprobs(flat_logits, flat_labels)
+        # The padding-free row leaves memory to spare: backward reads the fp32 chunks, not a recompute of each.
+        token_logps, loss_mask = token_logprobs(flat_logits, flat_labels, keep=True)
         # A document's first token is not predicted from inside its document.
         flat_mask = loss_mask[0] & (position_ids[0, 1:] != 0)
         flat_logps = token_logps[0].masked_fill(~flat_mask, 0)

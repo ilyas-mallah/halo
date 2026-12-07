@@ -45,6 +45,25 @@ def test_selective_logprobs_match_the_full_plane(monkeypatch, batch, seq, budget
     assert torch.equal(chunked_in.grad, full_in.grad), f"max grad diff {(chunked_in.grad - full_in.grad).abs().max()}"
 
 
+@pytest.mark.parametrize("budget_rows", [4, 64])
+def test_kept_chunks_hold_their_fp32_state_and_change_no_bit(monkeypatch, budget_rows):
+    """``keep`` trades the checkpoint's recompute for the held log-softmax: the same log-probs and gradient."""
+    monkeypatch.setattr(logprob_kernels, "LOGIT_CHUNK_ELEMENTS", budget_rows * VOCAB)
+    torch.manual_seed(budget_rows)
+    base = torch.randn(1, 17, VOCAB, dtype=torch.bfloat16)
+    index = torch.randint(0, VOCAB, (1, 16))
+    runs = {}
+    for keep in (False, True):
+        logits, saved = base.clone().requires_grad_(True), []
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(t), t)[1], lambda t: t):
+            got = selective_logprobs(logits[:, :-1], index, keep=keep)
+        got.sum().backward()
+        held = [t for t in saved if t.dtype == torch.float32 and t.dim() and t.size(-1) == VOCAB]
+        runs[keep] = (got.detach(), logits.grad, len({t.data_ptr() for t in held}))
+    assert runs[False][2] == 0 and runs[True][2] == -(-16 // budget_rows)
+    assert torch.equal(runs[True][0], runs[False][0]) and torch.equal(runs[True][1], runs[False][1])
+
+
 def test_a_row_mask_zeroes_the_masked_positions_as_trl_does():
     """TRL's DPO/KTO paths pass the shifted completion mask as ``row_mask``."""
     torch.manual_seed(0)
