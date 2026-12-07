@@ -14,6 +14,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.configuration_inkling2_loop as inkling2_loop_config
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.distributed.expert_parallel.families import inkling2 as ep_family
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
 from halo.kernels.softcapped_swiglu import supports_fused_softcapped_swiglu
 from halo.models.families import inkling2 as family
@@ -21,8 +22,6 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
-
-import halo.distributed.expert_parallel.families.inkling2 as ep_family
 
 _MODULES = [
     (inkling2_modeling, inkling2_config, "Inkling2", "inkling2_text", "Inkling2TextConfig"),
@@ -117,9 +116,17 @@ def test_the_ep_layer_dispatches_the_packed_projection_to_the_packed_kernel(monk
     layer = EPInkling2LoopMoELayer(
         inkling2_loop_modeling.Inkling2LoopSparseMoeBlock(config), single_process_ep_config(config.n_routed_experts)
     ).cpu()
+    # The standalone block's experts are ``torch.empty`` parameters that the full model's ``_init_weights`` would
+    # fill; built here outside a model they stay uninitialized heap, whose junk varies per process. Initialize them
+    # so the bit-equality below runs over real values, not whatever the allocator hands back.
+    with torch.no_grad():
+        layer.gate_up_proj.normal_()
+        layer.down_proj.normal_()
     x = torch.randn(5, config.hidden_size)
     weights = {attr: getattr(layer, attr)[0] for attr in ("gate_up_proj", "down_proj")}
-    proj = lambda t, attr: t @ weights[attr]
+
+    def proj(t, attr):
+        return t @ weights[attr]
 
     out_chunked = layer._glu_ffn(x, proj)
 
