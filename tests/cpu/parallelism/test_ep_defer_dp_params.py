@@ -341,4 +341,4 @@ def test_a_larger_bucket_cap_means_fewer_calls():
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v", "-s"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -278,3 +278,7 @@ def test_a_clip_bound_is_the_quantile_of_the_original_ranks_tokens_and_nan_for_n
     valid = torch.tensor([True, True, True, False])
     assert shares.clip_bound(values, valid, 0.5, origin).tolist() == [-2.0] * 4
     assert shares.clip_bound(values, torch.zeros_like(valid), 0.5, origin).isnan().all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

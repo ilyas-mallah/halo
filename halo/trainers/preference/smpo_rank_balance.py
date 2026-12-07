@@ -1,18 +1,6 @@
 """SMPO's regroup of a step's preference pairs across the data-parallel ranks (``HALO_SMPO_RANK_BALANCE``), run inside
-``compute_loss`` below the recorder's digests, so the packed forward's busiest rank carries fewer real tokens.
-
-A rank's loss reads its own pairs three ways: the mean of their margin losses, two token means (SFT over its chosen and
-its rejected tokens), and the percentile clip bounds taken over its rejected (chosen) tokens. Pair ``p`` keeps the rank
-``o(p)`` it came from for all three. With ``B`` pairs a rank, ``T_o`` rank ``o``'s count of a side's tokens and ``a`` the
-SFT ratio, the rank that now holds a set ``S`` of pairs has the loss
-
-    sum_{p in S} m_p / B  +  a * sum_{p in S} N^chosen_p / T^chosen_{o(p)}  +  (1 - a) * sum_{p in S} N^rejected_p / T^rejected_{o(p)}
-
-with ``N_p`` the pair's NLL sum over a side's tokens and ``m_p`` its margin loss, scored with the clip bounds of
-``o(p)``'s own tokens (:meth:`PairShares.clip_bound`). The regroup puts every pair on exactly one rank, so the sum over
-ranks of these losses is, term for term, the sum of the sampler's per-rank losses; the logged log-prob signals are
-rank means of per-pair means over ``B`` pairs, and the SFT and logit means are the same weighted sums, so each world mean
-is unchanged. Gradients agree because every rank reduction is the same symmetric mean or sum. Only summation order moves.
+``compute_loss`` below the recorder's digests, so the packed forward's busiest rank carries fewer real tokens. A moved
+pair keeps the loss weights of the rank it came from (:class:`PairShares`), so each world sum is the sampler's.
 """
 
 from collections.abc import Sequence
@@ -54,7 +42,21 @@ def rank_balance_applies(args, parallelism_config, *, ranks: int) -> bool:
 @dataclass(frozen=True)
 class PairShares:
     """What a regrouped batch's loss needs to stay the sampler's: per document of its concat (the chosen sides of the
-    pairs, then the rejected sides), the original rank of the pair and the weight of one of its tokens."""
+    pairs, then the rejected sides), the original rank of the pair and the weight of one of its tokens.
+
+    A rank's loss reads its own pairs three ways: the mean of their margin losses, two token means (SFT over its chosen and
+    its rejected tokens), and the percentile clip bounds taken over its rejected (chosen) tokens. Pair ``p`` keeps the rank
+    ``o(p)`` it came from for all three. With ``B`` pairs a rank, ``T_o`` rank ``o``'s count of a side's tokens and ``a`` the
+    SFT ratio, the rank that now holds a set ``S`` of pairs has the loss
+
+        sum_{p in S} m_p / B  +  a * sum_{p in S} N^chosen_p / T^chosen_{o(p)}  +  (1 - a) * sum_{p in S} N^rejected_p / T^rejected_{o(p)}
+
+    with ``N_p`` the pair's NLL sum over a side's tokens and ``m_p`` its margin loss, scored with the clip bounds of
+    ``o(p)``'s own tokens (:meth:`PairShares.clip_bound`). The regroup puts every pair on exactly one rank, so the sum over
+    ranks of these losses is, term for term, the sum of the sampler's per-rank losses; the logged log-prob signals are
+    rank means of per-pair means over ``B`` pairs, and the SFT and logit means are the same weighted sums, so each world mean
+    is unchanged. Gradients agree because every rank reduction is the same symmetric mean or sum. Only summation order moves.
+    """
 
     weight: torch.Tensor  # [2 * pairs] fp32: 1 / the original rank's token count of the document's side
     origin: torch.Tensor  # [2 * pairs] long
