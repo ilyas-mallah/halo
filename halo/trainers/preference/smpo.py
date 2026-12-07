@@ -14,6 +14,7 @@ takes raw message rows plus ``images``, processed in the collator, and excludes 
 
 import logging
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Literal
 
 import torch
@@ -38,6 +39,7 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import smpo_rank_balance
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -50,7 +52,7 @@ from halo.models.segment_markers import (
     segment_marker_kwargs,
     segment_markers_for,
 )
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
@@ -71,6 +73,7 @@ from halo.trainers.preference.smpo_objective import (
     metrics_from_sums,
 )
 from halo.trainers.preference.smpo_pipeline_loss import SMPOPipelineLoss
+from halo.trainers.preference.smpo_rank_balance import Regroup, regroup_pairs
 
 logger = logging.getLogger(__name__)
 
@@ -115,19 +118,29 @@ def _side_statistics(
     *,
     chosen: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    token_weight: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """A forward's per-side outputs from each side's ``(logits, loss_mask, per-token NLL)``."""
-    chosen_logits, chosen_mask, chosen_nll = chosen
-    rejected_logits, rejected_mask, rejected_nll = rejected
+    """A forward's per-side outputs from each side's ``(logits, loss_mask, per-token NLL)``. ``token_weight`` (a regrouped
+    step's ``1 /`` sampled rank's side tokens) turns each side's token mean into that weighted sum."""
+
+    def means(logits: torch.Tensor, mask: torch.Tensor, nll: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if token_weight is None:
+            # Masked fp32 reductions: boolean-indexing [tokens, V] logits copies them, `.any()` syncs. Counted off the
+            # mask, never the NLL's support: a saturated token's NLL is legitimately 0 and counts.
+            return masked_logit_mean(logits, mask, cp_config), cp_global_mean(nll.sum(), mask.sum(), cp_config)
+        weight = token_weight * mask
+        with torch.no_grad():
+            logit_mean = (logits.sum(dim=-1, dtype=torch.float32) * weight).sum() / logits.size(-1)
+        return logit_mean, (nll * weight).sum()
+
+    (chosen_logits, chosen_sft), (rejected_logits, rejected_sft) = means(*chosen), means(*rejected)
     return {
         "chosen_logps": seq_logps[:num_chosen],
         "rejected_logps": seq_logps[num_chosen:],
-        # Masked fp32 reductions: boolean-indexing [tokens, V] logits copies them, `.any()` syncs.
-        "mean_chosen_logits": masked_logit_mean(chosen_logits, chosen_mask, cp_config),
-        "mean_rejected_logits": masked_logit_mean(rejected_logits, rejected_mask, cp_config),
-        # Counted off the mask, never the NLL's support: a saturated token's NLL is legitimately 0 and counts.
-        "chosen_sft_loss": cp_global_mean(chosen_nll.sum(), chosen_mask.sum(), cp_config),
-        "rejected_sft_loss": cp_global_mean(rejected_nll.sum(), rejected_mask.sum(), cp_config),
+        "mean_chosen_logits": chosen_logits,
+        "mean_rejected_logits": rejected_logits,
+        "chosen_sft_loss": chosen_sft,
+        "rejected_sft_loss": rejected_sft,
     }
 
 
@@ -217,6 +230,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
+        self._rank_balance = smpo_rank_balance() and get_global_world_size() > 1
+        if self._rank_balance and (not args.padding_free or self.parallelism_config.non_dp_replication_factor > 1):
+            raise ValueError("HALO_SMPO_RANK_BALANCE needs padding_free and one batch a rank (no TP, CP or PP)")
 
     def compute_loss(
         self,
@@ -225,8 +241,13 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return_outputs: bool = False,
         num_items_in_batch: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict]:
+        regroup = None
+        if self._rank_balance:  # Below the recorder, which digested the sampler's rows.
+            inputs, regroup = regroup_pairs(
+                inputs, self.pad_token_id, ranks=get_global_world_size(), rank=get_global_rank()
+            )
         with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
-            loss, metrics, _ = self.get_batch_loss_metrics(model, inputs, train_eval="train")
+            loss, metrics, _ = self.get_batch_loss_metrics(model, inputs, train_eval="train", regroup=regroup)
 
         self.store_metrics(metrics, train_eval="train")
         return (loss, metrics) if return_outputs else loss
@@ -261,13 +282,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         model: nn.Module,
         batch: dict[str, torch.Tensor],
         train_eval: Literal["train", "eval"] = "train",
+        regroup: Regroup | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float], torch.Tensor]:
         """Metrics are detached rank-local 0-dim tensors, drained at log time. In eval the loss and metrics read the
         split's own pairs; the rewards keep every pair, the shape every rank's evaluation gather expects."""
         prefix = "eval_" if train_eval == "eval" else ""
         real_pairs = self.eval_split_rows(batch["prompt_input_ids"].size(0)) if train_eval == "eval" else None
 
-        model_output = self.concatenated_forward(model, batch, real_pairs)
+        model_output = self.concatenated_forward(model, batch, real_pairs, regroup)
         current_margin = self._get_current_margin()
 
         margin_losses, all_chosen_rewards, all_rejected_rewards = self.objective.margin_loss(
@@ -312,7 +334,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return total_loss, {f"{prefix}{key}": value for key, value in metrics.items()}, rewards
 
     def concatenated_forward(
-        self, model: nn.Module, batch: dict[str, torch.Tensor], real_pairs: int | None = None
+        self,
+        model: nn.Module,
+        batch: dict[str, torch.Tensor],
+        real_pairs: int | None = None,
+        regroup: Regroup | None = None,
     ) -> dict[str, torch.Tensor]:
         """One forward over the chosen ⧺ rejected concat. ``real_pairs`` supervises only the batch's first pairs, since
         the rest pad the split's final round; ``None`` supervises every pair."""
@@ -339,7 +365,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                     "padding_free received a batch carrying vision tensors "
                     f"({sorted(vision_inputs)}) — VLM SMPO does not support padding_free."
                 )
-            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
+            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen, regroup)
 
         cp_config = self.cp_config
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
@@ -486,6 +512,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         attention_mask: torch.Tensor,
         labels: torch.Tensor,
         num_chosen: int,
+        regroup: Regroup | None = None,
     ) -> dict[str, torch.Tensor]:
         """The concat flattened to ``[1, total_non_pad_tokens]``: each row becomes one document whose
         ``position_ids`` restart at 0, with the family's segment markers for mixers that read them."""
@@ -508,7 +535,8 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
 
         shift_seq_idx = document_ids(position_ids[0])[1:]
         is_chosen = shift_seq_idx < num_chosen
-        flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
+        quantile = None if regroup is None else partial(regroup.clip_bound, token_origin=regroup.origin[shift_seq_idx])
+        flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen, quantile=quantile)
 
         # Scatter-adds over the masked values: nonzero() would sync.
         num_seqs = 2 * num_chosen
@@ -525,6 +553,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             None,
             chosen=(shift_logits_flat, chosen_valid, flat_nll * chosen_valid),
             rejected=(shift_logits_flat, rejected_valid, flat_nll * rejected_valid),
+            token_weight=None if regroup is None else regroup.weight[shift_seq_idx],
         )
 
     def _get_current_margin(self) -> float:

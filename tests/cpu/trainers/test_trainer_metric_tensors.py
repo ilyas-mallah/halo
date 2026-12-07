@@ -13,7 +13,7 @@ from tests.common.smpo_trainer import smpo_trainer
 
 def _bare_smpo() -> SMPOTrainer:
     t = smpo_trainer(target_margin=0.5)
-    t.concatenated_forward = lambda model, batch, real_pairs=None: {
+    t.concatenated_forward = lambda model, batch, real_pairs=None, regroup=None: {
         "chosen_logps": torch.tensor([-1.0, -2.0]),
         "rejected_logps": torch.tensor([-3.0, -4.0]),
         "chosen_sft_loss": torch.tensor(0.7),
