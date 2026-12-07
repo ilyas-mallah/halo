@@ -28,7 +28,7 @@ track: "opt-mistral"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal", "lovable", "baseten"]
+partner_tracks: ["modal", "lovable", "baseten", "nebius"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Packed one-forward offline GRPO scoring and a bf16 remainder-master expert step for Mistral Small 4"
@@ -162,7 +162,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: every B300 run of this entry (8x B300 SXM6 AC apps through a spend guard) and shared CPU containers for the CPU rows; Lovable: hosts the writeup with the results charts and the end to end command; Baseten: open models on Baseten Model APIs finished this entry's fused AdamW build (mistral-adamw-fused 11b4b2e9) in the last hour of Baseten use on 4 December 2026; no sandboxes, no rollouts, no data generation"          # which partner platforms you used, and for what
+  used: "Modal: every B300 run of this entry (8x B300 SXM6 AC apps through a spend guard) and shared CPU containers for the CPU rows; Lovable: hosts the writeup with the results charts and the end to end command; Nebius: AI Cloud preemptible 8x B300 compute for one r11 pair launch (2026-12-07, $12.27; GPU compute, not Token Factory); Baseten: open models on Baseten Model APIs finished this entry's fused AdamW build (mistral-adamw-fused 11b4b2e9) in the last hour of Baseten use on 4 December 2026; no sandboxes, no rollouts, no data generation"          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -235,8 +235,13 @@ notes: >-     # free form: anything else the judges should know
   keeps on by default although it is the one lever that is not bit equal to the stock forward (that launch's step 1
   loss was -0.11510 against -0.11589 for both previous-head launches); B300 job 20261205-135656-mistral-b300-job2-b300
   measured it on the r4 head, one launch a side, at a median step of 0.6171 s against 0.7194 s (1.166x),
-  HALO_MISTRAL_NATIVE_RMSNORM=0 restoring Liger. This head's own step time is TODO: the block. The 3
-  repeat block of this head against the base, which gives the result block: TODO, not run yet.
+  HALO_MISTRAL_NATIVE_RMSNORM=0 restoring Liger. This head's own pair is one Nebius launch each (2026-12-07, one 8x B300 node, kit compare.py measure at 6144x8,
+  base 12fac07e1 and this head's code, LF worktrees, same data sha and batch digests): 1.8391 against 14.6368
+  samples/s/GPU, 7.96x, step 0.547 s, step 1 loss -0.115095 against -0.115518, peak allocated 206.20 against 240.77 GiB;
+  with HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131 (7.35x). loss_mean (mean of steps 2 to 100) sits
+  -0.000493 from the base's -0.152480, 65 percent of the 0.005 floor of 0.000762, one launch each; the kit needs
+  3 launches a side, so that check has no kit verdict yet. The 3 repeat block of this head against the base, which
+  gives the result block: TODO, not run yet.
   This head also carries the shared compiled encoder core (the ins1d kernel stack and the single-call native Arrow
   encode, not only the Tekken grammar), the compiled packer and the native Parquet decode, as this entry's own claims
   for the tokenization and data processing rows.
