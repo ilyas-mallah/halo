@@ -23,8 +23,7 @@ _SINGLE_DOCUMENT_ATTR = "_inkling2_far_attention_single_document"
 
 # Where the far triangle starts to pay for the merge's extra passes and launches: three extents, where the far triangle
 # holds more than half the full layer's key pairs. On an H200 one layer's forward and backward at two extents (2,048
-# tokens) is 2 percent slower split than on FlexAttention alone and at three extents (3,072) 25 percent faster
-# (`scripts/profiling/inkling2_far_attention_bench.py`).
+# tokens) is 2 percent slower split than on FlexAttention alone and at three extents (3,072) 25 percent faster.
 MIN_LENGTH_IN_EXTENTS = 3
 
 # FlashAttention-3 reads half precision and head widths that are a multiple of 8, up to 256.
