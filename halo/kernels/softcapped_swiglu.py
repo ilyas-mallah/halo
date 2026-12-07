@@ -101,14 +101,11 @@ def _softcapped_swiglu_packed_bwd_kernel(
     tl.store(dgate_up_ptr + base + width + cols, dup.to(dgate_up_ptr.dtype.element_ty), mask=mask)
 
 
-_SOFTCAPPED_SWIGLU = RowwiseSpec(
-    _softcapped_swiglu_fwd_kernel, _softcapped_swiglu_bwd_kernel, launch_options={"enable_fp_fusion": False}
-)
+_SOFTCAPPED_SWIGLU = RowwiseSpec(_softcapped_swiglu_fwd_kernel, _softcapped_swiglu_bwd_kernel)
 _SOFTCAPPED_SWIGLU_PACKED = RowwiseSpec(
     _softcapped_swiglu_packed_fwd_kernel,
     _softcapped_swiglu_packed_bwd_kernel,
     packed_halves=True,
-    launch_options={"enable_fp_fusion": False},
 )
 
 

@@ -13,7 +13,9 @@ from halo.kernels._rowwise import Rowwise, RowwiseSpec, validate_same_shape
 
 
 @triton.jit
-def _gate_lerp_fwd_kernel(forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, width, message_stride, BLOCK: tl.constexpr):
+def _gate_lerp_fwd_kernel(
+    forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, width, message_stride, BLOCK: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < width
@@ -59,9 +61,7 @@ def _gate_lerp_bwd_kernel(
     tl.store(dmessage_ptr + base + cols, (gain * dout).to(dmessage_ptr.dtype.element_ty), mask=mask)
 
 
-_GATE_LERP = RowwiseSpec(
-    _gate_lerp_fwd_kernel, _gate_lerp_bwd_kernel, like_input=2, strided_inputs=(3,), launch_options={"enable_fp_fusion": False}
-)
+_GATE_LERP = RowwiseSpec(_gate_lerp_fwd_kernel, _gate_lerp_bwd_kernel, like_input=2, strided_inputs=(3,))
 
 
 def supports_fused_gate_lerp(x: torch.Tensor) -> bool:

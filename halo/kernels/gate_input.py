@@ -33,7 +33,9 @@ def _rstd_of(x_ptr, base, hidden, eps, BLOCK: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["hidden"])
-def _gate_input_fwd_kernel(hidden_ptr, message_ptr, out_ptr, rstd_ptr, hidden, message_stride, eps, BLOCK: tl.constexpr):
+def _gate_input_fwd_kernel(
+    hidden_ptr, message_ptr, out_ptr, rstd_ptr, hidden, message_stride, eps, BLOCK: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     base = row * hidden
     # The message rides a uniformly strided view of the pass's message buffer, so its rows sit at their own stride.
@@ -115,7 +117,7 @@ class _GateInput(torch.autograd.Function):
         out = torch.empty((*hidden_states.shape[:-1], 2 * hidden), device=hidden_states.device, dtype=out_dtype)
         rstd = torch.empty(rows, 2, device=hidden_states.device, dtype=torch.float32)
         _gate_input_fwd_kernel[(rows,)](
-            hidden_states, message, out, rstd, hidden, stride, eps, BLOCK=row_block(hidden), enable_fp_fusion=False
+            hidden_states, message, out, rstd, hidden, stride, eps, BLOCK=row_block(hidden)
         )
         ctx.save_for_backward(hidden_states, message, rstd)
         ctx.message_stride = stride
@@ -141,7 +143,6 @@ class _GateInput(torch.autograd.Function):
             hidden,
             ctx.message_stride,
             BLOCK=row_block(hidden),
-            enable_fp_fusion=False,
         )
         return dhidden, dmessage, None, None
 
