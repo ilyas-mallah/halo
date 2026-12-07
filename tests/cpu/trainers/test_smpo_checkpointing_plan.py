@@ -57,7 +57,7 @@ def _patched():
 @pytest.mark.parametrize(
     ("configured", "env", "enabled"),
     [
-        (None, None, False),
+        (None, None, True),
         (None, "1", True),
         (None, "0", False),
         ("auto", None, True),
@@ -294,13 +294,22 @@ def test_the_plan_keeps_a_layer_at_the_exact_bound_where_the_largest_pairs_bound
 
 
 @pytest.mark.parametrize(
-    ("setting", "padding_free", "built"),
-    [("auto", True, True), ("off", True, False), ("auto", False, False), (None, True, False)],
+    ("setting", "padding_free", "env", "built"),
+    [
+        ("auto", True, None, True),
+        ("off", True, None, False),
+        ("auto", False, None, False),
+        (None, True, None, True),
+        (None, True, "0", False),
+        (None, False, None, False),
+    ],
 )
-def test_the_plan_is_added_with_the_data_bound_for_a_padding_free_run_that_asks_for_it(
-    monkeypatch, caplog, setting, padding_free, built
+def test_the_plan_is_added_with_the_data_bound_for_a_padding_free_run_unless_it_is_turned_off(
+    monkeypatch, caplog, setting, padding_free, env, built
 ):
     monkeypatch.delenv(CHECKPOINT_PLAN_ENV, raising=False)
+    if env is not None:
+        monkeypatch.setenv(CHECKPOINT_PLAN_ENV, env)
     seen = {}
 
     def build(config, model, parallelism, trainer_cls, *, row_token_bound, multimodal_rows):
@@ -323,7 +332,7 @@ def test_the_plan_is_added_with_the_data_bound_for_a_padding_free_run_that_asks_
     assert (seen, added) == (
         ({"bound": 56, "multimodal": False, "checkpointing": True}, ["plan"]) if built else ({}, [])
     )
-    assert ("padded forward" in caplog.text) is (setting == "auto" and not padding_free)
+    assert ("padded forward" in caplog.text) is (setting != "off" and env is None and not padding_free)
     assert config.gradient_checkpointing is False, "the trainer's own config stays as its constructor set it"
 
 

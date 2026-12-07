@@ -17,7 +17,7 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Turns the plan on for a run that leaves ``gradient_checkpointing_plan`` unset; an explicit setting wins.
+# "0" turns the plan off for a run that leaves ``gradient_checkpointing_plan`` unset; an explicit setting wins.
 CHECKPOINT_PLAN_ENV = "HALO_SMPO_CHECKPOINT_PLAN"
 
 PROMPT_COLUMN, CHOSEN_COLUMN, REJECTED_COLUMN = "prompt_input_ids", "chosen_input_ids", "rejected_input_ids"
@@ -25,8 +25,8 @@ SCAN_BATCH = 4096
 
 
 def smpo_plan_enabled(configured: str | None) -> bool:
-    """An explicit ``auto`` or ``off`` as written; unset follows the env flag, off by default."""
-    return env_flag(CHECKPOINT_PLAN_ENV) if configured is None else configured == "auto"
+    """An explicit ``auto`` or ``off`` as written; unset follows the env flag, on by default."""
+    return env_flag(CHECKPOINT_PLAN_ENV, True) if configured is None else configured == "auto"
 
 
 def flat_token_bound(trainer) -> int:
