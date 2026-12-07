@@ -124,8 +124,8 @@ def weight_sync_gather_ahead() -> int:
 
 
 def smpo_rank_balance() -> bool:
-    """Whether SMPO deals each step's preference pairs over the data-parallel ranks by their tokens (on; 0 turns it off)."""
-    return env_flag("HALO_SMPO_RANK_BALANCE", True)
+    """Whether SMPO deals each step's preference pairs over the data-parallel ranks by their tokens (off until its weighting is proven equal to the unbalanced run)."""
+    return env_flag("HALO_SMPO_RANK_BALANCE", False)
 
 
 def watchdog_bounded_seconds() -> float:
