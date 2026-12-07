@@ -71,7 +71,7 @@ def _trainer(margin_schedule: bool = False) -> SMPOTrainer:
         use_margin_schedule=margin_schedule, target_margin=TARGET_MARGIN, beta=BETA, chosen_sft_ratio=0.8
     )
     trainer.model = SimpleNamespace(target_margin=TARGET_MARGIN)  # where the scheduler writes it
-    trainer.concatenated_forward = lambda model, batch, real_pairs=None: {
+    trainer.concatenated_forward = lambda model, batch, real_pairs=None, regroup=None: {
         "chosen_logps": torch.tensor(CHOSEN_LOGPS),
         "rejected_logps": torch.tensor(REJECTED_LOGPS),
         "chosen_sft_loss": torch.tensor(EXPECTED["sft_loss/chosen"]),

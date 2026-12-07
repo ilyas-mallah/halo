@@ -18,7 +18,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
 )
 from halo.distributed.expert_parallel.placement import placement_probe_enabled, placement_warmup_steps
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import fs_probe_timeout, nccl_timeout, smpo_rank_balance, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -55,6 +55,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
+        "HALO_SMPO_RANK_BALANCE": smpo_rank_balance(),
     }
 
 
@@ -81,7 +82,8 @@ def agree_rank_uniform_env() -> None:
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
-        "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "
+        "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, "
+        "HALO_SMPO_RANK_BALANCE whether a rank joins SMPO's pair-deal gathers, and the rest are wire "
         "parameters shared by both ends of the all-to-all.",
     )
     # Agreed by now, so a refused count raises on every rank before a save's first gather.
