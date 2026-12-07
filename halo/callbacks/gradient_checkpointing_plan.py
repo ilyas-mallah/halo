@@ -473,7 +473,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"{budget / gib:.2f} GiB budget (fully checkpointed: peak {world.peak / gib:.2f} GiB, reserved "
                 f"{world.reserved_peak / gib:.2f} GiB, {world.step_tokens} tokens a micro-batch, one call's "
                 f"activations {min(world.call_recompute_bytes) / gib:.3f} to {max(world.call_recompute_bytes) / gib:.3f}"
-                f" GiB)."
+                f" GiB: {[round(size / gib, 3) for size in world.call_recompute_bytes]})."
             )
 
     def on_train_end(self, args, state, control, **kwargs):
