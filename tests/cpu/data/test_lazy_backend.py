@@ -16,15 +16,15 @@ from halo.data.pipeline import native_bpe
 from halo.data.pipeline.lazy_backend import LazyBackend, lazy_backend, split_file
 from halo.data.pipeline.text_rows import tokenize_text_arrow
 from halo.data.preprocessed.prepare_dataset_tool import _tokenizer_load_kwargs
-from tests.cpu.data.test_native_bpe import _TEKKEN, _TEXTS, _tokenizer
+from tests.cpu.data.test_native_bpe import _O200K, _TEXTS, _tokenizer
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
 
 @pytest.fixture(scope="module")
 def stock():
-    backend = _tokenizer(_TEKKEN, True)
-    backend.post_processor = processors.ByteLevel(trim_offsets=True)  # as the Mistral file has: no template made
+    backend = _tokenizer(_O200K, True)
+    backend.post_processor = processors.ByteLevel(trim_offsets=True)  # as a file with no template has
     return backend
 
 
