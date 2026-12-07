@@ -86,7 +86,8 @@ the default.
   with one `WARNING` line. Each launch builds for itself unless you share a `HALO_SCRATCH` on purpose:
   `python -m halo.data.pipeline.native_bpe REPO@REVISION` is an optional tool that fills one ahead of a run.
   `HALO_NATIVE_BPE_LIBRARY=0` turns the encoder off. A bake in one process also packs its rows with a small
-  compiled packer built the same way; `HALO_NATIVE_PACK_LIBRARY=0` turns that off.
+  compiled packer built the same way; `HALO_NATIVE_PACK_LIBRARY=0` turns that off. A local Parquet input is decoded by a
+  native page decoder built the same way; `HALO_NATIVE_PARQUET=0` turns that off.
 - **Packed artifact write:** a packed text bake writes its Arrow file from the pack workers themselves, with no
   cache files to join and no copy by `save_to_disk`. `HALO_DIRECT_ARTIFACT=0` packs and saves the stock way.
 - **A fused kernel fails on your GPU:** turn off the one that fails
