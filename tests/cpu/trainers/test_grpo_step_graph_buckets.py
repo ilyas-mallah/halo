@@ -12,6 +12,7 @@ import types
 import pytest
 import torch
 import torch.nn.functional as F
+from trl.trainer.utils import selective_log_softmax
 from torch import nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -26,6 +27,7 @@ from halo.trainers.grpo.offline.step_graph_buckets import (
     IDS,
     POS,
     TARGETS,
+    MIN_LOGP,
     BucketedStepGraphMixin,
     bucket_batch,
     bucket_for,
@@ -72,7 +74,8 @@ def test_the_bucket_batch_is_the_row_padded_with_a_mask_that_counts_real_tokens_
         torch.equal(batch[TARGETS][0, :7], inputs["completion_input_ids"][0]) and (batch[TARGETS][0, 7:] == PAD).all()
     )
     # The real window first (hidden position t predicts token t + 1), then every other position once.
-    assert batch[POS][:7].tolist() == list(range(4, 11)) and sorted(batch[POS].tolist()) == list(range(16))
+    assert batch[POS].shape == (1, 16)
+    assert batch[POS][0, :7].tolist() == list(range(4, 11)) and sorted(batch[POS][0].tolist()) == list(range(16))
     assert batch["completion_attention_mask"].tolist() == [[1] * 7 + [0] * 9]
     ref = batch[REF_PER_TOKEN_LOGPS_COLUMN]
     assert (
@@ -80,7 +83,9 @@ def test_the_bucket_batch_is_the_row_padded_with_a_mask_that_counts_real_tokens_
         and torch.equal(ref[0, :7], inputs[REF_PER_TOKEN_LOGPS_COLUMN][0])
         and not ref[0, 7:].any()
     )
-    assert "group_id" not in batch
+    assert "group_id" not in batch and MIN_LOGP not in batch
+    floor = bucket_batch(inputs, 16, CPU, PAD, -1.25)[MIN_LOGP]
+    assert floor.shape == () and floor.item() == -1.25
     two_rows = {**inputs, "prompt_input_ids": inputs["prompt_input_ids"].expand(2, -1)}
     with pytest.raises(ValueError, match="one row"):
         bucket_batch(two_rows, 16, CPU, PAD)
@@ -93,20 +98,6 @@ def test_an_empty_bucket_batch_has_the_dtypes_and_the_shapes_of_its_bucket():
         k: (v.dtype, tuple(32 if s == 16 else s for s in v.shape)) for k, v in batch.items()
     }
     assert not any(v.any() for v in empty.values())
-
-
-class _Head:
-    """The scorer's head over a plain linear: the log-prob of each target row."""
-
-    def __init__(self, weight):
-        self.weight = weight
-
-    def head_inputs(self, hidden):
-        return (hidden,)
-
-    def logprobs(self, inputs, targets, temperature):
-        logits = F.linear(inputs[0], self.weight).float() / temperature
-        return logits.log_softmax(-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1), None
 
 
 def _model(dtype):
@@ -135,19 +126,18 @@ def _loss(logps, batch, loss_type, beta):
 
 
 def _unpadded_loss(model, inputs, loss_type, beta):
-    """The dense per row scorer's math on the unpadded row: the backbone over the real tokens, the next-token shift
-    dropping the last position, the completion window kept, then the trainer's loss."""
+    """The full-logits scorer's math on the unpadded row, as the trainer's eager step runs it: the model's own head over
+    the completion window and one logit more, the shift dropping the last, TRL's log-softmax, then the trainer's loss."""
     ids = torch.cat([inputs["prompt_input_ids"], inputs["completion_input_ids"]], dim=1)
     width = inputs["completion_input_ids"].size(1)
-    hidden = model.model(input_ids=ids, attention_mask=None, use_cache=False).last_hidden_state[:, :-1][:, -width:]
-    head = _Head(model.lm_head.weight)
-    logps, _ = head.logprobs((hidden[0],), inputs["completion_input_ids"][0], 1.0)
-    return _loss(logps[None], inputs, loss_type, beta)
+    mask = torch.ones_like(ids)
+    logits = model(input_ids=ids, attention_mask=mask, logits_to_keep=width + 1).logits[:, :-1]
+    return _loss(selective_log_softmax(logits[:, -width:], inputs["completion_input_ids"]), inputs, loss_type, beta)
 
 
 def _padded_loss(model, inputs, bucket, loss_type, beta, pad=PAD):
     batch = bucket_batch(inputs, bucket, CPU, pad)
-    return _loss(bucket_logps(model.model, _Head(model.lm_head.weight), batch, 1.0), batch, loss_type, beta)
+    return _loss(bucket_logps(model, batch), batch, loss_type, beta)
 
 
 def _grads(model, loss):
@@ -201,7 +191,7 @@ def test_the_padded_row_skips_the_packed_sequence_probe_and_only_inside_the_bloc
     try:
         model = _model(torch.float32)
         batch = bucket_batch(_row(), 16, CPU, PAD)
-        bucket_logps(model.model, _Head(model.lm_head.weight), batch, 1.0)
+        bucket_logps(model, batch)
         assert seen and all(p is None for p in seen)
         seen.clear()
         model.model(input_ids=batch[IDS], attention_mask=None, use_cache=False)
@@ -256,8 +246,8 @@ class _Trainer(BucketedStepGraphMixin, _Eager):
     padding_value = PAD
     beta = 0.0
     _precompute_reference = False
-    _trains_rows_densely = True
-    temperature = 1.0
+    _scores_full_logits = True
+    _live_min_log_prob = None
 
     def __init__(self, calls):
         self.calls = calls
@@ -267,8 +257,6 @@ class _Trainer(BucketedStepGraphMixin, _Eager):
             gradient_accumulation_steps=1,
             max_grad_norm=1.0,
             per_device_train_batch_size=1,
-            initial_min_log_prob=None,
-            min_log_prob=None,
         )
         self.parallelism_config = ParallelismConfig()
         self.state = types.SimpleNamespace(global_step=0)
@@ -326,12 +314,15 @@ def _forwards(calls):
     return [call[1] for call in calls if call[0] == "forward"]
 
 
-def test_the_first_graph_step_captures_every_bucket_largest_first_then_replays_the_rows_own(cuda):
+def test_the_first_graph_step_warms_and_captures_every_bucket_largest_first_then_replays_the_rows_own(cuda):
     trainer, calls = cuda
     trainer._install_step_graph()
     assert trainer._step_graph_off is None
     _step(trainer, 300, 150)
-    assert _forwards(calls) == list(reversed(BUCKETS))
+    # Each bucket's empty row runs once eagerly (its kernels compile), then inside the capture block (a real capture
+    # executes nothing; this stub's block runs its body).
+    assert _forwards(calls) == [size for size in reversed(BUCKETS) for _ in (0, 1)]
+    assert len(trainer.captured) == len(BUCKETS)
     assert sorted(trainer._banked) == sorted(BUCKETS) and trainer._bucket_key == 512
     assert trainer._step_graph is trainer._banked[512]["_step_graph"] and trainer._step_graph.replays == 1
     assert len({id(state["grads"][0]) for state in trainer._banked.values()}) == len(BUCKETS)
@@ -394,18 +385,11 @@ def test_a_capture_that_fails_declines_every_bucket_taken_so_far(cuda, monkeypat
     assert [g.resets for g in taken] == [1, 1, 1] and calls[-1] == ("forward", "raw")
 
 
-@pytest.mark.parametrize(
-    ("change", "part"),
-    [
-        ({"per_device_train_batch_size": 2}, "batch of one"),
-        ({"initial_min_log_prob": -0.5, "min_log_prob": -2.0}, "scheduled min_log_prob"),
-    ],
-)
-def test_a_run_the_buckets_do_not_reproduce_is_declined_at_install(cuda, change, part):
+def test_a_batch_of_two_rows_is_declined_at_install(cuda):
     trainer, _ = cuda
-    vars(trainer.args).update(change)
+    trainer.args.per_device_train_batch_size = 2
     trainer._install_step_graph()
-    assert part in trainer._step_graph_off
+    assert "batch of one" in trainer._step_graph_off
 
 
 def test_a_live_reference_the_per_row_path_and_other_attention_are_declined(cuda):
@@ -414,9 +398,9 @@ def test_a_live_reference_the_per_row_path_and_other_attention_are_declined(cuda
     assert "live reference" in trainer._bucket_refusal()
     trainer._precompute_reference = True
     assert trainer._bucket_refusal() is None
-    trainer._trains_rows_densely = False
-    assert "dense" in trainer._bucket_refusal()
-    trainer._trains_rows_densely = True
+    trainer._scores_full_logits = False
+    assert "chunked head" in trainer._bucket_refusal()
+    trainer._scores_full_logits = True
     config = types.SimpleNamespace(_attn_implementation="flash_attention_3")
     trainer.accelerator.unwrap_model = lambda model: types.SimpleNamespace(config=config)
     assert "flash_attention_3" in trainer._bucket_refusal()

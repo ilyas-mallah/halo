@@ -79,7 +79,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
-from halo.trainers.grpo.offline.step_graph_buckets import IDS, BucketedStepGraphMixin
+from halo.trainers.grpo.offline.step_graph_buckets import IDS, MIN_LOGP, BucketedStepGraphMixin, bucket_logps
 from halo.trainers.grpo.offline.unpadded_rows import (
     packs_unpadded_rows,
     unpadded_batch,
@@ -372,8 +372,9 @@ class OfflineGRPOTrainer(
             return self._compute_cp_loss_inner(model, inputs, normalizer)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        if IDS in inputs:  # a row padded to its step graph's bucket
-            logps = self._bucket_logps(model, inputs)
+        min_log_prob = self._live_min_log_prob
+        if IDS in inputs:  # a row padded to its step graph's bucket, its floor a device scalar of the batch
+            logps, min_log_prob = bucket_logps(model, inputs), inputs.get(MIN_LOGP)
         else:
             input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
             logps = self._policy_token_logps(model, input_ids, attention_mask, logits_to_keep)
@@ -387,9 +388,7 @@ class OfflineGRPOTrainer(
             else:
                 with torch.no_grad(), self._reference_policy() as reference:
                     ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
-        per_token_loss, sample_values = self._token_objective(
-            logps, advantages, ref_logps, self._live_min_log_prob
-        )  # [B, T]
+        per_token_loss, sample_values = self._token_objective(logps, advantages, ref_logps, min_log_prob)  # [B, T]
 
         loss = offline_loss(
             per_token_loss,
