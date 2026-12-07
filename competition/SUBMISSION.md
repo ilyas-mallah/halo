@@ -41,13 +41,12 @@ the allocator option `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, which t
 | Change | Bit identical to the base | Default and its off switch |
 | --- | --- | --- |
 | Expert placement fitted from warm-up steps, moved once | No, sums run in another slot order | off until `HALO_EP_PLACEMENT_WARMUP` names a window; the run line sets 4 |
-| LPT fit with the load carried through the layers | No, as above | `HALO_EP_PLACEMENT_FIT=lpt`, `greedy` is the earlier fit |
+| LPT fit with the load carried through the layers | No, as above | the default fit, no switch (the earlier greedy fit is a test oracle only) |
 | Memory gate priced with the LPT and recompute credits (0.51 and 0.405 GiB per 1,024 tokens a rank) | Decides the placement only | active with placement |
 | Expert activation recompute | Bitwise equal on CPU tests; GPU equality not tested (two GPU launches of one tree differ in the 4th digit of the printed loss) | `HALO_EP_RECOMPUTE_EXPERT_ACT=auto`, `0` never, `1` always; margin `HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB` |
 | Fused linear cross entropy as the gpt-oss default | No, the loss values move | on, `liger_kernel_config` keys win |
 | Supervised rows gathered before the fused head | No, checked in fp64 on CPU only | on with the fused head, `HALO_LOSS_ROWS_GATHER=0` |
 | Many tensor AdamWBF16 launch on Hopper | Yes on CPU in the image and on 2 of 2 equal cases on one H200 | on at sm_90, `HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0` |
-| Expert layout selector (EP1 where it fits) | Not used by default | off, `HALO_EP_LAYOUT=ep8` |
 | Quack varlen GEMM hybrid for the expert FFN (quack-kernels 0.6.4), with its own recompute rule | No, not bitwise equal to `F.grouped_mm`: the bias and GLU round once and the tile order differs; error against fp32 is 0.66 to 1.0 times the stock path's, at most 0.0029 on the output and 0.0052 on a gradient on the production probe; step 1 loss and the mean loss within 0.07 percent of the twin in the pair | on, `HALO_EP_QUACK_GEMM=auto` (quack on Hopper where it imports at 0.6.4 and every rank warms it, else the stock GEMMs with an ERROR), `off` turns it off; `HALO_EP_QUACK_RECOMPUTE=1` |
 | Gate credit reads whether the recompute is effective on the rank, loud log reasons of the rows gather | Decides the placement only, log only | with placement and with the fused head |
 | Allocator option `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in the run line | Same math, memory layout only | set by the run line for both sides, `unset` to remove |

@@ -39,7 +39,7 @@ description: >-
   busiest experts can share a rank and every rank pays for its busiest block. With
   HALO_EP_PLACEMENT_WARMUP set, this branch counts routed tokens per expert per layer over the first four
   steps, fits an equal size permutation of the expert to slot map per layer, and moves the expert weights and
-  optimizer rows once. The fit is longest processing time first (HALO_EP_PLACEMENT_FIT=lpt, the default): it cuts
+  optimizer rows once. The fit is longest processing time first (the default fit): it cuts
   each layer's experts into eight groups of four with the least busy busiest group, then gives the heaviest group
   to the rank that carries the least load from the layers before it, so the activations a rank saves over the 24
   layers are level across ranks. The router's expert ids stay stable behind the map, so the routing code is
@@ -69,8 +69,7 @@ description: >-
   plain varlen GEMMs around the Triton GLU backward, and the layer runs with the expert activation recompute where
   that is on. Every rank warms the kernels before the first step (the first rank of a node compiles, the others load
   the cache); quack missing, another version, or a kernel that fails on any rank logs one ERROR and every rank keeps
-  the stock grouped GEMMs, and HALO_EP_QUACK_GEMM=off turns it off. The expert layout selector (HALO_EP_LAYOUT)
-  is in the code and off by default. The data path carries the
+  the stock grouped GEMMs, and HALO_EP_QUACK_GEMM=off turns it off. The data path carries the
   compiled raw text encoder carved to the o200k grammar with its in process packer, which the SFT row does not reach.
 
   The command below sets HALO_EP_PLACEMENT_WARMUP, because the code reads 0 (placement off) when it is unset, and
@@ -219,11 +218,10 @@ notes: >-          # free form: anything else the judges should know
   (75.3); the EP1 ZeRO-3 layout 13,348 (79.8). At 4096x5 the base ran out of memory and LPT with the recompute ran
   13,903 (87.8). One launch sits inside the kit's noise margin until it is repeated.
 
-  Defaults of this head, each with an env that switches it off: HALO_EP_PLACEMENT_FIT=lpt, the gate credits (LPT 0.51
+  Defaults of this head, each but the LPT fit with an env that switches it off: the LPT fit, the gate credits (LPT 0.51
   and recompute 0.405 GiB per 1,024 tokens a rank, 80 percent of the measured savings), HALO_EP_RECOMPUTE_EXPERT_ACT=auto,
   the Hopper AdamW many tensor launch, the fused linear cross entropy, the supervised row gather and the quack GEMMs
-  (HALO_EP_QUACK_GEMM=auto, HALO_EP_QUACK_RECOMPUTE=1). Off by default and in the code: the expert layout selector
-  HALO_EP_LAYOUT (EP1 did not beat LPT at 8192x2, 13,348 against 13,383).
+  (HALO_EP_QUACK_GEMM=auto, HALO_EP_QUACK_RECOMPUTE=1).
 
   Quack GEMMs, single launch diagnostics, not a result: HF Jobs h200x8 job  on gptoss-final-c6
   8adf0ca0 with HALO_EP_QUACK_GEMM=hybrid beside the twin with it off (the code path auto takes on Hopper), one launch a
