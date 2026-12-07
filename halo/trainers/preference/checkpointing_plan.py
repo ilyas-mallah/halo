@@ -48,7 +48,9 @@ def _pair_tokens(dataset: Dataset) -> Iterator[int]:
     the rejected completion) plus both completions; one pass over the length columns in chunks."""
     columns = [PROMPT_COLUMN, CHOSEN_COLUMN, REJECTED_COLUMN]
     for chunk in dataset.select_columns(columns).iter(batch_size=SCAN_BATCH):
-        for prompt, chosen, rejected in zip(chunk[PROMPT_COLUMN], chunk[CHOSEN_COLUMN], chunk[REJECTED_COLUMN]):
+        for prompt, chosen, rejected in zip(
+            chunk[PROMPT_COLUMN], chunk[CHOSEN_COLUMN], chunk[REJECTED_COLUMN], strict=False
+        ):
             yield 2 * len(prompt) + len(chosen) + len(rejected)
 
 

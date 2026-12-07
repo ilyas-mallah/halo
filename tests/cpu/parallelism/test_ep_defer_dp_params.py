@@ -16,6 +16,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from halo.distributed import grad_reduce
 from halo.distributed.expert_parallel.config import DEFER_DP_PARAMS_ENV, EPConfig
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin, build_dp_average_grad_hook
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -320,8 +321,6 @@ def test_the_judged_row_goes_from_69_blocking_all_reduces_to_a_handful_of_flat_o
 
 
 def test_a_larger_bucket_cap_means_fewer_calls():
-    from halo.distributed import grad_reduce
-
     shapes = [(EXPERTS, HIDDEN), (SHARED, HIDDEN), (HIDDEN, SHARED)] * LAYERS
     grads = [torch.empty(s, dtype=torch.bfloat16, device="meta") for s in shapes]
     counts = {}

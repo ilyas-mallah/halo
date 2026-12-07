@@ -15,7 +15,6 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.grad_reduce import reduce_grad
 
 
-
 def should_sync_gradients() -> bool:
     """True on the final accumulation step; also True when GradientState is uninitialized (no Accelerator)."""
     return GradientState().sync_gradients

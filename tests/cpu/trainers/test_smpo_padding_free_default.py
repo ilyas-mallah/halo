@@ -7,11 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from trl import DPOConfig
 
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.trainers.preference import smpo
+from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.preference import dpo, smpo
 from halo.trainers.preference.preference_rules import PADDING_FREE_ENV, padding_free_refusal
 from tests.common.segment_isolation import tiny_model
 from tests.common.smpo_trainer import smpo_trainer
@@ -129,8 +131,6 @@ class _Loaded(Exception):
 )
 def test_the_trainer_resolves_an_unset_padding_free(monkeypatch, tmp_path, padding_free, env, expected):
     """Only an unset field resolves; an explicit one is the user's, whatever the A/B switch says."""
-    from halo.trainers.distributed_trainer import DistributedTrainerMixin
-
 
     def stop(*_args, **_kwargs):
         raise _Loaded
@@ -155,10 +155,6 @@ def test_the_trainer_resolves_an_unset_padding_free(monkeypatch, tmp_path, paddi
 
 def test_dpo_keeps_its_own_padding_free():
     """DPO is TRL's trainer over TRL's config: it reads neither the SMPO field nor the resolution."""
-    from trl import DPOConfig
-
-    from halo.trainers.preference import dpo
-
     assert DPOConfig("out", bf16=False, report_to="none").padding_free is False
     assert "padding_free_refusal" not in vars(dpo)
 
