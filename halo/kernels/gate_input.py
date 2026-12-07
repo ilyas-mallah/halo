@@ -32,7 +32,9 @@ def _rstd_of(x_ptr, base, hidden, eps, BLOCK: tl.constexpr):
     return tl.rsqrt(tl.sum(squares, axis=0) / hidden + eps)
 
 
-@triton.jit(do_not_specialize=["hidden"])
+# ``message_stride`` stays unspecialized like ``hidden``: a divisible-by-16 stride lets the message loads claim a wider
+# blocked layout than the ``row * hidden`` base allows, and the reductions below follow that layout's element order.
+@triton.jit(do_not_specialize=["hidden", "message_stride"])
 def _gate_input_fwd_kernel(
     hidden_ptr, message_ptr, out_ptr, rstd_ptr, hidden, message_stride, eps, BLOCK: tl.constexpr
 ):
@@ -58,7 +60,7 @@ def _gate_input_fwd_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["hidden"])
+@triton.jit(do_not_specialize=["hidden", "message_stride"])
 def _gate_input_bwd_kernel(
     grad_ptr, hidden_ptr, message_ptr, rstd_ptr, dhidden_ptr, dmessage_ptr, hidden, message_stride, BLOCK: tl.constexpr
 ):
