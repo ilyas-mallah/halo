@@ -62,7 +62,9 @@ class _AlignedHeadCE(torch.autograd.Function):
         grad = torch.empty_like(hidden)
         loss = torch.zeros(n, dtype=torch.float32, device=hidden.device)
         hits = torch.zeros_like(loss)
-        non_ignore = int((targets != ignore_index).sum())
+        non_ignore = (targets != ignore_index).sum()
+        # The kernel reads the count only under a mean; a sum stays on the device, with no host read.
+        count = int(non_ignore) if reduction == "mean" else n
         logits = torch.empty(chunk, rows, dtype=hidden.dtype, device=hidden.device)
         for start in range(0, n, chunk):
             stop = min(start + chunk, n)
@@ -82,8 +84,8 @@ class _AlignedHeadCE(torch.autograd.Function):
                 predicted_tokens_ptr=None,
                 predicted_tokens_stride=0,
                 n_cols=vocab,
-                n_non_ignore=non_ignore,
-                sum_non_ignore_weight=non_ignore,
+                n_non_ignore=count,
+                sum_non_ignore_weight=count,
                 weight_sum=0.0,
                 ignore_index=ignore_index,
                 lse_square_scale=0.0,
@@ -101,7 +103,7 @@ class _AlignedHeadCE(torch.autograd.Function):
             )
             torch.mm(plane, weight, out=grad[start:stop])
         ctx.save_for_backward(grad)
-        accuracy = hits.sum() / max(non_ignore, 1)
+        accuracy = hits.sum() / non_ignore.clamp(min=1)
         ctx.mark_non_differentiable(accuracy)
         return loss.sum(), accuracy
 

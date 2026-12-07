@@ -38,11 +38,12 @@ class _TorchKernel:
 
     def _run(self, rows, *, X_ptr, X_stride, Y_ptr, loss_ptr, token_accuracy_ptr, n_cols, n_non_ignore, ignore_index,
              reduction, softcap, **_):  # fmt: skip
+        targets = Y_ptr.tolist()  # the kernel's own load of the labels, not a read by the loop under test
         self.n_cols.append(n_cols)
         self.planes.append(tuple(X_ptr.shape))
         for row in range(rows):
             x = X_ptr.as_strided((n_cols,), (1,), row * X_stride).float()  # a view, as the kernel's pointer is
-            y = int(Y_ptr[row])
+            y = targets[row]
             if y == ignore_index:
                 X_ptr.as_strided((n_cols,), (1,), row * X_stride).zero_()
                 continue
@@ -114,6 +115,24 @@ def test_padded_loss_and_hidden_gradient_equal_the_cut_heads(kernel, softcap, it
     with torch.no_grad():
         picked = (hidden @ head.weight[:VOCAB].T).argmax(-1)
     assert accuracy == ((picked == shifted) & (shifted != -100)).sum() / (shifted != -100).sum()
+
+
+@pytest.mark.parametrize("items, host_reads", [(17, 0), (None, 1)])
+def test_a_sum_keeps_the_count_on_the_device_and_a_mean_reads_it_once(kernel, monkeypatch, items, host_reads):
+    """The kernel reads the unmasked-token count only to normalise a mean, so under ``num_items_in_batch`` (a sum) the
+    loop makes no host read of it (``int``, ``item``, ``bool``, ``index`` on a tensor); a mean reads it once."""
+    head = _head()
+    hidden, labels = _batch()
+    reads = []
+
+    def counting(original):
+        return lambda self, *a, **k: reads.append(1) or original(self, *a, **k)
+
+    with monkeypatch.context() as patch:
+        for name in ("item", "__int__", "__bool__", "__index__"):
+            patch.setattr(torch.Tensor, name, counting(getattr(torch.Tensor, name)))
+        aligned_head.aligned_head_loss(hidden, head, VOCAB, labels, None, num_items_in_batch=items)
+    assert len(reads) == host_reads
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
