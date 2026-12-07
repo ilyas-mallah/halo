@@ -84,14 +84,23 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
-def _tokenizer_content_sig(val: Any) -> str | None:
+def serialized_text(tokenizer: Any) -> str | None:
+    """The fast backend's serialization, made once per launch for the map key and the encoder tables, else None."""
+    try:
+        return tokenizer.backend_tokenizer.to_str()
+    except Exception:  # the map key reads it again and warns
+        return None
+
+
+def _tokenizer_content_sig(val: Any, text: str | None = None) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
     fallback then misses the cache on every resume leg and reuses it across a same-path content change."""
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            text = backend.to_str()
+            text = backend.to_str() if text is None else text
+            assert text is not None
             # The serializer writes truncation and padding first, after the version: cutting them out keeps the hash
             # off the per-call state without parsing 10 MB. Any other layout takes the parse.
             head, cut, tail = text.find(',"truncation":'), text.find(',"padding":'), text.find(',"added_tokens":')
@@ -123,7 +132,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     return None
 
 
-def _leaf_tokenizer_identity(val: Any) -> str | None:
+def _leaf_tokenizer_identity(val: Any, text: str | None = None) -> str | None:
     """Signature for a bare tokenizer, or None. The template hash and special-token ids catch overrides that change
     baked ids at identical content; the source term is the content hash, not a path a resume repoints."""
     name_or_path = getattr(val, "name_or_path", None)
@@ -140,14 +149,14 @@ def _leaf_tokenizer_identity(val: Any) -> str | None:
     )
     # The wrapper syncs the backend's own special-token splitting from this flag before every encode.
     specials += f":{getattr(val, 'split_special_tokens', None)}"
-    source = _tokenizer_content_sig(val) or name_or_path
+    source = _tokenizer_content_sig(val, text) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"
 
 
-def _tokenizer_identity(val: Any) -> str | None:
+def tokenizer_identity(val: Any, text: str | None = None) -> str | None:
     """Signature for a tokenizer or ``ProcessorMixin``, or None. Any other ``.tokenizer`` holder (a collator) carries
     render knobs this cannot see, so it keys by class name and its knobs belong in ``cache_key_extras``."""
-    leaf = _leaf_tokenizer_identity(val)
+    leaf = _leaf_tokenizer_identity(val, text)
     if leaf is not None:
         return leaf
     if not isinstance(val, ProcessorMixin):
@@ -200,7 +209,7 @@ def kwargs_fingerprint(kwargs: dict) -> str:
     for key in sorted(kwargs.keys()):
         val = kwargs[key]
         try:
-            tok_sig = _tokenizer_identity(val)
+            tok_sig = tokenizer_identity(val)
             if tok_sig is not None:
                 parts.append(f"{key}={tok_sig}")
                 continue
@@ -283,7 +292,7 @@ def _closure_fingerprint(func: Callable, _seen: frozenset = frozenset()) -> str:
             parts.append(collection_repr)
             continue
         try:
-            tok_sig = _tokenizer_identity(val)
+            tok_sig = tokenizer_identity(val)
         except Exception:  # a raising attribute/property must land in the skip warning, not crash cache naming
             tok_sig = None
         if tok_sig is not None:
