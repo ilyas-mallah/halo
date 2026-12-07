@@ -24,7 +24,6 @@ from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.fsdp import (
     IdentityParamSet,
     apply_fsdp2_per_layer,
-    mark_text_only_run,
     mixed_precision_policy,
 )
 from halo.distributed.grad_reduce import finish_async_grad_reduces
@@ -44,7 +43,6 @@ STACK_ON = {
     "HALO_FSDP_FORWARD_PREFETCH": "1",
     "HALO_EP_SHARED_OVERLAP": "1",
     "HALO_MEMO_GRAD_SWEEP": "1",
-    "HALO_SKIP_PRESENCE_AGREEMENT": "1",
 }
 # HALO_MISTRAL_NATIVE_RMSNORM is in neither dict: on by default since B300 run 20261205-135656, it is not bit
 # equal to Liger's, so it never rides a bit exact launch. Both runs here leave it alone and take the same kernel.
@@ -127,7 +125,6 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
 
     wrap_logger = logging.getLogger("halo.distributed.fsdp")
     wrap_logger.addHandler(_Lines(logging.WARNING))
-    mark_text_only_run(model)  # the entrypoint marks an offline GRPO run text-only before the wrap
     if fsdp:
         # The row's wrap: the EP layers (experts, router, shared expert) stay out, everything else is sharded.
         left_out = IdentityParamSet(p for layer in model.model.layers for p in layer.mlp.parameters())

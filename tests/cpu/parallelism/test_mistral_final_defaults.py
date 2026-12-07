@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""The final Mistral head's code defaults. With none of the six stack switches set, the tree takes the stack's all on
+"""The final Mistral head's code defaults. With none of the five stack switches set, the tree takes the stack's all on
 path: the same losses, gradient norms and gradient sums as the run that sets each switch to its stack value, and the same
 optimizer build lines. Each switch set to ``0`` restores the stock path of its own lever and leaves the others on; all
-six ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
+five ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
 equal to its stock path, so the comparisons that assert bit equal arithmetic hold it off on both sides and cover the
-other five. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
+other four. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
 reads its switch at import as a run would."""
 
 from __future__ import annotations
@@ -28,9 +28,7 @@ from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.fsdp import (
     IdentityParamSet,
     _forward_prefetch_enabled,
-    _presence_skip_media,
     apply_fsdp2_per_layer,
-    mark_text_only_run,
     mixed_precision_policy,
 )
 from halo.distributed.grad_reduce import async_hook_reduce_enabled, finish_async_grad_reduces
@@ -50,7 +48,6 @@ STACK_VALUES = {
     "HALO_ASYNC_HOOK_REDUCE": "1",
     "HALO_FSDP_FORWARD_PREFETCH": "1",
     "HALO_MEMO_GRAD_SWEEP": "1",
-    "HALO_SKIP_PRESENCE_AGREEMENT": "1",
     "HALO_MISTRAL_NATIVE_RMSNORM": "1",
 }
 SWITCH_OFF = {name: "0" for name in STACK_VALUES}
@@ -67,7 +64,6 @@ MARKERS = {
     "HALO_ASYNC_HOOK_REDUCE": "async_reduces",
     "HALO_FSDP_FORWARD_PREFETCH": "prefetch_said",
     "HALO_MEMO_GRAD_SWEEP": "memo",
-    "HALO_SKIP_PRESENCE_AGREEMENT": "skip_presence",
     "HALO_MISTRAL_NATIVE_RMSNORM": "native_norm",
 }
 NEEDS_FSDP = ("HALO_FSDP_FORWARD_PREFETCH",)
@@ -152,7 +148,6 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         wrapped._use_grouped_mm = True
         wrapped._expert_kernels_warmed = True
     experts = [p for layer in model.model.layers for _, p in layer.mlp.expert_named_params()]
-    mark_text_only_run(model)
     # The trainer's own installs: gradient checkpointing, then the FSDP2 wrap.
     host = _Host(model, ep)
     host._install_ep_gradient_checkpointing()
@@ -220,7 +215,6 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         "async_reduces": len(reduces),
         "prefetch_said": "HALO_FSDP_FORWARD_PREFETCH=1: " in said,
         "memo": memo_grad_sweep_enabled(),
-        "skip_presence": _presence_skip_media(model) is not None,
         "native_norm": mistral4_rms_norm_kernel() == "native",
     }
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
@@ -272,7 +266,7 @@ def test_the_default_tree_takes_the_stack_all_on_path(tmp_path_factory, fsdp):
 @pytest.mark.parametrize("name", list(STACK_VALUES))
 def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name):
     fsdp = name in NEEDS_FSDP
-    # The norm is held off on both sides, so every lever compared here is one of the bit exact five.
+    # The norm is held off on both sides, so every lever compared here is one of the bit exact four.
     default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     run = _launch(tmp_path_factory, f"off-{name}", {**LIGER_NORM, name: "0"}, fsdp)
     for rank in range(WORLD):
@@ -290,7 +284,7 @@ def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name
 
 
 @pytest.mark.parametrize("fsdp", [False, True], ids=["replicas", "fsdp2-dense"])
-def test_all_six_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
+def test_all_five_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
     default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     r2 = _launch(tmp_path_factory, "r2", SWITCH_OFF, fsdp)
     for rank in range(WORLD):

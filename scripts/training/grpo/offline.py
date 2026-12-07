@@ -14,7 +14,6 @@ from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.render_columns import render_column_checks_across_ranks
 from halo.data.vlm_detection import reject_image_columns
-from halo.distributed.fsdp import mark_text_only_run
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
@@ -124,8 +123,6 @@ def main():
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )
-    # The image columns were refused above, so no rank's batch carries media; HALO_SKIP_PRESENCE_AGREEMENT reads this.
-    mark_text_only_run(model)
 
     # Both budgets are truncation caps here, and either may be null ("no cap"), so the tokenizer is
     # pinned only when they jointly bound the sequence.
