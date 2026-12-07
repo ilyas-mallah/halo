@@ -37,7 +37,9 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.deepep.capacity import set_arena_floor
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -393,6 +395,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             if is_global_main_process():
                 logger.info(f"padding_free unset, {'on' if refused is None else 'off: ' + refused} ({attn_impl})")
         if args.padding_free:
+            # Real tokens a rank dispatches change with every step but never pass the padded batch (chosen and rejected,
+            # each up to max_length): size the DeepEP arena for it once, so no step grows it inside the timed window.
+            if env_flag("HALO_SMPO_ARENA_FLOOR", True):
+                set_arena_floor(2 * args.per_device_train_batch_size * args.max_length)
             reject_multi_document_rows(
                 model.config,
                 "padding_free",

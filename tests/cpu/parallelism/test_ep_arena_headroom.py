@@ -132,3 +132,19 @@ def test_exact_fit_regrows_on_the_logged_sequence(backend, monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_floor_lifts_every_build_and_grow_to_the_run_bound_and_a_ceiling_still_wins(monkeypatch):
+    monkeypatch.setattr(capacity_mod, "_arena_floor", 0)
+    low = _capacity(6656)
+    assert low < 16384
+    capacity_mod.set_arena_floor(32768)
+    try:
+        assert _capacity(6656) == 32768  # the first build is already the bound, so a later step never grows it
+        assert _capacity(10240) == 32768
+        assert _capacity(40000) >= 40000  # a need above the floor still takes its own headroom
+        ceiling = aligned_dispatch_ceiling(spans_domains=True)
+        assert ceiling is not None and _capacity(6656, spans_domains=True) <= ceiling
+    finally:
+        capacity_mod.set_arena_floor(0)
+    assert _capacity(6656) == low

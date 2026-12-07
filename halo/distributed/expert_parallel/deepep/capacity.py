@@ -25,6 +25,16 @@ GIN_MAX_TOKENS_PER_RANK = env_non_negative_int("HALO_DEEPEP_GIN_MAX_TOKENS_PER_R
 # A build or grow sizes the elastic arena to this multiple of the capacity needed, so a slowly rising high-water
 # mark does not rebuild it mid-step. A constant, not a knob: the size feeds a collective every rank must agree on.
 ARENA_HEADROOM = 1.5
+# A run's known upper bound on tokens/rank (0 = none): a build or grow takes at least this, so a run whose per-step
+# tokens vary under a bound it knows builds its arena once instead of growing it mid-window (each grow rebuilds the
+# buffer, seconds). Set from group-uniform config by the trainer before the first forward.
+_arena_floor = 0
+
+
+def set_arena_floor(tokens: int) -> None:
+    """Never build or grow an elastic arena below ``tokens`` tokens/rank (the run's bound); a ceiling still wins."""
+    global _arena_floor
+    _arena_floor = max(0, int(tokens))
 
 
 class CapacityScope:
@@ -146,7 +156,8 @@ def arena_capacity(needed: int, *, spans_domains: bool) -> int:
     A function of group-uniform inputs, so every rank of the group builds the same size."""
     ceiling = aligned_dispatch_ceiling(spans_domains=spans_domains)
     headroom = ep_dispatch_capacity(math.ceil(needed * ARENA_HEADROOM))
-    return max(needed, headroom if ceiling is None else min(headroom, ceiling))
+    floor = ep_dispatch_capacity(_arena_floor) if ceiling is None else min(ep_dispatch_capacity(_arena_floor), ceiling)
+    return max(needed, floor, headroom if ceiling is None else min(headroom, ceiling))
 
 
 def reject_oversized_dispatch(capacity: int, *, spans_domains: bool) -> None:
