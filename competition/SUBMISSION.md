@@ -91,10 +91,12 @@ of another participant (`builds_on` is empty).
 
 - Modal: the only source of 8x B300 for this entry. The judged pair ran as one 8x B300 app, run `20261204-070836-ab-b300`
   ($97.52 metered); six later 8x B300 apps measured single launches ($133.48 in all, $231.0 with the pair).
-- Nebius: AI Cloud preemptible 8x B300 compute, plain GPU compute and not Token Factory: one pair of launches on 2026-12-07, 61 minutes, $12.27 (FP8 download and bf16 conversion included).
 - Lovable: hosts the writeup with the measured results and the end to end command (URL: TODO).
 - Baseten: one build. A Vibe agent on Baseten Model APIs finished the fused AdamW work, `mistral-adamw-fused` tip
   `11b4b2e9`, on 2026-12-04 between 11:15 and 11:28 CET. No GPU, sandbox, rollout or data generation ran there.
+
+Compute note: the head's one pair of launches (2026-12-07, r11) ran on a rented Nebius AI Cloud preemptible 8x B300 node, 61
+minutes, $12.27, FP8 download and bf16 conversion included; plain GPU compute, not Token Factory.
 
 ## Acknowledgment
 
