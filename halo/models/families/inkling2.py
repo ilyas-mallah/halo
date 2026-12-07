@@ -76,7 +76,9 @@ from halo.kernels.softcapped_swiglu import (
     warm_fused_softcapped_swiglu_kernels,
 )
 from halo.kernels.unfused_kernels import FusedKernel, is_kernel_fused, resolve_unfused_kernels
+from halo.models.attention.inkling2_far_attention import ONE_DOCUMENT_ATTR
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_backbone import patch_text_model
 from halo.models.families.inkling2_message_read import (
     form_messages_in_call,
     link_message_layers,
@@ -605,6 +607,8 @@ def _decoder_layer_forward(upstream):
 def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
     """Per lag, the tokens of a one-row ``position_ids`` whose tap at that lag reaches into the previous document:
     ``position < lag <= token index``. Empty on a row holding one document."""
+    if getattr(position_ids, ONE_DOCUMENT_ATTR, False):
+        return ()
     cache = getattr(position_ids, _CROSSING_TAPS_ATTR, None)
     if cache is None:
         cache = {}
@@ -1052,7 +1056,9 @@ def apply_inkling2_patches() -> None:
         "Inkling2Loop",
         ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
     )
+    patch_text_model(inkling2_modeling.Inkling2TextModel)
     text_model = inkling2_loop_modeling.Inkling2LoopTextModel
+    patch_text_model(text_model)
     if not getattr(text_model.__init__, "_links_message_layers", False):
         text_model.__init__ = _linking_text_model_init(text_model.__init__)
     if message_residual.forward is not _message_read_forward:

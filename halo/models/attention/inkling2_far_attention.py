@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 # A row splits from this many extents of length: below, the second kernel's launches cost more than they save.
 MIN_LENGTH_IN_EXTENTS = 3
 _HOPPER = 9
+# Set on a forward's ``position_ids``: True where every row counts up from 0 (the backbone's entry certifies it), so
+# no layer reads the device for it.
+ONE_DOCUMENT_ATTR = "_far_one_document"
 
 
 class FarKernel(NamedTuple):
@@ -104,11 +107,11 @@ def _skipped(reason: str) -> bool:
 
 def _is_one_document(position_ids: torch.Tensor) -> bool:
     """Whether every row counts up from 0 without a restart. Read once per ``position_ids``, which the layers share."""
-    known = getattr(position_ids, "_far_one_document", None)
+    known = getattr(position_ids, ONE_DOCUMENT_ATTR, None)
     if known is None:
         length = position_ids.shape[-1]
         known = bool((position_ids == torch.arange(length, device=position_ids.device)).all())
-        position_ids._far_one_document = known
+        setattr(position_ids, ONE_DOCUMENT_ATTR, known)
     return known
 
 
