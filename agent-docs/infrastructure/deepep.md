@@ -253,13 +253,6 @@ the busiest rank ([measured split](../optimization/throughput-benchmarks.md#wher
 Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
 Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
 
-`HALO_W21=1` (Nemotron-H, elastic buffer) hides the wire behind the other half of the batch: a micro batch of two or more
-sequences runs as two halves whose layers interleave on two streams, each half dispatching through a buffer of its own
-(`halo/distributed/expert_parallel/two_sequence.py`). The larger half goes first, the hidden state matches the single
-batch bit for bit on CPU and the gradients to about 4e-7 relative in float32 (the halves sum in another order). The
-checkpointing plan measures its step as one batch and leaves the second lane's buffer out of its budget. A forward it
-cannot split, such as one sequence, `ep_size` 1 or the legacy buffer, runs as one batch and logs why once.
-
 ## Dispatch token ceiling
 
 A dispatch within one NVLink domain has no token ceiling: `ElasticBuffer` addresses its wire buffer with 64-bit

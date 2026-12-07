@@ -2,13 +2,12 @@
 document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
 signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
-import contextlib
 import functools
 import itertools
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from types import ModuleType
-from typing import NamedTuple, Protocol, cast
+from typing import NamedTuple, cast
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
@@ -17,7 +16,6 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.integrations.accelerate import force_accelerate_hooks
-from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.kernels.mamba2_mixer import MixerShape, mamba2_mixer
 from halo.kernels.mamba2_scan import mamba2_scan, scan_layout
@@ -173,69 +171,6 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
-
-
-class RowGroupSchedule(Protocol):
-    """What :func:`forward_row_groups` asks of the caller that runs its row groups beside each other."""
-
-    def begin(self, hidden: list[torch.Tensor]) -> list[torch.Tensor]: ...
-
-    def prepare_layer(self, layer: nn.Module) -> None: ...
-
-    def lane(self, index: int) -> contextlib.AbstractContextManager: ...
-
-    def end(self, hidden: list[torch.Tensor]) -> list[torch.Tensor]: ...
-
-
-def forward_row_groups(
-    backbone: nn.Module,
-    row_counts: Sequence[int],
-    schedule: RowGroupSchedule,
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor | None = None,
-    position_ids: torch.LongTensor | None = None,
-    layer_kwargs: dict | None = None,
-) -> MoeModelOutputWithPast:
-    """``NemotronHModel.forward`` with the rows cut into groups of ``row_counts`` whose layers run interleaved: group 0's
-    layer ``i``, then group 1's, and so on, each inside ``schedule.lane``. Rows never meet before the head, so the hidden
-    state is the one a single batch gives, up to kernel summation order. No cache; ``layer_kwargs`` (flags and numbers,
-    nothing cut by row) reach every layer as the stock forward passes them."""
-    embeds = backbone.embeddings(input_ids)
-    if position_ids is None:
-        position_ids = torch.arange(embeds.shape[1], device=embeds.device).unsqueeze(0)
-    bounds = list(itertools.accumulate(row_counts, initial=0))
-    rows = [slice(start, stop) for start, stop in itertools.pairwise(bounds)]
-    hidden = [embeds[group] for group in rows]
-    masks = []
-    for group, part in zip(rows, hidden, strict=True):
-        mask_kwargs = {
-            "config": backbone.config,
-            "inputs_embeds": part,
-            "attention_mask": None if attention_mask is None else attention_mask[group],
-            "cache": None,
-            "position_ids": position_ids,
-        }
-        masks.append(
-            {
-                "full_attention": nemotron_modeling.create_causal_mask(**mask_kwargs),
-                "linear_attention": nemotron_modeling.create_recurrent_attention_mask(**mask_kwargs),
-            }
-        )
-    hidden = schedule.begin(hidden)
-    for layer in backbone.layers:
-        schedule.prepare_layer(layer)
-        for index, part in enumerate(hidden):
-            with schedule.lane(index):
-                hidden[index] = layer(
-                    part,
-                    attention_mask=masks[index].get(layer.block_type),
-                    position_ids=position_ids,
-                    cache=None,
-                    use_cache=False,
-                    **(layer_kwargs or {}),
-                )
-    hidden = schedule.end(hidden)
-    return MoeModelOutputWithPast(last_hidden_state=backbone.norm_f(torch.cat(hidden)), cache=None)
 
 
 def _require_peft_mamba_target_check():
