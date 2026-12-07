@@ -44,6 +44,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -78,6 +79,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.step_graph_buckets import IDS, BucketedStepGraphMixin
 from halo.trainers.grpo.offline.unpadded_rows import (
     packs_unpadded_rows,
     unpadded_batch,
@@ -95,6 +97,7 @@ class OfflineGRPOTrainer(
     GroupedLoaderMixin,
     OfflineGRPOReferenceMixin,
     DistributedTrainerMixin,
+    BucketedStepGraphMixin,
     Trainer,
 ):
     """Full fine-tuning freezes run-start per-token reference scores in each checkpoint; PEFT scores its base with
@@ -109,6 +112,9 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
+    # Off unless HALO_GRPO_STEP_GRAPH is set in the process env: a batch of one row then replays one CUDA graph per
+    # padded length bucket (step_graph_buckets.py).
+    SUPPORTS_STEP_GRAPH = env_flag("HALO_GRPO_STEP_GRAPH")
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -234,7 +240,11 @@ class OfflineGRPOTrainer(
         )
         # The unpadded step and a batch of one both leave HBM idle, so layers that fit stop recomputing in backward.
         self._checkpoint_relief = install_checkpoint_relief(
-            args, self.model, parallelism_config=self.parallelism_config, peft=peft_config is not None
+            args,
+            self.model,
+            parallelism_config=self.parallelism_config,
+            peft=peft_config is not None,
+            step_graph=self.SUPPORTS_STEP_GRAPH,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
 
@@ -360,10 +370,13 @@ class OfflineGRPOTrainer(
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
-        input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._policy_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        if IDS in inputs:  # a row padded to its step graph's bucket
+            logps = self._bucket_logps(model, inputs)
+        else:
+            input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
+            logps = self._policy_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
         ref_logps = None
         if self.beta != 0.0:
