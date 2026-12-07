@@ -9,9 +9,9 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: mistralai/Mistral-Small-4-119B-2603
 - Category (optimization tracks): async-rl (offline GRPO, Mistral Small 4 has no online RL in Halo)
 - Reference row (optimization tracks): mistral-small-4-offline-grpo-ep8
-- Best-use tracks: none
+- Best-use tracks: modal, lovable, baseten (see Platforms used)
 - Team lead: @ilyas-mallah
-- Branch of the public fork that holds the final code: opt-mistral-final-r3
+- Branch of the public fork that holds the final code: opt-mistral-final
 
 ## What changed and why
 
@@ -74,6 +74,14 @@ reused as they are.
   and no GPU seconds of this head are recorded until the re-measure.
 - The remainder master refuses expert LoRA, gradient accumulation above 1 and any optimizer but AdamWBF16 (the row needs
   none of them; `HALO_BF16_REMAINDER_MASTER=0` restores the fp32 master).
+
+## Platforms used
+
+- Modal: the only source of 8x B300 for this entry. The judged pair ran as one 8x B300 app, run `20261204-070836-ab-b300`
+  ($97.52 metered); six later 8x B300 apps measured single launches ($133.48 in all, $231.0 with the pair).
+- Lovable: hosts the writeup with the measured results and the end to end command (URL: TODO).
+- Baseten: one build. A Vibe agent on Baseten Model APIs finished the fused AdamW work, `mistral-adamw-fused` tip
+  `11b4b2e9`, on 2026-12-04 between 11:15 and 11:28 CET. No GPU, sandbox, rollout or data generation ran there.
 
 ## Acknowledgment
 
