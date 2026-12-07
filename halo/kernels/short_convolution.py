@@ -15,8 +15,6 @@ import triton.language as tl
 # enough for the line a neighbouring tap wants to be in L2 is what bounds the traffic.
 _BLOCK_T = 32
 _BLOCK_H = 128
-# Channels of one program on the dynamic variant's weight gradient, which reduces a head's width per token.
-_BLOCK_D = 128
 
 
 def _require_states(states: torch.Tensor, positions: torch.Tensor, padding: torch.Tensor | None) -> None:
