@@ -10,7 +10,7 @@ import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
-from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.introspection.unwrapping import cached_base_transformers_model
 
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
@@ -199,7 +199,7 @@ def recompute_floor_index(
 def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     """The text decoder list, or none when its layers are not all ``GradientCheckpointingLayer``. A multimodal
     checkpoint's vision blocks keep their flags, as a text run never calls them."""
-    backbone = backbone_with_layers(base_transformers_model(model))
+    backbone = backbone_with_layers(cached_base_transformers_model(model))
     layers = list(decoder_layers(backbone)) if backbone is not None else []
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
 

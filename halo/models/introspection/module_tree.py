@@ -6,7 +6,7 @@ from typing import Literal
 
 import torch
 
-from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.introspection.unwrapping import base_transformers_model, cached_base_transformers_model
 
 # A backbone spelling missing here is invisible to every consumer.
 DECODER_LAYER_LIST_ATTRS: tuple[str, ...] = ("layers", "h", "layer")
@@ -113,7 +113,7 @@ def hidden_state_backbone(model: torch.nn.Module) -> torch.nn.Module | None:
     """The module whose ``last_hidden_state`` a model's head projects, for a path computing logits past the model's
     forward: ``base_model``, or under a composite holding ``language_model`` itself, whose ``base_model`` is the
     composite, the text tower's backbone. Wrappers are peeled."""
-    base = base_transformers_model(model)
+    base = cached_base_transformers_model(model)
     backbone = base.base_model
     return backbone if backbone is not base else backbone_with_layers(base)
 

@@ -14,6 +14,7 @@ checkpoints them; CP owns token shards of the same rows, and every micro-batch d
 step's denominator."""
 
 import logging
+import types
 from collections.abc import Callable
 from typing import Any, Union
 
@@ -93,6 +94,12 @@ from halo.trainers.grpo.offline.unpadded_rows import (
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+
+
+def _train_if_changed(self: nn.Module, mode: bool = True) -> nn.Module:
+    """``Module.train``, skipped when every module is already training: ``Trainer.training_step`` calls it every
+    micro-batch, a walk of all of them."""
+    return self if mode and all(module.training for module in self.modules()) else type(self).train(self, mode)
 
 
 class OfflineGRPOTrainer(
@@ -390,6 +397,8 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if isinstance(model, nn.Module) and "train" not in vars(model):
+            model.train = types.MethodType(_train_if_changed, model)
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
