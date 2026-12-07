@@ -53,7 +53,9 @@ description: >-
   FSDP unit's all-gather and the lm_head gradient reduce earlier; launches the router and shared expert gradient
   all-reduces asynchronously; and memoizes the parameter walk of the gradient sweep and skips the gradient presence agreement
   on a text only run. All of these are code defaults, switchable off with the HALO_ variable of each set
-  to 0, each with a loud fallback, and none changes the arithmetic of the forward by design.
+  to 0, each with a loud fallback. None changes the arithmetic of the forward by design except the native RMSNorm
+  (HALO_MISTRAL_NATIVE_RMSNORM): it sums squares in another order than Liger's kernel, so activations differ by up to one
+  bf16 ulp, and its effect on the kit's loss_mean (+0.00091 in one launch against a 0.00077 floor) has no kit pair yet.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
