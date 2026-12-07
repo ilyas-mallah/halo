@@ -145,9 +145,10 @@ def test_a_forward_past_the_gin_ceiling_is_refused_before_an_arena_is_built(back
     assert _Buffer.built == [limit]
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def unset_headroom(monkeypatch):
-    """No override in the environment and the module default as the toolkit ships it."""
+    """No override in the environment and the module default as the toolkit ships it, whatever an SMPO trainer built
+    earlier in the process set."""
     monkeypatch.delenv("HALO_DEEPEP_ARENA_HEADROOM", raising=False)
     monkeypatch.setattr(capacity_mod, "_default_arena_headroom", ARENA_HEADROOM)
 
