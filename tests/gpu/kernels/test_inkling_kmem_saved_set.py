@@ -2,7 +2,7 @@
 """Inkling-2-Mini's saved-set changes on CUDA, with the real kernels: the grouped GEMM saving only what its frozen weight
 needs (``HALO_GROUPED_MM_MIN_SAVE``) and the shared message read (``HALO_INKLING2_SHARED_MESSAGE_READ``). Each check
 runs the switch on and off, compares outputs and gradients, and sums the bytes autograd saves, as
-``scripts/profiling/saved_tensor_census.py`` does on CPU, so one run prices each change on the card the census prices
+``tests/common/saved_tensor_census.py`` does on CPU, so one run prices each change on the card the census prices
 it in tensors."""
 
 from collections.abc import Callable

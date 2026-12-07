@@ -14,7 +14,7 @@ activation and gate kernels' CUDA predicates on under the Triton interpreter, so
 message gates save what those kernels save on a GPU, at the cost of minutes. Attention stays on CPU eager, so its
 entries are not the FlexAttention save set, and the norms and convolutions keep their eager chains.
 
-    python scripts/profiling/saved_tensor_census.py --dims mini --tokens 32 [--checkpoint] [--cuda-save-sets]
+    python -m tests.common.saved_tensor_census --dims mini --tokens 32 [--checkpoint] [--cuda-save-sets]
 """
 
 from __future__ import annotations

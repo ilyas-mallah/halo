@@ -1,4 +1,4 @@
-"""``scripts/profiling/saved_tensor_census.py`` on a tiny model with Inkling-2-Mini's structure: its tally of what one
+"""``tests/common/saved_tensor_census.py`` on a tiny model with Inkling-2-Mini's structure: its tally of what one
 looped call saves agrees with the arithmetic of the tensors, before and after the saved-set changes."""
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import pytest
 
 import halo.kernels.grouped_mm as grouped_mm_module
 import halo.models.families.inkling2_message_read as message_read
-from scripts.profiling import saved_tensor_census as census
+from tests.common import saved_tensor_census as census
 
 TOKENS = 12
 HIDDEN, WIDTH, TOP_K = (
