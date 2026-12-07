@@ -3,7 +3,6 @@
 
 from functools import partial
 
-from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
@@ -186,6 +185,10 @@ def main():
         args,
         offline_grpo_config,
     )
+
+    # Imported here, not at module scope: the callback's module pulls a tracking client, a pandas table and the
+    # Ulysses model, and a run that never generates imports none of it before its first log line.
+    from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415
 
     callbacks = configure_balancing_and_build_callbacks(
         args,
