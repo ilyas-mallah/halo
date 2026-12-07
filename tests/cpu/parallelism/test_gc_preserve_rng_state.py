@@ -44,6 +44,15 @@ def test_an_inkling_tower_turns_the_generator_stash_off():
     assert kwargs["use_reentrant"] is True, "the run's own checkpoint kwargs were dropped"
 
 
+@pytest.mark.parametrize("model_type", ["inkling2_loop_text", "inkling2_loop"])
+def test_a_mini_tower_turns_the_generator_stash_off(model_type):
+    assert model_type in RNG_FREE_TEXT_TYPES
+    kwargs = _enabled_kwargs(types.SimpleNamespace(model_type=model_type, attention_dropout=0.0))
+    assert kwargs["preserve_rng_state"] is False, kwargs
+    kept = _enabled_kwargs(types.SimpleNamespace(model_type=model_type, attention_dropout=0.1))
+    assert kept["preserve_rng_state"] is True, "a Mini dropout above zero must keep the stash"
+
+
 def test_a_dropout_module_above_zero_keeps_the_stash():
     model = _Recorder(types.SimpleNamespace(model_type="inkling2_text"))
     model.add_module("dropout", nn.Dropout(0.1))

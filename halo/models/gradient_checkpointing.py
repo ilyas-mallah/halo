@@ -152,7 +152,7 @@ def _split_enable_kwargs(
 # tower that draws none pays that copy and restore for nothing, so it turns the stash off from here, which no row config
 # can express because the row config is shared between the two sides. A dropout above zero, a stochastic-depth module or
 # a ``*dropout`` config value takes a tower off this list at enable time (:func:`_preserve_rng_state`).
-RNG_FREE_TEXT_TYPES = frozenset({"inkling2_text", "inkling2"})
+RNG_FREE_TEXT_TYPES = frozenset({"inkling2_text", "inkling2", "inkling2_loop_text", "inkling2_loop"})
 
 
 def _config_draws_random(config: object) -> bool:
