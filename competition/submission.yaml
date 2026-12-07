@@ -28,7 +28,7 @@ track: "opt-mistral"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal", "lovable", "baseten", "nebius"]
+partner_tracks: ["modal", "lovable", "baseten"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Packed one-forward offline GRPO scoring and a bf16 remainder-master expert step for Mistral Small 4"
@@ -47,15 +47,24 @@ description: >-
   backbone and gathers the completion outputs, the offline trainer routes the training policy loss through it,
   and evaluation and reference scoring keep their existing paths. Measured 5.30306x at the row's single point,
   6144x8, with peak allocated memory down from 240.81 to 233.20 GiB (the entry commit's pair, section 3).
-  On top of that head the branch keeps each fp32 expert master as the bf16 weight the grouped GEMM reads plus an int16
-  remainder owned by the AdamW step, which drops the per use expert cast and the fp32 expert gradient; retains the
-  last layers' attention and gate-up activations when the memory a step left free allows it; schedules the next
-  FSDP unit's all-gather and the lm_head gradient reduce earlier; launches the router and shared expert gradient
-  all-reduces asynchronously; and memoizes the parameter walk of the gradient sweep and skips the gradient presence agreement
-  on a text only run. All of these are code defaults, switchable off with the HALO_ variable of each set
-  to 0, each with a loud fallback. None changes the arithmetic of the forward by design except the native RMSNorm
-  (HALO_MISTRAL_NATIVE_RMSNORM): it sums squares in another order than Liger's kernel, so activations differ by up to one
-  bf16 ulp, and its effect on the kit's loss_mean (+0.00091 in one launch against a 0.00077 floor) has no kit pair yet.
+  On top of that head the step runs five more levers: the fp32 AdamW step as a fused kernel
+  (HALO_FUSED_FP32_ADAMW, its first launch checked against the eager update); each fp32 expert master kept as the bf16
+  weight the grouped GEMM reads plus an int16 remainder owned by the AdamW step, which drops the per use expert cast and
+  the fp32 expert gradient (HALO_BF16_REMAINDER_MASTER); the router and replicated-parameter gradient all-reduces
+  launched asynchronously (HALO_ASYNC_HOOK_REDUCE); each FSDP unit scheduling the next unit's all-gather
+  (HALO_FSDP_FORWARD_PREFETCH); and the parameter walk of the gradient sweep done once (HALO_MEMO_GRAD_SWEEP). Those
+  five do not change the arithmetic of the forward by design. A sixth switch does: the native RMSNorm
+  (HALO_MISTRAL_NATIVE_RMSNORM, on for the offline GRPO path) sums squares in another order than Liger's kernel, so
+  activations differ by up to one bf16 ulp. Its effect on the kit's loss_mean has no kit verdict: one launch read
+  +0.00091 on another head and one read -0.000493 on this head's step path, against a 0.000762 floor. All six are code
+  defaults, switchable off with the HALO_ variable of each set to 0, each with a loud fallback. The branch also ships
+  a data stack as extras for the tokenization and data-processing rows, declared as CPU side rows and not as the main
+  row (the main row stays mistral-small-4-offline-grpo-ep8): a compiled Tekken byte-pair encoder core with a committed
+  prebuilt library and a loud rebuild when it does not load, a native packer, a native Parquet decoder and a slice of
+  the map cache key. The offline row's launch does not call the encoder, so none of it is in the main row's number.
+  Three start-up cuts of the launch are in (the eval split and generation pass dropped for a run without an
+  evaluation, the generation callback imported at its build site, the default map worker count fitted to the rows,
+  8 on this row); two are not (the prepared read-back, the generation prompt fold).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -162,7 +171,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: every B300 run of this entry (8x B300 SXM6 AC apps through a spend guard) and shared CPU containers for the CPU rows; Lovable: hosts the writeup with the results charts and the end to end command; Nebius: AI Cloud preemptible 8x B300 compute for one r11 pair launch (2026-12-07, $12.27; GPU compute, not Token Factory); Baseten: open models on Baseten Model APIs finished this entry's fused AdamW build (mistral-adamw-fused 11b4b2e9) in the last hour of Baseten use on 4 December 2026; no sandboxes, no rollouts, no data generation"          # which partner platforms you used, and for what
+  used: "Modal: every B300 run of this entry (8x B300 SXM6 AC apps through a spend guard) and shared CPU containers for the CPU rows; Lovable: hosts the writeup with the results charts and the end to end command; Baseten: open models on Baseten Model APIs finished this entry's fused AdamW build (mistral-adamw-fused 11b4b2e9) in the last hour of Baseten use on 4 December 2026; no sandboxes, no rollouts, no data generation"          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -204,21 +213,18 @@ notes: >-     # free form: anything else the judges should know
   d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6
   AC GPUs, three measured launches a side and one discarded warm-up a side, 100 steps a launch, reconstructed from
   that run's judged point and notes rather than text the tool printed.
-  The head this branch submits is not that entry commit. Above it sit two groups of commits, each with its own CPU
-  tests. The first is two commits: fused fp32 AdamW on CUDA, running the fp32 master step through torch's fused
-  implementation and pinning its rounding. Five startup cuts an earlier head of this branch carried (the chat render
-  and tokenized splits prepared once and read back, the eval split and generation pass a run without an evaluation
-  never fires, the generation prompt folded into the one render pass, HALO_DATASET_NUM_PROC=8 on the run command, the
-  generation callback imported at its build site) are cut back out: the launch renders and maps its data exactly as
-  the base does. The second is the stack:
-  the bf16 remainder master for the fp32 expert masters (HALO_BF16_REMAINDER_MASTER), the retention gate
-  (HALO_MISTRAL_SPLIT_CHECKPOINT_MIB, 24576 MiB), the async hook reduce (HALO_ASYNC_HOOK_REDUCE), the forward prefetch
-  (HALO_FSDP_FORWARD_PREFETCH), the lm_head own FSDP unit (HALO_LM_HEAD_OWN_FSDP_UNIT), the memoized gradient sweep
-  (HALO_MEMO_GRAD_SWEEP), the skipped presence agreement (HALO_SKIP_PRESENCE_AGREEMENT) and loud fallbacks for the
-  fused AdamW. The seven switches are the code defaults of this branch (each set to 0 restores the stock path), and so
-  is the native RMSNorm (HALO_MISTRAL_NATIVE_RMSNORM) since run 20261205-135656-mistral-b300-job2-b300 measured it at
-  1.166x, with =0 as its off switch, so the run command above reaches them with no variable, and the base, which reads
-  none of them, runs the same command unchanged.
+  The head this branch submits is not that entry commit. Above it sit commits with their own CPU tests: fused fp32
+  AdamW on CUDA with a loud fallback to the eager update; the stack, the bf16 remainder master for the fp32 expert
+  masters (HALO_BF16_REMAINDER_MASTER), the async hook reduce (HALO_ASYNC_HOOK_REDUCE), the forward prefetch
+  (HALO_FSDP_FORWARD_PREFETCH) and the memoized gradient sweep (HALO_MEMO_GRAD_SWEEP); three start-up cuts (the eval
+  split and generation pass a run without an evaluation never fires, the generation callback imported at its build
+  site, and the default map worker count fitted to the rows, 8 on this row: the launch's maps run on 8 workers with no
+  HALO_DATASET_NUM_PROC on the command); and the data stack. The prepared read-back and the generation prompt fold are
+  not in this head. The five step switches (HALO_FUSED_FP32_ADAMW, HALO_BF16_REMAINDER_MASTER, HALO_ASYNC_HOOK_REDUCE,
+  HALO_FSDP_FORWARD_PREFETCH, HALO_MEMO_GRAD_SWEEP) are code defaults of this branch, each set to 0 restoring the stock
+  path, and so is the native RMSNorm (HALO_MISTRAL_NATIVE_RMSNORM, =0 restores Liger), so six switches are on by default
+  and the run command above reaches them with no variable; the base, which reads none of them, runs the same command
+  unchanged.
   None of the commits touches the hashed kit, so this tree hashes all 74 kit
   entries as 12fac07e1 does and a rerun of this branch reads kit_modified false where the entry run's own record still
   says true. The base_commit is the competition commit 12fac07e1; its 74 commits over db5cca3f2 change no kit file, so
@@ -227,37 +233,40 @@ notes: >-     # free form: anything else the judges should know
   launch, the one time FP8 download and the one time bf16 conversion are out of it (statements S0018 and S0019). The
   row loads the bf16 copy of the release, converted once from the FP8 download, so run.minutes counts one launch of
   the test and not that conversion.
-  Section 3 still reports the entry commit's pair, the only recorded kit pair, because this head has no pair yet. One
-  B300 job measured the stack, and it is not a kit pair: run 20261205-092735-mistral-b300-job2-b300, three launches of
-  compare.py measure at 6144x8, the previous head twice and the stack once, one launch each. The median step over steps
-  6 to 100 was 0.6106 s for the stack against 0.7487 s and 0.7543 s for the two previous-head launches, and the peak
-  allocated memory 206.19 against 233.18 and 233.19 GiB. That stack launch also ran the native RMSNorm, which this head
-  keeps on by default although it is the one lever that is not bit equal to the stock forward (that launch's step 1
-  loss was -0.11510 against -0.11589 for both previous-head launches); B300 job 20261205-135656-mistral-b300-job2-b300
-  measured it on the r4 head, one launch a side, at a median step of 0.6171 s against 0.7194 s (1.166x),
-  HALO_MISTRAL_NATIVE_RMSNORM=0 restoring Liger. This head's own pair is one Nebius launch each (2026-12-07, one 8x B300 node, kit compare.py measure at 6144x8,
-  base 12fac07e1 and this head's code, LF worktrees, same data sha and batch digests): 1.8391 against 14.6368
-  samples/s/GPU, 7.96x, step 0.547 s, step 1 loss -0.115095 against -0.115518, peak allocated 206.20 against 240.77 GiB;
-  with HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131 (7.35x). loss_mean (mean of steps 2 to 100) sits
-  -0.000493 from the base's -0.152480, 65 percent of the 0.005 floor of 0.000762, one launch each; the kit needs
-  3 launches a side, so that check has no kit verdict yet. The 3 repeat block of this head against the base, which
-  gives the result block: TODO, not run yet.
-  This head also carries the shared compiled encoder core (the ins1d kernel stack and the single-call native Arrow
-  encode, not only the Tekken grammar), the compiled packer and the native Parquet decode, as this entry's own claims
-  for the tokenization and data processing rows.
+  Section 3 reports the entry commit's pair, the only recorded kit pair (kit_modified true in its record: the archived
+  head's files had CRLF line ends against the base export's LF in 71 of 74 kit entries), because this head has no pair
+  yet and never ran on a GPU. Its nearest read is one launch each on one Nebius 8x B300 node (2026-12-07, kit
+  compare.py measure at 6144x8, Linux worktrees with identical kit files, same data sha and batch digests) of the earlier
+  head r11, base 12fac07e1: 1.8391 against 14.6368 samples/s/GPU, 7.96x, step 0.547 s, step 1 loss -0.115095 against
+  -0.115518, peak allocated 206.20 against 240.77 GiB. With HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131
+  (7.35x), so the native norm is worth 1.083x there. loss_mean (mean of steps 2 to 100) sits -0.000493 from the base's
+  -0.152480, 65 percent of the floor of 0.000762, one launch each; the kit needs 3 launches a side, so that check has no
+  kit verdict, and P(pass) at 3 launches a side is about 0.95, an estimate by the kit's formula. r11's step path is this
+  head's except for three pieces this head cut as inert (estimated at 7 ms or less of r11's 547 ms step) and the start-up
+  cuts act before step 1, so this head's own pair is TODO, as is the 3 repeat block that gives the result block.
+  The Nebius node was plain AI Cloud GPU compute, not Token Factory: 61 minutes, $12.27, FP8 download and bf16
+  conversion included.
+  The data stack (the compiled Tekken byte-pair encoder core with its committed prebuilt library and loud rebuild, the
+  native packer, the native Parquet decoder, the map cache key slice) is shipped as extras for the tokenization and
+  data-processing rows (mistral-small-4-tokenization-cpu16, mistral-small-4-data-processing-cpu16), declared as CPU
+  side rows; the main row stays mistral-small-4-offline-grpo-ep8, and its launch does not call the encoder. The CPU
+  numbers on record, 27.2x tokenization (27.362 to 1.005 s) and 21.1x data processing (29.280 to 1.386 s), are container
+  reads of an earlier build of the stack (5 repeats a side on one host, not kit pairs), not of this head; this head's
+  own CPU row reads: TODO.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  Measured on B300 only, at the row's single point. The packed path needs FlashAttention 4 on a Mistral4 text tower
-  with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
-  under context parallelism, pipeline parallelism or an RDMA path. The eight dense forwards it replaces are why the
-  win is large at this batch layout and small when a batch holds few rows. The section 3 numbers are the entry
-  commit's, not this head's: they hold for the packed forward. This head has one launch each on one Nebius node (7.96x,
-  notes) and no 3 repeat kit block, so its own gain and the kit's loss_mean verdict for the native RMSNorm are open until
-  the block. The stack is measured by one launch with the native RMSNorm on, which this head now runs by default
-  (HALO_MISTRAL_NATIVE_RMSNORM=0 restores Liger; the norm measured 0.6171 s against 0.7194 s on r4 in run
-  20261205-135656-mistral-b300-job2-b300). The remainder master refuses expert LoRA, gradient accumulation
-  above 1 and any optimizer but AdamWBF16, and a model only resume from its bf16 half loses the remainder; the row
-  needs none of these, and HALO_BF16_REMAINDER_MASTER=0 restores the fp32 master. Some of what the run recorded is a range across repeats rather than a median, and load, tokenization
-  and the dataset build sit inside the time to the first step, both as conditions says.
+  Measured on B300 only, at the row's single point. This head never ran on a GPU: its nearest read is one launch each of
+  the earlier head r11 on one Nebius node (7.96x, notes), not a 3 repeat kit block, and the section 3 numbers are the
+  entry commit's. The native RMSNorm (on by default on the offline GRPO path, HALO_MISTRAL_NATIVE_RMSNORM=0 restores
+  Liger) is not bit equal to the stock forward and its loss_mean has no kit verdict: one point, one launch, B300 only.
+  The packed path needs FlashAttention 4 on a Mistral4 text tower with batch size above one, dropout off and a
+  supported RoPE, so the step stays stock on other families, at batch 1, under context parallelism, pipeline
+  parallelism or an RDMA path. The eight dense forwards it replaces are why the win is large at this batch layout and
+  small when a batch holds few rows. The remainder master refuses expert LoRA, gradient accumulation above 1 and any
+  optimizer but AdamWBF16, and a model only resume from its bf16 half loses the remainder; the row needs none of these,
+  and HALO_BF16_REMAINDER_MASTER=0 restores the fp32 master. The start-up cuts act before step 1 and the judged window
+  is steps 6 to 100; their effect on this head is not measured. The data stack is not in the main row's number. Some
+  of what the run recorded is a range across repeats rather than a median, and load, tokenization and the dataset
+  build sit inside the time to the first step, both as conditions says.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
