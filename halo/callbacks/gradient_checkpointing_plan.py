@@ -34,6 +34,7 @@ from halo.models.gradient_checkpointing_plan import (
     recompute_floor_index,
     reject_unplannable_run,
     resolve_policy,
+    scale_step_memory,
 )
 from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
@@ -95,6 +96,8 @@ class StepMemoryProbe:
         self._backward_peak: int | None = None
         self._recompute: list[int] = []
         self._layer_input = 0
+        self._tokens = 0
+        self._static = reader.allocated()
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
         for layer, checkpoint in self._checkpoint_funcs.items():
@@ -107,16 +110,16 @@ class StepMemoryProbe:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
         self._backward_peak = self._reader.peak()
 
-    def close(self) -> StepMemory | None:
+    def close(self, token_bound: int | None = None) -> StepMemory | None:
         """Restore the checkpoint functions; the step's reading, or None when no layer recomputed (nothing
-        checkpointed)."""
+        checkpointed). With ``token_bound``, the reading priced at that many tokens (:func:`scale_step_memory`)."""
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = checkpoint
         self._early_stop.__exit__(None, None, None)
         if not self._recompute:
             return None
         peak = self._reader.peak()
-        return StepMemory(
+        step = StepMemory(
             peak=peak,
             head_phase_peak=self._head_phase_peak,
             backward_peak=peak if self._backward_peak is None else self._backward_peak,
@@ -125,6 +128,7 @@ class StepMemoryProbe:
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
         )
+        return step if token_bound is None else scale_step_memory(step, self._static, self._tokens, token_bound)
 
     def _measuring(self, checkpoint: Callable) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
@@ -140,6 +144,7 @@ class StepMemoryProbe:
             self._in_backward_recompute = False
             if args and isinstance(args[0], torch.Tensor):
                 self._layer_input = args[0].untyped_storage().nbytes()
+                self._tokens = max(self._tokens, args[0].shape[:-1].numel())
             return function(*args, **kwargs)
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
@@ -293,11 +298,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         total_device_bytes: int,
         floor_index: int = 0,
         reader: MemoryReader = CUDA_MEMORY,
+        token_bound: int | None = None,
     ):
         self.context = context
         self.total_device_bytes = total_device_bytes
         self.floor_index = floor_index
         self.reader = reader
+        self.token_bound = token_bound
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
@@ -314,7 +321,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
             return
-        reading, self._probe = self._probe.close(), None
+        reading, self._probe = self._probe.close(self.token_bound), None
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
@@ -354,9 +361,11 @@ def build_gradient_checkpointing_plan_callback(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
+    token_bound: int | None = None,
 ) -> GradientCheckpointingPlanCallback:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
-    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ."""
+    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ.
+    ``token_bound`` (the most tokens a micro-batch of unpacked rows feeds the decoder) prices the measured step there."""
     if not torch.cuda.is_available():
         raise ValueError("gradient_checkpointing_plan: auto measures CUDA allocator readings and needs a GPU.")
     context = build_plan_context(
@@ -364,7 +373,7 @@ def build_gradient_checkpointing_plan_callback(
         model,
         parallelism_config,
         trainer_cls,
-        packed_rows=packed_rows,
+        packed_rows=packed_rows or token_bound is not None,
         multimodal_rows=multimodal_rows,
     )
     reject_unplannable_run(context)
@@ -384,4 +393,6 @@ def build_gradient_checkpointing_plan_callback(
         "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
-    return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+    return GradientCheckpointingPlanCallback(
+        context, total_device_bytes=total_device_bytes, floor_index=floor_index, token_bound=token_bound
+    )
