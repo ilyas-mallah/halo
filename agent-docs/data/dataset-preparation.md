@@ -77,11 +77,6 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-A single-process raw text bake can tokenize a plain Arrow string column in native threads. The
-worker count follows `num_proc`. The encoder discards empty rows and emits Arrow token lists in
-document order. Rows the encoder declines go through the stock tokenizer. Distributed runs keep the
-coordinated map and its shared cache.
-
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first

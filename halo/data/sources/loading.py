@@ -1,6 +1,5 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
-import contextlib
 import hashlib
 import os
 import pickle
@@ -19,7 +18,6 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
-from halo.data.sources.parquet_stream_cache import load_parquet_file
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -92,9 +90,6 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
-            if builder == "parquet" and os.path.isfile(key):  # one file; a selector of shards stays with the builder
-                with contextlib.suppress(OSError):  # a cache that cannot be written or read back: the builder loads
-                    return DatasetDict({"train": load_parquet_file(key)})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

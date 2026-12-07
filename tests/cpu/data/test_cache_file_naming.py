@@ -33,10 +33,7 @@ from halo.data.pipeline.map_cache_key import (
     function_cache_id,
     kwargs_fingerprint,
     map_cache_file_name,
-    serialized_text,
-    tokenizer_identity,
 )
-from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.pipeline.tree_rows import build_tree_row_processor
 from halo.data.tree_layout import serialize_tree
 from tests.common.models import QWEN3_0_6B
@@ -340,29 +337,6 @@ def test_tokenizer_content_sig_ignores_per_call_padding_and_truncation():
     assert kwargs_fingerprint({"tokenizer": tokenizer}) == kwargs_fingerprint(
         {"tokenizer": load_cached_tokenizer(QWEN3_0_6B)}
     ), "a used tokenizer keyed a different cache than a freshly loaded one"
-
-
-def test_a_passed_serialization_keys_as_reading_it():
-    """``tokenize_dataset`` serializes once and hands the text to the map key: the key must not move."""
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-    assert tokenizer_identity(tokenizer, serialized_text(tokenizer)) == tokenizer_identity(tokenizer)
-
-
-def test_a_wrapped_text_map_keys_by_its_flags(monkeypatch):
-    """A map callable that captures the text map's ``process`` is keyed by the flags that process captured."""
-    monkeypatch.setenv("HALO_NATIVE_BPE_LIBRARY", "0")
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-
-    def key(**flags):
-        process = build_text_batch_processor(tokenizer, **{"max_length": 64, **flags})
-
-        def run(batch):
-            return process(batch)
-
-        return _closure_fingerprint(run)
-
-    keys = [key(), key(append_eos=False), key(max_length=32), key(truncate=False), key(with_mask=False)]
-    assert len(set(keys)) == len(keys) and key() == keys[0]
 
 
 def test_a_function_that_captures_itself_keys_once():

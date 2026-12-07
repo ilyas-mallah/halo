@@ -81,14 +81,6 @@ the default.
 - **Dataset map and packing workers:** `HALO_DATASET_NUM_PROC` overrides the default (three
   quarters of the CPUs the process may use, at most 64; all but two in
   `prepare_dataset.py`), for example on a memory-tight host.
-- **Compiled raw text map:** the byte level BPE encoder builds with the system C compiler
-  into the launch's temp directory (`TMPDIR`), or into an absolute `HALO_SCRATCH` when one is set, or run the stock way
-  with one `WARNING` line. Each launch builds for itself unless you share a `HALO_SCRATCH` on purpose:
-  `python -m halo.data.pipeline.native_bpe REPO@REVISION` is an optional tool that fills one ahead of a run.
-  `HALO_NATIVE_BPE_LIBRARY=0` turns the encoder off. A bake in one process also packs its rows with a small
-  compiled packer built the same way; `HALO_NATIVE_PACK_LIBRARY=0` turns that off.
-- **Packed artifact write:** a packed text bake writes its Arrow file from the pack workers themselves, with no
-  cache files to join and no copy by `save_to_disk`. `HALO_DIRECT_ARTIFACT=0` packs and saves the stock way.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
