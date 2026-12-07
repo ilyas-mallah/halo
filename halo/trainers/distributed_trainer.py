@@ -22,7 +22,6 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, finalize_expert_placement
 from halo.distributed.expert_parallel.placement import (
     ENV_RECOMPUTE_EXPERT_ACT,
-    placement_fit,
     placement_memory_plan,
     plan_has_room,
     recompute_auto_margin_bytes,
@@ -742,7 +741,7 @@ class DistributedTrainerMixin(
             max(0, total - free - torch.cuda.memory_reserved(device)),
             4 * bank,
             fused_head=fused_loss_applied(self.model.config),
-            lpt=placement_fit() == "lpt",
+            lpt=True,
             recompute=bool(layers) and all(_recomputes_expert_act(layer) for layer in layers),
             held_bytes=sum(_quack_saved_bytes(layer) for layer in layers),
         )
@@ -756,13 +755,12 @@ class DistributedTrainerMixin(
             ep_config, layers, plan, engage
         )
         logger.info(
-            "RANK %d: expert placement %s (local admitted=%s, predicted device peak=%s bytes, limit=%s bytes, fit=%s)",
+            "RANK %d: expert placement %s (local admitted=%s, predicted device peak=%s bytes, limit=%s bytes, fit=lpt)",
             get_global_rank(),
             "enabled" if engage else "refused",
             local_ok,
             predicted or None,
             limit or None,
-            placement_fit(),
         )
         if get_global_rank() == 0:
             logger.warning(

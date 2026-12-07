@@ -5,7 +5,7 @@ shape and dtype with finite values, and the placement fit stays a permutation on
 import pytest
 import torch
 
-from halo.distributed.expert_parallel.placement import place_greedily
+from halo.distributed.expert_parallel.placement import place_lpt
 from tests.common.ep_reference import dispatched_receive_counts
 from tests.common.grouped_gemm_layers import gemm_layer
 
@@ -36,7 +36,7 @@ def test_the_expert_compute_of_a_short_receive_is_finite_in_shape_and_dtype(layo
 @pytest.mark.parametrize("num_experts, ep_size", ((32, 8), (4, 2)))
 def test_the_placement_fit_on_zero_loads_is_a_permutation(num_experts, ep_size):
     """``finalize_expert_placement`` skips an all-zero histogram; the fit itself must not break on one either."""
-    assert sorted(place_greedily([0.0] * num_experts, ep_size)) == list(range(num_experts))
+    assert sorted(place_lpt([0.0] * num_experts, ep_size)) == list(range(num_experts))
 
 
 if __name__ == "__main__":

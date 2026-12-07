@@ -6,7 +6,7 @@ passes the run line's env to both sides and the base commit ignores it.
 
 Every row is read when the code runs, so a value is set on the run line. The manifest run line sets only the placement window:
 `HALO_EP_PLACEMENT_WARMUP=4 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2`.
-A control arm turns one default off, for example `HALO_EP_PLACEMENT_FIT=greedy` or `HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0`.
+A control arm turns one default off, for example `HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0`.
 Each variable's row in the [configuration reference](../reference/configuration-reference.md) is the catalogue entry.
 
 ## Switches
@@ -14,7 +14,6 @@ Each variable's row in the [configuration reference](../reference/configuration-
 | Env | Values | Default | Lever | What an arm sets |
 | --- | --- | --- | --- | --- |
 | `HALO_EP_PLACEMENT_WARMUP` | `0` or a step count | `0` (off) | expert placement, shipped in the head | `4` on every placement arm, the manifest run line |
-| `HALO_EP_PLACEMENT_FIT` | `greedy`, `lpt` | `lpt` | LPT with the rank load carried across layers | `greedy` for the control |
 | `HALO_EP_RECOMPUTE_EXPERT_ACT` | `auto`, `0`, `1` | `auto` (on at the placement step where the gate needs the credit, off elsewhere) | GLU plus down projection as one autograd Function, saves the two GLU halves | `1` or `0` for a control |
 | `HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB` | float, GiB | `5` | the room `auto` asks of the gate before it leaves the recompute off | `0` for the literal refusal rule |
 | `HALO_LOSS_ROWS_GATHER` | `auto`, `0`, `1` | `auto` (the shipped gather, now logged on rank 0) | supervised rows gather before the fused head | `0` for the no gather diagnostic arm, `1` to raise where the gather cannot apply |
@@ -26,7 +25,7 @@ Each variable's row in the [configuration reference](../reference/configuration-
 
 Notes on the rows.
 
-- Gate credits: the gate's line subtracts 0.51 GiB per 1,024 tokens a rank when the fit is `lpt` and 0.405 when the recompute is on, 80 percent of the 8192x2 measurements (93.6, 83.4 and 75.3 GiB peak allocated, Modal pair `20261205-062834-gptoss-lab-pair`). A refusal keeps the stock layout and no recompute.
+- Gate credits: the gate's line subtracts 0.51 GiB per 1,024 tokens a rank for the LPT table and 0.405 when the recompute is on, 80 percent of the 8192x2 measurements (93.6, 83.4 and 75.3 GiB peak allocated, Modal pair `20261205-062834-gptoss-lab-pair`). A refusal keeps the stock layout and no recompute.
 - `HALO_EP_RECOMPUTE_EXPERT_ACT=auto` needs `HALO_EP_PLACEMENT_WARMUP` above 0: the decision is made at the placement step, rank 0 logs it at WARNING with the reason, and the layers warm their expert kernels again through the new path.
 - Hopper AdamW: `(9, 0)` is in the capability set and the lift is on. A many tensor launch that raises logs a warning and steps single from then on.
 - The layer graph decision function comes from `gptoss-host-bound`.

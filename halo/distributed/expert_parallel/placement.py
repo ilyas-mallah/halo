@@ -11,9 +11,6 @@ import torch.distributed as dist
 
 # Number of warm-up steps whose routing loads are gathered to fit a per layer table; 0 keeps the contiguous layout.
 ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
-# Which fit lays the table: "lpt" (default, ``place_lpt`` with the rank load carried through the layers) or "greedy" (the
-# per layer ``place_greedily`` the earlier head shipped), so one tree runs both arms of an A/B.
-ENV_FIT = "HALO_EP_PLACEMENT_FIT"
 # ``HALO_EP_RECOMPUTE_EXPERT_ACT``: "auto" (default) turns the expert activation recompute on at the placement step only
 # where the gate would otherwise refuse or hold a thin margin, "1" always, "0" never.
 ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
@@ -131,39 +128,11 @@ def recompute_expert_act_mode() -> str:
     return "auto"
 
 
-def placement_fit() -> str:
-    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``lpt`` unless it says ``greedy``."""
-    fit = os.environ.get(ENV_FIT, "lpt").strip().lower()
-    if fit not in ("lpt", "greedy"):
-        raise ValueError(f"{ENV_FIT} must be 'lpt' or 'greedy', got {fit!r}")
-    return fit
-
-
 def rank_loads(row: Sequence[int], loads: Sequence[float], ep_size: int) -> list[float]:
     """Each rank's summed load under ``row`` (``slot -> expert``): the pairs it computes in a layer, and what its
     saved activations of that layer scale with."""
     per = len(row) // ep_size
     return [sum(loads[expert] for expert in row[rank * per : (rank + 1) * per]) for rank in range(ep_size)]
-
-
-def place_greedily(loads: Sequence[float], ep_size: int) -> tuple[int, ...]:
-    """``slot -> original expert id``: the busiest expert goes to the lightest rank, one expert a rank each round so
-    every rank stays within one of the others, and a rank's experts keep their original id order inside its block of
-    slots. The contiguous layout is the same loads split into blocks of id, so both busiest-over-mean figures come off
-    one measurement. ``loads`` is one nonnegative per expert."""
-    num_experts = len(loads)
-    if num_experts % ep_size != 0:
-        raise ValueError(f"expert count ({num_experts}) must divide by ep_size ({ep_size})")
-    per = num_experts // ep_size
-    held, carried = [[] for _ in range(ep_size)], [0.0] * ep_size
-    todo = sorted(range(num_experts), key=loads.__getitem__, reverse=True)
-    while todo:
-        for rank in sorted(range(ep_size), key=carried.__getitem__):
-            if len(held[rank]) < per and todo:
-                expert = todo.pop(0)
-                held[rank].append(expert)
-                carried[rank] += loads[expert]
-    return tuple(expert for rank in held for expert in sorted(rank))
 
 
 def place_lpt(loads: Sequence[float], ep_size: int, carried: Sequence[float] | None = None) -> tuple[int, ...]:

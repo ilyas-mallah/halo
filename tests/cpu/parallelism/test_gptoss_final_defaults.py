@@ -13,12 +13,9 @@ from halo.distributed.expert_parallel import placement as placement_module
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from halo.distributed.expert_parallel.placement import (
-    ENV_FIT,
     ENV_RECOMPUTE_AUTO_MARGIN,
     ENV_RECOMPUTE_EXPERT_ACT,
-    place_greedily,
     place_lpt,
-    placement_fit,
     placement_memory_plan,
     plan_has_room,
     rank_loads,
@@ -37,7 +34,6 @@ OUTSIDE = 4_061_265_920
 LIMIT = TOTAL * 95 // 100
 
 ENV_NAMES = (
-    ENV_FIT,
     ROWS_GATHER_ENV,
     ENV_RECOMPUTE_EXPERT_ACT,
     ENV_RECOMPUTE_AUTO_MARGIN,
@@ -57,7 +53,6 @@ def _plan(width, rows, *, lpt, recompute):
 
 
 def test_every_switch_reads_the_final_default_when_unset():
-    assert placement_fit() == "lpt"
     assert recompute_expert_act_mode() == "auto"
     assert rows_gather_mode() == "auto"
     assert recompute_auto_margin_bytes() == 5 * GIB
@@ -83,8 +78,6 @@ def test_an_unknown_recompute_value_warns_once_and_reads_auto(monkeypatch, caplo
 
 
 def test_each_default_has_its_control_one_env_away(monkeypatch):
-    monkeypatch.setenv(ENV_FIT, "greedy")
-    assert placement_fit() == "greedy"
     monkeypatch.setenv(ENV_RECOMPUTE_AUTO_MARGIN, "0")
     assert recompute_auto_margin_bytes() == 0
 
@@ -287,12 +280,6 @@ def test_finalize_with_no_env_fits_lpt_with_the_load_carried_through_the_layers(
         expected.append(row)
         carried = [a + b for a, b in zip(carried, rank_loads(row, c, 8), strict=True)]
     assert _fit(monkeypatch, counts) == expected
-
-
-def test_finalize_with_the_greedy_control_places_each_layer_alone(monkeypatch):
-    monkeypatch.setenv(ENV_FIT, "greedy")
-    counts = _counts()
-    assert _fit(monkeypatch, counts) == [place_greedily(c, 8) for c in counts]
 
 
 if __name__ == "__main__":
