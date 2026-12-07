@@ -3,6 +3,9 @@
 Every failure of a wrong FSDP2 policy shows up as drift, so a per-path copy would hide a fix landing on one path."""
 
 import contextlib
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -280,3 +283,12 @@ def test_neither_entry_point_wraps_a_single_rank_dp_group():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(None, 2), ("4", 4), ("0", 2)])
+def test_layers_per_unit_reads_its_env_var_and_keeps_two_by_default(raw, expected):
+    env = {k: v for k, v in os.environ.items() if k != "HALO_FSDP_LAYERS_PER_UNIT"}
+    env.update({} if raw is None else {"HALO_FSDP_LAYERS_PER_UNIT": raw})
+    code = "from halo.distributed import fsdp; print(fsdp.LAYERS_PER_UNIT)"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert int(out.stdout.split()[-1]) == expected
