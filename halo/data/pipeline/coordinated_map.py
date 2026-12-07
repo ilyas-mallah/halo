@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -37,6 +38,7 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
+from halo.data.pipeline.native_pack import pack_dataset
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -44,7 +46,12 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_local_world_size,
+    is_local_main_process,
+    launcher_global_world_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,25 +148,75 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
         )
 
 
+# Callables of running multi-worker operations by cache key. A forked worker inherits its own copy-on-write view of the
+# callable, so the tokenizer or processor it holds is neither pickled nor rebuilt per task.
+_inherited_callables: dict[str, Callable] = {}
+
+
+def _fetch_inherited_callable(cache_key: str) -> Callable:
+    """The callable a forked worker inherited. A worker that is not a fork of the process which registered it holds
+    none, and says so: bare, a miss would reach the parent as an operation whose subprocess died."""
+    try:
+        return _inherited_callables[cache_key]
+    except KeyError:
+        raise RuntimeError(
+            f"The map worker for {cache_key} found no inherited callable: it is not a forked worker of the process "
+            f"that ran the operation. Run under a fork start method, or map in one process with HALO_DATASET_NUM_PROC=1."
+        ) from None
+
+
+def _pool_children_forked() -> bool | None:
+    """Whether the pool's live children were forked from this process: a child's class is its start method. ``None``
+    while no child is up, which leaves the start method's own answer standing."""
+    classes = {type(child) for child in multiprocess.active_children()}  # type: ignore[attr-defined]
+    if not classes:
+        return None
+    return all(issubclass(kind, multiprocess.context.ForkProcess) for kind in classes)
+
+
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
+    """The bare callable a :class:`_WorkerCallable` pickled; ``cache_key`` only enters the fingerprint."""
     return ForkingPickler.loads(payload)
 
 
-class _PickledOnceCallable:
-    """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+class _WorkerCallable:
+    """A multi-worker map callable that reaches its workers without the per-task pickle ``datasets`` takes, about a
+    second each for a captured tokenizer: inside its ``with`` block forked workers inherit it, any other pool gets one.
+    ``cache_key`` rides along so the fingerprint ``datasets`` takes changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
         self._payload: bytes | None = None
+        try:
+            self._inherited = os.name == "posix" and multiprocess.get_start_method() == "fork"  # type: ignore[attr-defined]
+        except (RuntimeError, ValueError):  # a context that names no start method yet
+            self._inherited = False
+        self._children_forked: bool | None = None
+
+    def _inherits(self) -> bool:
+        """Whether this task's worker can fetch the callable instead of unpickling it: the start method said fork and
+        the pool's live children were in fact forked."""
+        if not self._inherited:
+            return False
+        if self._children_forked is None:
+            self._children_forked = _pool_children_forked()
+        return self._children_forked is not False
+
+    def __enter__(self) -> "_WorkerCallable":
+        if self._inherited:
+            _inherited_callables[self._cache_key] = self._fn
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        _inherited_callables.pop(self._cache_key, None)
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
+        if self._inherits():
+            return _fetch_inherited_callable, (self._cache_key,)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
             self._payload = bytes(ForkingPickler.dumps(self._fn))
@@ -309,23 +366,28 @@ def _cached_map_or_filter(
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
-        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
-
-    source = dataset if decode_images else _with_undecoded_images(dataset)
-    if json_typed:
-        work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
+        worker_fn = _WorkerCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
     else:
-        if json_pinned:
-            fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
-        work = _operation_work(operation, source, fn, desc, op_kwargs)
+        worker_fn = contextlib.nullcontext(fn)
 
-    return coordinated_dataset_operation(
-        work,
-        dataset=dataset,
-        operation_name=operation_name,
-        num_proc=num_proc,
-        cache_file_name=cache_file_name,
-    )
+    # No path below needs the once-pickled callable: a worker that cannot inherit it (a pool not forked from this
+    # process) gets it anyway, as ``_WorkerCallable.__reduce__`` falls back to the once-pickled payload.
+    source = dataset if decode_images else _with_undecoded_images(dataset)
+    with worker_fn as fn:
+        if json_typed:
+            work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
+        else:
+            if json_pinned:
+                fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
+            work = _operation_work(operation, source, fn, desc, op_kwargs)
+
+        return coordinated_dataset_operation(
+            work,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
 
 
 def coordinated_map(
@@ -414,6 +476,8 @@ def coordinated_dataset_operation(
     else:
         operation_kwargs["cache_file_name"] = os.path.join(cache_dir, cache_file_name)
 
+    # Idle Arrow arena pages the load left would make the map pool's fork copy memory it never touches.
+    pa.default_memory_pool().release_unused()
     result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
 
     # HF's _fingerprint/cache_files diverge between writer and loader ranks, so stamp a rank-stable key.
@@ -452,14 +516,15 @@ def scratch_dataset_maps(staging_dir: str):
 
 
 def coordinated_dataset_transform(
-    dataset: Dataset,
-    transform: Callable[[], Dataset],
+    dataset: Dataset | DatasetDict,
+    transform: Callable[[], Dataset | DatasetDict],
     operation_name: str,
     cache_key_extras: dict,
-) -> Dataset:
+) -> Dataset | DatasetDict:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
-    fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
-    load rank alone, so it issues no collective."""
+    fingerprints; a row pipeline's whole prep) once per filesystem scope, publishing it for other ranks and later
+    runs, which then read the prepared copy back instead of remapping. ``transform`` runs on the load rank alone, so
+    it issues no collective: map plainly inside it, which stages into the publication's own scratch directory."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
         ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
@@ -470,7 +535,7 @@ def coordinated_dataset_transform(
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
             transform().save_to_disk(tmp_path)
 
-    def publish_and_load() -> Dataset:
+    def publish_and_load() -> Dataset | DatasetDict:
         publish_cached_download(
             target,
             f"{target}.lock",
@@ -482,7 +547,11 @@ def coordinated_dataset_transform(
         return load_from_disk(target)
 
     result = run_load_rank_first(publish_and_load, operation_name)
-    stamp_cache_key(result, os.path.basename(target))
+    if isinstance(result, DatasetDict):
+        for split, split_ds in result.items():
+            stamp_cache_key(split_ds, f"{os.path.basename(target)}|{split}")
+    else:
+        stamp_cache_key(result, os.path.basename(target))
     return result
 
 
@@ -544,26 +613,50 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    # One process packs its rows in memory: no ranks to hand a cache file to, and no pool to fork.
+    in_process = (
+        pack_dataset(documents, seq_length, strategy, _PACK_BATCH_ROWS, num_proc)
+        if launcher_global_world_size() == 1
+        else None
+    )
+    if in_process is not None:
+        stamp_cache_key(in_process, cache_file_name)
+        return _restore_source_format(in_process, documents)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+    worker_pack = (
+        _WorkerCallable(pack, None, cache_file_name) if _maps_in_workers(num_proc) else contextlib.nullcontext(pack)
+    )
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
         return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+            worker_pack_fn,
+            batched=True,
+            batch_size=1,
+            remove_columns=["batch_start"],
+            desc=operation_name,
+            **operation_kwargs,
         )
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
-    # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
+    with worker_pack as worker_pack_fn:
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
+    return _restore_source_format(packed, documents)
+
+
+def _restore_source_format(packed: Dataset, documents: Dataset) -> Dataset:
+    """TRL's own restore: the input's format, its format columns joined by the ones the packer added."""
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
     return packed.with_format(

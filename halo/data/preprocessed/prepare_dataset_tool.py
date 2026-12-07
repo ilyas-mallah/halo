@@ -2,11 +2,15 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import gc
 import hashlib
+import json
 import logging
 import os
 import shutil
 import sys
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -20,6 +24,8 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.native_bpe import build_ahead, lazy_tokenizer_object
+from halo.data.preprocessed.input_overlap import input_overlap
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -27,6 +33,7 @@ from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.env import env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
@@ -58,6 +65,9 @@ class PrepareDatasetArguments:
         },
     )
 
+    def __post_init__(self):
+        input_overlap.declare(self.input)
+
 
 def bake_num_proc() -> int:
     """``HALO_DATASET_NUM_PROC``, else every CPU but :data:`_BAKE_RESERVED_CPUS`: the tool runs alone on its host, so
@@ -81,10 +91,89 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _tokenizer_load_kwargs(model_name_or_path: str, trust_remote_code: bool) -> dict:
+    """``AutoTokenizer.from_pretrained``'s keywords, with the legacy added-token read of ``tokenizer.json`` skipped.
+
+    A saved ``tokenizer_config.json`` that carries no ``added_tokens_decoder`` sends ``from_pretrained`` down a branch
+    that parses the whole ``tokenizer.json`` in Python only to rebuild that map: 0.22 s of Mistral's 17 MB, and 0.3 s
+    of Gemma 4's 32 MB, on top of the Rust load of the same file. The fast backend built from that file already holds
+    those tokens, so the empty map the branch would have filled leaves every id, the vocabulary, the special tokens and
+    the backend's serialization unchanged. A config that does carry the map is passed nothing: its tokens are not the
+    ones the file alone would give.
+    """
+    kwargs = {"trust_remote_code": trust_remote_code}
+    saved_config = os.path.join(model_name_or_path, "tokenizer_config.json")
+    if os.path.isfile(os.path.join(model_name_or_path, "tokenizer.json")) and os.path.isfile(saved_config):
+        with open(saved_config, encoding="utf-8") as handle:
+            if not json.load(handle).get("added_tokens_decoder"):
+                kwargs["added_tokens_decoder"] = {}
+    return kwargs
+
+
+class _CollectorHold:
+    """The loads that hold the cyclic collector off. The first to enter records whether it ran and the last to leave
+    restores that, so overlapping or nested loads never re-enable it under one another."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._holds = 0
+        self._was_enabled = False
+        self._failed = False
+
+    def enter(self) -> None:
+        with self._lock:
+            if not self._holds:
+                self._was_enabled, self._failed = gc.isenabled(), False
+                gc.disable()
+            self._holds += 1
+
+    def leave(self, failed: bool) -> None:
+        """The last load out restores the collector, and freezes the heap when no load in the hold failed."""
+        with self._lock:
+            self._holds -= 1
+            self._failed |= failed
+            if self._holds:
+                return
+            if not self._failed and env_flag("HALO_TOK_GC_FREEZE", True):
+                gc.collect(0)  # every object built under the hold is young: its garbage cycles go before the freeze
+                gc.freeze()
+            if self._was_enabled:
+                gc.enable()
+
+
+_collector = _CollectorHold()
+
+
+@contextlib.contextmanager
+def _collector_paused() -> Iterator[None]:
+    """Holds off the cyclic collector while a tokenizer builds its vocabulary, an acyclic graph of up to a few hundred
+    thousand objects it would otherwise walk again at each young collection (about 1 s of Gemma 4's load). When the
+    last overlapping load succeeds, one young collection frees the garbage cycles and the heap is frozen, so later
+    collections here and in the forked workers skip the vocabulary; ``HALO_TOK_GC_FREEZE=0`` pauses without freezing."""
+    _collector.enter()
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        _collector.leave(failed)
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
-    apply_tokenizer_overrides(tokenizer, config)
+    if config.mode == "text":  # overlap the library build and the encoder tables with loading the tokenizer
+        build_ahead(config.model_name_or_path)
+    input_overlap.start()  # a local Parquet input decodes in a child while the tokenizer parses
+    kwargs = _tokenizer_load_kwargs(config.model_name_or_path, config.trust_remote_code)
+    try:
+        with _collector_paused():
+            if config.mode == "text" and (lazy := lazy_tokenizer_object(config.model_name_or_path)) is not None:
+                kwargs["tokenizer_object"] = lazy  # a header read at once; the vocabulary loads only if asked
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **kwargs)
+        apply_tokenizer_overrides(tokenizer, config)
+    except BaseException:
+        input_overlap.join()
+        raise
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -111,6 +200,7 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
+    input_overlap.join()
     dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):

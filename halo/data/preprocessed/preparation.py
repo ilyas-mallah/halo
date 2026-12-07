@@ -8,6 +8,7 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
+from halo.data.pipeline import direct_artifact
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
@@ -15,6 +16,7 @@ from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tok
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.runtime.ranks import launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -118,19 +120,52 @@ def _resolve_baked_splits(dataset: Dataset | DatasetDict) -> tuple[Dataset | Non
     return dataset.get("train"), dataset[test_source] if test_source else None
 
 
+def _writes_directly(splits: dict[str, Dataset | None], config: PreprocessingConfig, output_dir: str | None) -> bool:
+    """One process packing a lone text split into an unsharded artifact: its windows write the stream themselves."""
+    return (
+        output_dir is not None
+        and direct_artifact.enabled()
+        and config.pack_sequences
+        and not config.is_vlm
+        and config.num_shards == 1
+        and launcher_global_world_size() == 1
+        and [split for split, data in splits.items() if data is not None] == ["train"]
+    )
+
+
 def _tokenize_splits(
     splits: dict[str, Dataset | None],
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
-) -> dict[str, Dataset]:
+    direct_output_dir: str | None = None,
+) -> tuple[dict[str, Dataset], bool]:
+    """``(splits, written)``: the tokenized, packed splits, and whether ``direct_output_dir`` already holds them."""
     tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
     tokenized = {}
+    written = False
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        # A text bake that packs with bfd cuts each document at max_length ids, so its encoder may stop there; the tokenize
+        # stage on its own (tokenize_dataset called directly) keeps every id.
+        options = {} if config.is_vlm else {"stop_at_max_length": config.pack_sequences}
+        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids, **options)
         if config.pack_sequences:
+            if direct_output_dir is not None:
+                try:
+                    tokenized[split] = direct_artifact.pack_into_artifact(
+                        rows,
+                        direct_output_dir,
+                        seq_length=config.max_length,
+                        strategy=config.packing_strategy,
+                        split=split,
+                        num_proc=resolve_map_num_proc(config.num_proc),
+                    )
+                    written = True
+                    continue
+                except direct_artifact.DirectArtifactRefused as refusal:
+                    logger.warning(f"Packing {split} the stock way: {refusal}")
             rows = coordinated_pack(
                 rows,
                 seq_length=config.max_length,
@@ -139,7 +174,7 @@ def _tokenize_splits(
                 num_proc=resolve_map_num_proc(config.num_proc),
             )
         tokenized[split] = rows
-    return tokenized
+    return tokenized, written
 
 
 def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig) -> bool:
@@ -161,12 +196,19 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
 
 
 def _write_artifact(
-    splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
+    splits: dict[str, Dataset],
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
+    written: bool = False,
 ) -> dict[str, ShardIndex] | None:
-    """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices."""
+    """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices.
+    Splits ``written`` already stand in ``output_dir``."""
     os.makedirs(output_dir, exist_ok=True)
     shard_indices = None
-    if config.num_shards > 1:
+    if written:
+        pass
+    elif config.num_shards > 1:
         # Test shards like train: a rank with no eval shard would hang gather_for_metrics.
         shard_indices = {}
         for split, split_data in splits.items():
@@ -208,7 +250,10 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    direct = _writes_directly(splits, config, output_dir)
+    tokenized, written = _tokenize_splits(
+        splits, tokenizer_or_processor, config, eos_token_ids, output_dir if direct else None
+    )
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),
@@ -233,7 +278,7 @@ def preprocess_dataset(
     )
     result = {**tokenized, "metadata": metadata}
     if output_dir is not None:
-        shard_indices = _write_artifact(tokenized, metadata, config, output_dir)
+        shard_indices = _write_artifact(tokenized, metadata, config, output_dir, written)
         if shard_indices is not None:
             result["shard_indices"] = shard_indices
     return result
