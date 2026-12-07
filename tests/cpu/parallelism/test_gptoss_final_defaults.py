@@ -1,5 +1,5 @@
 """The final gpt-oss head runs the measured winners with no env set: LPT placement, the gate priced with their credits,
-the expert activation recompute decided by the gate, the Hopper AdamW lift on, the layout selector off. Every default is
+the expert activation recompute decided by the gate, the Hopper AdamW lift on. Every default is
 still one env away from its control, and the gate table at the kit's points is pinned here."""
 
 import random
@@ -11,7 +11,6 @@ import torch
 
 from halo.distributed.expert_parallel import placement as placement_module
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.expert_parallel.layout_select import ENV_LAYOUT, requested_layout
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from halo.distributed.expert_parallel.placement import (
     ENV_FIT,
@@ -39,7 +38,6 @@ LIMIT = TOTAL * 95 // 100
 
 ENV_NAMES = (
     ENV_FIT,
-    ENV_LAYOUT,
     ROWS_GATHER_ENV,
     ENV_RECOMPUTE_EXPERT_ACT,
     ENV_RECOMPUTE_AUTO_MARGIN,
@@ -61,7 +59,6 @@ def _plan(width, rows, *, lpt, recompute):
 def test_every_switch_reads_the_final_default_when_unset():
     assert placement_fit() == "lpt"
     assert recompute_expert_act_mode() == "auto"
-    assert requested_layout() == "ep8"
     assert rows_gather_mode() == "auto"
     assert recompute_auto_margin_bytes() == 5 * GIB
     assert placement_module.placement_warmup_steps() == 0
@@ -88,8 +85,6 @@ def test_an_unknown_recompute_value_warns_once_and_reads_auto(monkeypatch, caplo
 def test_each_default_has_its_control_one_env_away(monkeypatch):
     monkeypatch.setenv(ENV_FIT, "greedy")
     assert placement_fit() == "greedy"
-    monkeypatch.setenv(ENV_LAYOUT, "ep1z3")
-    assert requested_layout() == "ep1z3"
     monkeypatch.setenv(ENV_RECOMPUTE_AUTO_MARGIN, "0")
     assert recompute_auto_margin_bytes() == 0
 

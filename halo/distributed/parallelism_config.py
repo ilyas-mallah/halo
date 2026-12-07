@@ -62,9 +62,6 @@ class ParallelismConfig:
 
     max_concurrent_loading: int | None = None  # per node; None = half the node width capped at 4, 0 = all
     ep_lazy_loading: bool = True  # every EP path; TP-only MoE ignores it, PP always loads stage-lazily
-    ep1_lazy_load: bool = (
-        False  # set by the layout selector: an ep1 run reads the checkpoint through the lazy EP loader
-    )
     frozen_quantized_experts: bool = False  # the release's NVFP4/MXFP8 experts as a frozen base under LoRA
     ep_buffer_backend: EPBufferBackend = "auto"  # "auto" == "elastic" (DeepEP V2); "legacy" = V1 CUDA-IPC
 

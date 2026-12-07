@@ -163,7 +163,6 @@ def init_training_script(
         expert_lora=split_expert_lora_targets(model_config) if split_expert_lora else None,
         supports_init_from_scratch=supports_init_from_scratch,
         row_sources=row_sources,
-        model_config=model_config,
     )
 
     # Before the resume resolves, the run reads its weights from the base.
