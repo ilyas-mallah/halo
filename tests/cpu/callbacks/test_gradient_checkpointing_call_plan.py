@@ -191,7 +191,7 @@ def test_the_16384x1_plan_arms_numbers_keep_11_to_12_of_48_calls_unchecked():
     step = _plan_arms_16384x1_step()
     total_device_bytes = round(140.4 * 2**30)
     assert gradient_checkpointing_plan.CALL_LADDER_STEPS == 48
-    assert gradient_checkpointing_plan.DENSE_BUDGET_FRACTION == pytest.approx(0.90)
+    assert pytest.approx(0.90) == gradient_checkpointing_plan.DENSE_BUDGET_FRACTION
     assert candidate_call_policies(48) == list(range(48, -1, -1))
     assert predict_call_peak(step, 0) / 2**30 == pytest.approx(62.81, abs=0.005)
     with (
