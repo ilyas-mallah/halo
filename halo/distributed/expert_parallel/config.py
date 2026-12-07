@@ -137,9 +137,9 @@ class EPConfig:
     @property
     def defers_dp_params(self) -> bool:
         """Whether the router and replicated EP params' DP average runs in the post-backward sweep (the ``dp`` lever,
-        ``HALO_EP_DEFER_DP_PARAMS``) instead of the backward hooks. Read at every call so the hook and the sweep of a
-        step see one value."""
-        return env_flag(DEFER_DP_PARAMS_ENV)
+        ``HALO_EP_DEFER_DP_PARAMS``, on unless ``0``) instead of the backward hooks. Read at every call so the hook and
+        the sweep of a step see one value."""
+        return env_flag(DEFER_DP_PARAMS_ENV, True)
 
     @property
     def keeps_fp32_experts(self) -> bool:
