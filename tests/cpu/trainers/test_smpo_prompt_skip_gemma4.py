@@ -23,7 +23,9 @@ CLIPPED = {"lower_clip_percentile": 0.1, "upper_clip_percentile": 0.9, "min_log_
 
 def _gemma4():
     torch.manual_seed(0)
-    model = tiny_family_model(TINY_MOE_VLM_FAMILIES["gemma4"], overrides={"initializer_range": 0.2}).eval()
+    model = tiny_family_model(
+        TINY_MOE_VLM_FAMILIES["gemma4"], overrides={"initializer_range": 0.2, "final_logit_softcapping": 30.0}
+    ).eval()
     model.set_experts_implementation("eager")
     model.config._attn_implementation = "sdpa"  # CPU: the flex kernels are CUDA; the document mask is the same
     model.config.get_text_config()._attn_implementation = "sdpa"
@@ -52,7 +54,10 @@ def _batch(vocab: int) -> dict[str, torch.Tensor]:
 
 
 def _run(monkeypatch, model, batch, *, skip: bool, real_pairs=None, **clip):
-    monkeypatch.setenv(PROMPT_SKIP_ENV, "1" if skip else "0")
+    if skip is None:
+        monkeypatch.delenv(PROMPT_SKIP_ENV, raising=False)
+    else:
+        monkeypatch.setenv(PROMPT_SKIP_ENV, "1" if skip else "0")
     model.zero_grad(set_to_none=True)
     seen, rows, embedded = [], [], []
 
@@ -114,18 +119,12 @@ def test_pairs_without_a_supervised_token_score_as_before(monkeypatch):
 
 
 def test_unset_scores_every_position(monkeypatch):
-    """Off by default: an unset switch builds the logit row of every flat position."""
+    """Off by default: an unset switch builds the logit row of every flat position, as ``0`` does."""
     model = _gemma4()
     batch = _batch(model.config.get_text_config().vocab_size)
-    monkeypatch.delenv(PROMPT_SKIP_ENV, raising=False)
-    rows = []
-    handle = model.register_forward_hook(lambda _m, _i, out: rows.append(out.logits.shape[1]))
-    trainer = smpo_trainer(pad_token_id=PAD, padding_free=True)
-    trainer._segment_markers = segment_markers_for(model.config)
-    with torch.no_grad():
-        trainer.concatenated_forward(model, dict(batch))
-    handle.remove()
-    assert rows == [int(batch["chosen_attention_mask"].sum() + batch["rejected_attention_mask"].sum())]
+    full = _run(monkeypatch, model, batch, skip=False)
+    unset = _run(monkeypatch, model, batch, skip=None)
+    assert unset.rows == full.rows > int(full.logps[1].sum())
 
 
 if __name__ == "__main__":
