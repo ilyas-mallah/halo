@@ -1042,7 +1042,9 @@ def _class_points(bit: int) -> np.ndarray:
     points = points[(points < 0xD800) | (points >= 0xE000)]
     found = [
         points[begin:end]
-        for begin, end in native_bpe_classes._spans(native_bpe_classes.CLASSES[bit] + "+", native_bpe_classes._text(points))
+        for begin, end in native_bpe_classes._spans(
+            native_bpe_classes.CLASSES[bit] + "+", native_bpe_classes._text(points)
+        )
     ]
     return np.concatenate(found) if found else np.zeros(0, np.uint32)
 
