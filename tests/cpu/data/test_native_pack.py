@@ -13,7 +13,7 @@ import pytest
 from datasets import Dataset
 from trl.data_utils import pack_dataset as trl_pack_dataset
 
-from halo.data.pipeline import native_pack
+from halo.data.pipeline import compiled_library, native_pack
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
@@ -155,6 +155,44 @@ def test_a_failed_build_packs_the_stock_way(monkeypatch):
     monkeypatch.delenv(native_pack.LIBRARY_ENV)
     monkeypatch.setattr(native_pack, "build_native_pack_library", lambda scratch=None: None)
     assert native_pack.pack_column(_chunked(np.array([3, 1])), 8, "bfd", 10, 1) is None
+
+
+def test_the_committed_packer_is_the_one_this_source_builds():
+    name = compiled_library.library_name((native_pack._SOURCE,), native_pack._FLAGS)
+    committed = sorted(path.name for path in native_pack._PREBUILT.glob("native_pack-*.so"))
+    assert committed == [f"{name}.so"], (
+        "rebuild it: python -m halo.data.pipeline.native_bpe_ship, and commit prebuilt/"
+    )
+
+
+def test_a_committed_packer_is_loaded_instead_of_built(monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    assert native_pack.build_native_pack_library() is not None
+    assert '"reason": "committed"' in capfd.readouterr().err
+    assert not (tmp_path / "scratch").exists(), "nothing was built"
+
+
+def test_a_packer_missing_from_the_prebuilt_dir_is_built_in_the_run(monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(native_pack, "_PREBUILT", tmp_path / "absent")
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    assert native_pack.build_native_pack_library() is not None, "no C compiler"
+    assert '"reason": "built"' in capfd.readouterr().err
+
+
+def test_a_committed_packer_that_does_not_load_is_built_in_the_run_and_says_so(monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("HALO_SCRATCH", str(tmp_path / "scratch"))
+    real = compiled_library.load_library
+
+    def refuse(path):
+        if native_pack._PREBUILT in path.parents:
+            raise OSError("wrong ELF class")
+        return real(path)
+
+    monkeypatch.setattr(compiled_library, "load_library", refuse)
+    assert native_pack.build_native_pack_library() is not None, "no C compiler"
+    err = capfd.readouterr().err
+    assert "WARNING native_pack does not use the committed" in err and "wrong ELF class" in err
+    assert '"reason": "built"' in err
 
 
 if __name__ == "__main__":
