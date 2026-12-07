@@ -1,10 +1,13 @@
 """The tokenizer load's keywords: the legacy added-token map is supplied only where the saved config has none."""
 
 import json
+import logging
+from types import SimpleNamespace
 
 import pytest
+from datasets import Dataset
 
-from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed import prepare_dataset_tool, tokenization
 from tests.common.tiny_models import word_level_tokenizer
 
 WORDS = ("hello", "world")
@@ -62,6 +65,13 @@ def test_skipping_the_read_leaves_every_id_and_the_vocabulary_as_the_file_has_th
     assert skipped.all_special_ids == stock.all_special_ids
     assert skipped.added_tokens_decoder.keys() == stock.added_tokens_decoder.keys()
     assert skipped.backend_tokenizer.to_str() == stock.backend_tokenizer.to_str()
+
+
+def test_a_chat_mode_bake_says_the_compiled_encoder_does_not_serve_it(caplog):
+    caplog.set_level(logging.INFO, logger=tokenization.logger.name)
+    rows = Dataset.from_dict({"text": ["a"]})
+    assert tokenization._tokenize_arrow_dataset(rows, None, SimpleNamespace(mode="chat"), 1) is None
+    assert "compiled encoder serves text rows only, chat rows" in caplog.text
 
 
 if __name__ == "__main__":
