@@ -195,8 +195,9 @@ def _warm_frozen_bank_kernels(model: torch.nn.Module) -> None:
 
 def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> None:
     """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels and the fused dequant of frozen expert
-    banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; a failed FFPA warm-up warns
-    and turns FFPA off for the process; any other failure reaches the join and raises on every rank."""
+    banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; a failed FFPA or windowed
+    flash warm-up warns and turns that kernel off for the process; any other failure reaches the join and raises on
+    every rank."""
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),

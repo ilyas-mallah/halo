@@ -122,6 +122,9 @@ _ffpa_import_lock = Lock()
 _ffpa_failed_targets: set[str | None] = set()
 # Whether FFPA's own kernel failed at the load-time warm-up: the process then keeps the stock path on every layer.
 _ffpa_launch_failed = False
+# Whether the windowed flash entry failed at the load-time warm-up (a build with no kernel for this GPU's arch): the
+# process then keeps the sliding layers on FlexAttention, the path the base takes.
+_window_flash_launch_failed = False
 
 
 def _pad_to_tile(length: int) -> int:
@@ -827,6 +830,7 @@ def _windowed_flash_serves(
     half = torch.get_autocast_dtype(query.device.type) if torch.is_autocast_enabled(query.device.type) else query.dtype
     if not (
         sliding_flash_enabled()
+        and not _window_flash_launch_failed
         and _window_flash_kernel() is not None
         and not torch.are_deterministic_algorithms_enabled()
         and half in _FLASH_DTYPES
@@ -1081,6 +1085,8 @@ def warm_flex_sliding_kernels(
         return
     calls = flex_attention_calls(model)
     ffpa = ffpa_attention_calls(model) if ffpa_attention_enabled() and is_hopper_gpu() else set()
+    if ffpa_attention_enabled() and not is_hopper_gpu() and env_str("HALO_FFPA_TARGET") is not None:
+        _warn_ffpa_off_this_arch(model)
     windowed = set() if not sliding_flash_enabled() or _window_flash_kernel() is None else windowed_flash_calls(model)
     if not calls and not windowed and not ffpa:  # no graph for a later mode to miss
         return
@@ -1130,8 +1136,34 @@ def windowed_flash_calls(model: torch.nn.Module) -> set[AttentionCall]:
     }
 
 
+def _warn_ffpa_off_this_arch(model: torch.nn.Module) -> None:
+    """One WARNING on the main process where FFPA is installed but this GPU is not the sm_90 its d512 kernels are built
+    for, so a run there that keeps the stock path for its 512-wide global layers says so."""
+    if is_global_main_process() and ffpa_attention_calls(model):
+        major, minor = torch.cuda.get_device_capability()
+        logger.warning(
+            f"FFPA is off on this GPU (compute capability {major}.{minor}): its d512 kernels are built for sm_90 only. "
+            "The 512-wide global layers keep the stock attention path, and the step time has no FFPA gain."
+        )
+
+
+def _decline_windowed_flash_for_the_process(error: Exception) -> None:
+    """Turn the windowed flash entry off for the process after it failed at the warm-up: one WARNING, and every later
+    sliding call keeps FlexAttention, the path the base takes, instead of the failure raising through model load."""
+    global _window_flash_launch_failed
+    _window_flash_launch_failed = True
+    logger.warning(
+        f"Windowed sliding flash is off for this process: its kernel failed at the load-time warm-up "
+        f"({type(error).__name__}: {error}). The sliding layers keep FlexAttention, the base's path, and the step "
+        "time has no windowed flash gain."
+    )
+
+
 def _warm_windowed_flash(call: AttentionCall, device: torch.device, dtype: torch.dtype) -> None:
-    """One two-document row past the window, trained and forward only, the shapes a run's first long call then hits."""
+    """One two-document row past the window, trained and forward only, the shapes a run's first long call then hits.
+    A build that cannot launch on this GPU (FA2 compiled for another arch) turns the entry off for the process."""
+    if _window_flash_launch_failed:
+        return
     span = call.window
     seq = 2 * span + 3
     cu_seqlens = torch.tensor([0, span, seq], dtype=torch.int32, device=device)
@@ -1141,13 +1173,16 @@ def _warm_windowed_flash(call: AttentionCall, device: torch.device, dtype: torch
         (1, call.kv_heads, seq, call.head_dim),
         (1, call.kv_heads, seq, call.v_head_dim),
     )
-    for records_grad in (True, False):
-        query, key, value = (
-            torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
-        )
-        out = _windowed_flash_attention(query, key, value, cu_seqlens, span, scale)
-        if records_grad:
-            out.sum().backward()
+    try:
+        for records_grad in (True, False):
+            query, key, value = (
+                torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad) for shape in shapes
+            )
+            out = _windowed_flash_attention(query, key, value, cu_seqlens, span, scale)
+            if records_grad:
+                out.sum().backward()
+    except Exception as error:  # a build with no kernel image for this GPU, or one that refuses the shape
+        _decline_windowed_flash_for_the_process(error)
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

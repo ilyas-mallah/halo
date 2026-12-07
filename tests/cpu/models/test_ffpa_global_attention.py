@@ -418,6 +418,31 @@ def test_a_load_where_ffpa_cannot_run_warms_nothing(ffpa, monkeypatch):
     assert ffpa.calls == []
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 0)], ids=["sm100", "sm103", "sm120"])
+def test_an_installed_ffpa_off_hopper_says_so_once(ffpa, monkeypatch, caplog, capability):
+    """The judged command installs FFPA on any GPU; off sm_90 its d512 kernels do not run, so the load says once that
+    the global layers keep the stock path rather than leaving the lost gain silent."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setenv("HALO_FFPA_TARGET", "/nonexistent-ffpa-target")
+    monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
+    with caplog.at_level(logging.WARNING, logger=attention.logger.name):
+        warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert ffpa.calls == []
+    warnings = [record.getMessage() for record in caplog.records if "FFPA is off on this GPU" in record.getMessage()]
+    assert len(warnings) == 1 and f"{capability[0]}.{capability[1]}" in warnings[0]
+
+
+def test_hopper_and_an_uninstalled_ffpa_add_no_arch_warning(ffpa, monkeypatch, caplog):
+    """sm_90 warms FFPA as before, and a run that never set HALO_FFPA_TARGET (the SMPO row) logs nothing new."""
+    monkeypatch.setattr(attention, "attention_calls", lambda model: {_ffpa_call()})
+    with caplog.at_level(logging.WARNING, logger=attention.logger.name):
+        warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (12, 0))
+        warm_flex_sliding_kernels(_one_call_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert len(ffpa.calls) == 2, "the Hopper load warms the training and forward-only calls, as today"
+    assert "FFPA is off on this GPU" not in caplog.text
+
+
 def _stock_path(monkeypatch) -> object:
     """The path a call keeps when FFPA is off: every call below returns this one object."""
     monkeypatch.setenv("HALO_CHUNKED_GLOBAL_BWD", "0")

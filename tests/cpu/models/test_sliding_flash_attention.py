@@ -3,6 +3,7 @@ layer's own geometry, and read exactly the keys their FlexAttention mask allows:
 its own document, on a packed row. Global layers keep their path.
 """
 
+import logging
 import os
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -407,6 +408,50 @@ def test_the_warmup_runs_the_flash_entry_for_a_windowed_call():
         ((1, call.heads, seq, call.head_dim), [0, call.window, seq], call.window, True),
         ((1, call.heads, seq, call.head_dim), [0, call.window, seq], call.window, False),
     ]
+
+
+def _warm_with(entry, model):
+    with (
+        patch.object(flex_attention_module, "_validate_device", no_device_check),
+        patch.object(sdpa_flex_sliding, "_compiled_flex", _uncompiled([])),
+        patch.object(sdpa_flex_sliding, "_window_flash_kernel", lambda: windowed_varlen_flash),
+        patch.object(sdpa_flex_sliding, "_windowed_flash_attention", entry),
+    ):
+        warm_flex_sliding_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+
+
+def test_a_warmup_launch_failure_keeps_the_sliding_layers_on_flex(monkeypatch, caplog):
+    """An FA2 build with no kernel for this GPU (the Hopper image's arch-90 build on sm_100 or sm_120) imports, then
+    fails its first launch: the warm-up warns once and the dispatch keeps FlexAttention instead of raising at load."""
+    monkeypatch.setattr(sdpa_flex_sliding, "_window_flash_launch_failed", False)
+    model = tiny_family_model(TINY_GEMMA4_TEXT_FLEX_FAMILY)
+    model.config.get_text_config()._attn_implementation = SDPA_FLEX_SLIDING
+    attempts = []
+
+    def no_kernel_image(*args):
+        attempts.append(1)
+        raise RuntimeError("CUDA error: no kernel image is available for execution on the device")
+
+    with caplog.at_level(logging.WARNING, logger=sdpa_flex_sliding.logger.name):
+        _warm_with(no_kernel_image, model)
+    warnings = [r.getMessage() for r in caplog.records if "Windowed sliding flash is off" in r.getMessage()]
+    assert len(warnings) == 1 and "no kernel image" in warnings[0]
+    assert attempts == [1], "one failed launch per process, whatever the number of sliding calls"
+    lengths, window = WINDOWED_ROWS[0]
+    (query, key, value), mask = _tensors(lengths, window, cuda_like=False)
+    assert _serves(query, key, value, mask, window) is None, "the dispatch keeps the path the base takes"
+
+
+def test_a_working_warmup_leaves_the_windowed_entry_on(monkeypatch):
+    """sm_90 as today: the warm-up launches, the flag stays unset and the dispatch still takes the flash entry."""
+    monkeypatch.setattr(sdpa_flex_sliding, "_window_flash_launch_failed", False)
+    model = tiny_family_model(TINY_GEMMA4_TEXT_FLEX_FAMILY)
+    model.config.get_text_config()._attn_implementation = SDPA_FLEX_SLIDING
+    _warm_with(lambda query, *args: query.transpose(1, 2) * 0, model)
+    assert sdpa_flex_sliding._window_flash_launch_failed is False
+    lengths, window = WINDOWED_ROWS[0]
+    (query, key, value), mask = _tensors(lengths, window, cuda_like=False)
+    assert _serves(query, key, value, mask, window) is not None
 
 
 if __name__ == "__main__":
