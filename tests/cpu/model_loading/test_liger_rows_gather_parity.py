@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from halo.model_loading.liger import cross_entropy
-from scripts.benchmarks.rows_gather_parity import chunk_plan, cpu_fused_linear_ce, parity
+from tests.common.rows_gather_reference import chunk_plan, cpu_fused_linear_ce, parity
 
 LOGGER = "halo.model_loading.liger.cross_entropy"
 HIDDEN, VOCAB = 16, 48

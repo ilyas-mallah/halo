@@ -118,11 +118,6 @@ def installation_reason() -> str | None:
     return None
 
 
-def validated_environment(device: torch.device) -> str | None:
-    """None where this run matches what was measured, else why not (``auto`` then keeps the current path)."""
-    return hopper_reason(device) or installation_reason()
-
-
 def unsupported_reason(
     *, hidden: int, width: int, dtype: torch.dtype, param_dtype: torch.dtype, combine: GluCombine
 ) -> str | None:

@@ -1,23 +1,17 @@
-#!/usr/bin/env python3
 """Parity of the supervised rows gather against the stock fused head, on CPU, at the gpt-oss head's real widths.
 
 Liger's fused linear cross-entropy needs Triton and a GPU, so ``cpu_fused_linear_ce`` runs its algorithm in torch: the
 same chunk plan (``chunk_mem_const``, hidden and vocabulary width), a bf16 or fp32 head GEMM per chunk, the
 cross-entropy in fp32 (fp64 for fp64 inputs) with its gradient written back in the logits dtype, and the weight
-gradient accumulated chunk by chunk in the weight's dtype. ``parity`` runs the stock call (every row reaches the head) and the gathered call (the
-supervised rows alone) on one batch and reports how far apart the loss, the hidden gradient and the weight gradient
-are, next to each one's distance from a higher precision reference of the same inputs.
-
-    .venv/bin/python scripts/benchmarks/rows_gather_parity.py --rows 1024 --dtype bf16 --json out.json
+gradient accumulated chunk by chunk in the weight's dtype. ``parity`` runs the stock call (every row reaches the head)
+and the gathered call (the supervised rows alone) on one batch and reports how far apart the loss, the hidden gradient
+and the weight gradient are, next to each one's distance from a higher precision reference of the same inputs.
 
 What it shows: the arithmetic of the gather, the chunk plan it changes and the rounding that follows. What it does not
 show: the GPU's cuBLAS tile choice for a different row count, or the Triton kernel's own reduction order.
 """
 
 from __future__ import annotations
-
-import argparse
-import json
 
 import torch
 
@@ -189,27 +183,3 @@ def parity(
         "stock_vs_reference": {n: _gap(s, t) for n, s, t in zip(names, stock, truth, strict=True)},
         "gather_vs_reference": {n: _gap(g, t) for n, g, t in zip(names, gathered_full, truth, strict=True)},
     }
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--rows", type=int, nargs="+", default=[1024])
-    parser.add_argument("--dtype", choices=["bf16", "fp32"], nargs="+", default=["bf16", "fp32"])
-    parser.add_argument("--chunk-mem-const", type=int, default=GPT_OSS_CHUNK_MEM_CONST)
-    parser.add_argument("--json")
-    args = parser.parse_args()
-    dtypes = {"bf16": torch.bfloat16, "fp32": torch.float32}
-    results = []
-    for name in args.dtype:
-        for rows in args.rows:
-            results.append(parity(rows, dtypes[name], chunk_mem_const=args.chunk_mem_const))
-            print(f"done {name} {rows} rows", flush=True)
-    text = json.dumps(results, indent=1)
-    print(text, flush=True)
-    if args.json:
-        with open(args.json, "w") as handle:
-            handle.write(text)
-
-
-if __name__ == "__main__":
-    main()
