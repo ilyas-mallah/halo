@@ -250,9 +250,9 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   with batch size above one, dropout off and a supported RoPE, so the step stays stock on other families, at batch 1,
   under context parallelism, pipeline parallelism or an RDMA path. The eight dense forwards it replaces are why the
   win is large at this batch layout and small when a batch holds few rows. The section 3 numbers are the entry
-  commit's, not this head's: they hold for the packed forward, the fused optimizer step has CPU parity evidence only,
-  and no GPU seconds of this head are recorded, so the head's own gain is unmeasured until the
-  re-measure. The stack is measured by one launch with the native RMSNorm on, which this head now runs by default
+  commit's, not this head's: they hold for the packed forward. This head has one launch each on one Nebius node (7.96x,
+  notes) and no 3 repeat kit block, so its own gain and the kit's loss_mean verdict for the native RMSNorm are open until
+  the block. The stack is measured by one launch with the native RMSNorm on, which this head now runs by default
   (HALO_MISTRAL_NATIVE_RMSNORM=0 restores Liger; the norm measured 0.6171 s against 0.7194 s on r4 in run
   20261205-135656-mistral-b300-job2-b300). The remainder master refuses expert LoRA, gradient accumulation
   above 1 and any optimizer but AdamWBF16, and a model only resume from its bf16 half loses the remainder; the row

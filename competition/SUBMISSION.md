@@ -37,8 +37,9 @@ the base reads none of them, and each variable set to 0 restores the stock path.
 1.55 samples/s/GPU without the change and 8.23 with it, 5.3031x, on 8x B300, at the reference row's one point (6144
 tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one discarded warm-up a side. Peak allocated
 memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
-`d44716cd`; the head this branch submits adds the fused AdamW, has not been measured, and its
-numbers replace this block before the cutoff, as `submission.yaml` notes says.
+`d44716cd`; the head this branch submits adds the fused AdamW and the stack. It ran once on 2026-12-07 on one
+Nebius 8x B300 node, one launch each, not a kit block: 1.8391 against 14.6368 samples/s/GPU, 7.96x, peak allocated
+206.20 GiB (`submission.yaml` notes). The 3 repeat block replaces this section before the cutoff.
 
 One B300 job measured the stack, not as a kit pair (run `20261205-092735-mistral-b300-job2-b300`, three launches of
 `compare.py measure` at 6144x8, the previous head twice and the stack once): median step over steps 6 to 100 0.6106 s
@@ -70,8 +71,9 @@ reused as they are.
   supported RoPE; the step stays stock on other families, at batch 1, under context parallelism, pipeline parallelism
   or an RDMA path.
 - The gain is large at this batch layout and small when a batch holds few rows.
-- The section 3 numbers are the entry commit's, not this head's: the fused optimizer step has CPU parity evidence only
-  and no GPU seconds of this head are recorded until the re-measure.
+- The section 3 numbers are the entry commit's, not this head's. This head has one launch each on one Nebius node
+  (7.96x) and no 3 repeat kit block, so the kit's `loss_mean` verdict for it (native RMSNorm, 65 percent of its floor
+  in one launch) is open.
 - The remainder master refuses expert LoRA, gradient accumulation above 1 and any optimizer but AdamWBF16 (the row needs
   none of them; `HALO_BF16_REMAINDER_MASTER=0` restores the fp32 master).
 
