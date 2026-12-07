@@ -34,6 +34,7 @@ from halo.entrypoints.script import (
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
@@ -158,7 +159,8 @@ def main():
         **map_kwargs,
     )
 
-    # Only when the callback will consume it: the prep tokenizes the whole test split.
+    # Only when the callback will consume it, and only when the run evaluates at all: the callback hangs off
+    # on_evaluate, so a no-eval run would tokenize the whole test split for a pass it never fires.
     generate_dataset = (
         coordinated_map(
             ds["test"],
@@ -171,7 +173,7 @@ def main():
             desc="Preparing generation dataset",
             **map_kwargs,
         )
-        if args.generate_eval_examples
+        if args.generate_eval_examples and uses_evaluation(offline_grpo_config)
         else None
     )
 
