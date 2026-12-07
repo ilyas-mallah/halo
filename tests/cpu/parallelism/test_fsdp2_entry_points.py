@@ -292,23 +292,3 @@ def test_layers_per_unit_reads_its_env_var_and_keeps_two_by_default(raw, expecte
     code = "from halo.distributed import fsdp; print(fsdp.LAYERS_PER_UNIT)"
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert int(out.stdout.split()[-1]) == expected
-
-
-@pytest.mark.parametrize(("bf16_reduce", "layer_dtype"), [(False, torch.float32), (True, torch.bfloat16)])
-def test_bf16_grad_reduce_switches_only_the_decoder_layer_groups(bf16_reduce, layer_dtype):
-    reduce_dtypes = {}
-
-    def fake_fully_shard(module, **kwargs):
-        reduce_dtypes[module.__class__.__name__ if not isinstance(module, list) else "layers"] = kwargs[
-            "mp_policy"
-        ].reduce_dtype
-
-    with (
-        _fake_world(),
-        patch.object(fsdp, "fully_shard", side_effect=fake_fully_shard),
-        patch.object(fsdp, "_install_unit_hooks"),
-        patch.object(fsdp, "build_dp_mesh", return_value=_FakeMesh(4)),
-        patch.object(fsdp, "BF16_LAYER_GRAD_REDUCE", bf16_reduce),
-    ):
-        fsdp.apply_fsdp2_for_dp(_CausalLmLike(), dp_size=4, compute_dtype=torch.bfloat16, fp32_reduce=True)
-    assert reduce_dtypes == {"layers": layer_dtype, "Module": torch.float32, "_CausalLmLike": torch.float32}

@@ -1,7 +1,6 @@
 """FSDP2 (``fully_shard``) data-parallel gradient sync for every torchrun mode, plus sharding-state helpers. A
 multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 internals of the installed torch."""
 
-import dataclasses
 import functools
 import logging
 from collections.abc import Sequence
@@ -25,7 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag, env_positive_int
+from halo.env import env_positive_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -47,9 +46,6 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", 2)
-# Reduce the decoder-layer groups' gradients in the compute dtype; the embedding and root (loss head) groups keep the
-# policy's reduce dtype.
-BF16_LAYER_GRAD_REDUCE = env_flag("HALO_BF16_GRAD_REDUCE")
 
 
 class IdentityParamSet:
@@ -357,16 +353,12 @@ def apply_fsdp2_per_layer(
             p for module in modules for p in module.parameters() if p in ignored_params or p in reserved
         )
 
-    layer_policy = (
-        dataclasses.replace(mp_policy, reduce_dtype=mp_policy.param_dtype) if BF16_LAYER_GRAD_REDUCE else mp_policy
-    )
-
-    def _shard(*modules: nn.Module, reserved: "IdentityParamSet", policy: MixedPrecisionPolicy = mp_policy) -> None:
+    def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
         scoped = _left_out(modules, reserved)
         fully_shard(
             modules[0] if len(modules) == 1 else list(modules),
             mesh=dp_mesh,
-            mp_policy=policy,
+            mp_policy=mp_policy,
             reshard_after_forward=reshard_after_forward,
             **({"ignored_params": scoped} if scoped else {}),
         )
@@ -393,8 +385,8 @@ def apply_fsdp2_per_layer(
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
                 for module in splits[index]:
-                    _shard(module, reserved=root_reserved, policy=layer_policy)
-            _shard(*unit_layers, reserved=root_reserved, policy=layer_policy)
+                    _shard(module, reserved=root_reserved)
+            _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
