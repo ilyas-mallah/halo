@@ -95,3 +95,7 @@ def test_the_compute_layout_stays_at_the_width_of_the_unspecialized_row_base(ker
     )
     widths = {int(width) for width in _BLOCKED.findall(compiled.asm["ttgir"])}
     assert max(widths) == 2, f"sizePerThread {sorted(widths)}: the reduction order moved off the pre-B1 kernels'"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
