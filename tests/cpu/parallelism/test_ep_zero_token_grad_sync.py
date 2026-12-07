@@ -99,11 +99,13 @@ def _single_group_sweep(expert_grad: torch.Tensor | None) -> nn.Parameter:
             stage_world_size=8,
             expert_tp_size=2,
             fp32_grad_reduce=False,
+            defers_dp_params=False,
         ),
         state=SimpleNamespace(global_step=0),
         _get_sharded_expert_param_ids=lambda: {id(expert)},
         _get_ep_param_ids=lambda: {id(expert)},
         _top_level_model=lambda: model,
+        _defer_expert_grad_divide=lambda params, divisor: False,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)

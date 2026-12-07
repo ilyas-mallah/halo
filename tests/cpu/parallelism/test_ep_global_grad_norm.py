@@ -123,6 +123,7 @@ def _ep_etp(rank: int, dispatch_group, expert_tp_group) -> dict:
         expert_tp_group=expert_tp_group,
         dispatch_ep_group=dispatch_group,
         num_ep_groups=1,
+        defers_dp_params=False,
     )
     model = _Model()
     model.expert.grad = _expert_grad(rank)

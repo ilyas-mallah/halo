@@ -204,6 +204,7 @@ def _router_hook_from(**ep_attrs):
         "needs_expert_grad_sync": False,
         "fp32_grad_reduce": False,
         "dp_scope_group": None,
+        "defers_dp_params": False,
     }
     return build_dp_average_grad_hook(SimpleNamespace(**{**defaults, **ep_attrs}))
 
@@ -354,6 +355,7 @@ def test_each_run_sweeps_its_own_first_step():
             stage_world_size=4,
             expert_tp_size=1,
             fp32_grad_reduce=False,
+            defers_dp_params=False,
         ),
         state=SimpleNamespace(global_step=0),
         _get_sharded_expert_param_ids=lambda: {id(expert)},
