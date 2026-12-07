@@ -19,7 +19,7 @@ from transformers import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
+from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
 from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.fsdp import (
     IdentityParamSet,
@@ -50,9 +50,6 @@ STACK_ON = {
 # HALO_MISTRAL_NATIVE_RMSNORM is in neither dict: on by default since B300 run 20261205-135656, it is not bit
 # equal to Liger's, so it never rides a bit exact launch. Both runs here leave it alone and take the same kernel.
 STACK_OFF = {name: "0" for name in STACK_ON}
-# The retention gate is installed by the trainer under HALO_MISTRAL_SPLIT_CHECKPOINT_MIB; here it is installed as that
-# switch does (a budget in bytes), and it has no device reading on CPU, so every layer retains.
-RETENTION_BUDGET_BYTES = 2**30
 
 
 def _tiny_model() -> Mistral4ForCausalLM:
@@ -120,11 +117,8 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
     marked = mark_ep_expert_masters(model)
     if stack:
         assert marked == sum(p.numel() for p in experts) and all(is_remainder_master(p) for p in experts)
-        gate = install_mistral4_split_checkpoint(model, RETENTION_BUDGET_BYTES)
-        assert gate is not None
     else:
         assert marked == 0 and all(p.dtype == torch.float32 for p in experts)
-        gate = None
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     wrap_lines: list[str] = []
 
@@ -173,7 +167,6 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
         "losses": losses,
         "norms": norms,
         "async_reduces": len(reduces),
-        "retained_layers": gate.retained_layers if gate is not None else 0,
         "wrap_lines": wrap_lines,
     }
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
@@ -200,7 +193,6 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
         assert all(torch.isfinite(torch.tensor(off[rank]["losses"])))
         # Each lever took its own path on the on run and none on the off run.
         assert on[rank]["async_reduces"] > 0 and off[rank]["async_reduces"] == 0
-        assert on[rank]["retained_layers"] == 2 and off[rank]["retained_layers"] == 0
         if fsdp:
             # The two FSDP switches each said what they did at the wrap: scheduled or armed, never silent.
             said = " | ".join(on[rank]["wrap_lines"])

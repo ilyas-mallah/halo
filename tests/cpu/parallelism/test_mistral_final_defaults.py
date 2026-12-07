@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""The final Mistral head's code defaults. With none of the eight stack switches set, the tree takes the stack's all on
+"""The final Mistral head's code defaults. With none of the seven stack switches set, the tree takes the stack's all on
 path: the same losses, gradient norms and gradient sums as the run that sets each switch to its stack value, and the same
 optimizer build lines. Each switch set to ``0`` restores the stock path of its own lever and leaves the others on; all
-eight ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
+seven ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
 equal to its stock path, so the comparisons that assert bit equal arithmetic hold it off on both sides and cover the
-other seven. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
+other six. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
 reads its switch at import as a run would."""
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
-from halo.distributed.expert_parallel.families.mistral4_retention import split_checkpoint_budget_mib
 from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.fsdp import (
     IdentityParamSet,
@@ -49,7 +48,6 @@ STEPS = 3
 # What each switch holds when the stack job set it, which is the code default of the final head.
 STACK_VALUES = {
     "HALO_BF16_REMAINDER_MASTER": "1",
-    "HALO_MISTRAL_SPLIT_CHECKPOINT_MIB": "24576",
     "HALO_ASYNC_HOOK_REDUCE": "1",
     "HALO_FSDP_FORWARD_PREFETCH": "1",
     "HALO_LM_HEAD_OWN_FSDP_UNIT": "1",
@@ -68,7 +66,6 @@ OFF_BY_DEFAULT = ("HALO_FAST_DW_CAST",)
 # Which launch shows each switch, as a key of the worker's record and the value it holds when the switch is on.
 MARKERS = {
     "HALO_BF16_REMAINDER_MASTER": "remainder",
-    "HALO_MISTRAL_SPLIT_CHECKPOINT_MIB": "retained_layers",
     "HALO_ASYNC_HOOK_REDUCE": "async_reduces",
     "HALO_FSDP_FORWARD_PREFETCH": "prefetch_said",
     "HALO_LM_HEAD_OWN_FSDP_UNIT": "head_reduce_said",
@@ -119,7 +116,7 @@ class _Lines(logging.Handler):
 
 
 class _Host(EPLayersMixin):
-    """The trainer's gradient checkpointing install, which reads the retention budget from the environment."""
+    """The trainer's gradient checkpointing install."""
 
     def __init__(self, model, ep_config):
         self.model = model
@@ -159,10 +156,9 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         wrapped._expert_kernels_warmed = True
     experts = [p for layer in model.model.layers for _, p in layer.mlp.expert_named_params()]
     mark_text_only_run(model)
-    # The trainer's own installs: the retention gate under gradient checkpointing, then the FSDP2 wrap.
+    # The trainer's own installs: gradient checkpointing, then the FSDP2 wrap.
     host = _Host(model, ep)
     host._install_ep_gradient_checkpointing()
-    gate = host._retention_gate
     fsdp_lines = _Lines(logging.WARNING)
     logging.getLogger("halo.distributed.fsdp").addHandler(fsdp_lines)
     if fsdp:
@@ -224,7 +220,6 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         "build_lines": [line for line in build_lines.lines if "AdamWBF16 optimizer:" in line],
         "expert_dtypes": sorted({str(p.dtype) for p in experts}),
         "remainder": all(is_remainder_master(p) and REMAINDER_KEY in optimizer.state[p] for p in experts),
-        "retained_layers": gate.retained_layers if gate is not None else 0,
         "async_reduces": len(reduces),
         "prefetch_said": "HALO_FSDP_FORWARD_PREFETCH=1: " in said,
         "head_reduce_said": "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said and "not armed" not in said,
@@ -267,10 +262,10 @@ def test_the_default_tree_takes_the_stack_all_on_path(tmp_path_factory, fsdp):
         for name in STACK_VALUES:
             if fsdp or name not in NEEDS_FSDP:
                 assert _switch_is_on(default[rank], name), f"{name} is not on with nothing set (rank {rank})"
-        assert default[rank]["retained_layers"] == 2 and default[rank]["async_reduces"] > 0
+        assert default[rank]["async_reduces"] > 0
         assert default[rank]["expert_dtypes"] == [str(torch.bfloat16)]
         # The same arithmetic as the run that sets every switch to the stack's value, to the bit.
-        for key in ("losses", "norms", "grad_sums", "expert_dtypes", "async_reduces", "retained_layers"):
+        for key in ("losses", "norms", "grad_sums", "expert_dtypes", "async_reduces"):
             assert default[rank][key] == stack[rank][key], (key, rank)
         assert all(torch.isfinite(torch.tensor(default[rank]["losses"] + default[rank]["norms"])))
     # The optimizer's build lines (main process only) say the remainder master took the experts.
@@ -281,7 +276,7 @@ def test_the_default_tree_takes_the_stack_all_on_path(tmp_path_factory, fsdp):
 @pytest.mark.parametrize("name", list(STACK_VALUES))
 def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name):
     fsdp = name in NEEDS_FSDP
-    # The norm is held off on both sides, so every lever compared here is one of the bit exact seven.
+    # The norm is held off on both sides, so every lever compared here is one of the bit exact six.
     default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     run = _launch(tmp_path_factory, f"off-{name}", {**LIGER_NORM, name: "0"}, fsdp)
     for rank in range(WORLD):
@@ -299,13 +294,13 @@ def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name
 
 
 @pytest.mark.parametrize("fsdp", [False, True], ids=["replicas", "fsdp2-dense"])
-def test_all_eight_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
+def test_all_seven_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
     default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     r2 = _launch(tmp_path_factory, "r2", SWITCH_OFF, fsdp)
     for rank in range(WORLD):
         assert not any(_switch_is_on(r2[rank], name) for name in STACK_VALUES)
         assert r2[rank]["expert_dtypes"] == [str(torch.float32)]
-        assert r2[rank]["async_reduces"] == 0 and r2[rank]["retained_layers"] == 0
+        assert r2[rank]["async_reduces"] == 0
         assert r2[rank]["losses"][0] == default[rank]["losses"][0]
         assert r2[rank]["losses"] == pytest.approx(default[rank]["losses"], rel=5e-2)
     assert not any("int16 remainder" in line for line in r2[0]["build_lines"])
@@ -328,9 +323,6 @@ def test_the_unset_defaults_and_the_levers_kept_off(monkeypatch):
         monkeypatch.setenv(name, "1")
         assert read() is True
         monkeypatch.delenv(name)
-    assert split_checkpoint_budget_mib() == 24576
-    monkeypatch.setenv("HALO_MISTRAL_SPLIT_CHECKPOINT_MIB", "0")
-    assert split_checkpoint_budget_mib() == 0
     assert mistral4_rms_norm_kernel() == "native", "the native RMSNorm is on with nothing set"
     monkeypatch.setenv("HALO_MISTRAL_NATIVE_RMSNORM", "0")
     assert mistral4_rms_norm_kernel() == "liger", "HALO_MISTRAL_NATIVE_RMSNORM=0 must restore Liger"

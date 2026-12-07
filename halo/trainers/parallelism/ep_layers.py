@@ -5,16 +5,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
 
-from halo.distributed.expert_parallel.families.mistral4 import install_mistral4_split_checkpoint
-from halo.distributed.expert_parallel.families.mistral4_retention import (
-    DEFAULT_MARGIN_BYTES,
-    RetentionGate,
-    split_checkpoint_budget_mib,
-)
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.env import env_non_negative_int
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.ranks import is_global_main_process
@@ -72,9 +64,7 @@ def require_ep_config(ep_config):
 class EPLayersMixin:
     # ``id(param)`` sets by name. FSDP2 replaces the Parameter objects it manages, so a set taken before
     # the wrap names dead objects: the wrap clears them all.
-    _param_id_caches: dict[str, Any]
-    # The Mistral4 retention gate, once the split checkpoint is installed; the trainer feeds it each step's peak.
-    _retention_gate: RetentionGate | None = None
+    _param_id_caches: dict[str, set[int]]
 
     def _ep_layers(self) -> list[EPMoELayerBase]:
         """Memoized per model object, since it is read every logging step and save. Module objects survive the FSDP2
@@ -136,12 +126,7 @@ class EPLayersMixin:
         use_reentrant = resolve_use_reentrant(config, model_config, gc_kwargs.get("use_reentrant"))
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
-        model = self.model
-        budget_mib = split_checkpoint_budget_mib()
-        if budget_mib and use_reentrant and not (config.is_cp_mode or config.is_pp_mode or config.is_tp_mode):
-            margin_mib = env_non_negative_int("HALO_MISTRAL_RETAIN_MARGIN_MIB", DEFAULT_MARGIN_BYTES // 2**20)
-            self._retention_gate = install_mistral4_split_checkpoint(model, budget_mib * 2**20, margin_mib * 2**20)
-        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs=gc_kwargs)
+        enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().
         apply_checkpointing_args(self.args, gc_kwargs, enabled=False)
