@@ -11,7 +11,6 @@ import torch
 import torch.distributed as dist
 
 from halo.data.collators.smpo import DataCollatorForSMPO
-from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import smpo_rank_balance
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.segment_markers import segment_markers_for
@@ -19,6 +18,7 @@ from halo.trainers.preference import smpo
 from halo.trainers.preference import smpo_rank_balance as rank_balance
 from halo.trainers.preference.smpo_rank_balance import PairShares, _deal, regroup_pairs, reject_unbalanceable
 from tests.common.gloo import run_gloo_ranks
+from tests.common.parallelism import make_parallelism_config
 from tests.common.smpo_trainer import smpo_trainer
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -176,7 +176,8 @@ def test_a_step_that_cannot_regroup_is_refused(padding_free, replication):
         reject_unbalanceable(
             SimpleNamespace(padding_free=padding_free), SimpleNamespace(non_dp_replication_factor=replication)
         )
-    reject_unbalanceable(SimpleNamespace(padding_free=True), ParallelismConfig())
+    # The kit row: 8 ranks, EP 8, every rank its own data-parallel slice.
+    reject_unbalanceable(SimpleNamespace(padding_free=True), make_parallelism_config(world_size=8, ep_size=8))
 
 
 def test_off_is_the_default_and_a_step_calls_no_regroup(monkeypatch):
