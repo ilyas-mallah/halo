@@ -253,6 +253,7 @@ def test_the_script_loads_nothing_for_a_precomputed_full_finetuning_reference(po
 class _PeftPolicy:
     def __init__(self):
         self.adapters_off = False
+        self.training = True
 
     @contextlib.contextmanager
     def disable_adapter(self):
@@ -281,6 +282,8 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
     host = types.SimpleNamespace(
         model=policy,
         _live_min_log_prob=None,
+        _use_chunked_grpo_logprobs=False,
+        _selective_checkpoint=None,
         beta=0.1,
         _precompute_reference=False,
         parallelism_config=ParallelismConfig(),
@@ -290,6 +293,8 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         _joined_rows=OfflineGRPOTrainer._joined_rows,
     )
     host._reference_policy = types.MethodType(LogprobScoringMixin._reference_policy, host)
+    for name in ("_policy_token_logps", "_bind_checkpoint_policy"):
+        setattr(host, name, types.MethodType(getattr(OfflineGRPOTrainer, name), host))
     inputs = {
         "prompt_input_ids": torch.zeros(1, 3, dtype=torch.long),
         "prompt_attention_mask": torch.ones(1, 3, dtype=torch.long),

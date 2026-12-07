@@ -93,11 +93,15 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
         _SIGN_METRIC_KEYS=OfflineGRPOTrainer._SIGN_METRIC_KEYS,
         _pp_ref_sweep=None,
         _live_min_log_prob=min_log_prob,
+        _use_chunked_grpo_logprobs=False,
+        _selective_checkpoint=None,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
     )
     for name in (
         "_get_per_token_logps",
         "_compute_loss_inner",
+        "_policy_token_logps",
+        "_bind_checkpoint_policy",
         "_token_objective",
         "_reference_policy",
         "_pp_batch_transform",
