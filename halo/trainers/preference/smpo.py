@@ -536,7 +536,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # prompt's vocab rows; ``nonzero`` is one host read, like the boolean index above.
         scored = None
         head_kwargs = inspect.signature(base_transformers_model(model).forward).parameters
-        if env_flag(PROMPT_SKIP_ENV) and "logits_to_keep" in head_kwargs:
+        if env_flag(PROMPT_SKIP_ENV, True) and "logits_to_keep" in head_kwargs:
             scored = flat_mask.nonzero().squeeze(1)
         flat_logits = model(
             input_ids=flat_input_ids,

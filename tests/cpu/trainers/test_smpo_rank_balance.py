@@ -31,11 +31,11 @@ def test_the_deal_puts_the_longest_rows_on_the_lightest_rank_an_equal_count_each
     assert sorted(p for pairs in deal_pairs(LENGTHS * 2, 4) for p in pairs) == list(range(8))
 
 
-def test_the_switch_is_off_unless_set(monkeypatch):
+def test_the_switch_is_on_unless_turned_off(monkeypatch):
     monkeypatch.delenv("HALO_SMPO_RANK_BALANCE", raising=False)
-    assert not smpo_rank_balance()
-    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "1")
     assert smpo_rank_balance()
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "0")
+    assert not smpo_rank_balance()
 
 
 def _step(trainer, model, batch, regroup):

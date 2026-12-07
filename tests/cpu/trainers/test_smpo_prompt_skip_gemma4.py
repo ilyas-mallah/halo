@@ -118,13 +118,14 @@ def test_pairs_without_a_supervised_token_score_as_before(monkeypatch):
     torch.testing.assert_close(kept.grad, full.grad, atol=TOLERANCE, rtol=TOLERANCE)
 
 
-def test_unset_scores_every_position(monkeypatch):
-    """Off by default: an unset switch builds the logit row of every flat position, as ``0`` does."""
+def test_unset_scores_only_the_scored_positions(monkeypatch):
+    """On by default: an unset switch builds the logit rows of the scored positions only, as ``1`` does; ``0`` scores every one."""
     model = _gemma4()
     batch = _batch(model.config.get_text_config().vocab_size)
     full = _run(monkeypatch, model, batch, skip=False)
+    kept = _run(monkeypatch, model, batch, skip=True)
     unset = _run(monkeypatch, model, batch, skip=None)
-    assert unset.rows == full.rows > int(full.logps[1].sum())
+    assert unset.rows == kept.rows < full.rows
 
 
 if __name__ == "__main__":
