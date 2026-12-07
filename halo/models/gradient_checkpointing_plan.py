@@ -348,6 +348,7 @@ def apply_call_policy(
         installed = layer._gradient_checkpointing_func
         inner = getattr(installed, "_call_tail_inner", installed)
         layer._gradient_checkpointing_func = _tail_dispatching(inner, tail) if unchecked_calls else inner
+    backbone._call_tail = tail if unchecked_calls else None
     if unchecked_calls:
         backbone._call_tail_hook = backbone.register_forward_pre_hook(tail.reset)
     return unchecked_calls

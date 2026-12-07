@@ -2,15 +2,17 @@
 document per row (the position ids are ``arange``, the padding mask is absent or all ones) never reads the device
 again: the masks transformers builds (host syncs of ``find_packed_sequence_indices`` and of the all-ones tests), the
 far-key attention's single-document test and the short convolutions' document-crossing taps all take the answer from
-here."""
+here. Where the backbone may run as a CUDA graph (:mod:`inkling2_graph`), it is handed to it from here."""
 
 from __future__ import annotations
 
 import functools
 
 import torch
+from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.models.attention.inkling2_far_attention import ONE_DOCUMENT_ATTR
+from halo.models.families import inkling2_graph as graph
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 _FORWARD_PARAMETERS = (
@@ -54,6 +56,25 @@ def certify_inputs(model, input_ids, attention_mask, position_ids, cache, inputs
     return position_ids
 
 
+def _graph_forward(model, upstream, input_ids, inputs_embeds, position_ids, kwargs):
+    """The backbone's output through its CUDA graph, or None where the graph does not take this forward. The graph's
+    one input is the ids or, as Mini's trainer calls the backbone, the embeddings its caller computed."""
+    inputs = input_ids if inputs_embeds is None else inputs_embeds
+    if input_ids is not None and inputs_embeds is not None:
+        return None
+
+    def call(tensor):
+        if (tail := getattr(model, "_call_tail", None)) is not None:
+            tail.reset()
+        given = {"input_ids": tensor} if inputs_embeds is None else {"inputs_embeds": tensor}
+        return upstream(
+            model, attention_mask=_NO_MASKS, position_ids=position_ids, use_cache=False, **given, **kwargs
+        ).last_hidden_state
+
+    hidden = graph.graph_of(model).run(model, call, inputs, kwargs)
+    return None if hidden is None else MoeModelOutputWithPast(last_hidden_state=hidden, cache=None)
+
+
 def certified_forward(upstream):
     """``upstream`` (a text model's forward) after :func:`certify_inputs`."""
 
@@ -72,6 +93,8 @@ def certified_forward(upstream):
             self, input_ids, attention_mask, position_ids, cache, inputs_embeds, use_cache, kwargs
         )
         if certified is not None:
+            if (output := _graph_forward(self, upstream, input_ids, inputs_embeds, certified, kwargs)) is not None:
+                return output
             attention_mask, position_ids = _NO_MASKS, certified
         return upstream(
             self,
