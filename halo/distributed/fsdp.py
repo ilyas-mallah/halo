@@ -323,85 +323,6 @@ def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]
     )
 
 
-def _early_head_reduce_enabled() -> bool:
-    return env_flag("HALO_LM_HEAD_OWN_FSDP_UNIT", True)
-
-
-def _output_head(model: nn.Module) -> nn.Module | None:
-    getter = getattr(model, "get_output_embeddings", None)
-    head = getter() if callable(getter) else getattr(model, "lm_head", None)
-    return head if isinstance(head, nn.Module) else None
-
-
-def _install_early_head_reduce(model: nn.Module) -> bool:
-    """HALO_LM_HEAD_OWN_FSDP_UNIT=1: reduce-scatter the ``lm_head`` gradient when it is complete, early in the backward,
-    instead of in the root's final callback at the very end. The root's group holds nothing but the head here, so it is
-    already the head's own unit; what is missing is its trigger. FSDP2 starts a group's post-backward from the autograd
-    graph of the group's forward inputs, and the root's inputs are token ids, which carry no gradient, so the root group
-    waits for the final callback. This arms a post-accumulate hook on the head weight, whose accumulation is complete
-    only after its last use in the backward, that runs the group's own ``post_backward``: the same reduce on the same
-    gradient, started sooner. It is the callback's own call, which then skips the group as already done. It runs only
-    while the group is ``PRE_BACKWARD`` (the root's pre-backward hook ran and queued the final callback) and installs only
-    where the root group is exactly the head's one weight, so no other gradient can be missed, on no model with an
-    MTP head, and only on a run marked text-only (:func:`mark_text_only_run`), where every rank's backward is alike.
-    Anything else leaves the schedule as it was and says so. Returns whether the hook is armed."""
-    get_state = getattr(model, "_get_fsdp_state", None)
-    group = get_state()._fsdp_param_group if get_state is not None else None
-    head = _output_head(model)
-    if get_state is None:
-        reason = "the root is not an FSDP2 module"
-    elif group is None or head is None:
-        reason = "the root holds no parameter group" if group is None else "the model has no output head module"
-    elif not _marked_text_only(model):
-        reason = "the run is not marked text-only, so ranks may reach the head's reduce at different times"
-    elif find_mtp_head(model) is not None:
-        reason = "the model has an MTP head, which reads the output head again after the trunk's backward"
-    elif len(group.fsdp_params) != 1 or group.fsdp_params[0]._module_info.module is not head:
-        reason = f"the root group holds {len(group.fsdp_params)} parameter(s), not only the head's one weight"
-    elif not group.fsdp_params[0].sharded_param.requires_grad:
-        reason = "the head weight is frozen"
-    else:
-        reason = ""
-    if reason:
-        logger.warning(
-            f"HALO_LM_HEAD_OWN_FSDP_UNIT=1: not armed, {reason}; the head reduces at the end of the backward"
-        )
-        return False
-    fsdp_param = group.fsdp_params[0]
-    armed: list[tuple[nn.Parameter, torch.utils.hooks.RemovableHandle]] = []
-    skipped = False
-
-    def reduce_now(_param: nn.Parameter) -> None:
-        nonlocal skipped
-        if group._training_state is not TrainingState.PRE_BACKWARD:
-            if not skipped:
-                skipped = True
-                logger.warning(
-                    f"HALO_LM_HEAD_OWN_FSDP_UNIT=1: the head group is {group._training_state.name} when its gradient "
-                    f"completed, not PRE_BACKWARD; it reduces at the end of the backward, as without the switch"
-                )
-            return
-        group.post_backward()
-
-    def arm(_module: nn.Module, _args: tuple, _output) -> None:
-        # After the root's pre-forward unshard, the unsharded parameter object exists; it persists across steps.
-        if not hasattr(fsdp_param, "_unsharded_param"):
-            return
-        param = fsdp_param.unsharded_param
-        if armed and armed[0][0] is param:
-            return
-        if armed:
-            armed.pop()[1].remove()
-        armed.append((param, param.register_post_accumulate_grad_hook(reduce_now)))
-
-    model.register_forward_hook(arm)
-    logger.warning(
-        "HALO_LM_HEAD_OWN_FSDP_UNIT=1: the lm_head weight's gradient reduce-scatters as soon as it is complete in the "
-        "backward, not in the root's final callback"
-    )
-    return True
-
-
 def mark_text_only_run(model: nn.Module) -> None:
     """Record that no rank of this run will ever hand the model media: the data path is text (its ``is_vlm`` verdict,
     agreed across ranks) or refuses image columns. Called by the entrypoint once that is settled and before the trainer
@@ -607,8 +528,6 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
-        if layers is not None and _early_head_reduce_enabled():
-            _install_early_head_reduce(model)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         media = _presence_skip_media(model)

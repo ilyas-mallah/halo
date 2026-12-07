@@ -42,7 +42,6 @@ STACK_ON = {
     "HALO_BF16_REMAINDER_MASTER": "1",
     "HALO_ASYNC_HOOK_REDUCE": "1",
     "HALO_FSDP_FORWARD_PREFETCH": "1",
-    "HALO_LM_HEAD_OWN_FSDP_UNIT": "1",
     "HALO_EP_SHARED_OVERLAP": "1",
     "HALO_MEMO_GRAD_SWEEP": "1",
     "HALO_SKIP_PRESENCE_AGREEMENT": "1",
@@ -194,9 +193,9 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
         # Each lever took its own path on the on run and none on the off run.
         assert on[rank]["async_reduces"] > 0 and off[rank]["async_reduces"] == 0
         if fsdp:
-            # The two FSDP switches each said what they did at the wrap: scheduled or armed, never silent.
+            # The FSDP switch said what it did at the wrap: scheduled, never silent.
             said = " | ".join(on[rank]["wrap_lines"])
-            assert "HALO_FSDP_FORWARD_PREFETCH=1: " in said and "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said, said
+            assert "HALO_FSDP_FORWARD_PREFETCH=1: " in said, said
             assert "not armed" not in said, said
             assert not off[rank]["wrap_lines"] or "HALO_" not in " ".join(off[rank]["wrap_lines"])
         # Bit equal at step 1: every switch on leaves the forward of the first step unchanged.

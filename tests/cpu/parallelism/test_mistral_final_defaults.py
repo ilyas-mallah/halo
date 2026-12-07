@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""The final Mistral head's code defaults. With none of the seven stack switches set, the tree takes the stack's all on
+"""The final Mistral head's code defaults. With none of the six stack switches set, the tree takes the stack's all on
 path: the same losses, gradient norms and gradient sums as the run that sets each switch to its stack value, and the same
 optimizer build lines. Each switch set to ``0`` restores the stock path of its own lever and leaves the others on; all
-seven ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
+six ``0`` is the earlier r2 path, whose step 1 loss is bit equal. The native RMSNorm is the one lever that is not bit
 equal to its stock path, so the comparisons that assert bit equal arithmetic hold it off on both sides and cover the
-other six. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
+other five. Two gloo ranks, the tiny Mistral4 config, three steps, every launch a fresh process pair so each module
 reads its switch at import as a run would."""
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELaye
 from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.fsdp import (
     IdentityParamSet,
-    _early_head_reduce_enabled,
     _forward_prefetch_enabled,
     _presence_skip_media,
     apply_fsdp2_per_layer,
@@ -50,7 +49,6 @@ STACK_VALUES = {
     "HALO_BF16_REMAINDER_MASTER": "1",
     "HALO_ASYNC_HOOK_REDUCE": "1",
     "HALO_FSDP_FORWARD_PREFETCH": "1",
-    "HALO_LM_HEAD_OWN_FSDP_UNIT": "1",
     "HALO_MEMO_GRAD_SWEEP": "1",
     "HALO_SKIP_PRESENCE_AGREEMENT": "1",
     "HALO_MISTRAL_NATIVE_RMSNORM": "1",
@@ -68,12 +66,11 @@ MARKERS = {
     "HALO_BF16_REMAINDER_MASTER": "remainder",
     "HALO_ASYNC_HOOK_REDUCE": "async_reduces",
     "HALO_FSDP_FORWARD_PREFETCH": "prefetch_said",
-    "HALO_LM_HEAD_OWN_FSDP_UNIT": "head_reduce_said",
     "HALO_MEMO_GRAD_SWEEP": "memo",
     "HALO_SKIP_PRESENCE_AGREEMENT": "skip_presence",
     "HALO_MISTRAL_NATIVE_RMSNORM": "native_norm",
 }
-NEEDS_FSDP = ("HALO_FSDP_FORWARD_PREFETCH", "HALO_LM_HEAD_OWN_FSDP_UNIT")
+NEEDS_FSDP = ("HALO_FSDP_FORWARD_PREFETCH",)
 
 
 def _tiny_model() -> Mistral4ForCausalLM:
@@ -222,7 +219,6 @@ def _worker(rank: int, out_dir: str, fsdp: bool) -> None:
         "remainder": all(is_remainder_master(p) and REMAINDER_KEY in optimizer.state[p] for p in experts),
         "async_reduces": len(reduces),
         "prefetch_said": "HALO_FSDP_FORWARD_PREFETCH=1: " in said,
-        "head_reduce_said": "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said and "not armed" not in said,
         "memo": memo_grad_sweep_enabled(),
         "skip_presence": _presence_skip_media(model) is not None,
         "native_norm": mistral4_rms_norm_kernel() == "native",
@@ -276,7 +272,7 @@ def test_the_default_tree_takes_the_stack_all_on_path(tmp_path_factory, fsdp):
 @pytest.mark.parametrize("name", list(STACK_VALUES))
 def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name):
     fsdp = name in NEEDS_FSDP
-    # The norm is held off on both sides, so every lever compared here is one of the bit exact six.
+    # The norm is held off on both sides, so every lever compared here is one of the bit exact five.
     default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     run = _launch(tmp_path_factory, f"off-{name}", {**LIGER_NORM, name: "0"}, fsdp)
     for rank in range(WORLD):
@@ -294,7 +290,7 @@ def test_a_switch_set_to_zero_restores_its_own_stock_path(tmp_path_factory, name
 
 
 @pytest.mark.parametrize("fsdp", [False, True], ids=["replicas", "fsdp2-dense"])
-def test_all_seven_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
+def test_all_six_switches_at_zero_are_the_r2_path(tmp_path_factory, fsdp):
     default = _launch(tmp_path_factory, "default-liger-norm", LIGER_NORM, fsdp)
     r2 = _launch(tmp_path_factory, "r2", SWITCH_OFF, fsdp)
     for rank in range(WORLD):
@@ -313,7 +309,6 @@ def test_the_unset_defaults_and_the_levers_kept_off(monkeypatch):
         "HALO_BF16_REMAINDER_MASTER": remainder_master_enabled,
         "HALO_ASYNC_HOOK_REDUCE": async_hook_reduce_enabled,
         "HALO_FSDP_FORWARD_PREFETCH": _forward_prefetch_enabled,
-        "HALO_LM_HEAD_OWN_FSDP_UNIT": _early_head_reduce_enabled,
         "HALO_MEMO_GRAD_SWEEP": memo_grad_sweep_enabled,
     }
     for name, read in readers.items():
