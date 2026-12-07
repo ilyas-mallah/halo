@@ -50,27 +50,21 @@ def _config() -> PreprocessingConfig:
 
 
 def _make_the_model_config_unreadable(monkeypatch) -> None:
-    """Call after any tokenizer load, which reads the config too."""
+    """Call after any tokenizer load, which reads the config too. A tokenization pass that starts raises."""
 
     def _unreadable(*args, **kwargs):
         raise OSError("simulated unreadable model config")
 
-    monkeypatch.setattr(tokenization.AutoConfig, "from_pretrained", _unreadable)
-
-
-def _make_a_tokenization_pass_raise(monkeypatch) -> None:
-    """A pass through the coordinated map raises; the direct Arrow encode of plain text rows takes no such pass."""
-
     def _map(*args, **kwargs):
         raise _Tokenized
 
+    monkeypatch.setattr(tokenization.AutoConfig, "from_pretrained", _unreadable)
     monkeypatch.setattr(tokenization, "coordinated_map", _map)
 
 
 def test_an_unreadable_model_config_fails_before_the_first_tokenization_pass(monkeypatch):
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     _make_the_model_config_unreadable(monkeypatch)
-    _make_a_tokenization_pass_raise(monkeypatch)
     with pytest.raises(OSError, match="simulated unreadable model config"):
         preprocess_dataset(_corpus(), tokenizer, _config())
 
@@ -82,7 +76,6 @@ def test_an_unreadable_model_config_fails_a_full_sequence_chat_bake_too(monkeypa
     tokenizer_or_processor = FakeVLMProcessorBase() if is_vlm else load_cached_tokenizer(QWEN3_0_6B)
     config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=128, is_vlm=is_vlm, num_proc=1)
     _make_the_model_config_unreadable(monkeypatch)
-    _make_a_tokenization_pass_raise(monkeypatch)
     with pytest.raises(OSError, match="simulated unreadable model config"):
         preprocess_dataset(_corpus(), tokenizer_or_processor, config)
 
@@ -92,21 +85,8 @@ def test_a_raw_text_bake_reads_no_model_config(monkeypatch):
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=128, mode="text", num_proc=1)
     _make_the_model_config_unreadable(monkeypatch)
-    _make_a_tokenization_pass_raise(monkeypatch)
-    indexed = Dataset.from_dict({"text": ["Four.", "Two plus two is four."]}).select([1, 0])  # the map takes it
     with pytest.raises(_Tokenized):
-        preprocess_dataset(indexed, tokenizer, config)
-
-
-def test_plain_text_rows_bake_through_the_direct_encode_without_the_model_config(monkeypatch):
-    tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
-    config = PreprocessingConfig(model_name_or_path=GEMMA4_26B_A4B, max_length=128, mode="text", num_proc=1)
-    _make_the_model_config_unreadable(monkeypatch)
-    _make_a_tokenization_pass_raise(monkeypatch)
-    result = preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
-    expected = tokenizer("Two plus two is four.", add_special_tokens=False)["input_ids"]
-    assert len(result["train"]) == 1
-    assert result["train"][0]["input_ids"][: len(expected)] == expected
+        preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
 
 
 def test_the_model_config_is_read_once_for_every_split(monkeypatch):

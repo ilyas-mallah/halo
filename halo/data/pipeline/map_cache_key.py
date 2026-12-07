@@ -84,29 +84,14 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
-def serialized_text(tokenizer: Any) -> str | None:
-    """The fast backend's serialization, made once per launch for the map key and the encoder tables, else None."""
-    try:
-        return tokenizer.backend_tokenizer.to_str()
-    except Exception:  # the map key reads it again and warns
-        return None
-
-
-def _tokenizer_content_sig(val: Any, text: str | None = None) -> str | None:
+def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
     fallback then misses the cache on every resume leg and reuses it across a same-path content change."""
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            text = backend.to_str() if text is None else text
-            assert text is not None
-            # The serializer writes truncation and padding first, after the version: cutting them out keeps the hash
-            # off the per-call state without parsing 10 MB. Any other layout takes the parse.
-            head, cut, tail = text.find(',"truncation":'), text.find(',"padding":'), text.find(',"added_tokens":')
-            if text.startswith('{"version":') and 0 < head < cut < tail:
-                return hashlib.md5((text[:head] + text[tail:]).encode()).hexdigest()[:16]
-            state = json.loads(text)
+            state = json.loads(backend.to_str())
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
             return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
@@ -132,7 +117,7 @@ def _tokenizer_content_sig(val: Any, text: str | None = None) -> str | None:
     return None
 
 
-def _leaf_tokenizer_identity(val: Any, text: str | None = None) -> str | None:
+def _leaf_tokenizer_identity(val: Any) -> str | None:
     """Signature for a bare tokenizer, or None. The template hash and special-token ids catch overrides that change
     baked ids at identical content; the source term is the content hash, not a path a resume repoints."""
     name_or_path = getattr(val, "name_or_path", None)
@@ -147,16 +132,14 @@ def _leaf_tokenizer_identity(val: Any, text: str | None = None) -> str | None:
         str(getattr(val, attr, None))
         for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "padding_side", "truncation_side")
     )
-    # The wrapper syncs the backend's own special-token splitting from this flag before every encode.
-    specials += f":{getattr(val, 'split_special_tokens', None)}"
-    source = _tokenizer_content_sig(val, text) or name_or_path
+    source = _tokenizer_content_sig(val) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"
 
 
-def tokenizer_identity(val: Any, text: str | None = None) -> str | None:
+def _tokenizer_identity(val: Any) -> str | None:
     """Signature for a tokenizer or ``ProcessorMixin``, or None. Any other ``.tokenizer`` holder (a collator) carries
     render knobs this cannot see, so it keys by class name and its knobs belong in ``cache_key_extras``."""
-    leaf = _leaf_tokenizer_identity(val, text)
+    leaf = _leaf_tokenizer_identity(val)
     if leaf is not None:
         return leaf
     if not isinstance(val, ProcessorMixin):
@@ -209,7 +192,7 @@ def kwargs_fingerprint(kwargs: dict) -> str:
     for key in sorted(kwargs.keys()):
         val = kwargs[key]
         try:
-            tok_sig = tokenizer_identity(val)
+            tok_sig = _tokenizer_identity(val)
             if tok_sig is not None:
                 parts.append(f"{key}={tok_sig}")
                 continue
@@ -273,7 +256,7 @@ def function_cache_id(func: Callable, _seen: set | None = None) -> str:
     return f"{module}.{qualname}".replace("<", "").replace(">", "")
 
 
-def _closure_fingerprint(func: Callable, _seen: frozenset = frozenset()) -> str:
+def _closure_fingerprint(func: Callable) -> str:
     """The output-affecting values ``func`` captures, which neither source nor arguments show; others warn."""
     closure = getattr(func, "__closure__", None)
     if not closure:
@@ -292,15 +275,14 @@ def _closure_fingerprint(func: Callable, _seen: frozenset = frozenset()) -> str:
             parts.append(collection_repr)
             continue
         try:
-            tok_sig = tokenizer_identity(val)
+            tok_sig = _tokenizer_identity(val)
         except Exception:  # a raising attribute/property must land in the skip warning, not crash cache naming
             tok_sig = None
         if tok_sig is not None:
             parts.append(tok_sig)
             continue
         if isinstance(val, (types.FunctionType, functools.partial)):
-            # What a captured function captured keys the map too, as when a map callable wraps the text map.
-            parts.append(function_cache_id(val) + ("" if val in _seen else _closure_fingerprint(val, _seen | {func})))
+            parts.append(function_cache_id(val))
             continue
         _warn_unfingerprintable(getattr(func, "__qualname__", repr(func)), type(val).__name__)
     if not parts:

@@ -31,10 +31,10 @@ track: "opt-gemma"
 partner_tracks: ["modal", "lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "A SentencePiece tokenization and data-processing carve, an FFPA path for the 512-wide global attention layers, windowed sliding flash and multi-tensor Hopper AdamW for Gemma 4 26B-A4B SFT"
+title: "An FFPA path for the 512-wide global attention layers, windowed sliding flash and multi-tensor Hopper AdamW for Gemma 4 26B-A4B SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "What changed: a tokenization and data-processing carve in halo/data (a native BPE and SentencePiece encoder, page-parallel Parquet reading, thrift compact decoding), and on the Gemma 4 SFT path an FFPA attention dispatch for the five 512-wide global layers with a first-launch install fallback, a windowed sliding flash in place of compiled FlexAttention, a shape gate that keeps short rows on the stock path, a chunked exact global backward, a stock zero-count guard, and a multi-tensor Hopper AdamW launch (256 tensors a launch on sm_90). Why it is better: the kit's CPU rows read 8.13x on tokenization and 5.63x on data processing on a judged-class 16-core container, and the SFT step row reads a 1.2243x geomean over its seven judged points on 8x H200 (1.4596x at 8192x1 in one container), with every lever that showed no gain or was never measured cut from the head."
+description: "What changed: on the Gemma 4 SFT path an FFPA attention dispatch for the five 512-wide global layers with a first-launch install fallback, a windowed sliding flash in place of compiled FlexAttention, a shape gate that keeps short rows on the stock path, a chunked exact global backward, a stock zero-count guard, and a multi-tensor Hopper AdamW launch (256 tensors a launch on sm_90). Why it is better: the SFT step row reads a 1.2243x geomean over its seven judged points on 8x H200 (1.4596x at 8192x1 in one container), with every lever that showed no gain or was never measured cut from the head."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -138,7 +138,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "modal and lovable. modal: the step-time probes and sweeps ran as six 8x H200 Modal apps (M-G0 fit probe, base sweep, S1 sweep of r3, G1 gate arms, G2 lever arms and probes, G3 head points; $107.50 metered over the four settled apps), and the judged-class tokenization and data-processing rows were read on a Modal 16-core CPU container (job 20261205-173557-gemma-judged, 2,036 s, $0.718 of a $1.50 cap); see the Platforms used section. lovable: hosts the writeup at the /gemma route of the shared site, with the results and ablation charts and the end to end command"  # which partner platforms you used, and for what
+  used: "modal and lovable. modal: the step-time probes and sweeps ran as six 8x H200 Modal apps (M-G0 fit probe, base sweep, S1 sweep of r3, G1 gate arms, G2 lever arms and probes, G3 head points; $107.50 metered over the four settled apps); see the Platforms used section. lovable: hosts the writeup at the /gemma route of the shared site, with the results and ablation charts and the end to end command"  # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo (TODO: the /gemma route of the Lovable site, the writeup's Modal section, or the benchwarden repo once published)
   video: ""
 
@@ -179,34 +179,25 @@ notes: >-          # free form: anything else the judges should know
   Draft, written before the final head is chosen: the final head is TODO_FINAL_SHA (freeze 2026-12-10 12:00
   UTC); the numbers below are the measured head 6549e825 and the judged-class container read.
 
-  What the head holds over base_commit, counted halo/ lines (manifest, writeup and tests not counted): 4,052
-  changed lines in total. The tokenization and data-processing carve 2,640; the measured step core 616 (Hopper
-  AdamW 16, windowed sliding flash 198, FFPA dispatch 157, shape gate 153, chunked exact global backward 41,
-  stock zero-count guard 31, FFPA install fallback 20); expert placement 653, built and CPU-tested but off the
-  judged command until its A/B read passes; other moe/env plumbing 61. Levers cut from the head for no gain
-  shown or a slower arm: 1,678 counted lines after the line census (fused norm chain 748, deferred weight
-  gradient 389, exact rotary 323, dense MLP overlap 146, connection-count hook 72) and 760 before it (fused
-  head 566, a dead placement fitter 19, embedding gather hoist 82, route sort 46, allocator guard 41, plane
-  metrics skip 6).
+  What the head holds over the organizer tip b33183caa it sits on, counted halo/ lines (manifest, writeup and tests
+  not counted): 1,296 changed lines in total (TODO: recount at the freeze; the base_commit declared above is the
+  Main's decision). The data path is the organizer's stock path: the tokenization and data-processing carve was
+  dropped from this entry on 2026-12-07 (the shared encoder ships in the Mistral entry only). The measured step
+  core is 616 lines (Hopper AdamW 16, windowed sliding flash 198, FFPA dispatch 157, shape gate 153, chunked exact
+  global backward 41, stock zero-count guard 31, FFPA install fallback 20); expert placement is 653, built and
+  CPU-tested but off the judged command until its A/B read passes; other moe/env plumbing 61. Levers cut from the
+  head for no gain shown or a slower arm: 1,678 counted lines after the line census (fused norm chain 748,
+  deferred weight gradient 389, exact rotary 323, dense MLP overlap 146, connection-count hook 72) and 760 before
+  it (fused head 566, a dead placement fitter 19, embedding gather hoist 82, route sort 46, allocator guard 41,
+  plane metrics skip 6).
 
   Repeats plan: the final block is one compare.py run of the row over the seven judged points at 1 repeat a
   side (28 launches, one warm-up launch a side discarded per point); if the kit update that accepts 1 repeat
   is not reported by the manifest date, the block falls back to the kit's own repeats, the 3-repeat form
   (56 launches).
 
-  Extra rows measured, both on the same carve; the container read is the headline, a die pair is the
-  secondary read (16 workers on 8 cores plus 8 SMT siblings: tokenization 14.687x, 26.539 s to 1.807 s; data
-  processing 9.690x, 27.345 s to 2.822 s; 5 repeats a side):
-
-  | row | command | kit gain | hardware | repeats a side |
-  | --- | --- | --- | --- | --- |
-  | gemma4-26b-a4b-tokenization-cpu16 | python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-tokenization-cpu16 --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 | 8.13x, 41.546 s to 5.109 s | judged-class container, 16 workers the kit pins to CPUs 0-15 | 3 |
-  | gemma4-26b-a4b-data-processing-cpu16 | the same command with this row id | 5.63x, 39.682 s to 7.048 s | the same container | 3 |
-
-  End to end per category, 1/(1-p+p/s) with p the phase share of a full reference run on the base:
-  tokenization 1.1383x with p from the die base times and 1.1996x with p rebuilt from the container base
-  clocks; data processing 1.1330x and 1.1751x; sft step time 1.0215x (the step row's own geomean is
-  1.2243x); the judge's own p decides where in each band it lands.
+  End to end, the declared row is sft-step-time (1.0215x on the reference run clock; the step row's own geomean is
+  1.2243x); the CPU rows run the stock data path.
 
   On gemma4-26b-a4b-sft-ep2, step 2 of the loss band may fail after our numerics changes (bf16 rounding of
   Hopper AdamW and any kept kernel); per the organizers' FAQ a failure of the step-2 band alone is accepted
@@ -217,7 +208,7 @@ notes: >-          # free form: anything else the judges should know
   The command installs FFPA on the first launch (a fetch and a build of about 30 s, once per container,
   before the training process) and falls back to the stock attention path with a loud log when the fetch,
   build or import check fails, so a failed install costs the FFPA gain, not the run.
-limitations: "Where it does not help: the carve is the Gemma SentencePiece path and refuses a foreign tokenizer; the FFPA path covers only the five 512-wide global layers and rows under 128 tokens keep the stock path; expert placement is off the judged command until its A/B read passes (one GPU reading exists, at 8192x1, and its loss series was lost to a host restart, so no gain is claimed for it). What it costs: the FFPA fetch and build add about 30 s to the first launch of a container; the head keeps the base's fit at every judged point. Not tested: the FFPA fallback was never exercised on a real failed install (the fallback code is covered by 47 tests); the step points 1024x32, 2048x24, 4096x12, 16384x1 and 32768x1 fit neither side on H200; the block on the final sha has not run, so the numbers in result are the measured head 6549e825, not the final head TODO_FINAL_SHA."     # free form: where it does not help, what it costs, what you did not test
+limitations: "Where it does not help: the FFPA path covers only the five 512-wide global layers and rows under 128 tokens keep the stock path; expert placement is off the judged command until its A/B read passes (one GPU reading exists, at 8192x1, and its loss series was lost to a host restart, so no gain is claimed for it). What it costs: the FFPA fetch and build add about 30 s to the first launch of a container; the head keeps the base's fit at every judged point. Not tested: the FFPA fallback was never exercised on a real failed install (the fallback code is covered by 47 tests); the step points 1024x32, 2048x24, 4096x12, 16384x1 and 32768x1 fit neither side on H200; the block on the final sha has not run, so the numbers in result are the measured head 6549e825, not the final head TODO_FINAL_SHA."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
