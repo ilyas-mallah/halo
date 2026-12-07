@@ -14,6 +14,7 @@ takes raw message rows plus ``images``, processed in the collator, and excludes 
 
 import logging
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Literal
 
 import torch
@@ -38,6 +39,7 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import smpo_rank_balance
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -50,7 +52,7 @@ from halo.models.segment_markers import (
     segment_marker_kwargs,
     segment_markers_for,
 )
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
@@ -71,6 +73,12 @@ from halo.trainers.preference.smpo_objective import (
     metrics_from_sums,
 )
 from halo.trainers.preference.smpo_pipeline_loss import SMPOPipelineLoss
+from halo.trainers.preference.smpo_rank_balance import (
+    PairShares,
+    regroup_pairs,
+    reject_unbalanceable,
+    weighted_side_statistics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +225,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
+        self._rank_balance = smpo_rank_balance() and get_global_world_size() > 1
+        if self._rank_balance:
+            reject_unbalanceable(self.args, self.parallelism_config)
 
     def compute_loss(
         self,
@@ -225,8 +236,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return_outputs: bool = False,
         num_items_in_batch: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict]:
+        shares = None
+        if self._rank_balance:
+            # The recorder digested the sampler's rows before this call, so the regroup leaves them as sampled.
+            inputs, shares = regroup_pairs(
+                inputs, self.pad_token_id, ranks=get_global_world_size(), rank=get_global_rank()
+            )
         with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
-            loss, metrics, _ = self.get_batch_loss_metrics(model, inputs, train_eval="train")
+            loss, metrics, _ = self.get_batch_loss_metrics(model, inputs, train_eval="train", shares=shares)
 
         self.store_metrics(metrics, train_eval="train")
         return (loss, metrics) if return_outputs else loss
@@ -261,13 +278,15 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         model: nn.Module,
         batch: dict[str, torch.Tensor],
         train_eval: Literal["train", "eval"] = "train",
+        shares: PairShares | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float], torch.Tensor]:
         """Metrics are detached rank-local 0-dim tensors, drained at log time. In eval the loss and metrics read the
-        split's own pairs; the rewards keep every pair, the shape every rank's evaluation gather expects."""
+        split's own pairs; the rewards keep every pair, the shape every rank's evaluation gather expects. ``shares`` marks a
+        regrouped training batch (:func:`regroup_pairs`)."""
         prefix = "eval_" if train_eval == "eval" else ""
         real_pairs = self.eval_split_rows(batch["prompt_input_ids"].size(0)) if train_eval == "eval" else None
 
-        model_output = self.concatenated_forward(model, batch, real_pairs)
+        model_output = self.concatenated_forward(model, batch, real_pairs, shares)
         current_margin = self._get_current_margin()
 
         margin_losses, all_chosen_rewards, all_rejected_rewards = self.objective.margin_loss(
@@ -312,7 +331,11 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         return total_loss, {f"{prefix}{key}": value for key, value in metrics.items()}, rewards
 
     def concatenated_forward(
-        self, model: nn.Module, batch: dict[str, torch.Tensor], real_pairs: int | None = None
+        self,
+        model: nn.Module,
+        batch: dict[str, torch.Tensor],
+        real_pairs: int | None = None,
+        shares: PairShares | None = None,
     ) -> dict[str, torch.Tensor]:
         """One forward over the chosen ⧺ rejected concat. ``real_pairs`` supervises only the batch's first pairs, since
         the rest pad the split's final round; ``None`` supervises every pair."""
@@ -339,7 +362,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                     "padding_free received a batch carrying vision tensors "
                     f"({sorted(vision_inputs)}) — VLM SMPO does not support padding_free."
                 )
-            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
+            return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen, shares)
 
         cp_config = self.cp_config
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
@@ -485,6 +508,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         attention_mask: torch.Tensor,
         labels: torch.Tensor,
         num_chosen: int,
+        shares: PairShares | None = None,
     ) -> dict[str, torch.Tensor]:
         """The concat flattened to ``[1, total_non_pad_tokens]``: each row becomes one document whose
         ``position_ids`` restart at 0, with the family's segment markers for mixers that read them."""
@@ -507,7 +531,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
 
         shift_seq_idx = document_ids(position_ids[0])[1:]
         is_chosen = shift_seq_idx < num_chosen
-        flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
+        token_origin = None if shares is None else shares.origin[shift_seq_idx]
+        quantile = None if shares is None else partial(shares.clip_bound, token_origin=token_origin)
+        flat_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen, quantile=quantile)
 
         # Scatter-adds over the masked values: nonzero() would sync.
         num_seqs = 2 * num_chosen
@@ -518,6 +544,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
 
         shift_logits_flat = flat_logits[0, :-1]
         chosen_valid, rejected_valid = flat_mask & is_chosen, flat_mask & ~is_chosen
+        if shares is not None:
+            return weighted_side_statistics(
+                seq_logps,
+                num_chosen,
+                chosen=(shift_logits_flat, chosen_valid, flat_nll * chosen_valid),
+                rejected=(shift_logits_flat, rejected_valid, flat_nll * rejected_valid),
+                token_weight=shares.weight[shift_seq_idx],
+            )
         return _side_statistics(
             seq_logps,
             num_chosen,

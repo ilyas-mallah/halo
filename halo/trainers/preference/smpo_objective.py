@@ -103,23 +103,30 @@ class SMPOObjective:
         return losses, (self.beta * chosen_logps).detach(), (self.beta * rejected_logps).detach()
 
     def clip_log_probs(
-        self, per_token_logps: torch.Tensor, loss_mask: torch.Tensor, is_chosen: torch.Tensor, cp_config=None
+        self,
+        per_token_logps: torch.Tensor,
+        loss_mask: torch.Tensor,
+        is_chosen: torch.Tensor,
+        cp_config=None,
+        quantile: Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Percentile-clip the rejected low tail and chosen high tail, then floor the rejected side. The lower
-        percentile runs before ``min_log_prob``, so the floor can only raise the tail further."""
+        percentile runs before ``min_log_prob``, so the floor can only raise the tail further. ``quantile(values,
+        valid, q)`` replaces the sequence-global quantile with a per-token bound tensor (SMPO's regrouped steps)."""
         if self.lower_clip_percentile is None and self.upper_clip_percentile is None and self.min_log_prob is None:
             return per_token_logps
         clipped = per_token_logps
+        quantile = quantile or (lambda values, valid, q: cp_quantile(values[valid], q, cp_config))
         chosen_valid = loss_mask & is_chosen
         rejected_valid = loss_mask & ~is_chosen
 
         if self.lower_clip_percentile is not None:
-            lower_bound = cp_quantile(clipped[rejected_valid], self.lower_clip_percentile, cp_config)
+            lower_bound = quantile(clipped, rejected_valid, self.lower_clip_percentile)
             if lower_bound is not None:
                 clipped = torch.where(rejected_valid & (clipped < lower_bound), lower_bound.to(clipped.dtype), clipped)
 
         if self.upper_clip_percentile is not None:
-            upper_bound = cp_quantile(clipped[chosen_valid], self.upper_clip_percentile, cp_config)
+            upper_bound = quantile(clipped, chosen_valid, self.upper_clip_percentile)
             if upper_bound is not None:
                 clipped = torch.where(chosen_valid & (clipped > upper_bound), upper_bound.to(clipped.dtype), clipped)
 
