@@ -40,7 +40,7 @@ from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preferenc
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import env_flag, smpo_rank_balance
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -78,8 +78,8 @@ from halo.trainers.preference.smpo_objective import (
 from halo.trainers.preference.smpo_pipeline_loss import SMPOPipelineLoss
 from halo.trainers.preference.smpo_rank_balance import (
     PairShares,
+    rank_balance_applies,
     regroup_pairs,
-    reject_unbalanceable,
     weighted_side_statistics,
 )
 
@@ -228,9 +228,7 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         )
         self.model.add_model_tags(self._tag_names)
         self._configure_distributed_modes()
-        self._rank_balance = smpo_rank_balance() and get_global_world_size() > 1
-        if self._rank_balance:
-            reject_unbalanceable(self.args, self.parallelism_config)
+        self._rank_balance = rank_balance_applies(self.args, self.parallelism_config, ranks=get_global_world_size())
 
     def compute_loss(
         self,

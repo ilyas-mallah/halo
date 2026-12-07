@@ -124,8 +124,15 @@ def weight_sync_gather_ahead() -> int:
 
 
 def smpo_rank_balance() -> bool:
-    """Whether SMPO regroups each step's preference pairs across the data-parallel ranks by their tokens."""
-    return env_flag("HALO_SMPO_RANK_BALANCE", False)
+    """Whether SMPO regroups each step's preference pairs across the data-parallel ranks by their tokens: on unless
+    ``HALO_SMPO_RANK_BALANCE=0``."""
+    return env_flag("HALO_SMPO_RANK_BALANCE", True)
+
+
+def smpo_rank_balance_requested() -> bool:
+    """Whether ``HALO_SMPO_RANK_BALANCE`` was set on, not just left at its default: only then does a run that cannot
+    regroup raise instead of staying off."""
+    return _is_set(os.environ.get("HALO_SMPO_RANK_BALANCE")) and smpo_rank_balance()
 
 
 def watchdog_bounded_seconds() -> float:

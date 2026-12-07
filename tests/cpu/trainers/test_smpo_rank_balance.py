@@ -11,12 +11,18 @@ import torch
 import torch.distributed as dist
 
 from halo.data.collators.smpo import DataCollatorForSMPO
-from halo.env import smpo_rank_balance
+from halo.env import smpo_rank_balance, smpo_rank_balance_requested
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.segment_markers import segment_markers_for
 from halo.trainers.preference import smpo
 from halo.trainers.preference import smpo_rank_balance as rank_balance
-from halo.trainers.preference.smpo_rank_balance import PairShares, _deal, regroup_pairs, reject_unbalanceable
+from halo.trainers.preference.smpo_rank_balance import (
+    PairShares,
+    _deal,
+    rank_balance_applies,
+    regroup_pairs,
+    reject_unbalanceable,
+)
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import make_parallelism_config
 from tests.common.smpo_trainer import smpo_trainer
@@ -183,21 +189,87 @@ def test_a_step_that_cannot_regroup_is_refused(padding_free, replication):
     reject_unbalanceable(SimpleNamespace(padding_free=True), make_parallelism_config(world_size=8, ep_size=8))
 
 
-def test_off_is_the_default_and_a_step_calls_no_regroup(monkeypatch):
-    """Unset, the switch is off, ``compute_loss`` never reaches the regroup, and its loss is the forward's own."""
+def test_the_switch_is_on_unless_zero(monkeypatch):
     monkeypatch.delenv("HALO_SMPO_RANK_BALANCE", raising=False)
-    assert not smpo_rank_balance()
+    assert smpo_rank_balance() and not smpo_rank_balance_requested()
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "")
+    assert smpo_rank_balance() and not smpo_rank_balance_requested()
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "1")
+    assert smpo_rank_balance() and smpo_rank_balance_requested()
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "0")
+    assert not smpo_rank_balance() and not smpo_rank_balance_requested()
+
+
+def test_zero_keeps_the_forwards_own_loss_and_a_step_calls_no_regroup(monkeypatch):
+    """With the switch ``0`` the trainer does not regroup, ``compute_loss`` never reaches it, and its loss is the
+    forward's own, bit for bit."""
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "0")
     apply_nemotron_h_patches()
     model = _model()
     batch = _collate(_rows(model.config.vocab_size)[:PAIRS])
-    trainer = smpo_trainer(pad_token_id=PAD, padding_free=True, **CLIPPED)
+    trainer = smpo_trainer(pad_token_id=PAD, padding_free=True, per_device_train_batch_size=PAIRS, **CLIPPED)
     trainer._segment_markers = segment_markers_for(model.config)
-    trainer._rank_balance = False
+    trainer._rank_balance = rank_balance_applies(trainer.args, trainer.parallelism_config, ranks=WORLD)
+    assert trainer._rank_balance is False
     trainer._peft_has_been_casted_to_bf16 = False
     trainer.accelerator = SimpleNamespace(device=torch.device("cpu"))
     monkeypatch.setattr(smpo, "regroup_pairs", lambda *args, **kwargs: pytest.fail("regrouped with the switch off"))
     direct, _, _ = trainer.get_batch_loss_metrics(model, batch, "train")
     assert torch.equal(trainer.compute_loss(model, batch), direct)
+
+
+@pytest.mark.parametrize("env", [None, "1"], ids=["default", "explicit"])
+def test_a_run_with_pairs_to_deal_on_its_own_slice_regroups(monkeypatch, env):
+    """The kit row: 8 ranks, EP 8, padding-free, several pairs a rank."""
+    monkeypatch.delenv("HALO_SMPO_RANK_BALANCE", raising=False)
+    if env is not None:
+        monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", env)
+    args = SimpleNamespace(padding_free=True, per_device_train_batch_size=4)
+    assert rank_balance_applies(args, make_parallelism_config(world_size=8, ep_size=8), ranks=8)
+
+
+@pytest.mark.parametrize(
+    ("padding_free", "replication"), [(False, 1), (True, 2)], ids=["padded", "tensor parallel peers"]
+)
+def test_a_run_that_cannot_regroup_stays_off_by_default_and_raises_when_asked(monkeypatch, padding_free, replication):
+    args = SimpleNamespace(padding_free=padding_free, per_device_train_batch_size=4)
+    config = SimpleNamespace(non_dp_replication_factor=replication)
+    monkeypatch.delenv("HALO_SMPO_RANK_BALANCE", raising=False)
+    assert not rank_balance_applies(args, config, ranks=8)
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "0")
+    assert not rank_balance_applies(args, config, ranks=8)
+    monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", "1")
+    with pytest.raises(ValueError, match="HALO_SMPO_RANK_BALANCE"):
+        rank_balance_applies(args, config, ranks=8)
+
+
+@pytest.mark.parametrize("env", [None, "1"], ids=["default", "explicit"])
+@pytest.mark.parametrize(("ranks", "pairs"), [(1, 4), (8, 1)], ids=["one rank", "one pair a rank"])
+def test_a_run_with_nothing_to_deal_never_regroups(monkeypatch, env, ranks, pairs):
+    """The hidden points 4096 x 1 to 4096 x 3 run batch 1 a rank: the regroup is off, and so is its all-gather."""
+    monkeypatch.delenv("HALO_SMPO_RANK_BALANCE", raising=False)
+    if env is not None:
+        monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", env)
+    args = SimpleNamespace(padding_free=True, per_device_train_batch_size=pairs)
+    assert not rank_balance_applies(args, make_parallelism_config(world_size=8, ep_size=8), ranks=ranks)
+
+
+def _one_pair_worker(rank: int) -> None:
+    """Even without the construction gate, one pair a rank deals every pair back to a rank of the same load."""
+    lengths = [(30, 14, 10), (8, 5, 3), (24, 12, 9), (6, 4, 6)]
+    prompt, chosen, rejected = lengths[rank]
+    row = {
+        "prompt_input_ids": [5] * prompt,
+        "chosen_input_ids": [6] * chosen,
+        "rejected_input_ids": [7] * rejected,
+    }
+    local = _collate([row])
+    batch, shares = regroup_pairs(local, PAD, ranks=WORLD, rank=rank)
+    assert batch is local and shares is None
+
+
+def test_one_pair_a_rank_is_a_no_op_of_the_regroup_itself():
+    run_gloo_ranks(_one_pair_worker, WORLD)
 
 
 def test_a_clip_bound_is_the_quantile_of_the_original_ranks_tokens_and_nan_for_none():

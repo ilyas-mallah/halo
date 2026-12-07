@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from halo.env import smpo_rank_balance, smpo_rank_balance_requested
 from halo.runtime.collectives import all_gather_cat
 from halo.trainers.grpo.rounds.microbatch_plan import balanced_partition
 
@@ -33,6 +34,21 @@ def reject_unbalanceable(args, parallelism_config) -> None:
             "HALO_SMPO_RANK_BALANCE needs padding_free (tokens are what a rank pays for) and every rank on its own "
             "data-parallel slice, so no TP, expert-TP, CP or PP."
         )
+
+
+def rank_balance_applies(args, parallelism_config, *, ranks: int) -> bool:
+    """Whether the trainer regroups its pairs. The switch is on by default, so a run with nothing to deal (one rank, or
+    one pair a rank, where every rank's busiest load is its only pair) or one that cannot regroup (padded, or ranks
+    sharing a batch) stays off; only ``HALO_SMPO_RANK_BALANCE=1`` set explicitly raises for the latter."""
+    if not smpo_rank_balance() or ranks <= 1 or args.per_device_train_batch_size <= 1:
+        return False
+    try:
+        reject_unbalanceable(args, parallelism_config)
+    except ValueError:
+        if smpo_rank_balance_requested():
+            raise
+        return False
+    return True
 
 
 @dataclass(frozen=True)
