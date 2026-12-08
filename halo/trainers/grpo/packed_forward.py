@@ -1,11 +1,23 @@
 """The flattened varlen input of a packed GRPO micro-batch: its rows concatenated into one ``[1, N]`` sequence whose
 positions restart per row, the document markers the family's mixers read, and the hidden positions each row scores."""
 
+import logging
+import os
+from dataclasses import replace
 from typing import NamedTuple
 
 import torch
 
+from halo.log import warn_once
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.segment_markers import SegmentMarkers, packed_row_segment_kwargs
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+# "0" leaves the unpadded step's per-layer derivation of the varlen set from position_ids (about 3 host syncs a layer).
+VARLEN_ONCE_ENV = "HALO_GRPO_VARLEN_ONCE"
+_not_taken: set[str | None] = set()
 
 
 class PackedRows(NamedTuple):
@@ -17,6 +29,25 @@ class PackedRows(NamedTuple):
     position_ids: torch.Tensor
     kwargs: dict
     hidden_index: torch.Tensor
+
+
+def varlen_once_markers(markers: SegmentMarkers, model_config) -> SegmentMarkers:
+    """``markers`` with the varlen set added where the model's attention takes it from kwargs (the flash kernels), built
+    once from the spans and equal to what transformers derives from ``position_ids`` in every layer. Another backend is
+    refused once, loudly, and keeps its own derivation."""
+    attn_impl = effective_attn_implementation(model_config)
+    if os.environ.get(VARLEN_ONCE_ENV, "1") == "0" or markers.cu_seq_lens:
+        return markers
+    if is_flash_attn_implementation(attn_impl):
+        return replace(markers, cu_seq_lens=True)
+    if is_global_main_process():
+        warn_once(
+            logger,
+            _not_taken,
+            attn_impl,
+            f"{VARLEN_ONCE_ENV} is not taken: attn_implementation={attn_impl!r} reads no varlen kwargs.",
+        )
+    return markers
 
 
 def build_packed_rows(
