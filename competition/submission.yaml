@@ -91,7 +91,7 @@ notes: >-
   over 11 of 11 points, 3 repeats, kit-judged on head 1cd47b8a65b0 (competition/results/20261203-sft-f0/result.md);
   nemotron-3.5-lightning-tokenization-cpu16 51.81x and nemotron-3.5-lightning-data-processing-cpu16 48.51x, kit compare.py, 3 repeats,
   1 point each, on a 1-GPU Nebius B200 VM's CPU, head nemo-h6 44d876545 (competition/results/20261206-b200-cpu/result.md). None of the three side
-  rows was re-run on the final head. Final head: +9,441/-697 source lines against 12fac07e1 (git diff --numstat halo scripts), the data
+  rows was re-run on the final head. Final head: +9,435/-698 source lines against 12fac07e1 (git diff --numstat halo scripts; +9,441/-697 before the comment edits), the data
   stack of the CPU rows (5,683 lines) included. The earlier SMPO pair, one launch a side: window 4.950x, padded arm of the head 1.774x,
   peak reserved 49.4 against 130.8 GiB (competition/results/20261206-smpo-pf-pair/result.md). The custom end to end variant of this row (data
   build plus launch, 2.53x on one launch a side) is not claimed here.

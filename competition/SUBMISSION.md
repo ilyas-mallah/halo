@@ -84,7 +84,7 @@ Not part of the 4.955x; they run on the same branch and the final head has no ru
 
 ## Lines of code
 Counted as the judges count them, `git diff --numstat` of `halo/` and `scripts/` against `12fac07e1`, tests apart. Source added / removed, tests added / removed:
-- judged head `416166b4f`: +9,286 / -663 and +10,814 / -571. Final head `71d4fe96d` (`1229d0007`): +9,441 / -697 and +12,684 / -573. Of these, the padding-free commit is +56 / -7 (49 net).
+- judged head `416166b4f`: +9,286 / -663 and +10,814 / -571. Final head `71d4fe96d` (`1229d0007`): +9,441 / -697 and +12,684 / -573; the last commit of this branch only shortens comments and counts +9,435 / -698 and the same tests. Of these, the padding-free commit is +56 / -7 (49 net).
 - The final head is the judged head plus the levers above, minus W21 (a two-micro-batch overlap, 443 added and 22 removed lines, never run on a GPU, off by default) and a dead helper (8 lines, moved into its test). The data stack (5,683 added lines) stays in these totals. The commit before the last one (`b9051f78d`) counts +9,365 / -692; the last commit adds 12 source lines.
 
 ## What did not work
