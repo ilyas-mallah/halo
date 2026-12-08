@@ -41,12 +41,12 @@ result:
     finite_loss, batch_digests, order, data, signals. None of these checks can see the optimizer update: the update record reads 378
     of 378 parameters, as the first base repeat. Peak allocated GiB base/head 75.7/45.5, peak reserved 130.2 to 130.3 / 49.39; median
     seconds to the end of step 1 58.8/46.5; step 1 loss 2.18430 base, 2.18611 head (0.08 percent apart); loss mean over 100 steps
-    1.3900 to 1.3909 base, 1.38703 to 1.38730 head; step-1 grad norm 29.1 / 29.4 (reports/2026-12-07-smpo-kitrun-result.md, raw
-    reports/2026-12-07-smpo-kitrun/result.json, report.txt). Not measured in this block: the hidden points 4096x1 to 4096x3 (read
-    separately on the final head, reports/2026-12-08-hidden-points-result.md). This block is the judged head 416166b4f only, without
+    1.3900 to 1.3909 base, 1.38703 to 1.38730 head; step-1 grad norm 29.1 / 29.4 (competition/results/20261207-smpo-kitrun/result.md,
+    raw result.json and report.txt in the same directory). Not measured in this block: the hidden points 4096x1 to 4096x3 (read
+    separately on the final head, competition/results/20261208-hidden-points/result.md). This block is the judged head 416166b4f only, without
     a checkpoint plan, a prompt skip, W26, rank balance or the buffer sizing (final head 71d4fe96d575af5a7b117e3f170135f84d02d133,
     1229d0007 in this history: not kit-judged; the hidden points 4096x1 to x3 ran on it once each,
-    reports/2026-12-08-hidden-points-result.md).
+    competition/results/20261208-hidden-points/result.md).
   points:
     - {label: "seq 4k, batch 4", baseline: 1464.6, value: 7257.8}
 optimization:
@@ -57,7 +57,7 @@ optimization:
   post: ""
 finetune: {checkpoint: "", recipe: "", command: "", dataset: "", dataset_code: "", generated_with: [], eval_command: "", eval_data: "", post: ""}
 partner:
-  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup (route /nemotron). Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs (optimization/nemotron/reports/2026-12-03-halo-nemotron-claims-v3.1.md); no sandboxes, no rollouts, no data generation."
+  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup (route /nemotron). Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation."
   url: "TODO: Ilyas, the Lovable route /nemotron"
   video: ""
 final_review: false
@@ -65,9 +65,19 @@ trajectories: ["TODO: https://huggingface.co/ address of the trajectories archiv
 builds_on:
   - "Hugging Face Transformers 5.24.1, modeling_nemotron_h.py (Apache 2.0): halo/kernels/mamba2_einsum.py adapts the base's grouped chunk scan as the CPU path, test oracle and fallback"
   - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward without its host synchronizing guard"
-  - "TODO: Ilyas confirms this list against the reuse register (optimization/nemotron/entry/writeup-notes.md) before final_review"
+  - "TODO: Ilyas confirms this list against the reuse register before final_review"
 writeup: "TODO: https address of the public writeup"
-artifacts: []
+artifacts:
+  - "competition/results/20261207-smpo-kitrun/result.json"
+  - "competition/results/20261207-smpo-kitrun/report.txt"
+  - "competition/results/20261207-smpo-kitrun/result.md"
+  - "competition/results/20261206-smpo-pf-pair/result.md"
+  - "competition/results/20261207-smpo-arms2/result.md"
+  - "competition/results/20261207-smpo-final1-arms/result.md"
+  - "competition/results/20261208-hidden-points/result.md"
+  - "competition/results/20261207-base-repin-check/result.md"
+  - "competition/results/20261206-b200-cpu/result.md"
+  - "competition/results/20261203-sft-f0/result.md"
 agents:
   - {name: "Claude Code", model: "claude-sonnet-5-5"}
   - {name: "Claude Code", model: "claude-opus-5-5"}
@@ -78,12 +88,12 @@ notes: >-
   GPU job took 172.5 s wall (HF job ) and 128.9 s (job ), a warm launch 117 to 121 s,
   the data build is 41 s; one `measure` of the command is about 3 minutes. The kit run's own wall was 1778.2 s for 8 launches of both
   sides (result.json wall_seconds). Other rows declared for modularity, not part of the 4.955x: nemotron-3.5-lightning-sft-ep8 1.945x
-  over 11 of 11 points, 3 repeats, kit-judged on head 1cd47b8a65b0 (sft-step-time/reports/2026-12-03-halo-f0-results.md);
+  over 11 of 11 points, 3 repeats, kit-judged on head 1cd47b8a65b0 (competition/results/20261203-sft-f0/result.md);
   nemotron-3.5-lightning-tokenization-cpu16 51.81x and nemotron-3.5-lightning-data-processing-cpu16 48.51x, kit compare.py, 3 repeats,
-  1 point each, on a 1-GPU Nebius B200 VM's CPU, head nemo-h6 44d876545 (reports/2026-12-06-b200-cpu-result.md). None of the three side
+  1 point each, on a 1-GPU Nebius B200 VM's CPU, head nemo-h6 44d876545 (competition/results/20261206-b200-cpu/result.md). None of the three side
   rows was re-run on the final head. Final head: +9,441/-697 source lines against 12fac07e1 (git diff --numstat halo scripts), the data
   stack of the CPU rows (5,683 lines) included. The earlier SMPO pair, one launch a side: window 4.950x, padded arm of the head 1.774x,
-  peak reserved 49.4 against 130.8 GiB (reports/2026-12-06-smpo-pf-pair-result.md). The custom end to end variant of this row (data
+  peak reserved 49.4 against 130.8 GiB (competition/results/20261206-smpo-pf-pair/result.md). The custom end to end variant of this row (data
   build plus launch, 2.53x on one launch a side) is not claimed here.
 limitations: >-
   One workload on H200 only; the SMPO row is listed for B300 in the kit and was not run there. The base fits the H200 by about 0.2 GiB
@@ -92,10 +102,10 @@ limitations: >-
   without CP or PP on a flash backend whose family reads seq_idx; every other run keeps the padded forward (HALO_SMPO_PADDING_FREE=0
   restores it). The kit's checks do not see the optimizer update: it was read in the diff (378 of 378 parameters stepped). Not measured:
   digests of the hidden points 4096x1 to 4096x3 against the base (the final head ran them once each without crash,
-  reports/2026-12-08-hidden-points-result.md), and any head other than 416166b4f: the final head 71d4fe96d has CPU tests only and arm
+  competition/results/20261208-hidden-points/result.md), and any head other than 416166b4f: the final head 71d4fe96d has CPU tests only and arm
   reads of single launches (one per arm, another host and base commit than the kit block). The block ran on base db5cca3f2, the
   manifest pins 12fac07e1 (R4.25, R6.74): the judging files, the kit's rows.yaml, the row config (sha 4751f7119140) and the kit's batch
-  digest dd304bc9... are identical on both bases (reports/2026-12-07-base-repin-check.md, reports/2026-12-08-freeze-rehearsal.md), so
+  digest dd304bc9... are identical on both bases (competition/results/20261207-base-repin-check/result.md), so
   the block stands; it was not re-run on 12fac07e1. W26 agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
   The DeepEP buffer headroom 3.0 was chosen from two runs' token needs; the step-60 spike it removes (a buffer regrow, 22.58 s in one
   arm) has no GPU read of the fix. The row is labelled as the kit labels it (step-time).
