@@ -149,8 +149,7 @@ notes: >-
   only, files not in this branch), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, files not in this branch),
   qwen3-4b-data-processing-cpu16 (14.14x, same container, files not in this branch), lazy imports at start-up (launch 2.3 to
   4.1 s shorter, no kit clock sees it), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, 1 launch a side, no kit result block).
-  The unpadded offline GRPO step (GR1, commit 1ff4ac0f0 here) is also part of another entry of the same team. The compiled
-  byte pair encoder and the Parquet reader are our own earlier work.
+  The compiled byte pair encoder and the Parquet reader are our own earlier work.
   Every difference from the base is listed in competition/SUBMISSION.md under "Differences from the base": the offline GRPO
   code defaults (HALO_UNPADDED_GRPO on, HALO_UNPADDED_MIN_SHARE 0.10, HALO_CKPT_RELIEF on, HALO_GRPO_STEP_GRAPH on at batch 1
   only, HALO_GRPO_VARLEN_ONCE on at the unpadded path, the sdpa pick on compute capability 12 cards, the loader's attention

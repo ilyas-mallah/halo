@@ -220,3 +220,7 @@ def test_a_bucket_step_runs_through_the_mixin_with_static_inputs_in_the_buckets_
     assert len(replays) == 1 and replays[0] == buckets.bucket_for(
         batch["prompt_input_ids"].size(1) + batch["completion_input_ids"].size(1)
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

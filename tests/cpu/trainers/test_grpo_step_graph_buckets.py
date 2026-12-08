@@ -423,3 +423,7 @@ def test_the_flag_reads_the_process_env_when_the_trainer_is_imported(value, expe
     code = "from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer as T; print(T.SUPPORTS_STEP_GRAPH)"
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
     assert out.split()[-1] == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

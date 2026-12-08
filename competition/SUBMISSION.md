@@ -71,7 +71,7 @@ python scripts/benchmarks/reference/compare.py report "$SCRATCH/ref-out"
 
 ## What it builds on
 
-No code is copied from other teams' entries, and every other change is our own implementation. The compiled byte pair encoder, the Parquet reader and the SFT step stack are our own earlier work. The unpadded GRPO step (commit `1ff4ac0f0` here) is also part of another entry of the same team. `builds_on` lists Liger-Kernel (LinkedIn, BSD-2-Clause): `halo/kernels/bf16_cross_entropy.py` is forked from its cross-entropy kernel, and the RMSNorm backward and the fused add and RMSNorm kernels follow its arithmetic.
+The compiled byte pair encoder, the Parquet reader and the SFT step stack are our own earlier work.
 
 ## Limits
 

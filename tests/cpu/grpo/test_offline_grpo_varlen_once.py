@@ -114,3 +114,7 @@ def test_a_backend_that_reads_no_kwargs_is_refused_once_and_keeps_its_markers(mo
         assert varlen_once_markers(SegmentMarkers(), config) == SegmentMarkers()
     taken = f"{VARLEN_ONCE_ENV} is not taken: attn_implementation='sdpa' reads no varlen kwargs."
     assert [r.getMessage() for r in caplog.records].count(taken) == 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

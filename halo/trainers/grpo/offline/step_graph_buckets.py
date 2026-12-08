@@ -1,10 +1,12 @@
 """The offline GRPO step as one CUDA graph per row-length bucket, for a batch of one row scored through the full logits
-(the kit row's scorer: ``use_chunked_grpo_logprobs`` unset, so the model's own forward and TRL's log-softmax). A row's
-real length varies, so each row is right-padded to the next bucket: causal attention leaves every real position as it
-was, and the loss reads the completion mask alone, so the pads add exact zeros to the loss and to every gradient. All
-buckets are warmed and captured at the first graph step over empty rows (a capture executes nothing), so no judged step
-captures; each bucket keeps its own gradients, which a replay's optimizer step must find in ``p.grad``. The scheduled
-``min_log_prob`` changes every step, so it travels as a device scalar of the batch, not as a constant of the capture."""
+(the kit row's scorer: ``use_chunked_grpo_logprobs`` unset, so the model's own forward and TRL's log-softmax). A row is
+right-padded to the next bucket, which adds exact zeros to the loss and to every gradient. All buckets are warmed and
+captured at the first graph step over empty rows, so no judged step captures."""
+
+# A row's real length varies, so each row is right-padded to the next bucket: causal attention leaves every real
+# position as it was, and the loss reads the completion mask alone. Each bucket keeps its own gradients, which a
+# replay's optimizer step must find in ``p.grad``. The scheduled ``min_log_prob`` changes every step, so it travels as
+# a device scalar of the batch, not as a constant of the capture.
 
 import logging
 from contextlib import contextmanager
