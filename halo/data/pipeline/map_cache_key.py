@@ -386,10 +386,10 @@ def map_cache_file_name(
 
 
 def names_content(dataset: Dataset | DatasetDict) -> bool:
-    """Whether every split's rows are named by their content: the toolkit's stamp, or the cache file paths HF wrote
-    them to. A DatasetDict counts when all its splits do, so a prepared copy of it is reusable across runs."""
+    """Whether every split's rows are named by their content: the toolkit's stamp. Cache file paths name neither content
+    nor an in-memory selection of them, so they do not count. A DatasetDict counts when all its splits do."""
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
-    return all(getattr(split, CACHE_KEY_ATTR, None) or getattr(split, "cache_files", None) for split in splits)
+    return all(getattr(split, CACHE_KEY_ATTR, None) for split in splits)
 
 
 def transform_cache_name(
