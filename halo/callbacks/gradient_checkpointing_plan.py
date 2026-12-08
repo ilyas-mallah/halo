@@ -28,6 +28,7 @@ from halo.models.gradient_checkpointing_plan import (
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
+    extrapolation_margin,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_budget_fraction,
@@ -458,18 +459,21 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         # An EP rank's expert activations grow with every rank's tokens, so it prices from the world's fewest.
         world = step_memory_across_ranks(reading, fewest if self.context.ep_group_size > 1 else reading.tokens, bound)
         expandable = expandable_segments_active()
+        # From the world's fewest tokens on every rank, so the margin is one number for the world.
+        margin = extrapolation_margin(bound, fewest)
         budget = plan_budget_bytes(
-            world, self.total_device_bytes, self.context.ep_group_size, expandable_segments=expandable
+            world, self.total_device_bytes, self.context.ep_group_size, expandable_segments=expandable, margin=margin
         )
         kept, predicted = resolve_kept_layers(world, budget, self.max_kept)
         self._settle(args, model, kept)
         if is_global_main_process():
             gib = 2**30
             cap = f", capped at {self.max_kept}" if self.max_kept < self.context.num_layers else ""
+            held = f", cut by {margin:.1%} for pricing {bound / fewest:.1f}x the measured tokens" if margin else ""
             logger.info(
                 f"Checkpointing plan at step {state.global_step}: {len(kept)} of {self.context.num_layers} layers kept "
                 f"unchecked {list(self.plan.kept_layers)}{cap}, predicted peak {predicted / gib:.2f} GiB allocated at "
-                f"{bound} tokens a micro-batch against a {budget / gib:.2f} GiB budget (fully checkpointed: peak "
+                f"{bound} tokens a micro-batch against a {budget / gib:.2f} GiB budget{held} (fully checkpointed: peak "
                 f"{world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, recompute "
                 f"{sum(world.layer_recompute_us) / 1000:.1f} ms a step; budget fraction "
                 f"{plan_budget_fraction(self.context.ep_group_size, expandable_segments=expandable)} with expandable "

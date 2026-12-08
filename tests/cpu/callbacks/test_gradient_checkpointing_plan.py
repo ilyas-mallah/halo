@@ -990,6 +990,22 @@ def test_a_measured_step_past_the_rows_bound_keeps_every_layer_checkpointed(tmp_
     assert "past the 256 its rows allow" in caplog.text
 
 
+def test_the_plan_line_names_the_margin_of_a_run_priced_far_above_its_measured_step_and_only_then(tmp_path, caplog):
+    lines = {}
+    for ratio in (1, 8):
+        tracker = _LiveBytes()
+        context = dataclasses.replace(_CLEAN, row_token_bound=ratio * SEQ)
+        callback = GradientCheckpointingPlanCallback(context, total_device_bytes=2**40, reader=_reader(tracker))
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=plan_callback.__name__):
+            _drive(callback, "dense", tracker, str(tmp_path / str(ratio)), 3)
+        (lines[ratio],) = [r.message for r in caplog.records if r.message.startswith("Checkpointing plan at")]
+    assert "cut by" not in lines[1]
+    assert (
+        "against a" in lines[8] and "GiB budget, cut by 10.0% for pricing 8.0x the measured tokens (fully" in lines[8]
+    )
+
+
 def test_the_plan_logs_every_layers_recompute_microseconds_and_bytes_once(tmp_path, caplog):
     tracker = _LiveBytes()
     callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**40, reader=_reader(tracker))

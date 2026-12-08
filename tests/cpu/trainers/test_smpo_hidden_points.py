@@ -28,6 +28,8 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointing_policy,
+    extrapolation_margin,
+    plan_budget_bytes,
     plan_layers,
     price_at_token_bound,
     resolve_kept_layers,
@@ -160,20 +162,22 @@ def test_the_regroup_is_built_only_from_two_pairs_a_rank(pairs, applies):
 # ---- the checkpointing plan ----
 
 
-def _logged_step() -> StepMemory:
-    """A step measured at 2,734 tokens in the shape of the kit's logged one (final1 ctl: 24.41 GiB static, 36.85 GiB
-    fully checkpointed peak, 52 layers whose recompute holds 1 to 3 GiB at 10,849 tokens)."""
-    gib, tokens = 2**30, 2734
+def _logged_step(tokens: int = 2734) -> StepMemory:
+    """A step measured at ``tokens`` (2,734 in the kit's logged one) in the shape of the kit's logged step (final1 ctl:
+    24.41 GiB static, 36.85 GiB fully checkpointed peak at 2,734 tokens, 52 layers whose recompute holds 1 to 3 GiB at
+    10,849 tokens), its activations scaled to ``tokens``."""
+    gib = 2**30
     recompute = [int((1.9 + 0.02 * (i % 7)) * gib * tokens / 10_849) for i in range(52)]
+    peak = int((24.41 + (36.85 - 24.41) * tokens / 2734) * gib)
     return StepMemory(
-        peak=int(36.85 * gib),
-        head_phase_peak=int(36.0 * gib),
-        layer_backward_peaks=(int(36.85 * gib),) * 52,
+        peak=peak,
+        head_phase_peak=int((24.41 + (36.0 - 24.41) * tokens / 2734) * gib),
+        layer_backward_peaks=(peak,) * 52,
         optimizer_peak=int(26 * gib),
         layer_recompute_bytes=tuple(recompute),
         layer_recompute_us=tuple(1000 + 10 * (i % 5) for i in range(52)),
         layer_input_bytes=2 * 2688 * tokens,
-        reserved_peak=int(41.6 * gib),
+        reserved_peak=int(peak * 1.118),
         non_torch_bytes=0,
         static_bytes=int(24.41 * gib),
         tokens=tokens,
@@ -199,6 +203,56 @@ def test_the_exact_bound_prices_between_zero_and_all_layers_and_never_raises(siz
         f"batch {size}: bound {bound}, kept {len(resolve_kept_layers(price_at_token_bound(step, step.tokens, bound), budget, 52)[0])}"
     )
     assert capsys.readouterr().out.startswith("batch")
+
+
+GATE_GIB, RESERVED_OVER_ALLOCATED = 131, 1.118
+
+
+def _kept_with_margin(measured: int, bound: int) -> tuple[int, int, float]:
+    """Layers kept and predicted allocated GiB at ``bound`` tokens priced from a step of ``measured`` tokens, with the
+    plan's margin, against the kit's 113.68 GiB budget; and the margin."""
+    step, gib = _logged_step(measured), 2**30
+    margin = extrapolation_margin(bound, measured)
+    kept, predicted = resolve_kept_layers(
+        price_at_token_bound(step, measured, bound), int(113.68 * gib) - int(int(113.68 * gib) * margin), 52
+    )
+    return len(kept), predicted / gib, margin
+
+
+def test_the_margin_is_nothing_up_to_four_times_the_measured_tokens_then_ramps_to_a_tenth():
+    assert [extrapolation_margin(tokens, 100) for tokens in (1, 100, 399, 400)] == [0.0, 0.0, 0.0, 0.0]
+    assert extrapolation_margin(500, 100) == pytest.approx(0.04)
+    assert extrapolation_margin(650, 100) == extrapolation_margin(2300, 100) == pytest.approx(0.10)
+    assert extrapolation_margin(10, 0) == 0.10, "no measured tokens is not a division by zero"
+    step, budget = _logged_step(), 2**40
+    assert plan_budget_bytes(step, budget, 8, expandable_segments=True) == plan_budget_bytes(
+        step, budget, 8, expandable_segments=True, margin=0.0
+    )
+    full = plan_budget_bytes(step, budget, 8, expandable_segments=True)
+    assert plan_budget_bytes(step, budget, 8, expandable_segments=True, margin=0.1) == full - int(full * 0.1)
+
+
+def test_the_margin_leaves_the_kit_row_priced_at_four_times_alone_and_cuts_a_23x_extrapolation_under_the_gate(capsys):
+    """4096 x 4 prices 10,849 tokens from 2,734 (3.97x): the margin is 0 and the kept layers are those of the plain
+    budget. 4096 x 1 prices 6,772 from 297 (22.8x): a tenth of the budget goes, fewer layers are kept, and the predicted
+    reserved peak is under 90 percent of the 131 GiB gate (118 GiB)."""
+    kept, _, margin = _kept_with_margin(2734, 10_849)
+    plain, _ = resolve_kept_layers(price_at_token_bound(_logged_step(), 2734, 10_849), int(113.68 * 2**30), 52)
+    assert margin == 0 and kept == len(plain) > 0
+    kept_exact, _, margin = _kept_with_margin(2734, 4 * 2734)
+    assert margin == 0 and kept_exact > 0
+
+    kept_one, predicted_one, margin_one = _kept_with_margin(297, 6_772)
+    plain_one, plain_predicted = resolve_kept_layers(
+        price_at_token_bound(_logged_step(297), 297, 6_772), int(113.68 * 2**30), 52
+    )
+    assert margin_one == pytest.approx(0.10)
+    assert kept_one < len(plain_one)
+    assert (
+        predicted_one * RESERVED_OVER_ALLOCATED <= 0.9 * GATE_GIB < plain_predicted / 2**30 * RESERVED_OVER_ALLOCATED
+    )
+    print(f"4x: kept {kept}; 22.8x: kept {len(plain_one)} -> {kept_one}, reserved {predicted_one * 1.118:.1f} GiB")
+    assert capsys.readouterr().out.startswith("4x:")
 
 
 def _train_pairs(tmp_path, pairs: int, *, callback=None, steps: int = 3):

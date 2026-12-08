@@ -20,6 +20,13 @@ RUN_PLAN_VERSION = 2
 # its reserved-to-allocated ratio flat after the probe.
 DENSE_BUDGET_FRACTION = 0.93
 EP_BUDGET_FRACTION = 0.75
+# A reading is scaled linearly from the world's fewest tokens to the priced bound, so the larger the scale the more a
+# nonlinear term (a fixed buffer, an arena, an allocator's rounding) can hide in the reading. Up to FREE_EXTRAPOLATION times
+# the measured tokens the plan trusts the scale; beyond it the budget shrinks by MARGIN_PER_EXTRAPOLATION of itself for
+# each further unit of ratio, at most MAX_EXTRAPOLATION_MARGIN. At the kit's 4096 x 4 a plan prices 3.97x.
+FREE_EXTRAPOLATION = 4
+MARGIN_PER_EXTRAPOLATION = 0.04
+MAX_EXTRAPOLATION_MARGIN = 0.10
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -161,14 +168,29 @@ def plan_budget_fraction(ep_group_size: int, *, expandable_segments: bool) -> fl
     return EP_BUDGET_FRACTION if ep_group_size > 1 and not expandable_segments else DENSE_BUDGET_FRACTION
 
 
+def extrapolation_margin(token_bound: int, measured_tokens: int) -> float:
+    """The share of the budget held back for pricing ``token_bound`` tokens from a step that fed ``measured_tokens``:
+    nothing up to :data:`FREE_EXTRAPOLATION` times the measured tokens, then :data:`MARGIN_PER_EXTRAPOLATION` for each
+    further unit of the ratio, capped at :data:`MAX_EXTRAPOLATION_MARGIN`."""
+    ratio = token_bound / max(measured_tokens, 1)
+    return min(MAX_EXTRAPOLATION_MARGIN, max(0.0, MARGIN_PER_EXTRAPOLATION * (ratio - FREE_EXTRAPOLATION)))
+
+
 def plan_budget_bytes(
-    step: StepMemory, total_device_bytes: int, ep_group_size: int, *, expandable_segments: bool
+    step: StepMemory,
+    total_device_bytes: int,
+    ep_group_size: int,
+    *,
+    expandable_segments: bool,
+    margin: float = 0.0,
 ) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
-    since the device holds what the allocator reserves, fragmentation included."""
+    since the device holds what the allocator reserves, fragmentation included, less ``margin`` of itself (see
+    :func:`extrapolation_margin`)."""
     fraction = plan_budget_fraction(ep_group_size, expandable_segments=expandable_segments)
     device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
-    return device_share * step.peak // max(step.reserved_peak, step.peak)
+    budget = device_share * step.peak // max(step.reserved_peak, step.peak)
+    return budget - int(budget * margin)
 
 
 def keep_order(step: StepMemory) -> list[int]:
