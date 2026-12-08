@@ -39,7 +39,7 @@ description: "What changed: the SMPO preference trainer runs padding free on Gem
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"   # the competition tip the head contains (R4.25); 23 organizer commits over f08583f65, kit and rows identical (empty diff); the pairs measured against f08583f65 are being re-read against it
+base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"   # the competition tip the head contains; 23 organizer commits over f08583f65, kit and rows identical (empty diff)
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -53,8 +53,7 @@ base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"   # the competition tip 
 # Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
-# TODO: expert placement stays off in this draft; it switches on in this command only if its A/B read on 8x H200
-# passes (at least 0.5 percent of the step geomean, the loss checks inside the kit bands and a memory check).
+# Expert placement stays off in this command (its A/B read on 8x H200 is open).
 # The judged command is the kit's own measure line of the SMPO row at its one point; the head runs padding free by default, so it carries no switch (the Hopper AdamW export of the SFT command was dropped on 2026-12-07: it moved the SFT row's 1024x8 loss mean 1.26 percent off the base).
 run:
   command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 --point 4096x4"
@@ -78,7 +77,7 @@ result:
   baseline: 1508.4   # SMPO 4096x4, base b33183caa, mean of two launches of one job (1506.7 and 1510.1; HF job )
   value: 4272.3      # SMPO 4096x4, head gemma-smpo-final 3f86b8468, the same job (2.832x)
   repeats: 1         # own check: 1 head launch against 2 base launches below the kit minimum of 3 (not a kit result block); the frozen head's own 1 repeat preview replaces it
-  seed: null         # TODO: the final run sets it
+  seed: null         # not recorded; the kit's own run sets it
   conditions: "Gemma 4 26B-A4B-it, EP8 on 8x H200, one node (Hugging Face Jobs h200x8); tulu3 preference pairs rendered with Gemma 4's template, 4096 tokens, batch 4, 100 steps; one job: base, head, base interleaved, every launch with the same batch digest (7faa29f29bc5); signals (logps/chosen, logps/rejected, mean over 100 steps) head -1.07915 / -0.86722 against base -1.08775, -1.087 / -0.87058, -0.87063: 0.76 and 0.39 percent from the base means, the kit's 3 repeat band is at least 1.25 percent; step 1 loss 24.8389 base, 24.7209 head (the head's step-1 shift comes from the forward kernel path, not the objective: a 2 rank CPU test with unequal token counts gives equal loss, gradients and signals to 1e-6); peak allocated memory 87.5 to 40.0 GiB"
   points:
     - {label: "4096x4 (seq 4096, batch 4)", baseline: 1508.4, value: 4272.3}
@@ -91,7 +90,7 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "sft-step-time"   # the main row's own kit speedup (R3.34, R3.38); TODO: the label for a preference row, to confirm with the admins
+  category: "sft-step-time"   # the main row's own kit speedup (the SMPO row is a kit step-time row)
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
@@ -122,7 +121,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: 'Modal: the judged SFT, tokenization and data-processing readings ran as Modal apps on 8x H200 and a 16 core container (optimization/shared/reports/2026-12-05-modal-gemma-judged.md). Lovable: the writeup site. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) read this entry''s two Gemma 4 CPU rows (data processing 2.175x, tokenization 2.183x) as a coding agent fleet and priced the H200 route as a no go; no sandboxes, no rollouts, no data generation.'
+  used: 'Modal: the judged SFT, tokenization and data-processing readings ran as Modal apps on 8x H200 and a 16 core container. Lovable: the writeup site. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) read this entry''s two Gemma 4 CPU rows (data processing 2.175x, tokenization 2.183x) as a coding agent fleet and priced the H200 route as a no go; no sandboxes, no rollouts, no data generation.'
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -140,7 +139,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: true
+final_review: false
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -152,7 +151,7 @@ final_review: true
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: ["vipshop/ffpa-attn: the FFPA attention kernel, pinned 8439aeb3479aad4999789391617f3688f0411406 and fetched and built by run.command; the dispatch, the GQA handling and the short-row floor are ours"]       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # TODO: the address goes here before final_review: true. Address of your writeup on your
+writeup: ""         # the address goes here once the Lovable project exists. Address of your writeup on your
                     # HuggingFace Space or on Lovable, open to anyone without signing in. Required with
                     # final_review: true. Keep it online until results are out. Cover: what you did and why,
                     # method, results, how to reproduce, third-party materials, your team lead
@@ -164,8 +163,8 @@ notes: >-          # free form: anything else the judges should know
   numbers are the 1 repeat own check of head 3f86b8468 (HF jobs  and ), not a kit result block
   (the kit takes 3 repeats a side; the frozen head's own 1 repeat preview replaces them).
 
-  Main row: gemma4-26b-a4b-smpo-ep8 (admin statement S0128 / R3.38: the gain is the speedup of the row the manifest
-  names as main). The step: padding free on the SMPO trainer (the attention backend's document-isolating flex path is accepted
+  Main row: gemma4-26b-a4b-smpo-ep8 (the organizers allow any row as the main row: the gain is the speedup of the row the
+  manifest names as main). The step: padding free on the SMPO trainer (the attention backend's document-isolating flex path is accepted
   by the padding free gate), with the DeepEP arena floor, the rank balance (HALO_SMPO_RANK_BALANCE=0 is the
   one-line fallback) and the prompt skip (HALO_SMPO_PROMPT_SKIP=0 turns it off). Extra rows, reported for
   modularity: the SFT row gemma4-26b-a4b-sft-ep8 (1.1394x kit step geomean over seven points, derived from the
@@ -180,11 +179,11 @@ notes: >-          # free form: anything else the judges should know
   gain shown: 1,678 counted lines after the line census and 760 before it.
 
   Extra rows on the compiled data stack, the kit's own `compare.py run` of each CPU row against b33183caa, 3 repeats a side (judge simulation of the
-  final head, a  die: 16 map workers on CPUs 8 to 15 plus their SMT siblings of die 1; a judged-class container read of the head with the stack is TODO):
+  final head, a  die: 16 map workers on CPUs 8 to 15 plus their SMT siblings of one die; a judged-class container read of the head with the stack was not run):
 
   | row | command | kit gain | hardware | repeats a side |
   | --- | --- | --- | --- | --- |
-  | gemma4-26b-a4b-tokenization-cpu16 | python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-tokenization-cpu16 --base b33183caa566f75af85d7d9d71b53f28ac91bd47 | 18.00x, 4.58M to 82.5M text-tokens/s, launch 31.1 s to 8.7 s | die 1 of a , 16 workers, timed | 3 |
+  | gemma4-26b-a4b-tokenization-cpu16 | python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-tokenization-cpu16 --base b33183caa566f75af85d7d9d71b53f28ac91bd47 | 18.00x, 4.58M to 82.5M text-tokens/s, launch 31.1 s to 8.7 s | one CPU die of a dev machine, 16 workers, timed | 3 |
   | gemma4-26b-a4b-data-processing-cpu16 | the same command with this row id | 17.95x, 4,289 to 76,982 rows/s, launch 31.5 s to 8.5 s | the same die | 3 |
 
   Clock for the SFT extra row: the reference run (apsys 2026-12-06 16:08 CET): the steps are 94 to 98 percent of the
