@@ -4,7 +4,7 @@
   "provenance": {
     "row": "qwen3-4b-sft-1gpu",
     "sweep": "the FP8 sweep, outside this tree (candidates, refinement, then the cold confirmation)",
-    "measured": "one H200, candidates offered 64 MiB of workspace, the best algorithms of each shape re-timed against torch's in 40 interleaved rounds with every launch on a cold L2, kept at 1.5 percent of torch's median, a 0.7 win rate and 8 microseconds saved a call; job "
+    "measured": "one H200, candidates offered 64 MiB of workspace, the best algorithms of each shape re-timed against torch's in 40 interleaved rounds with every launch on a cold L2, kept at 1.5 percent of torch's median, a 0.7 win rate and 8 microseconds saved a call"
   },
   "fingerprint": {
     "torch_version": "2.11.0+cu130",

@@ -29,7 +29,7 @@ from halo.kernels.lowp.fp8_gemm_plans import planned_scaled_mm
 
 logger = logging.getLogger(__name__)
 
-# The dense rates the S4 shape sweep on one H200 measured, job . BF16 ran 0.68 to 1.19 PFLOP/s
+# The dense rates the S4 shape sweep on one H200 measured, outside this tree. BF16 ran 0.68 to 1.19 PFLOP/s
 # over the timed shapes and the gate takes the low end, so it declines a shape the sweep accepted rather than the other
 # way round. FP8 fast accumulated measured 1.6x to 1.9x the BF16 time of the same operand; 1.15 PFLOP/s is 1.65x of the
 # BF16 figure. The fused cast moved 6.5 GB of weight operands in 2.2 ms, 3 TB/s, and 4.5 TB/s is its H200 peak. A launch
