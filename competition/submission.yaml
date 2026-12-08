@@ -107,7 +107,7 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1"  # ONE command that reproduces your result. One measure at one fixed point is the form the kit accepts (reference/rules.md R6.86: exactly one --point <seq>x<batch>, no point, all, a comma list or a max batch raises), and the judges run it on the base commit and on this branch.
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1"  # ONE command that reproduces your result. One measure at one fixed point is the form the kit accepts (exactly one --point <seq>x<batch>; no point, all, a comma list or a max batch raises), and the judges run it on the base commit and on this branch.
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"
   gpus: 1           # the row's one GPU
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -125,14 +125,14 @@ result:
   unit: "tokens/s/GPU"
   baseline: null    # TODO: paste the baseline (tokens/s/GPU) of the one repeat block's result block
   value: null       # TODO: paste the value (tokens/s/GPU) of the one repeat block's result block
-  repeats: 1        # One repeat a side, the final block form (Ilyas rule, 2026-12-05): one compare.py run --points all --repeats 1, no resume, a fresh --out. The kit at the organizer tip d19049546 refuses fewer than three repeats in four places, two of them after every launch, so no result.json is written (reference/rules.md R6.93); the block runs on a kit commit that accepts one repeat and has passed the cheap one repeat smoke test (process/entry-rules.md, "Kit clocks and judging"; R6.93). TODO: confirm this count from that result block. If no such kit lands by the block date, the block runs at three repeats a side and this field reads 3.
+  repeats: 1        # One repeat a side, the final block form chosen by the team on 2026-12-05: one compare.py run --points all --repeats 1, no resume, a fresh --out. The kit at the organizer tip d19049546 refuses fewer than three repeats in four places, two of them after every launch, so no result.json is written; the block runs on a kit commit that accepts one repeat and has passed a cheap one repeat smoke test. TODO: confirm this count from that result block. If no such kit lands by the block date, the block runs at three repeats a side and this field reads 3.
   seed: 42          # the row's own seed and data_seed, fixed by scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml
-  conditions: "TODO: paste the result block of the one repeat block. Reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), one H200, LoRA r16 on the text tower attention linears, EP1 on one GPU, reentrant gradient checkpointing, the row dataset HuggingFaceH4/ultrachat_200k split train_sft, seed 42, base commit db5cca3f2f529557a50dc9c76d116469dfbbdb32, one compare.py run --points all --repeats 1 from a worktree nobody edits (R6.84), a fresh --out and no resume (R6.91). The figures in the notes are not this block: they are one launch a side (the first, cold) on head f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e (inkling-final-6a, an ancestor of the submitted head inkling-final-7; no pair was re-run on final-7) over that base in HF job , and the one repeat block is pending."
+  conditions: "TODO: paste the result block of the one repeat block. Reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), one H200, LoRA r16 on the text tower attention linears, EP1 on one GPU, reentrant gradient checkpointing, the row dataset HuggingFaceH4/ultrachat_200k split train_sft, seed 42, base commit db5cca3f2f529557a50dc9c76d116469dfbbdb32, one compare.py run --points all --repeats 1 from a worktree nobody edits, a fresh --out and no resume. The figures in the notes are not this block: they are one launch a side (the first, cold) on head f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e (inkling-final-6a, an ancestor of the submitted head inkling-final-7; no pair was re-run on final-7) over that base in HF job , and the one repeat block is pending."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # TODO: paste the points of the one repeat block's result block, which runs --points all. The row counts twelve labels (each sequence length at batch 1 and at the largest batch that fits), and they resolve to nine shapes (reference/rules.md R6.78): 1024x1, 2048x1, 4096x1, 8192x1, 16384x1, 1024x16, 2048x8, 4096x5 and 8192x2, the nine measured here (optimization/inkling/reports/2026-12-07-pair-9pt-6a-result.md). The two 32768 labels are not jointly fit: the base runs out of memory there.
+  points: []        # TODO: paste the points of the one repeat block's result block, which runs --points all. The row counts twelve labels (each sequence length at batch 1 and at the largest batch that fits), and they resolve to nine shapes: 1024x1, 2048x1, 4096x1, 8192x1, 16384x1, 1024x16, 2048x8, 4096x5 and 8192x2, the nine measured here (competition/results/step-pair-nine-points.md). The two 32768 labels are not jointly fit: the base runs out of memory there.
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -173,7 +173,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "modal: the two CPU rows read on a 16 core CPU container, tokenization 7.05x and data processing 7.37x (head 6920ced7; the same rows on final-7 were read on a  die, 37.79x and 30.72x against f08583f65, in the notes; a container pass on final-7: TODO, 12-11 slot), jobs 20261205-212535 ($0.359) and 20261205-210605 (failed first attempt, $0.054), optimization/shared/reports/2026-12-05-modal-inkling-judged.md; lovable: hosts the writeup at /inkling, the results and ablation charts and the e2e command (TODO: URL when Ilyas creates the project); baseten: open models on Baseten Model APIs (DeepSeek V4 Pro, GLM) built and measured this entry's L2 clip (1.1246x at 4096x1), SwiGLU and the gate mix, reviewed the stack and built the casts and head-ce paths (1.115x at 4096x1, job 6b120b21, $1.67), part of a 351 session coding agent fleet; no sandboxes, no rollouts, no data generation"
+  used: "modal: the two CPU rows read on a 16 core CPU container, tokenization 7.05x and data processing 7.37x (head 6920ced7; the same rows on final-7 were read on a pinned die of a dual socket server, 37.79x and 30.72x against f08583f65, in the notes; TODO: a container pass on final-7), jobs 20261205-212535 ($0.359) and 20261205-210605 (failed first attempt, $0.054), competition/results/cpu-rows-timing.md; lovable: hosts the writeup at /inkling, the results and ablation charts and the e2e command (TODO: the Lovable URL once the project exists); baseten: open models on Baseten Model APIs (DeepSeek V4 Pro, GLM) built and measured this entry's L2 clip (1.1246x at 4096x1), SwiGLU and the gate mix, reviewed the stack and built the casts and head-ce paths (1.115x at 4096x1, job 6b120b21, $1.67), part of a 351 session coding agent fleet; no sandboxes, no rollouts, no data generation"
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -210,28 +210,26 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # TODO: empty until the one repeat block exists: its result.json and raw recordings go under competition/results/<run>/, and each log is added with git add -f because .gitignore drops *.log
-agents: [{name: "Claude Code", model: "Claude Sonnet 5.5"}]  # TODO: confirm every other model that worked on this entry (Claude Opus 5.5 for reviews, Mistral Vibe aliases for volume reads)
+agents: [{name: "Claude Code", model: "Claude Sonnet 5.5"}]  # TODO: confirm every other model that worked on this entry
 notes: >-
-  Main row (R3.34, apsys 2026-12-06: the e2e gain is one full run, the kit's 100k FineWeb-Edu sample of about 90M tokens
+  Main row (the reference run clock: the e2e gain is one full run, the kit's 100k FineWeb-Edu sample of about 90M tokens
   prepared and trained once, launch out unless touched): the kit step row, so the gain is basically the step ratio,
-  about 2.2x (E, optimization/inkling/reports/2026-12-07-pair-9pt-6a-result.md). Extra measured row, not the main
+  about 2.2x (E, competition/results/step-pair-nine-points.md). Extra measured row, not the main
   row: a custom whole command on the earlier head 6920ced7 (data build and 100 steps at 16384x1 after a discarded 7 step
   launch, HF job , one H200, n=1): printed e2e_wall_s base 737.919 s, head 399.430 s = 1.847x,
-  cold without the discard 755.138 s and 436.935 s = 1.728x, whole process 1.609x (optimization/inkling/custom-row.md);
+  cold without the discard 755.138 s and 436.935 s = 1.728x, whole process 1.609x;
   not re-run on the final head.
-  Index of the reports cited in these notes, the writeup and the submission page: optimization/inkling/reports/README.md.
   Section 3 is empty until the one repeat block of the submitted head exists, and it is filled from that run alone: one
-  `compare.py run --points all --repeats 1`, no resume, a fresh `--out` (reference/rules.md R6.91), from a worktree
-  nobody edits (R6.84). The kit at the organizer tip d19049546 refuses one repeat a side in four places, two of them
-  after every launch, so it writes no result.json (R6.93; optimization/inkling/reports/2026-12-05-block-one-job-stage.md,
-  optimization/inkling/final-block-plan.md). The block lands on a kit commit that accepts one repeat and has passed the
-  cheap one repeat smoke test (process/entry-rules.md, "Kit clocks and judging"; R6.93). TODO: confirm the count from
+  `compare.py run --points all --repeats 1`, no resume, a fresh `--out`, from a worktree
+  nobody edits. The kit at the organizer tip d19049546 refuses one repeat a side in four places, two of them
+  after every launch, so it writes no result.json. The block lands on a kit commit that accepts one repeat and has passed a
+  cheap one repeat smoke test. TODO: confirm the count from
   that result block; if no such kit is published by the block date, the block runs at three repeats a side and
   result.repeats reads 3.
   What exists today is one launch a side per point (the first launch, cold, not discarded) on head
   f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e over base db5cca3f2f529557a50dc9c76d116469dfbbdb32, made with the kit's own
   judge_point on one H200 in HF job , 34 of 34 steps ok, 25 steps a launch
-  (optimization/inkling/reports/2026-12-07-pair-9pt-6a-result.md).
+  (competition/results/step-pair-nine-points.md).
 
   That pair: 2.2324x geometric mean of the raw rate ratios over the nine points; at one launch a side the kit rule reads
   the same. Per point, ratio head over base: 1024x1 1.8446, 2048x1 2.0584, 4096x1 2.5057, 8192x1 2.4252, 16384x1 2.3286,
@@ -244,7 +242,7 @@ notes: >-
   percent). loss_mean needs three launches a side and is not computable at one; it reads -0.0487 to +0.0508 percent
   against the 0.5 percent floor, and P(pass) at n=3 is at least 0.99 on the observed launch mean scatter (about 0.04
   percent of the mean) and gaps, falling under 0.9 only for a true bias of 0.3 percent or more with a scatter of 0.2
-  percent or more (D, Gaussian model, optimization/inkling/reports/2026-12-07-loss-mean-formula.md). The single launch
+  percent or more (D, Gaussian model). The single launch
   scatter: a pair of the previous head (inkling-final-5k 1bcc22c5, without the LoRA epilogue; HF job 6b16d162, another
   run of the same base) read 2.2051x, so the geomeans are 1.2 percent apart, and the host bound points read 1024x1
   2.0193x then 1.8446x and 2048x1 1.9234x then 2.0584x (9.5 and 7.0 percent apart, D; the base's own rate at 1024x1 was
@@ -252,13 +250,12 @@ notes: >-
   base 1,305.5) and 2048x1 2.0269x (head 4,684.5, base 2,311.2), and with both read from their second launches the nine
   point geomean is 2.2348x (D). Whole run over the nine cold first launches (base wall_s over head wall_s, geomean)
   1.4724x (D), 4096x1 80.7 s against 57.9 s. No result block came of that job: the kit refuses one repeat in its verdict
-  at the organizer tip (reference/rules.md R6.93), and a single sample a side has no scatter to measure
-  (optimization/inkling/reports/2026-12-05-block-1repeat.md).
+  at the organizer tip, and a single sample a side has no scatter to measure.
 
   History: the earlier head 6bc6cdac, a discarded warm-up launch and one measured launch per side, HF job
   , read 1.9666x raw and 1.9741x by the kit's noise rule over the same nine points, 1.9817x raw on
   the warm-up pair; its loss mean gaps ran -0.026 to +0.149 percent and its worst single step +2.325 percent at 1024x1
-  step 4 (optimization/inkling/reports/2026-12-05-final-pair-9pt.md); pair 1 (ancestor 31825fd4, one query OFF) read 1.6608x
+  step 4; pair 1 (ancestor 31825fd4, one query OFF) read 1.6608x
   raw. The 32768x1 point is not counted: the base runs out of memory there; on the earlier head it read 5,212.1 tokens/s
   at 90.18 GiB reserved (HF job 6b13e2f6), not re-read on the final head.
 
@@ -267,29 +264,26 @@ notes: >-
   shared stack carve (the native encoder and data core replacing the encoder and data code of 6920ced7). The nine point
   pair measured inkling-final-6a. Counted over db5cca3f2: inkling-final-7 +10,725 -293 (net +10,432), 65 text files, all
   in halo/, halo/data +5,684 -99 (six C sources, 1,913 lines) and the rest +5,041 -194 (D, git diff --numstat db5cca3f2
-  ea0874aba -- halo scripts); the encoder and data lines are the declared side rows and do not count against the step
-  gain (Ilyas, 2026-12-07); the carve adds +1,794 -1 over the sm120 head's +8,931 -292 (optimization/inkling/reports/2026-12-08-final-7.md).
+  ea0874aba -- halo scripts); the encoder and data lines are the declared side rows and are counted apart
+  from the step row's lines; the carve adds +1,794 -1 over the sm120 head's +8,931 -292.
   The measured head, in commits: inkling-final-6a = inkling-final-5k 1bcc22c5 + the exact LoRA epilogue (f0bdf1720);
   inkling-final-5k = inkling-final-5 5d934c4f + two plan commits (cost ordered keep set, plan line prints each call's
   bytes); inkling-final-5 = inkling-integ-1b aa5b3bdef (the earlier head 6920ced7 + 7 commits) + 12 commits: counted
   lines +8,927 -292 over db5cca3f2 in halo/ (halo/data +3,890 -98, the rest +5,037 -194), tests apart (D, git diff
-  --numstat --no-renames db5cca3f2 f0bdf172 -- halo scripts; optimization/inkling/reports/2026-12-07-final-5.md,
-  2026-12-07-restore-build.md). What each added piece measured, one launch each and partly the plan (more unchecked
+  --numstat --no-renames db5cca3f2 f0bdf172 -- halo scripts). What each added piece measured, one launch each and partly the plan (more unchecked
   calls) where marked:
   plan defaults, ladder 48 and budget 0.90, +2.5 to +4.8 percent over the old plan at four points and +3.01 percent at
-  16384x1 (n=1, 2 to 3 percent launch noise, a 48 of 48 control read +1.77 to +2.92; reports/2026-12-07-plan-arms-points-result.md);
-  cost ordered keep set +0.4 percent at 16384x1 and +1.8 percent at 8192x1 (n=2 a side, step 1 loss bit equal,
-  reports/2026-12-07-keepset-probe-result.md); packed SwiGLU and strided gate reads +8.5 percent at 8192x1 (n=1, 24
-  against 20 unchecked calls, 28 of 28 tensors bit identical on the GPU kernels, reports/2026-12-07-b1-fix-read-result.md);
-  aligned loss head 112.1 to 50.9 ms of head GEMMs a step at 16,384 tokens (microbench M, in the step E 61 ms, reports/2026-12-07-layer-bench-result.md);
+  16384x1 (n=1, 2 to 3 percent launch noise, a 48 of 48 control read +1.77 to +2.92);
+  cost ordered keep set +0.4 percent at 16384x1 and +1.8 percent at 8192x1 (n=2 a side, step 1 loss bit equal); packed SwiGLU and strided gate reads +8.5 percent at 8192x1 (n=1, 24
+  against 20 unchecked calls, 28 of 28 tensors bit identical on the GPU kernels);
+  aligned loss head 112.1 to 50.9 ms of head GEMMs a step at 16,384 tokens (microbench M, in the step E 61 ms);
   slot tile 100.7 to about 58 ms of 8 reads (microbench M, in the step E 42 ms); the head chunks and device count and the
   rewritten far attention file have no read of their own (E, ulp class); exact LoRA epilogue 241.0 to 229.7 ms a step in
   a microbench (-11.4 ms, 0 differing elements in y, dx, dA, dB) and +1.08, +0.33 and +1.99 percent at 16384x1, 8192x1
   and 4096x1 in three arms of HF job 6b16eb25 (n=1, two controls a point 1.0, 0.0 and 1.4 percent apart, step 1 loss
-  equal; reports/2026-12-07-restore-build.md, the job's log, TODO: a result report of its own). Not shipped: fused tanh in
+  equal; the job's log, TODO: a result summary of its own). Not shipped: fused tanh in
   the gate lerp (B2, moves bits, 0.27 percent step 1 gap at 1024x1) and the bias backward fusion (C, 175 lines, E 39
-  ms), each also built gated to calls of at least 4,096 rows (+145 -6 and +185 -1 lines) and not read on a GPU
-  (reports/2026-12-07-b2-gated-build.md); the finer checkpoint cut built with the keep set (inkling-final-6b, +96
+  ms), each also built gated to calls of at least 4,096 rows (+145 -6 and +185 -1 lines) and not read on a GPU; the finer checkpoint cut built with the keep set (inkling-final-6b, +96
   counted lines), which read no gain over inkling-final-6a (6b over 6a +0.39, -0.12 and -1.58 percent at the same three
   points, n=1, D) and had one call split at 16384x1 and none at the other two.
 
@@ -299,25 +293,24 @@ notes: >-
   against 48; AdamW multi tensor off (HALO_ADAMW_BF16_MULTI_TENSOR=0) 0.960x at 1024x1 and 0.988x at 2048x1, losses
   bit equal and peak identical; the extra expert output recompute (HALO_MOE_EXPERT_OUTPUT_RECOMPUTE=1) 0.949x at
   4096x1 for 5.8 GiB less peak, so it is cut. Forward tiles, gate fusion and the far key split carry no arm in that job:
-  TODO the per lever split.
+  TODO: the per lever split.
 
   What a rerun reads. base_commit is the organizer's commit. Every file the judges run is that commit's or this
   branch's: the kit directory scripts/benchmarks/reference is byte identical to db5cca3f2 (git diff db5cca3f2 against
   this branch over it is empty), so the kit reports a result block. Our own earlier work is credited in builds_on and
   here, as the organizers' answer of 2026-12-03 asked; we did not need a stacked base, so base_commit stays an organizer
-  commit. The command of section 2 is one `measure` at one fixed point, which is what the kit accepts (reference/rules.md
-  R6.86: one `--point <seq>x<batch>`, no point, `all`, a comma list or a `max` batch raises), and the 30 minute limit
+  commit. The command of section 2 is one `measure` at one fixed point, which is what the kit accepts (one
+  `--point <seq>x<batch>`; no point, `all`, a comma list or a `max` batch raises), and the 30 minute limit
   counts the test only and is per repeat. These figures are one launch a side, not the block.
 
   Memory and the card. The kit's row text (rows.yaml) says the row fits an H200 capped at 94 GiB. Nothing in the kit
-  enforces a cap, the base itself reserves 137.75 to 137.79 GiB of the 140.4 GiB card at 4096x5 (7 of 7 launches fit,
-  optimization/inkling/reports/2026-12-05-base-fit-repeats.md), and the final head peaks at most 121.46 GiB in the pair
-  and the head before the epilogue 123.2 GiB over the 20 hidden shapes (HF job 6b16c607, all 20 complete 25 steps,
-  optimization/inkling/reports/2026-12-07-keepset-probe-result.md; TODO: not re-probed on 6a). The head is over 94 GiB at 7 of 9 points and the base
+  enforces a cap, the base itself reserves 137.75 to 137.79 GiB of the 140.4 GiB card at 4096x5 (7 of 7 launches fit), and the final head peaks at most 121.46 GiB in the pair
+  and the head before the epilogue 123.2 GiB over the 20 hidden shapes (HF job 6b16c607, all 20 complete 25 steps;
+  TODO: not re-probed on 6a). The head is over 94 GiB at 7 of 9 points and the base
   at 5 of 9. Whether the judges' card is the same is an open question to the organizers.
 
   The submitted code head is 4ac55c59197d9681c6f0cfb91c7d95c45db47ab9 (branch opt-inkling-final-5): inkling-final-7 ea0874abaceb785618f0a870589b85b6d652b055
-  plus two test-only commits, rebuilt with the credit trailers stripped (optimization/inkling/reports/2026-12-08-freeze-real.md),
+  plus two test-only commits, rebuilt with the credit trailers stripped,
   which moves every sha; the tree equals the one of inkling-final-7 plus those test lines. The commit that adds this manifest
   sits on top of it and touches only competition/.
   Every step time number in these notes was measured on inkling-final-6a f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e (or on
@@ -330,21 +323,19 @@ notes: >-
   digests content_sha256 845dd38663fc8aeba57005ba18a37f95ccd30f7735988b4801a3b18c488517fd (tokenization, 110,427,680
   tokens) and c7415b4f7c9a5ecfc5215eed725aad72e4471a30d70e7b981e797b413b9676ed (data processing, 23,469 rows) equal the
   stock ones, batch digests equal the carve prep's, 20,000 kit rows plus 38 handmade strings give 0 id mismatches, 0
-  stock fallback lines, and both launches loaded the committed libraries with no compile (M, untimed, optimization/inkling/
-  reports/2026-12-08-final-7.md sections 4 and 5). The libraries need glibc 2.34 (packer 2.14); the judge image has 2.39 (M);
+  stock fallback lines, and both launches loaded the committed libraries with no compile (M, untimed). The libraries need glibc 2.34 (packer 2.14); the judge image has 2.39 (M);
   on an older C library the CPU rows build in the launch and fall back to the stock path if the build fails, and the step
   row is not affected. A rebuild in the image's gcc 13.3 gives different bytes from the committed libraries; the tests
-  check their names, which are hashes of source and flags (optimization/inkling/reports/2026-12-07-inkling-carve-prep.md
-  section 3).
+  check their names, which are hashes of source and flags.
 
   CPU rows, declared as side rows of this entry (the main row stays the kit step row): tokenization
   (inkling2-small-tokenization-cpu16) 7.05x, 28.630 s to 4.062 s, and data processing (inkling2-small-data-processing-cpu16)
   7.37x, 31.643 s to 4.294 s, measured on head 6920ced7 (its own encoder and data code, which final-7 replaces by the carve)
   over db5cca3f2 in a 16 core Modal container, 3 repeats a side, kit four checks pass
-  (optimization/shared/reports/2026-12-05-modal-inkling-judged.md). Final-7 on the two rows (M, optimization/inkling/reports/2026-12-08-cpu-rows-final7-timing.md, results /ink-carve-results/final7t/): the kit's own compare.py run through shared's kit_driver.py (kit unchanged), 3 repeats a side after 2 discarded warm-ups, 16 pinned CPUs of one  die with its SMT siblings (the heavy hold and the job script name die 0, CPUs 0-7,16-23; the kit's result files record CPUs 8-15,24-31, TODO: reconcile which die), 2026-12-08 13:25 to 13:43 UTC, 1-minute host load 15.1 to 45.8 at the starts of the four runs (15 to 46 while running), base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 and not the declared base db5cca3f2 (the cached db5cca3f2 tree of the shared kit root failed its export check in the first two attempts, so the run used f08583f65, the kit base of shared's screens; the kit files of the two bases are byte identical and halo/data differs in 11 files, shared's note in entry/writeup-facts.md), all four verdicts PASS, 0 'fell back to the STOCK' lines. tokenization on final-7 98.93M tok/s (85.0M, 98.9M, 106.8M) over the base's 2.618M (median of 3) = 37.79x; old head 5b4916bd4 49.64M tok/s (49.6M, 40.8M, 80.0M) over 2.605M = 19.06x; data processing on final-7 86,655 rows/s (83,752; 86,655; 103,520) over 2,821 = 30.72x; old head 41,322 rows/s (35,663; 41,322; 41,876) over 1,437 = 28.75x. Per row outcome of the rule 'if the carve is slower than the old code on a row at the kit's own measure, the old code stays for that row': the carve is faster on both rows, tokenization 98.9M against 49.6M tok/s (2.0x) and data processing 86.7k against 41.3k rows/s (2.1x), so no per row switch and final-7 ships both rows as built. The old head's tokenization repeats scatter (40.8M to 80.0M tok/s, the kit's noise margin 121%; final-7's margin 31% on tokenization and 46% on data processing, the old head's 30% on data processing), so the 19.06x is noisy and the absolute rate ratio is the safer figure; shared's loaded screen read the old code's tokenization at 90.1M against the carve's 86.5M tok/s (0.96x), so the tokenization advantage is firm in this run but not in that one, while the data processing row reads 2.1x here and 2.71x there. The 7.05x and 7.37x of the Modal container (16 cores) are a different measure: head 6920ced7, over db5cca3f2, container not die; they stay labelled so and are not final-7 figures. Which figure the manifest carries as the CPU rows' value (the die 0 kit figures 37.79x / 30.72x on final-7 against f08583f65, or the container figures 7.05x / 7.37x on 6920ced7 against db5cca3f2) is a choice for the Main and Ilyas; the manifest result block is the step row's and carries no CPU row value; TODO a container pass on final-7 at the 12-11 slot if a container figure is wanted. Earlier loaded-host screens (die 1, host load 103 and 20 to 34) are E/loaded, not row ratios. The carve is the shared core of the team's entries, credited once as that core; this entry
-  makes no priority claim for its pieces (optimization/shared/reports/2026-12-07-carve-inkling.md section 6).
+  (competition/results/cpu-rows-timing.md). Final-7 on the two rows (M, competition/results/cpu-rows-timing.md section 2): the kit's own compare.py run through a thin driver script (kit unchanged), 3 repeats a side after 2 discarded warm-ups, 16 pinned cores of one socket of a dual socket server with their SMT siblings (the run was held on the cores of one socket, the kit's result files record the cores of the other socket, TODO: reconcile which), 2026-12-08 13:25 to 13:43 UTC, 1-minute host load 15.1 to 45.8 at the starts of the four runs (15 to 46 while running), base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 and not the declared base db5cca3f2 (the cached db5cca3f2 tree of the shared kit root failed its export check in the first two attempts, so the run used f08583f65, the kit base of earlier screens; the kit files of the two bases are byte identical and halo/data differs in 11 files), all four verdicts PASS, 0 'fell back to the STOCK' lines. tokenization on final-7 98.93M tok/s (85.0M, 98.9M, 106.8M) over the base's 2.618M (median of 3) = 37.79x; old head 5b4916bd4 49.64M tok/s (49.6M, 40.8M, 80.0M) over 2.605M = 19.06x; data processing on final-7 86,655 rows/s (83,752; 86,655; 103,520) over 2,821 = 30.72x; old head 41,322 rows/s (35,663; 41,322; 41,876) over 1,437 = 28.75x. Per row outcome of the rule fixed before the run, 'if the carve is slower than the old code on a row at the kit's own measure, the old code stays for that row': the carve is faster on both rows, tokenization 98.9M against 49.6M tok/s (2.0x) and data processing 86.7k against 41.3k rows/s (2.1x), so no per row switch and final-7 ships both rows as built. The old head's tokenization repeats scatter (40.8M to 80.0M tok/s, the kit's noise margin 121%; final-7's margin 31% on tokenization and 46% on data processing, the old head's 30% on data processing), so the 19.06x is noisy and the absolute rate ratio is the safer figure; an earlier loaded screen read the old code's tokenization at 90.1M against the carve's 86.5M tok/s (0.96x), so the tokenization advantage is firm in this run but not in that one, while the data processing row reads 2.1x here and 2.71x there. The 7.05x and 7.37x of the Modal container (16 cores) are a different measure: head 6920ced7, over db5cca3f2, container not die; they stay labelled so and are not final-7 figures. Which figure the manifest carries as the CPU rows' value (the pinned die figures 37.79x / 30.72x on final-7 against f08583f65, or the container figures 7.05x / 7.37x on 6920ced7 against db5cca3f2) is open (TODO: decide before the final push); the manifest result block is the step row's and carries no CPU row value; TODO: a container pass on final-7 if a container figure is wanted. Earlier loaded-host screens (the other socket, host load 103 and 20 to 34) are E/loaded, not row ratios. The carve is the shared core of the team's entries, credited once as that core; this entry
+  makes no priority claim for its pieces.
 
-  Load and encode overlap on the two CPU rows, disclosed (process/entry-rules.md, ruling of 2026-12-05 08:55 UTC). The
+  Load and encode overlap on the two CPU rows, disclosed. The
   encoder's library build and its read of the tokenizer file's own tables start inside the timed call path, in
   `load_tokenizer` before `AutoTokenizer.from_pretrained` returns, never at import and never in a build step
   (halo/data/preprocessed/prepare_dataset_tool.py). The tables read ahead are checked against the backend's own on a
@@ -352,13 +343,11 @@ notes: >-
   `build_ahead`, and :335/:342, the check thread of `_encode_arrow_ranges`, line numbers of the submitted head). The encode itself starts after the parse
   returns: what overlaps the parse is the build and the table read. Nothing survives a launch except the compiled
   library cache in the scratch root: no id cache, no zygote. The ids equal the stock path's on every row (digests 845dd38663fc
-  on the tokenization row and c7415b4f7c9a on the data processing row,
-  optimization/shared/tokenization/reports/halo-tok-bt/tok-cl-rt1b.md and
-  optimization/inkling/reports/2026-12-05-data-core-cut-order.md). The Parquet decode does not overlap the parse.
+  on the tokenization row and c7415b4f7c9a on the data processing row). The Parquet decode does not overlap the parse.
 
-  SUBMISSION.md carries the table of extra measured rows, which the judges rerun a sample of (reference/rules.md R7.11):
+  SUBMISSION.md carries the table of extra measured rows, evidence the judges may rerun a sample of:
   the nine step points, the whole-run walls, the two CPU rows, the data core cut-order variants and the two memory rows,
-  each with the command and the report it comes from.
+  each with its job or its file under competition/results/.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   The submitted head has no result block yet (one repeat a side, pending a kit that accepts it), so the headline of
   section 3 is empty and every figure in the notes comes from one launch a side on inkling-final-6a (an ancestor of the submitted head) or from a pair on an
@@ -381,7 +370,7 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   inside launch noise, and the LoRA epilogue (+0.33 to +1.99 percent in three arms, n=1, controls up to 1.4 percent apart; -11.4 ms of 241.0 ms in a microbench) is a small lever. The fused tanh in the gate lerp (B2) and the bias backward fusion (C) are not shipped (they move bits; the gated builds are unread on the GPU), nor is the finer checkpoint cut (no gain over inkling-final-6a in the restore read). The far
   key split needs an NVIDIA Hopper GPU: on Blackwell (SM100) it logs once and the far keys stay on FlexAttention, the
   Flex forward tile table has no entry and the plan budget is larger, so the gain there is not the H200 figure by an
-  amount not measured (E, optimization/inkling/reports/2026-12-07-b300-pair-stage.md); on an SM120 part (96 GB) a code read finds the same fallbacks, a smaller plan budget and one possible failure at load in the Flex backward warm-up (E, optimization/shared/reports/2026-12-07-sm120-audit-gemma-inkling-hf-nemotron.md), and the fix is in the submitted head (inkling-final-6a-sm120, compact backward tiles after a shared memory refusal, an exception path only; sm90 and sm103 byte identical): a smoke on one RTX PRO 6000 Blackwell (HF Jobs, job 6b17bf72, run in the pinned halo:hopper-1.3.0 image, not halo:blackwell) ran the flex warm-up, a grouped matmul forward and backward and 25 steps of the 1024x1 kit launch (1,361.9 tokens/s, plan 48 of 48 calls unchecked, peak 64.93 GiB), with no base side and no other point measured (optimization/inkling/reports/2026-12-08-sm120-smoke-result.md); on Hopper without the flash
+  amount not measured (E); on an SM120 part (96 GB) a code read finds the same fallbacks, a smaller plan budget and one possible failure at load in the Flex backward warm-up (E), and the fix is in the submitted head (inkling-final-6a-sm120, compact backward tiles after a shared memory refusal, an exception path only; sm90 and sm103 byte identical): a smoke on one RTX PRO 6000 Blackwell (HF Jobs, job 6b17bf72, run in the pinned halo:hopper-1.3.0 image, not halo:blackwell) ran the flex warm-up, a grouped matmul forward and backward and 25 steps of the 1024x1 kit launch (1,361.9 tokens/s, plan 48 of 48 calls unchecked, peak 64.93 GiB), with no base side and no other point measured; on Hopper without the flash
   interface it warns, and it is off for a layer it cannot hold (packed rows, a padding mask, an unsupported dtype or
   width), each with its reason logged once. The kit builds every row at exactly the sequence length with no padding, so
   the packed document path of the split is not built. It engages from 3,072 tokens (three bias windows,
@@ -394,15 +383,14 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   a smaller gain; the head is over 94 GiB at 7 of 9 points. The four-query message residual reads run eagerly; the three
   query reads use the block residual kernel and the one-query read the one-program-per-token kernel, on by default
   (halo/models/families/inkling2.py). The whole step graph and the backbone CUDA graph are dropped (the second read never
-  engaged on the kit rows; a third design is built and unread, optimization/inkling/reports/2026-12-07-graph-read2-result.md) and the banded window kernel
-  measured 5.24x slower than Flex (optimization/inkling/reports/2026-12-07-banded-microbench-result.md). Measured on H200
+  engaged on the kit rows; a third design is built and unread) and the banded window kernel
+  measured 5.24x slower than Flex. Measured on H200
   at one GPU only; no B200, B300 or RTX 6000 PRO measurement of ours. The two CPU rows ran on head 6920ced7 in a 16 core Modal
-  container (7.05x and 7.37x); the same rows on the submitted head, which carries the shared stack carve, were read on a  die at host load 15 to 46
-  against base f08583f65 (tokenization 37.79x at 98.93M tok/s, data processing 30.72x at 86,655 rows/s; the old head read 19.06x and 28.75x; the carve is faster on both rows, no per row switch; a container pass on final-7 is TODO, 12-11 slot), no pair was re-run on the submitted head (the
+  container (7.05x and 7.37x); the same rows on the submitted head, which carries the shared stack carve, were read on a pinned die of a dual socket server at host load 15 to 46
+  against base f08583f65 (tokenization 37.79x at 98.93M tok/s, data processing 30.72x at 86,655 rows/s; the old head read 19.06x and 28.75x; the carve is faster on both rows, no per row switch; TODO: a container pass on final-7), no pair was re-run on the submitted head (the
   step row never reaches the changed encoder; digests equal stock), the carve's committed libraries need glibc 2.34 (judge
-  image 2.39; CPU rows build in the launch on an older library), and earlier 
-  die figures move with the host (on the Mistral rows 13.105x on that die and 8.595x in a 16 core container,
-  optimization/shared/reports/2026-12-05-modal-cpu-run-result.md). Process start, model load, tokenization, dataset build
+  image 2.39; CPU rows build in the launch on an older library), and earlier pinned die
+  figures move with the host (on the Mistral rows 13.105x on that die and 8.595x in a 16 core container). Process start, model load, tokenization, dataset build
   and the one time 52.8 GB download sit outside the measured window of the step row.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
