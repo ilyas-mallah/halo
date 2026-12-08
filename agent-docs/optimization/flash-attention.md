@@ -45,8 +45,11 @@ On B300 (Halo 1.1.0 or earlier), CP on FA4 measures 1.2–3× FA2 at ≥32k toke
 
 The detection above, the sink probe and the FA4 warm-up resolve kernels through `flash_kernel(attn_impl, varlen=...)`: one module table in transformers' dispatch order (FA3 through `flash_attn_interface` first), FA4 imported only after `ensure_fa4_kernel_cache_env`. A build missing the entry point reads as absent. Context parallelism resolves its kernel through `flash_kernel` too, in `preferred_flash_impl`'s order under its FA4 flag, then FA2 ([above](#supported-backends)); the trainable-sink rescale imports `flash_attn.cute` directly.
 
-The `major >= 10` test also admits consumer Blackwell (compute capability 12.x, RTX 50-series), where `flash_attn.cute`'s
-SM100 kernels do not run. It is not a supported target, as the images build for B200/B300 and H100/H200.
+Compute capability 12.x (RTX 50-series, RTX PRO 6000) is not `is_blackwell_gpu`: `flash_attn.cute`'s SM100 kernels do not
+run there, FA3 is Hopper only and the images' FA2 is built for arch 90 (no kernel image on sm120). An unpinned pick is
+`sdpa`, with one warning per process (`halo/hardware.py`); a pinned attention is left as set. With no varlen kernel,
+padding-free rows (SMPO) and offline GRPO's unpadded rows (GR1) stay on the padded path. It is not a supported target, as the images build for
+B200/B300 and H100/H200.
 
 `resolve_attn_implementation` then applies the model-level overrides below. One is precision-driven: in
 **fp32**, any `flash_attention*` is redirected to `flex_attention` when the model has sinks or an attention

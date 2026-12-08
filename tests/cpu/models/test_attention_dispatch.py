@@ -30,6 +30,14 @@ from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_im
 from tests.common.models import TINY_GLM4_MOE_LITE_CONFIG
 from tests.common.parallelism import make_parallelism_config
 
+_QWEN3_TINY = {
+    "num_hidden_layers": 1,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+}
+
 # Every spelling of the families on FA4's head_dim-256 kernel. Qwen3.6 ships under the 3.5 types, so it adds none.
 FA4_HEAD_DIM_256_MODEL_TYPES = (
     "qwen3_5",
@@ -138,7 +146,13 @@ def test_below_sm80_only_an_unpinned_pick_moves_off_fa2(capability, requested, r
 
 @pytest.mark.parametrize(
     ("capability", "is_blackwell", "is_hopper"),
-    [((9, 0), False, True), ((10, 0), True, False), ((10, 3), True, False), ((11, 0), True, False)],
+    [
+        ((9, 0), False, True),
+        ((10, 0), True, False),
+        ((10, 3), True, False),
+        ((11, 0), True, False),
+        ((12, 0), False, False),
+    ],
 )
 def test_arch_predicates_classify_the_capability_range(capability, is_blackwell, is_hopper):
     """A test stopping at major 10 makes the attention dispatch pick FA4 while the CP resolver falls back to FA2."""
@@ -636,6 +650,71 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
             config, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
         )
     assert resolved == "flash_attention_4"
+
+
+def test_capability_12_picks_sdpa_and_says_so():
+    """RTX PRO 6000 (12.0): FA4 does not run, FA3 is Hopper only and the image's FA2 has no sm120 kernel, so the unpinned
+    pick is sdpa, with one warning that names it and the offline GRPO decline."""
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
+        patch.object(attention_mod.logger, "info"),
+        patch.object(hardware.logger, "warning") as warning,
+    ):
+        hardware._warn_capability_12.cache_clear()
+        assert attention_mod._detect_attention_impl() == "sdpa"
+        assert attention_mod.preferred_flash_impl() == "flash_attention_2"
+    assert warning.call_count == 1
+    assert "sdpa" in warning.call_args.args[0] and "unpadded" in warning.call_args.args[0]
+    assert "padding_free" in warning.call_args.args[0]
+
+
+def test_the_padded_scripts_default_on_capability_12_is_sdpa_where_fa4_would_have_been_picked():
+    """SMPO and the other padded scripts read ``preferred_flash_impl() == "flash_attention_4"`` to leave the pick to the
+    loader; on 12.x that is no longer true, so the default is sdpa and no config is fetched (a collective)."""
+    model_args = SimpleNamespace(attn_implementation=None)
+    for capability, expected in (((10, 3), None), ((12, 0), "sdpa")):
+        with (
+            patch.object(hardware.torch.cuda, "is_available", lambda: True),
+            patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: capability),
+            patch.object(hardware.logger, "warning"),
+        ):
+            picked = default_padded_attn_implementation(
+                model_args, sinks_reset=True, checkpoint_config=Qwen3Config(**_QWEN3_TINY)
+            )
+        assert picked == expected, capability
+
+
+@pytest.mark.parametrize(
+    ("capability", "preferred", "detected"),
+    [
+        ((8, 0), "flash_attention_2", "flash_attention_2"),
+        ((8, 6), "flash_attention_2", "flash_attention_2"),
+        ((9, 0), "flash_attention_3", "flash_attention_3"),
+        ((10, 0), "flash_attention_4", "flash_attention_4"),
+        ((10, 3), "flash_attention_4", "flash_attention_4"),
+        ((11, 0), "flash_attention_4", "flash_attention_4"),
+    ],
+)
+def test_capabilities_other_than_12_pick_as_before_and_stay_silent(capability, preferred, detected):
+    """The 12.x branch is the only change: every other capability picks the same flash backend as the head did before
+    it, the arch pick and the loader's pick alike (builds present), and logs no capability warning."""
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: capability),
+        patch.object(attention_mod, "flash_kernel", lambda *a, **k: None),
+        patch.object(attention_mod.logger, "info"),
+        patch.object(hardware.logger, "warning") as warning,
+    ):
+        hardware._warn_capability_12.cache_clear()
+        assert attention_mod.preferred_flash_impl() == preferred
+        assert attention_mod.preferred_flash_impl(allow_fa4=False) == (
+            "flash_attention_3" if capability == (9, 0) else "flash_attention_2"
+        )
+        assert attention_mod._detect_attention_impl() == detected
+        assert hardware.is_capability_12_gpu() is False
+        assert hardware.is_blackwell_gpu() is (capability[0] >= 10)
+    warning.assert_not_called()
 
 
 if __name__ == "__main__":

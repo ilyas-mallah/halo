@@ -13,7 +13,7 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.utils import is_flash_attn_2_available
 
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
+from halo.hardware import is_blackwell_gpu, is_capability_12_gpu, is_hopper_gpu, supports_flash_attention
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
@@ -117,6 +117,8 @@ def _detect_attention_impl() -> str:
     if not torch.cuda.is_available():
         return "flash_attention_2"  # CPU host; the choice is re-validated against the model downstream
     preferred = preferred_flash_impl()
+    if preferred == "flash_attention_2" and is_capability_12_gpu():
+        return "sdpa"  # the image's FA2 is built for arch 90 only: no kernel image on sm120
     if preferred == "flash_attention_2" and not supports_flash_attention():
         if is_global_main_process():
             logger.info(
