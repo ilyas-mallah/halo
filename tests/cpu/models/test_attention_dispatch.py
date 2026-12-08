@@ -644,6 +644,31 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
     assert resolved == "flash_attention_4"
 
 
+@pytest.mark.parametrize(
+    ("capability", "preferred", "detected"),
+    [
+        ((9, 0), "flash_attention_3", "flash_attention_3"),
+        ((10, 0), "flash_attention_4", "flash_attention_4"),
+        ((10, 3), "flash_attention_4", "flash_attention_4"),
+        ((11, 0), "flash_attention_4", "flash_attention_4"),
+    ],
+)
+def test_capabilities_below_12_keep_their_pick_and_stay_silent(capability, preferred, detected):
+    """H200 (9.0) and data-center Blackwell (10.0, 10.3, 11.0) pick as before the 12.x branch, with no 12.x warning."""
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: capability),
+        patch.object(attention_mod, "flash_kernel", lambda impl: None),
+        patch.object(attention_mod.logger, "info"),
+        patch.object(hardware.logger, "warning") as warning,
+    ):
+        hardware._warn_capability_12.cache_clear()
+        assert not hardware.is_capability_12_gpu()
+        assert attention_mod.preferred_flash_impl() == preferred
+        assert attention_mod._detect_attention_impl() == detected
+    warning.assert_not_called()
+
+
 def test_capability_12_picks_sdpa_and_says_so():
     """RTX PRO 6000 (12.0): FA4 does not run, FA3 is Hopper only and the image's FA2 has no sm120 kernel, so the unpinned
     pick is sdpa, with one warning that names it and the offline GRPO decline."""
