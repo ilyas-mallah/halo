@@ -1,13 +1,13 @@
 # Submission: offline GRPO on real tokens, Muse Glimmer 30B
 
 Track `opt-meta`. Model `meta-models/Muse-Glimmer-30B`. Team lead: @ilyas-mallah.
-Code: branch `opt-meta-final-b`, commit `698dac4c4371d091f7117b39e2d2eb5c9bc8179e`, base_commit `f08583f65e` (the code commit; the branch tip adds only files under `competition/`: the two submission files and `competition/results/`).
+Code: branch `opt-meta-final-c`, commit `ebeaf3332106f1982e05f46e964dc5987fe0dab2`, base_commit `f08583f65e` (the code commit; the branch tip adds, over it, files under `competition/` (the two submission files and `competition/results/`) and one commit that changes comments and docstrings only, the parsed code of every file unchanged).
 
 Where a figure has its raw numbers in this branch, the sentence says which folder of `competition/results/` holds them. A figure marked "not in this branch" comes from a run whose output this branch does not carry; it can be run again with the commands given, but a reader cannot check it from the files alone.
 
 ## Result
 
-Declared kit row `muse-glimmer-30b-offline-grpo-fsdp2`, point 4096x8, 8x H200: 3.775x samples/s/GPU over the base, one launch a side after one warm-up launch a side, on Hugging Face Jobs, 2026-12-07 (`competition/results/early-test/result.md`). It is not a kit block. An earlier version of this entry, the packed step alone (its four production files are those of commit `d016b47a2` of this branch), was judged by the kit at 1.999x with 2 repeats a side (not in this branch).
+Declared kit row `muse-glimmer-30b-offline-grpo-fsdp2`, point 4096x8, 8x H200: 3.775x samples/s/GPU over the base, one launch a side after one warm-up launch a side, on Hugging Face Jobs, 2026-12-07 (`competition/results/early-test/result.md`). It is not a kit block. An earlier version of this entry, the packed step alone (its four production files are those of commit `7e299d70c` of this branch), was judged by the kit at 1.999x with 2 repeats a side (not in this branch).
 
 | | base | head | head, Liger kernels off |
 | --- | --: | --: | --: |
@@ -28,7 +28,7 @@ python competition/relaxed_repeats.py run muse-glimmer-30b-offline-grpo-fsdp2 --
 
 ## What changed
 
-The step padded every completion to the longest one, so pads ran through every transformer block. It now packs the real tokens of a batch into one row; loss masks and reduction are unchanged. Lines are in `halo` and `scripts` (`git diff --numstat f08583f65e 698dac4c4 -- halo scripts`; head +5,297 / -136).
+The step padded every completion to the longest one, so pads ran through every transformer block. It now packs the real tokens of a batch into one row; loss masks and reduction are unchanged. Lines are in `halo` and `scripts` (`git diff --numstat f08583f65e ebeaf3332 -- halo scripts`; head +5,297 / -136).
 
 | Lever | Lines | Measured delta | Raw numbers |
 | --- | --: | --- | --- |
@@ -42,7 +42,7 @@ The step padded every completion to the longest one, so pads ran through every t
 
 The checkpoint alone ran on 0 of 95 steps of its run, so it is not separable from rank balance. The host levers ran in a tree at 1.466 s a step against 1.591 s for an earlier tree in another container, so no delta is claimed for any one of them. The deltas come from different trees and containers and do not multiply to 3.775x.
 
-Side rows, measured on this head (the kit's `compare.py`, `698dac4c4` over `f08583f65e`, 5 repeats a side after one warm-up a side, kit checks pass, 2026-12-08, 16 pinned CPUs of a development machine that other jobs were using: 1 minute load 14 to 23 at the start and end of the two runs): Glimmer tokenization 21.3x (55.9 M tokens/s over 2.63 M) and Glimmer data processing 23.2x (61.6k rows/s over 2.66k). The machine was not quiet and the repeats moved (head 46.1 to 83.8 M tokens/s, 55.9k to 67.3k rows/s), so read the rates and the ratios together. Raw output not in this branch; to repeat: `python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-tokenization-cpu16 --base f08583f65e --repeats 5`, and the same with `muse-glimmer-30b-data-processing-cpu16`. Spark tokenization 9.642x and data processing 8.072x (`muse-spark-open-tokenization-cpu16`, `muse-spark-open-data-processing-cpu16`) were measured on 2026-12-05 on an earlier version of the data stack, in a 16-core container on Modal, 3 repeats a side, and are not re-measured on this head (not in this branch). Every lever has an environment switch, listed in the manifest, except the AdamW multi-tensor launch and the cached unwrap.
+Side rows, measured on this head (the kit's `compare.py`, `ebeaf3332` over `f08583f65e`, 5 repeats a side after one warm-up a side, kit checks pass, 2026-12-08, 16 pinned CPUs of a development machine that other jobs were using: 1 minute load 14 to 23 at the start and end of the two runs): Glimmer tokenization 21.3x (55.9 M tokens/s over 2.63 M) and Glimmer data processing 23.2x (61.6k rows/s over 2.66k). The machine was not quiet and the repeats moved (head 46.1 to 83.8 M tokens/s, 55.9k to 67.3k rows/s), so read the rates and the ratios together. Raw output not in this branch; to repeat: `python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-tokenization-cpu16 --base f08583f65e --repeats 5`, and the same with `muse-glimmer-30b-data-processing-cpu16`. Spark tokenization 9.642x and data processing 8.072x (`muse-spark-open-tokenization-cpu16`, `muse-spark-open-data-processing-cpu16`) were measured on 2026-12-05 on an earlier version of the data stack, in a 16-core container on Modal, 3 repeats a side, and are not re-measured on this head (not in this branch). Every lever has an environment switch, listed in the manifest, except the AdamW multi-tensor launch and the cached unwrap.
 
 ## Uniqueness
 
@@ -52,11 +52,11 @@ Author dates of commits in this branch's history (`git log -1 --format='%h %ad' 
 | --- | --- | --- | --- |
 | Offline GRPO scored on real tokens as one packed row | `42d07696b` | 2026-12-02 21:40 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
 | Compiled byte level BPE encoder, o200k grammar (side rows) | `ac8b587f6` | 2026-12-02 20:44 +01:00 | first: 6 h 24 min before the earliest other compiled encoder commit found |
-| Pack and write the artifact in one pass (side rows) | `04f8de73c` | 2026-12-05 04:59 +01:00 | first, narrow: 7 h 33 min before the nearest similar public commit |
-| Cached model unwrap | `b408a8f3d` | 2026-12-07 08:47 +01:00 | first: no public entry found by a text search on 2026-12-08 |
-| Varlen set built once | `bf7981e89` | 2026-12-07 13:19 +01:00 | the measured 5.05 percent; no claim of first, a public entry committed a similar change on 2026-12-06 |
-| Rank balance, operator selective checkpoint | `7a9062da3`, `7113f571c` | 2026-12-05 06:46 and 05:57 +01:00 | the measured +29.65 percent together; no claim of first |
-| Liger roles for Muse Glimmer | `e07d396c3`, `5f45156b8` | 2026-12-05 05:35 and 06:08 +01:00 | the role declaration for this model family and the default wiring for offline GRPO on Hopper; the kernels are the library's and nothing is claimed about them |
+| Pack and write the artifact in one pass (side rows) | `82d62d77f` | 2026-12-05 04:59 +01:00 | first, narrow: 7 h 33 min before the nearest similar public commit |
+| Cached model unwrap | `8555eda63` | 2026-12-07 08:47 +01:00 | first: no public entry found by a text search on 2026-12-08 |
+| Varlen set built once | `c66632907` | 2026-12-07 13:19 +01:00 | the measured 5.05 percent; no claim of first, a public entry committed a similar change on 2026-12-06 |
+| Rank balance, operator selective checkpoint | `42a239426`, `0cb3d33ba` | 2026-12-05 06:46 and 05:57 +01:00 | the measured +29.65 percent together; no claim of first |
+| Liger roles for Muse Glimmer | `a615b4008`, `a7b08072e` | 2026-12-05 05:35 and 06:08 +01:00 | the role declaration for this model family and the default wiring for offline GRPO on Hopper; the kernels are the library's and nothing is claimed about them |
 
 On 2026-12-08, a review of the public forks found fifteen optimization entries on the Meta track; none declares this row. The compiled encoder core is also part of this team's `opt-mistral` submission, where its grammar free core is claimed; this entry claims the o200k grammar and its Glimmer and Spark rows. No claim of first for the compiled packer (a public entry committed a similar change on 2026-12-04), forward prefetch, the AdamW multi-tensor launch, the GC freeze, the flash kernel and the Liger kernels.
 

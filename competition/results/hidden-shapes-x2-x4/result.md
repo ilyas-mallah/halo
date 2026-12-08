@@ -4,7 +4,7 @@ Date: 2026-12-08. Platform: Hugging Face Jobs, one node of 8x NVIDIA H200.
 
 ## What was run
 
-- Row `muse-glimmer-30b-offline-grpo-fsdp2` at two points other than the declared 4096x8: `4096x2` (2 rows per rank) and `4096x4` (4 rows per rank), the kit's `compare.py measure` once per point on the head (code commit `698dac4c4371d091f7117b39e2d2eb5c9bc8179e`, base `f08583f65e4bb927f0f3d61d6d16daaa01ef7824`). One launch each, in that order, no warm-up, so 4096x2 was the first launch of the container.
+- Row `muse-glimmer-30b-offline-grpo-fsdp2` at two points other than the declared 4096x8: `4096x2` (2 rows per rank) and `4096x4` (4 rows per rank), the kit's `compare.py measure` once per point on the head (code commit `ebeaf3332106f1982e05f46e964dc5987fe0dab2`, base `f08583f65e4bb927f0f3d61d6d16daaa01ef7824`). One launch each, in that order, no warm-up, so 4096x2 was the first launch of the container.
 - 15 steps a launch, not 100. To do so the run changed `steps: 100` to `steps: 15` on the row in `scripts/benchmarks/reference/rows.yaml` of its checkout, a kit file, so this is a diagnostic and not a judged run. The rate window is steps 6 to 15 (10 steps).
 - No base launch was run at these shapes. `4096x1`, `4096x3` and `4096x5` to `4096x7` were not run.
 

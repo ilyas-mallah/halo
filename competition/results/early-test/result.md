@@ -5,7 +5,7 @@ Date: 2026-12-07. Platform: Hugging Face Jobs, one node of 8x NVIDIA H200.
 ## What was run
 
 - Row `muse-glimmer-30b-offline-grpo-fsdp2` (model `meta-models/Muse-Glimmer-30B`, revision `1297fd7dfeac4598948a5d15886968435c81c2b7`), point `4096x8`, 100 steps, the kit's `python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-offline-grpo-fsdp2 --point 4096x8` run once per launch, the row unmodified.
-- Head: code commit `698dac4c4371d091f7117b39e2d2eb5c9bc8179e`. Base: `f08583f65e4bb927f0f3d61d6d16daaa01ef7824`.
+- Head: code commit `ebeaf3332106f1982e05f46e964dc5987fe0dab2`. Base: `f08583f65e4bb927f0f3d61d6d16daaa01ef7824`.
 - Five launches in this order: L0 head (warm-up), L1 base (warm-up), L2 base, L3 head, L4 head with `HALO_OFFLINE_GRPO_LIGER=0`. The rate is the kit's samples per second per GPU over steps 6 to 100. The 3.775x of the submission is L3 over L2.
 
 ## Result

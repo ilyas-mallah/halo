@@ -7,7 +7,7 @@
   "steps": 15,
   "window_steps": "6 to 15 (10 steps)",
   "row_edit": "steps: 100 changed to steps: 15 in the checkout's scripts/benchmarks/reference/rows.yaml for this run only (a kit file edited, so not a judged run); nothing else changed",
-  "head_commit": "698dac4c4371d091f7117b39e2d2eb5c9bc8179e",
+  "head_commit": "ebeaf3332106f1982e05f46e964dc5987fe0dab2",
   "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
   "base_launches": 0,
   "shapes": {
