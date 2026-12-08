@@ -4,10 +4,10 @@ Read-only. One fetched clone of the kit repo and one clone of our branches. All 
 Ancestry (kit): `git merge-base --is-ancestor` says db5cca3f2 is an ancestor of 12fac07e1 (74 commits between, `git rev-list --count`), and both are ancestors of the tip 4a6c0a604.
 
 ## 1. Judging files, db5cca3f2 vs 12fac07e1: no difference
-`P="scripts/benchmarks/reference tests/common/equivalence tests/common/ports.py tests/common/repo.py scripts/benchmarks/ports.py scripts/benchmarks/repo.py scripts/__init__.py scripts/benchmarks/__init__.py tests/__init__.py tests/common/__init__.py"`
+`P` is the list of the kit fingerprint's files: `scripts/benchmarks/reference`, `tests/common/equivalence`, the helpers `tests/common/ports.py` and `tests/common/repo.py`, the initializers of `tests` and `tests/common`, and, tried as well, the helpers `ports.py` and `repo.py` under `scripts/benchmarks` and the initializers of `scripts` and `scripts/benchmarks`.
 - `git diff db5cca3f2 12fac07e1 --stat -- $P` -> empty. Same for `12fac07e1 4a6c0a604`, `db5cca3f2 4a6c0a604`, `12fac07e1 d19049546` (all empty).
 - `git rev-parse <ref>:scripts/benchmarks/reference` = 09c8f4c1b06a for db5cca3f2, 12fac07e1 and 4a6c0a604 (same tree).
-- Existing fingerprint helpers at 12fac07e1 (`git ls-tree`): tests/__init__.py, tests/common/__init__.py, tests/common/equivalence/__init__.py, revisions.py, tests/common/ports.py, tests/common/repo.py. `scripts/__init__.py`, `scripts/benchmarks/__init__.py`, `scripts/benchmarks/ports.py` and `scripts/benchmarks/repo.py` do not exist at any of the three; the kit's fingerprint rule names `tests/common/ports.py` and `repo.py`, not the scripts/benchmarks paths.
+- Existing fingerprint helpers at 12fac07e1 (`git ls-tree`): tests/__init__.py, tests/common/__init__.py, tests/common/equivalence/__init__.py, revisions.py, tests/common/ports.py, tests/common/repo.py. The initializers of `scripts` and `scripts/benchmarks` and a `ports.py` or `repo.py` under `scripts/benchmarks` do not exist at any of the three; the kit's fingerprint rule names `tests/common/ports.py` and `repo.py`, not those.
 - Outside the fingerprint, db5..12f does change files: `git diff db5cca3f2 12fac07e1 --stat -- scripts/benchmarks tests/common` = 4 files, +353 -7 (ministral-3 template + license, `length_deal.py`, `script_main.py`). Whole diff `--shortstat`: 151 files, +12,133 -824. None is in the kit fingerprint.
 
 ## 2. Our rows: identical on all three
