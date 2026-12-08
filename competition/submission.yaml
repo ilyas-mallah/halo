@@ -74,7 +74,7 @@ run:
 result:
   metric: "tokens per second per GPU"  # kit step rate of the reference row: the SMPO row's own tokens/s/GPU
   unit: "tokens/s/GPU"
-  baseline: 1508.4   # SMPO 4096x4, base b33183caa, mean of two launches of one job (1506.7 and 1510.1; HF job )
+  baseline: 1508.4   # SMPO 4096x4, base b33183caa, mean of two launches of one job (1506.7 and 1510.1; a Hugging Face Jobs run)
   value: 4272.3      # SMPO 4096x4, head gemma-smpo-final 3f86b8468, the same job (2.832x)
   repeats: 1         # own check: 1 head launch against 2 base launches below the kit minimum of 3 (not a kit result block); the frozen head's own 1 repeat preview replaces it
   seed: null         # not recorded; the kit's own run sets it
@@ -160,7 +160,7 @@ artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-          # free form: anything else the judges should know
   Frozen 2026-12-09: the head is the last commit of branch opt-gemma-final; the SMPO
-  numbers are the 1 repeat own check of head 3f86b8468 (HF jobs  and ), not a kit result block
+  numbers are the 1 repeat own check of head 3f86b8468 (two Hugging Face Jobs runs on 8x H200), not a kit result block
   (the kit takes 3 repeats a side; the frozen head's own 1 repeat preview replaces them).
 
   Main row: gemma4-26b-a4b-smpo-ep8 (the organizers allow any row as the main row: the gain is the speedup of the row the
