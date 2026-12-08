@@ -200,7 +200,7 @@ notes: >-          # free form: anything else the judges should know
   non Hopper GPUs, the Hopper AdamW change adds only sm_90 to the base's own gate. Measured single launch pair on the earlier head, kit window, 8192x2 1.304x,
   16384x1 1.280x, 1024x1 1.019x (D); on the reference run clock 1.337x, 1.310x, 1.030x (D, with the
   stack's data slice). Reproduce line of the side row, not the declared command: HALO_EP_PLACEMENT_WARMUP=4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2. Tokenization and data processing CPU rows: 66.5x and 56.7x (M, the kit's `run`, 3 repeats a side, verdict pass, on the shipped head in the judges' image with empty caches on one die of one CPU, not the judges' machine). Single launch diagnostics are not a result.
+  python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2. Tokenization and data processing CPU rows: 64.5x and 60.1x (M, the kit's `run`, 3 repeats a side, verdict pass, on the shipped head in the judges' image with empty caches on one die of one CPU, not the judges' machine). Single launch diagnostics are not a result.
 
   Not bit identical to the base (side row levers): the placement (the grouped GEMM and the combine sum a different row set per expert
   slot), the fused linear cross entropy and the row gather (the loss values move). Bitwise equal to the stock step on
@@ -234,6 +234,6 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   trains, so it admits a point it prices under 95 percent of the card, about 21,300 tokens a rank on the H200 with the LPT credit and 23,600 with the recompute too, and a second model or a different card needs its own numbers. The four warm-up
   steps it counts cost launch time outside the measured window. The quack GEMMs hold an interleaved copy of the gate and up weights for backward (132.7 MB a layer, 2.97 GiB over 24) and read +2.17 GiB (8192x2) and +3.25 GiB (4096x5)
   of peak allocated over their twin in one launch a side on HF h200x8; they were measured on H200 only, with quack 0.6.4 only, and elsewhere the stock grouped GEMMs run. A quack launch that raises in a backward pass is not caught. The SFT
-  numbers are on the earlier head and are not re-measured on the shipped head. CPU rows: 66.5x (tokenization) and 56.7x (data processing) are the kit's own `run` of the shipped head, 3 repeats a side, verdict pass, on one die of one CPU, not the judges' CPU.
+  numbers are on the earlier head and are not re-measured on the shipped head. CPU rows: 64.5x (tokenization) and 60.1x (data processing) are the kit's own `run` of the shipped head, 3 repeats a side, verdict pass, on one die of one CPU, not the judges' CPU.
   On the reference run clock the stack is worth 1.035x end to end (E, 2.025x over 1.956x), and the declared row's kit window does not change.
 extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-offline-grpo-ep8", side_rows: "gpt-oss-20b-sft-ep8 (8x H200), gpt-oss-20b-tokenization-cpu16, gpt-oss-20b-data-processing-cpu16"}
