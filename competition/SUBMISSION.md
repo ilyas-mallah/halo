@@ -49,11 +49,11 @@ tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one dis
 memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
 `d44716cd` (`kit_modified` true in its record), not of the head this branch submits.
 
-The head's own read is one launch each on one Nebius 8x B300 node (2026-12-07, kit `compare.py measure` at 6144x8,
-Linux worktrees, same data and batch digests), on the earlier head r11: 1.8391 against 14.6368 samples/s/GPU,
+The read of the earlier head r11, whose step path is this head's except three cut pieces, is one launch each on one
+Nebius 8x B300 node (2026-12-07, kit `compare.py measure` at 6144x8, Linux worktrees, same data and batch digests): 1.8391 against 14.6368 samples/s/GPU,
 7.96x, step 0.547 s, peak allocated 206.20 against 240.77 GiB, step 1 loss -0.115095 against -0.115518. With
 `HALO_MISTRAL_NATIVE_RMSNORM=0` the same head reads 13.5131 (7.35x). `loss_mean` sits -0.000493 from the base's, 65
-percent of its 0.000762 floor; P(pass) is estimated at 0.93 to 0.98 at 3 launches a side. r11 carries three step-path
+percent of its 0.000762 floor; P(pass) is estimated at 0.88 to 0.98 at 3 launches a side, central 0.97 to 0.98 (E). r11 carries three step-path
 pieces this head cut as inert (an estimated 7 ms or less of its 547 ms step) and none of the three start-up cuts, which
 act before step 1, so this head's own pair has not been run and no 3 repeat kit block exists for it; the result block above is the entry commit's pair.
 
@@ -66,8 +66,8 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-g
 ```
 
 8 GPUs, measured on B300, 11 minutes for the slower base side of one execution. The 30 minutes count the test only, per
-repeat; the one time FP8 download and bf16 conversion of the release are outside it (admin statements S0018 and S0019,
-`submission.yaml` notes).
+repeat; process startup and the torch launch are out of them (admin statements S0018 and S0019), and the one time FP8
+download and bf16 conversion of the release run before the command (`submission.yaml` notes).
 
 ## What it builds on
 
@@ -80,7 +80,8 @@ of another participant (`builds_on` is empty).
 - This head never ran on a GPU: the 7.96x is one launch each of r11, not a 3 repeat kit block,
   and the section 3 numbers are the entry commit's.
 - The native RMSNorm is not bit equal to the stock forward. Its `loss_mean` has no kit verdict: one point, one launch
-  (-0.000493 here, +0.00091 on an earlier Modal launch of another head), P(pass) estimated at 0.93 to 0.98.
+  (-0.000493 here, 65 percent of its 0.000762 floor; +0.00091 on an earlier Modal launch of another head, 118 percent of
+  its 0.00077 floor, over it), P(pass) estimated at 0.88 to 0.98, central 0.97 to 0.98.
 - The packed path needs FlashAttention 4 on a Mistral4 text tower with batch size above one, dropout off and a
   supported RoPE; the step stays stock on other families, at batch 1, under context parallelism, pipeline parallelism
   or an RDMA path. The gain is large at this batch layout and small when a batch holds few rows.
@@ -89,11 +90,11 @@ of another participant (`builds_on` is empty).
 
 ## Platforms used
 
-- Modal: the only source of 8x B300 for this entry. The judged pair ran as one 8x B300 app, run `20261204-070836-ab-b300`
-  ($97.52 metered); six later 8x B300 apps measured single launches ($133.48 in all, $231.0 with the pair).
+- Modal: 8x B300 for the entry pair (one app, run `20261204-070836-ab-b300`, $97.52 metered) and six later apps ($133.48 in
+  all, one of them lost, $231.0 with the pair); the r11 pair ran on Nebius (compute note below).
 - Lovable: hosts the writeup with the measured results and the end to end command (URL: TODO).
 - Baseten: one build. A Vibe agent on Baseten Model APIs finished the fused AdamW work, `mistral-adamw-fused` tip
-  `11b4b2e9`, on 2026-12-04 between 11:15 and 11:28 CET. No GPU, sandbox, rollout or data generation ran there.
+  `11b4b2e9`, on 2026-12-04, finished by 11:28 CET. No GPU, sandbox, rollout or data generation ran there.
 
 Compute note: the head's one pair of launches (2026-12-07, r11) ran on a rented Nebius AI Cloud preemptible 8x B300 node, 61
 minutes, $12.27, FP8 download and bf16 conversion included; plain GPU compute, not Token Factory.

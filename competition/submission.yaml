@@ -56,7 +56,7 @@ description: >-
   five do not change the arithmetic of the forward by design. A sixth switch does: the native RMSNorm
   (HALO_MISTRAL_NATIVE_RMSNORM, on for the offline GRPO path) sums squares in another order than Liger's kernel, so
   activations differ by up to one bf16 ulp. Its effect on the kit's loss_mean has no kit verdict: one launch read
-  +0.00091 on another head and one read -0.000493 on this head's step path, against a 0.000762 floor. All six are code
+  +0.00091 on another head (118 percent of its 0.00077 floor, over it) and one read -0.000493 on this head's step path (65 percent of the 0.000762 floor). All six are code
   defaults, switchable off with the HALO_ variable of each set to 0, each with a loud fallback. The branch also ships
   a data stack as extras for the tokenization and data-processing rows, declared as CPU side rows and not as the main
   row (the main row stays mistral-small-4-offline-grpo-ep8): a compiled Tekken byte-pair encoder core with a committed
@@ -171,7 +171,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: every B300 run of this entry (8x B300 SXM6 AC apps through a spend guard) and shared CPU containers for the CPU rows; Lovable: hosts the writeup with the results charts and the end to end command; Baseten: open models on Baseten Model APIs finished this entry's fused AdamW build (mistral-adamw-fused 11b4b2e9) in the last hour of Baseten use on 4 December 2026; no sandboxes, no rollouts, no data generation"          # which partner platforms you used, and for what
+  used: "Modal: every B300 run before 2026-12-07 (the entry pair, $97.52, and six later 8x B300 SXM6 AC apps, $133.48 in all, $231.0 with the pair, through a spend guard) and shared CPU containers for the CPU rows; Lovable: hosts the writeup with the measured results and the end to end command; Baseten: open models on Baseten Model APIs finished this entry's fused AdamW build (mistral-adamw-fused 11b4b2e9) in the last hour of Baseten use on 4 December 2026; no sandboxes, no rollouts, no data generation"          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -230,9 +230,8 @@ notes: >-     # free form: anything else the judges should know
   says true. The base_commit is the competition commit 12fac07e1; its 74 commits over db5cca3f2 change no kit file, so
   the section 3 pair, measured against db5cca3f2, compares the same kit and the same row config.
   The rerun clock: the admins said the 30 minutes count the test only, per repeat, and that process startup, the torch
-  launch, the one time FP8 download and the one time bf16 conversion are out of it (statements S0018 and S0019). The
-  row loads the bf16 copy of the release, converted once from the FP8 download, so run.minutes counts one launch of
-  the test and not that conversion.
+  launch are out of it (statements S0018 and S0019). The row loads the bf16 copy of the release, converted once from the
+  FP8 download before the command, so run.minutes counts one launch of the test and not that conversion.
   Section 3 reports the entry commit's pair, the only recorded kit pair (kit_modified true in its record: the archived
   head's files had CRLF line ends against the base export's LF in 71 of 74 kit entries), because this head has no pair
   yet and never ran on a GPU. Its nearest read is one launch each on one Nebius 8x B300 node (2026-12-07, kit
@@ -241,7 +240,7 @@ notes: >-     # free form: anything else the judges should know
   -0.115518, peak allocated 206.20 against 240.77 GiB. With HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131
   (7.35x), so the native norm is worth 1.083x there. loss_mean (mean of steps 2 to 100) sits -0.000493 from the base's
   -0.152480, 65 percent of the floor of 0.000762, one launch each; the kit needs 3 launches a side, so that check has no
-  kit verdict, and P(pass) at 3 launches a side is estimated at 0.93 to 0.98 by the kit's formula. r11's step path is this
+  kit verdict, and P(pass) at 3 launches a side is estimated at 0.88 to 0.98 (central 0.97 to 0.98) by the kit's formula. r11's step path is this
   head's except for three pieces this head cut as inert (estimated at 7 ms or less of r11's 547 ms step) and the start-up
   cuts act before step 1, so this head's own pair has not been run and no 3 repeat kit block exists for it: the result block is the entry commit's pair.
   The Nebius node was plain AI Cloud GPU compute, not Token Factory: 61 minutes, $12.27, FP8 download and bf16
