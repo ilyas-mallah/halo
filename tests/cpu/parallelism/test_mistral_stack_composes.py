@@ -47,6 +47,12 @@ STACK_ON = {
 # HALO_MISTRAL_NATIVE_RMSNORM is in neither dict: on by default since B300 run 20261205-135656, it is not bit
 # equal to Liger's, so it never rides a bit exact launch. Both runs here leave it alone and take the same kernel.
 STACK_OFF = {name: "0" for name in STACK_ON}
+# The packed document lengths each rank trains a step on in the unequal run: the offline row packs every rank's micro-batch
+# into one varlen call, and the ranks' token counts and document counts differ at every step.
+UNEQUAL_DOCS = {
+    0: [(5, 4, 3), (9,), (2, 2, 2, 2, 2)],
+    1: [(3, 3), (4, 4, 4), (11, 1)],
+}
 
 
 def _tiny_model() -> Mistral4ForCausalLM:
@@ -79,7 +85,7 @@ def _batch(rank: int, step: int, doc_lens=(5, 4, 3)):
     return ids, positions
 
 
-def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
+def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool, unequal: bool = False) -> None:
     ep = EPConfig(
         1,
         stage_world_size=WORLD,
@@ -133,9 +139,10 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
     optimizer = AdamWBF16(model.named_parameters(), lr=LR, weight_decay=0.0)
     expert_ids = {id(p) for p in experts}
 
-    losses, norms = [], []
+    losses, norms, tokens = [], [], []
     for step in range(STEPS):
-        ids, positions = _batch(rank, step)
+        ids, positions = _batch(rank, step, UNEQUAL_DOCS[rank][step] if unequal else (5, 4, 3))
+        tokens.append(ids.numel())
         logits = model(input_ids=ids, position_ids=positions, use_cache=False).logits
         loss = logits.float().square().mean()
         loss.backward()
@@ -159,23 +166,34 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool) -> None:
         norms.append(norm.item())
     if stack:
         assert all(is_remainder_master(p) and REMAINDER_KEY in optimizer.state[p] for p in experts)
+    # What the router, shared expert and expert gradient syncs must leave identical on every rank, whatever each trained on.
+    synced = torch.stack(
+        [
+            value.detach().double().sum()
+            for layer in model.model.layers
+            for param in layer.mlp.parameters()
+            for value in (param, optimizer.state[param].get(REMAINDER_KEY, torch.zeros(1)))
+        ]
+    )
     record = {
         "losses": losses,
         "norms": norms,
+        "tokens": tokens,
+        "synced": synced,
         "async_reduces": len(reduces),
         "wrap_lines": wrap_lines,
     }
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
 
 
-def _run(tmp_path, monkeypatch, env: dict[str, str], stack: bool, fsdp: bool) -> list[dict]:
+def _run(tmp_path, monkeypatch, env: dict[str, str], stack: bool, fsdp: bool, unequal: bool = False) -> list[dict]:
     out = tmp_path / ("on" if stack else "off")
     out.mkdir()
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        run_gloo_ranks(_worker, WORLD, str(out), stack, fsdp)
+        run_gloo_ranks(_worker, WORLD, str(out), stack, fsdp, unequal)
     return [torch.load(out / f"{rank}.pt") for rank in range(WORLD)]
 
 
@@ -199,6 +217,19 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
         assert on[rank]["losses"][0] == off[rank]["losses"][0], (on[rank]["losses"], off[rank]["losses"])
         # Later steps follow the all off run closely (the remainder master keeps bf16 expert gradients).
         assert on[rank]["losses"] == pytest.approx(off[rank]["losses"], rel=5e-2)
+
+
+@pytest.mark.parametrize("fsdp", [False, True], ids=["replicas", "fsdp2-dense"])
+def test_ranks_packing_different_token_counts_every_step_stay_in_step(tmp_path, monkeypatch, fsdp):
+    """The per rank token count of the packed forward differs at every step: no collective of the stack waits on
+    a shape the peers do not have, and the synced parameters end bit equal on both ranks."""
+    runs = _run(tmp_path, monkeypatch, STACK_ON, stack=True, fsdp=fsdp, unequal=True)
+    assert all(a != b for a, b in zip(runs[0]["tokens"], runs[1]["tokens"], strict=True)), [r["tokens"] for r in runs]
+    for run in runs:
+        assert len(run["losses"]) == STEPS and all(torch.isfinite(torch.tensor(run["losses"] + run["norms"])))
+        assert run["async_reduces"] > 0
+    assert torch.equal(runs[0]["synced"], runs[1]["synced"])
+    assert runs[0]["losses"] != runs[1]["losses"], "the ranks trained on different tokens"
 
 
 if __name__ == "__main__":
