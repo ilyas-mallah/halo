@@ -484,14 +484,22 @@ def test_a_plan_at_the_data_bound_keeps_layers_and_leaves_losses_logps_and_weigh
     callback.on_train_end(_Args(tmp_path / "plan"), SimpleNamespace(), None)
 
 
-def test_the_guard_raises_on_a_flat_micro_batch_past_the_bound_while_a_layer_is_kept(tmp_path):
+def test_the_guard_degrades_a_flat_micro_batch_past_the_bound_to_full_checkpointing_while_a_layer_is_kept(
+    tmp_path, caplog
+):
     callback = _callback(len(plan_layers(_model())), 2**40)
     model, trainer, _ = _train(tmp_path / "plan", callback=callback)
-    assert callback.plan.kept_layers
+    kept = set(callback.plan.kept_layers)
+    assert kept
+    layers = plan_layers(model)
     inputs = _flat_inputs(model.config.vocab_size, 99, pairs=2 * BATCH)
     assert int(inputs[1].sum()) > BOUND
-    with pytest.raises(RuntimeError, match=rf"past the {BOUND} the checkpointing plan priced"):
+    with caplog.at_level(logging.WARNING):
         trainer._forward_padding_free(model, *inputs)
+    assert all(layer.gradient_checkpointing for layer in layers)
+    assert f"past the {BOUND} the checkpointing plan priced" in caplog.text
+    trainer._forward_padding_free(model, *_flat_inputs(model.config.vocab_size, 0))
+    assert {i for i, layer in enumerate(layers) if not layer.gradient_checkpointing} == kept
     callback.on_train_end(_Args(tmp_path / "plan"), SimpleNamespace(), None)
     with torch.no_grad():
         trainer._forward_padding_free(model, *inputs)
