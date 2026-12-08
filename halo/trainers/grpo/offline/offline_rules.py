@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from datasets import Dataset
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
-from halo.env import env_str
+from halo.env import env_flag, env_str
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.config_access import text_config
@@ -21,6 +21,9 @@ from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, 
 # where the rules do not admit it. Read on every rank, and the trainer refuses a run whose ranks resolve it apart.
 PACK_ROWS_ENV = "HALO_OFFLINE_GRPO_PACK_ROWS"
 PACK_ROWS_MODES = ("auto", "0", "1")
+# Off by default. On, a packed row keeps the column positions its padded row has (left pads counted in), so its bf16
+# RoPE tables are the padded forward's own: the step-1 loss of the two forwards then differs by less.
+PACK_COLUMN_POSITIONS_ENV = "HALO_OFFLINE_GRPO_PACK_COLUMN_POSITIONS"
 
 # Attention that reads a token's row index, and does so only through positions that restart at 0 in every packed
 # row, so the packed forward scores a row as it does alone (Mistral 4's stepped query scale, checked against the
@@ -79,6 +82,16 @@ def packs_fa4_rows(args, parallelism_config, model) -> bool:
     if refusal is not None and mode == "1":
         raise ValueError(f"{PACK_ROWS_ENV}=1 asks for packed rows, and this run cannot take them: {refusal}")
     return refusal is None
+
+
+def packs_column_positions(model) -> bool:
+    """Whether packed rows keep their padded columns as positions (:data:`PACK_COLUMN_POSITIONS_ENV`). A family whose
+    attention reads the row index scores through restarted positions alone, so it refuses the switch."""
+    if not env_flag(PACK_COLUMN_POSITIONS_ENV):
+        return False
+    if getattr(text_config(model.config), "model_type", None) in _ROW_RESTARTING_MODEL_TYPES:
+        raise ValueError(f"{PACK_COLUMN_POSITIONS_ENV}=1 is not supported where attention reads a token's row index.")
+    return True
 
 
 def require_tokenizer(processing_class):

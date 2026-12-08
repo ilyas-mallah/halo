@@ -71,6 +71,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     PACK_ROWS_ENV,
     fa4_pack_refusal,
     forwards_rows_alone,
+    packs_column_positions,
     packs_fa4_rows,
     reject_encoder_decoder,
     reject_offline_cp_options,
@@ -241,11 +242,13 @@ class OfflineGRPOTrainer(
             "Offline GRPO row packing",
             f"{PACK_ROWS_ENV} and the model's attention must resolve alike on every rank.",
         )
+        self._packs_column_positions = packs and packs_column_positions(model)
         if is_global_main_process():
             if packs:
                 logger.info(
                     f"Offline GRPO packs each micro-batch's rows into one FA4 varlen call of their real tokens "
-                    f"(per_device_train_batch_size={args.per_device_train_batch_size}, {PACK_ROWS_ENV}=auto or 1)."
+                    f"(per_device_train_batch_size={args.per_device_train_batch_size}, {PACK_ROWS_ENV}=auto or 1"
+                    f"{', rows keep their padded column positions' if self._packs_column_positions else ''})."
                 )
             else:
                 reason = fa4_pack_refusal(args, self.parallelism_config, model)

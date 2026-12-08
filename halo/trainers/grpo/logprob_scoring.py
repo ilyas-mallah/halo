@@ -182,6 +182,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by a trainer whose train-mode rows reach the backbone as flattened micro-batches (a packed varlen call per
     # call of the scorer) instead of one call per row.
     _packs_microbatches = False
+    # Set by a trainer whose packed rows keep the column positions of their padded batch, not positions from 0.
+    _packs_column_positions = False
     _full_logits_bytes_per_logit = FULL_LOGITS_BYTES_PER_LOGIT
     # Armed by :meth:`_scoring_with_completion_term` around one loss forward.
     _armed_completion_term: CompletionTerm | None = None
@@ -426,7 +428,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         if pack_fa4_rows:
             # FA4 gets the explicit varlen set, which keeps transformers from testing the row for packing per layer.
             markers = replace(markers, cu_seq_lens=True)
-        rows = build_packed_rows(input_ids, spans, widths, markers)
+        rows = build_packed_rows(input_ids, spans, widths, markers, column_positions=self._packs_column_positions)
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
