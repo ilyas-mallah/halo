@@ -295,48 +295,70 @@ def test_packed_policy_matches_eight_forwards(tmp_path, flash_calls, scale_calls
 # one-token span, which the span reader widens by a neighbour so the next-token shift leaves it a position), and row 2
 # completes in a single token.
 ODD_ROWS = ((40, 8), (1, 0), (12, 1), (32, 6), (37, 5), (11, 3), (25, 4), (6, 4))
+# The shapes a hidden point may write for this row: every per-micro-batch row count of the 6144x1..8 space, each the
+# first n of ODD_ROWS, and the thin rows (empty and one-token completions, one-token prompts) at the ends and alone.
+THIN_ROW_SETS = {
+    "empty_completion_alone": ((1, 0),),
+    "one_token_completion_alone": ((12, 1),),
+    "one_token_row_alone": ((1, 1),),
+    "empty_completion_first": ((1, 0), (40, 8), (6, 4)),
+    "empty_completion_last": ((40, 8), (32, 6), (1, 0)),
+    "one_token_completion_first": ((12, 1), (40, 8), (6, 4)),
+    "one_token_completion_last": ((40, 8), (6, 4), (12, 1)),
+    "all_thin": ((1, 0), (1, 1), (2, 0), (2, 1), (1, 0)),
+    "one_token_prompt_beside_a_long_row": ((1, 1), (48, 8)),
+}
+SCORING_SHAPES = {f"{n}_rows": ODD_ROWS[:n] for n in range(1, 9)} | THIN_ROW_SETS
 
 
-@pytest.mark.parametrize("rows", (2, 3, 5, 8))
-def test_packed_scoring_matches_the_dense_rows_at_every_micro_batch_size(tmp_path, flash_calls, rows):
-    """The hidden 6144x1..8 space: one packed varlen call scores the rows the dense per-row forwards do, thin and
-    prompt-only rows included, at every micro-batch size the pack gate arms."""
+def _scoring_trainer(tmp_path, rows, *, rope_type=None, **overrides):
+    """A float64 tiny Mistral4 trainer in training mode that scores ``rows`` rows a micro-batch under FA4, its rope
+    type changed to ``rope_type`` when given (the stepped yarn rope the row uses is kept otherwise)."""
     torch.manual_seed(0)
     tokenizer = make_offline_tokenizer()
-    family, overrides, _, _ = ROW_POSITION_FAMILIES["mistral4"]
-    model = tiny_family_model(family, tokenizer, overrides=overrides | {"v_head_dim": 16}).to(torch.float64)
+    family, model_overrides, _, _ = ROW_POSITION_FAMILIES["mistral4"]
+    model = tiny_family_model(family, tokenizer, overrides=model_overrides | {"v_head_dim": 16}).to(torch.float64)
     model.config.get_text_config()._attn_implementation = FA4
     model.set_experts_implementation("eager")
-    args = offline_grpo_config(
-        str(tmp_path),
-        steps=1,
-        save_steps=1,
-        seed=0,
-        kl_beta=0,
-        evaluate=False,
-        save=False,
-        use_cpu=True,
-        bf16=False,
-        per_device_train_batch_size=rows,
-        loss_type="dapo",
-        gradient_checkpointing_kwargs={"use_reentrant": True},
-    )
+    if rope_type is not None:
+        text = model.config.get_text_config()
+        text.rope_parameters = text.rope_parameters | {"rope_type": rope_type}
+    config = {
+        "steps": 1,
+        "save_steps": 1,
+        "seed": 0,
+        "kl_beta": 0,
+        "evaluate": False,
+        "save": False,
+        "use_cpu": True,
+        "bf16": False,
+        "per_device_train_batch_size": rows,
+        "loss_type": "dapo",
+        "gradient_checkpointing_kwargs": {"use_reentrant": True},
+    } | overrides
     trainer = OfflineGRPOTrainer(
         model=model,
-        args=args,
+        args=offline_grpo_config(str(tmp_path), **config),
         train_dataset=mixed_length_groups(8),
         processing_class=tokenizer,
         parallelism_config=ParallelismConfig(use_grouped_gemm=False),
         moe_balancing="none",
         resume_checkpoint=None,
     )
-    assert trainer._pack_mistral_rows, "the premise: the gate packs above one row per micro-batch"
     model.train()
-    batch = _batch(tokenizer, ODD_ROWS[:rows])
+    return trainer, model, tokenizer
+
+
+@pytest.mark.parametrize("shape", SCORING_SHAPES.values(), ids=SCORING_SHAPES.keys())
+def test_packed_scoring_matches_the_dense_rows_at_every_micro_batch_size(tmp_path, flash_calls, shape):
+    """The hidden 6144x1..8 space: one packed varlen call scores the rows the dense per-row forwards do, thin and
+    prompt-only rows included. A single row has nothing to pack, so its gate stays off and the call is forced here."""
+    trainer, model, tokenizer = _scoring_trainer(tmp_path, len(shape))
+    assert trainer._pack_mistral_rows is (len(shape) > 1), "the gate packs above one row per micro-batch"
+    batch = _batch(tokenizer, shape)
     input_ids, attention_mask, keep = trainer._joined_rows(batch)
-    lengths = tuple(prompt + completion for prompt, completion in ODD_ROWS[:rows])
     # A one-token row forwards two, its widened span, so its scored position sits inside it and not on its neighbour.
-    segments = tuple(max(length, 2) for length in lengths)
+    segments = tuple(max(prompt + completion, 2) for prompt, completion in shape)
     layers = model.config.get_text_config().num_hidden_layers
 
     def score(packed: bool) -> torch.Tensor:
@@ -351,6 +373,49 @@ def test_packed_scoring_matches_the_dense_rows_at_every_micro_batch_size(tmp_pat
         dense_logps = score(False).detach()
     assert flash_calls == [(length,) for length in segments for _ in range(layers)]
     torch.testing.assert_close(packed_logps, dense_logps, rtol=0, atol=2e-6)
+
+    def loss_and_grads(pack: bool):
+        trainer._pack_mistral_rows = pack
+        model.zero_grad(set_to_none=True)
+        loss = trainer.compute_loss(model, batch)
+        loss.backward()
+        return loss.detach(), {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    dense_loss, dense_grads = loss_and_grads(False)
+    packed_loss, packed_grads = loss_and_grads(True)
+    assert torch.isfinite(dense_loss) and torch.isfinite(packed_loss)
+    torch.testing.assert_close(packed_loss, dense_loss, rtol=0, atol=2e-6)
+    assert packed_grads.keys() == dense_grads.keys() and any("lm_head" in name for name in dense_grads)
+    for name, grad in dense_grads.items():
+        assert torch.isfinite(grad).all(), name
+        torch.testing.assert_close(packed_grads[name], grad, atol=2e-6, rtol=2e-5, msg=name)
+
+
+@pytest.mark.parametrize("shape", [ODD_ROWS[:1], ((1, 0),), ((12, 1),), ((1, 1),)], ids=str)
+def test_a_single_row_micro_batch_takes_the_stock_path(tmp_path, flash_calls, gate_log, monkeypatch, shape):
+    """6144x1: the pack gate refuses with its log line and the step runs the base's dense per-row forward, whose loss
+    is the packed call's on the same row."""
+    trainer, model, tokenizer = _scoring_trainer(tmp_path, 1)
+    assert trainer._pack_mistral_rows is False
+    assert "Mistral4 FA4 row packing is off" in gate_log.text and "per_device_train_batch_size is 1" in gate_log.text
+    batch = _batch(tokenizer, shape)
+    layers = model.config.get_text_config().num_hidden_layers
+    segment = max(sum(shape[0]), 2)
+    packing = []
+    scorer = trainer._chunked_completion_logps
+    monkeypatch.setattr(
+        trainer,
+        "_chunked_completion_logps",
+        lambda *args, **kwargs: packing.append(kwargs.get("pack_fa4_rows", False)) or scorer(*args, **kwargs),
+    )
+    flash_calls.clear()
+    stock = trainer.compute_loss(model, batch).detach()
+    assert packing == [False] and flash_calls == [(segment,)] * layers, "the stock scorer, one attention call a layer"
+    trainer._pack_mistral_rows = True
+    flash_calls.clear()
+    packed = trainer.compute_loss(model, batch).detach()
+    assert packing == [False, True] and flash_calls == [(segment,)] * layers
+    torch.testing.assert_close(packed, stock, rtol=0, atol=2e-6)
 
 
 if __name__ == "__main__":
