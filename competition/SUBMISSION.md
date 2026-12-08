@@ -93,8 +93,8 @@ of another participant (`builds_on` is empty).
 - Modal: 8x B300 for the entry pair (one app, run `20261204-070836-ab-b300`, $97.52 metered) and six later apps ($133.48 in
   all, one of them lost, $231.0 with the pair); the r11 pair ran on Nebius (compute note below).
 - Lovable: hosts the writeup with the measured results and the end to end command (URL: TODO).
-- Baseten: one build. A coding agent on Baseten Model APIs finished the fused AdamW work, `mistral-adamw-fused` tip
-  `11b4b2e9`, on 2026-12-04, finished by 11:28 CET. No GPU, sandbox, rollout or data generation ran there.
+- Baseten: one build. A coding agent on Baseten Model APIs finished the fused AdamW work of this entry on 2026-12-04, by
+  11:28 CET. No GPU, sandbox, rollout or data generation ran there.
 
 Compute note: the head's one pair of launches (2026-12-07, r11) ran on a rented Nebius AI Cloud preemptible 8x B300 node, 61
 minutes, $12.27, FP8 download and bf16 conversion included; plain GPU compute, not Token Factory.
