@@ -1,14 +1,14 @@
 # Base re-pin check: db5cca3f2 -> 12fac07e1 (2026-12-07)
 
-Read-only. Kit repo `/` (fetched), our branches in `/`. All commands run from those two dirs.
+Read-only. One fetched clone of the kit repo and one clone of our branches. All commands run from those two clones.
 Ancestry (kit): `git merge-base --is-ancestor` says db5cca3f2 is an ancestor of 12fac07e1 (74 commits between, `git rev-list --count`), and both are ancestors of the tip 4a6c0a604.
 
 ## 1. Judging files, db5cca3f2 vs 12fac07e1: no difference
 `P="scripts/benchmarks/reference tests/common/equivalence tests/common/ports.py tests/common/repo.py scripts/benchmarks/ports.py scripts/benchmarks/repo.py scripts/__init__.py scripts/benchmarks/__init__.py tests/__init__.py tests/common/__init__.py"`
 - `git diff db5cca3f2 12fac07e1 --stat -- $P` -> empty. Same for `12fac07e1 4a6c0a604`, `db5cca3f2 4a6c0a604`, `12fac07e1 d19049546` (all empty).
 - `git rev-parse <ref>:scripts/benchmarks/reference` = 09c8f4c1b06a for db5cca3f2, 12fac07e1 and 4a6c0a604 (same tree).
-- Existing fingerprint helpers at 12fac07e1 (`git ls-tree`): tests/__init__.py, tests/common/__init__.py, tests/common/equivalence/__init__.py, revisions.py, tests/common/ports.py, tests/common/repo.py. `scripts/__init__.py`, `scripts/benchmarks/__init__.py`, `scripts/benchmarks/ports.py` and `scripts/benchmarks/repo.py` do not exist at any of the three; R6.92 names `tests/common/ports.py` and `repo.py`, not the scripts/benchmarks paths.
-- Outside the fingerprint, db5..12f does change files: `git diff db5cca3f2 12fac07e1 --stat -- scripts/benchmarks tests/common` = 4 files, +353 -7 (ministral-3 template + license, `length_deal.py`, `script_main.py`). Whole diff `--shortstat`: 151 files, +12,133 -824. None is in the kit fingerprint (R6.92).
+- Existing fingerprint helpers at 12fac07e1 (`git ls-tree`): tests/__init__.py, tests/common/__init__.py, tests/common/equivalence/__init__.py, revisions.py, tests/common/ports.py, tests/common/repo.py. `scripts/__init__.py`, `scripts/benchmarks/__init__.py`, `scripts/benchmarks/ports.py` and `scripts/benchmarks/repo.py` do not exist at any of the three; the kit's fingerprint rule names `tests/common/ports.py` and `repo.py`, not the scripts/benchmarks paths.
+- Outside the fingerprint, db5..12f does change files: `git diff db5cca3f2 12fac07e1 --stat -- scripts/benchmarks tests/common` = 4 files, +353 -7 (ministral-3 template + license, `length_deal.py`, `script_main.py`). Whole diff `--shortstat`: 151 files, +12,133 -824. None is in the kit fingerprint.
 
 ## 2. Our rows: identical on all three
 `git show <ref>:scripts/benchmarks/reference/rows.yaml | sha256sum` = dc9b1b2ffb49ab14 at db5cca3f2, 12fac07e1, 4a6c0a604.
@@ -20,10 +20,10 @@ Row entries at 12fac07e1 (rows.yaml lines 322, 1204, 1260; read with `sed`):
 - offline-grpo-ep8: points {seq 6144, batch 8}, steps 100, checks [batch_digests, step1_loss, loss_mean], unit samples.
 
 ## 3. Where db5cca3f2 sits in our branches (`git show <ref>:competition/submission.yaml`, `git grep -c db5cca3f2 <ref>`)
-- opt-nemotron-final 8ff3f27df: `competition/submission.yaml:42` `base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"`; `competition-merge/REPORT.md` (7 lines).
-- nemo-h6 44d876545: `submission.yaml:58` base_commit; `submission.yaml` 3 hits (lines 58, 94 "base db5cca3f2... gain 1.9450", 247 notes); `competition/SUBMISSION.md` 1 hit (line 26, "6,647.0 on the base db5cca3f2..."); `competition/results/20261204-070836-ab-b300/result.json:12` base_commit; REPORT.md 7 lines.
+- opt-nemotron-final 8ff3f27df: `competition/submission.yaml:42` `base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"`; a merge-notes file of that branch (7 lines, not carried by this branch).
+- nemo-h6 44d876545: `submission.yaml:58` base_commit; `submission.yaml` 3 hits (lines 58, 94 "base db5cca3f2... gain 1.9450", 247 notes); `competition/SUBMISSION.md` 1 hit (line 26, "6,647.0 on the base db5cca3f2..."); `competition/results/20261204-070836-ab-b300/result.json:12` base_commit; the same merge-notes file (7 lines).
 - No file at either ref mentions 12fac07e1 under `competition/` (`git grep 12fac07e1 <ref> -- competition` empty).
-- The measured 1.9450 block was run on base db5cca3f2; R4.25 says measure again after the base moves (re-measure after re-pin, the judging files are identical so the judge is unchanged).
+- The measured 1.9450 block was run on base db5cca3f2; the kit's rules say to measure again after the base moves (re-measure after re-pin, the judging files are identical so the judge is unchanged).
 
 ## 4. Our diff as the judges count it against 12fac07e1 (`git diff --numstat 12fac07e1 <ref> -- halo scripts`, awk sum; `-- tests` likewise)
 | ref | contains 12fac07e1? | halo+scripts files, +add -del | tests files, +add -del |
