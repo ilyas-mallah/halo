@@ -106,7 +106,7 @@ result:
   seed: 42
   conditions: 'reference row mistral-small-4-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one
     discarded warm-up launch per side per point, 3 interleaved repeats per side, base
-    db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.3031 (+430.31%): the geometric mean of the speedups of the 1 points
+    db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.30306 (+430.306%): the geometric mean of the speedups of the 1 points
     both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
     finite_loss, batch_digests, step1_loss, loss_mean. Peak allocated GiB, base/head: seq 6k, batch 8 240.8/233.2. Median
     seconds from launch to the end of step 1, base/head: seq 6k, batch 8 162.7/162.4. Median seconds from launch to the

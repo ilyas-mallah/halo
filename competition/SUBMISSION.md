@@ -44,7 +44,7 @@ steps 6 to 100.
 
 ## Result
 
-1.55 samples/s/GPU without the change and 8.23 with it, 5.3031x, on 8x B300, at the reference row's one point (6144
+1.55 samples/s/GPU without the change and 8.23 with it, 5.30306x, on 8x B300, at the reference row's one point (6144
 tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one discarded warm-up a side. Peak allocated
 memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
 `d44716cd` (`kit_modified` true in its record), not of the head this branch submits.
