@@ -39,8 +39,7 @@ below has its own backward and switch (`HALO_UNFUSED_KERNELS`, for an A/B). Meas
 ## Result
 Main row under the reference run clock: the e2e gain is one full run of the kit's 100k
 FineWeb-Edu sample, launch out, so basically the step ratio: about 2.2x (E). Measured (M,
-`competition/results/step-pair-nine-points.md`): the 9-point step pair of `inkling-final-6a`
-f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e over base `db5cca3f2`, one launch a side (the first, cold), judged with the
+`competition/results/step-pair-nine-points.md`): the 9-point step pair of the measured head over base `db5cca3f2`, one launch a side (the first, cold), judged with the
 kit's `judge_point`, one job on one H200: geomean of the raw ratios **2.2324x**, every kit check the pair can
 feed passes at all nine points, no OOM. Head over base, one launch:
 
@@ -62,7 +61,7 @@ python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1g
 One H200. A launch took 80.7 s on the base and 57.9 s on the head at 4096x1 (cold first launch, n=1);
 over the nine points a whole run of 1.4724x (D, `wall_s` geomean). `run.minutes` carries that wall until the block: 1.5
 minutes for one launch, about 4.6 for two repeats a side (D), inside the 30 minute window. Submitted code: the tip of
-branch opt-inkling-final-6; the pair ran on its ancestor `f0bdf172`.
+the entry's branch; the pair ran on the measured head, an earlier head of the same stack.
 
 ## Limits and open items
 - n=1 per side, cold first launches, 25 steps, no result block. One launch carries 2 to 3 percent noise at GPU bound
@@ -88,7 +87,7 @@ branch opt-inkling-final-6; the pair ran on its ancestor `f0bdf172`.
 - Load and encode overlap on the two CPU rows, disclosed:
   the encoder's library build and table read start inside the timed path, in `load_tokenizer`
   (`halo/data/pipeline/native_bpe.py`, `build_ahead`), never at import; no id cache, no zygote (writeup 2.4).
-- Open (`TODO:`): per lever split of the final pair, a container pass of the CPU rows on final-7, the Lovable URL, which
+- Open (`TODO:`): per lever split of the final pair, a container pass of the CPU rows on the submitted head, the Lovable URL, which
   figure the manifest carries for the CPU rows.
 
 ## Extra measured rows
@@ -98,18 +97,18 @@ and data lines are declared side rows of this entry. Per point rates and kit che
 
 | Row | Reading (label, host) | Source |
 | --- | --- | --- |
-| Step pairs of earlier heads: `1bcc22c5` (no LoRA epilogue, a nine point pair on one H200); `6bc6cdac` (a nine point pair on one H200) | 2.2051x raw (M, n=1); 1.9666x raw, 1.9741x kit rule (M) | the two jobs' judged output (not carried in this branch) |
-| Custom whole command, 16384x1, 100 steps, head `6920ced7`, one job on one H200 | 1.847x (M, n=1) | the job's printed output (not carried in this branch) |
-| Tokenization and data processing, head `6920ced7` over `db5cca3f2`, Modal 16 core container, 3 repeats a side, kit checks pass | 7.05x and 7.37x (M; margins 29.0% and 4.8%) | `competition/results/cpu-rows-timing.md` section 1 |
-| Same rows on `inkling-final-7`, kit `run` through a thin driver script, 16 pinned cores of a dual socket server with SMT siblings, 3 repeats after 2 warm-ups, host load 15 to 46, base `f08583f65` (the cached `db5cca3f2` tree failed its export check), PASS | 37.79x and 30.72x (M, loaded server, not the judges' node; the old head 19.06x and 28.75x; the carve 2.0x and 2.1x the old head's rate, no per row switch). The host moves the figure: 13.105x on a pinned die and 8.595x in a 16 core container on the Mistral tokenization row | `competition/results/cpu-rows-timing.md` section 2 |
-| Memory: `--point 2048x10`; the 20 hidden shapes before the LoRA epilogue (`inkling-final-5k`, `TODO:` not re-run on 6a) | 104.23 GiB reserved of 140.40 GiB (M); all 20 complete 25 steps, worst 123.2 GiB at 1024x8 (M) | the jobs' own output (not carried in this branch) |
+| Step pairs of earlier heads: the head before the LoRA epilogue (a nine point pair on one H200); an older head (a nine point pair on one H200) | 2.2051x raw (M, n=1); 1.9666x raw, 1.9741x kit rule (M) | the two jobs' judged output (not carried in this branch) |
+| Custom whole command, 16384x1, 100 steps, the CPU-row head (an earlier head, before the shared encoder and data carve), one job on one H200 | 1.847x (M, n=1) | the job's printed output (not carried in this branch) |
+| Tokenization and data processing, the CPU-row head over `db5cca3f2`, Modal 16 core container, 3 repeats a side, kit checks pass | 7.05x and 7.37x (M; margins 29.0% and 4.8%) | `competition/results/cpu-rows-timing.md` section 1 |
+| Same rows on the submitted head, kit `run` through a thin driver script, 16 pinned cores of a dual socket server with SMT siblings, 3 repeats after 2 warm-ups, host load 15 to 46, a later kit base commit (the cached `db5cca3f2` tree failed its export check), PASS | 37.79x and 30.72x (M, loaded server, not the judges' node; the old head 19.06x and 28.75x; the carve 2.0x and 2.1x the old head's rate, no per row switch). The host moves the figure: 13.105x on a pinned die and 8.595x in a 16 core container on the Mistral tokenization row | `competition/results/cpu-rows-timing.md` section 2 |
+| Memory: `--point 2048x10`; the 20 hidden shapes before the LoRA epilogue (`TODO:` not re-run on the measured head) | 104.23 GiB reserved of 140.40 GiB (M); all 20 complete 25 steps, worst 123.2 GiB at 1024x8 (M) | the jobs' own output (not carried in this branch) |
 
 ## Platforms used
 - **Hugging Face Jobs (H200):** every step time measurement, OOM probe and ablation, costs in writeup
-  section 7 (the 6a pair about $3.75, the previous pair about $4.08). One job on `rtx-pro-6000`
+  section 7 (the measured head's pair about $3.75, the previous pair about $4.08). One job on `rtx-pro-6000`
   (about $0.18, pinned `halo:hopper-1.3.0` image), ran the sm120 smoke named under Limits.
 - **Modal:** the two CPU rows on a 16 core CPU container, the closest to the judges' CPUs
-  ($0.359): 7.05x and 7.37x on head `6920ced7`; a container pass on final-7 is `TODO:`.
+  ($0.359): 7.05x and 7.37x on the CPU-row head; a container pass on the submitted head is `TODO:`.
 - **Lovable:** hosts this writeup (route /inkling), the charts and the end to end command
   (the custom command row above). TODO: URL once the Lovable project exists.
 - **Baseten:** an Inkling builder on `bt2-deepseek-v4-pro` measured the L2 clip lever at 1.1246x at 4096x1 and the

@@ -1,6 +1,6 @@
-# Nine point step pair of `inkling-final-6a`
+# Nine point step pair of the measured head
 
-Head `inkling-final-6a` f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e (the final stack plus the cost ordered keep set plus the
+The measured head (the final stack plus the cost ordered keep set plus the
 exact LoRA epilogue) against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, row `inkling2-mini-sft-lora-1gpu`, one H200, one job
 (about $3.75, 34 of 34 steps ok, 25 steps a launch). Judged with the kit's own `judge_point`, first
 launch of each side (cold). One launch a side per point; the job also ran repeats at 1024x1 and 2048x1.
@@ -18,8 +18,7 @@ launch of each side (cold). One launch a side per point; the job also ran repeat
 | 8192x2 | +0.156 (+0.844) | +0.159 (24), +4.841 | +0.0134 | 2.3398 | 118.69 |
 
 - Every kit check the pair can feed passes at all nine points; no OOM; peak at most 121.46 GiB of 140.4 GiB.
-- Geometric mean of the raw rate ratios (first launches): 2.2324x. Another job with the previous head (final-5k, without the
-  LoRA epilogue) read 2.2051x, the earlier head 6bc6cdac 1.9666x. The two newest pairs differ by 1.2% in the geometric mean and by
+- Geometric mean of the raw rate ratios (first launches): 2.2324x. Another job with the previous head (the head before the LoRA epilogue) read 2.2051x, an older head 1.9666x. The two newest pairs differ by 1.2% in the geometric mean and by
   up to 9% per point at the host bound points (1024x1 2.02 against 1.84, 2048x1 1.92 against 2.06): a single launch at 1024x1 and
   2048x1 carries that much scatter (n=1 a side, cold first launches).
 - loss_mean needs three launches a side and is not computable at one. Its gaps over the points read -0.049% to +0.051% against the
