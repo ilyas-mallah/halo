@@ -379,6 +379,113 @@ print("REMAINDER_KERNEL_PLAIN_FP32_DIFFERING_ELEMENTS_LAST_STEP:", ties)
     assert probe_findings(script, "REMAINDER_KERNEL_ERRORS:") == []
 
 
+@pytest.mark.parametrize("sizes", [(1,), (3, 17), (1023, 1025), (2047, 4097, 7)], ids=str)
+def test_odd_shard_sizes_rebuild_the_fp32_master_bit_for_bit(sizes):
+    """Shards that are not a multiple of the 1,024 element block, one element included: the bf16 weight and the int16
+    remainder rebuild the fp32 master of the step an fp32 twin takes, over twenty steps."""
+    for step, (master, optimizer, canonical, _) in enumerate(_step_pair(20, sizes, seed=9)):
+        for p, twin in zip(master, canonical, strict=True):
+            assert p.shape == twin.shape
+            assert torch.equal(_bits(master_fp32(p, optimizer.state[p])), _bits(twin.data)), (step, p.numel())
+            assert torch.equal(_bits(p.data), _bits(twin.data.to(torch.bfloat16))), (step, p.numel())
+
+
+def test_remainder_kernel_interpreted_on_odd_shard_sizes_beside_guard_elements():
+    """The remainder kernel's masked tails on sizes either side of the block, in one buffer per role with guard elements
+    between the shards at every alignment: each shard's rebuilt master matches the fp32 kernel's, no guard moves."""
+    script = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+
+from collections import defaultdict
+
+import torch
+from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update, _launch_fused, _launch_tables
+from halo.optimizers.remainder_master import join_fp32, mark_remainder_master, split_fp32
+
+SIZES = (1, 3, 7, 17, 1023, 1024, 1025, 2047, 4097)
+GAP = 3
+gen = torch.Generator().manual_seed(21)
+group = AdamWBF16([("w", torch.nn.Parameter(torch.zeros(1)))], lr=5e-6, betas=(0.9, 0.999), eps=1e-8,
+                  weight_decay=0.0).param_groups[0]
+
+
+def laid_out(values, guard):
+    buffer = torch.full((sum(len(v) + GAP for v in values) + GAP,), guard, dtype=values[0].dtype)
+    shards, at = [], GAP
+    for value in values:
+        shards.append(buffer[at : at + len(value)])
+        shards[-1].copy_(value)
+        at += len(value) + GAP
+    return buffer, shards
+
+
+def guards_intact(buffer, shards, guard):
+    mask = torch.ones_like(buffer, dtype=torch.bool)
+    for shard in shards:
+        at = (shard.data_ptr() - buffer.data_ptr()) // shard.element_size()
+        mask[at : at + len(shard)] = False
+    return bool((buffer[mask] == guard).all())
+
+
+start = [(torch.randn(n, generator=gen) * 0.02).bfloat16() for n in SIZES]
+roles = {
+    "weight": laid_out(start, 7.0),
+    "grad": laid_out([torch.zeros(n).bfloat16() for n in SIZES], 7.0),
+    "exp_avg": laid_out([torch.zeros(n) for n in SIZES], 7.0),
+    "exp_avg_sq": laid_out([torch.zeros(n) for n in SIZES], 7.0),
+    "remainder": laid_out([torch.zeros(n, dtype=torch.int16) for n in SIZES], 7),
+}
+params = [torch.nn.Parameter(shard) for shard in roles["weight"][1]]
+for param in params:
+    mark_remainder_master(param)
+states = [
+    {"step": 0, "exp_avg": roles["exp_avg"][1][i], "exp_avg_sq": roles["exp_avg_sq"][1][i], "remainder": roles["remainder"][1][i]}
+    for i in range(len(SIZES))
+]
+ref = [torch.nn.Parameter(w.float()) for w in start]
+ref_state = [{"step": 0, "exp_avg": torch.zeros(n), "exp_avg_sq": torch.zeros(n)} for n in SIZES]
+errors = []
+launches = []
+for step in range(1, 6):
+    scale = torch.tensor(0.6 + 0.003 * step)
+    grads = [(torch.randn(n, generator=gen) * 1e-3).bfloat16() for n in SIZES]
+    for i, grad in enumerate(grads):
+        roles["grad"][1][i].copy_(grad)
+        params[i].grad = roles["grad"][1][i]
+        ref[i].grad = grad.float()
+        states[i]["step"] = ref_state[i]["step"] = step
+    for updates, widen in (([_fused_update(r, f"w{i}", s, group) for i, (r, s) in enumerate(zip(ref, ref_state))], True),
+                           ([_fused_update(p, f"w{i}", s, group) for i, (p, s) in enumerate(zip(params, states))], False)):
+        pending = defaultdict(list)
+        for update in updates:
+            pending[update.group_key].append(update)
+        for launch in pending.values():
+            index, hparams, programs = _launch_tables(launch)
+            table = 1
+            while table < len(launch):
+                table *= 2
+            _launch_fused(launch, index, hparams, programs, scale, None, table)
+            if not widen:
+                launches.append(len(launch))
+    for r in ref:
+        r.data = join_fp32(*split_fp32(r.data))
+    for i in range(len(SIZES)):
+        rebuilt = join_fp32(params[i].data, states[i]["remainder"])
+        for name, got, want in (("p", rebuilt, ref[i].data), ("exp_avg", states[i]["exp_avg"], ref_state[i]["exp_avg"]),
+                                ("exp_avg_sq", states[i]["exp_avg_sq"], ref_state[i]["exp_avg_sq"])):
+            if not torch.equal(got.view(torch.int32), want.view(torch.int32)):
+                errors.append(f"{step=} n={SIZES[i]} {name}")
+    for name, (buffer, shards) in roles.items():
+        if not guards_intact(buffer, shards, 7.0 if name != "remainder" else 7):
+            errors.append(f"{step=} a guard element of {name} moved")
+if max(launches) < 2:
+    errors.append("no launch held more than one tensor")
+print("ODD_REMAINDER_ERRORS:" + "|".join(errors[:8]))
+"""
+    assert probe_findings(script, "ODD_REMAINDER_ERRORS:") == []
+
+
 @pytest.mark.parametrize(("arch", "width", "aligned"), [(90, 1, False), (103, 256, True)])
 def test_remainder_kernel_compiles_offline(arch, width, aligned):
     flags = dict.fromkeys(adamw_bf16._REMAINDER_DIVISIBILITY_FLAGS, aligned)
