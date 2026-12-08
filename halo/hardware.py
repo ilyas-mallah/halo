@@ -32,8 +32,9 @@ def device_total_bytes(device: str) -> int | None:
 
 
 def is_blackwell_gpu() -> bool:
-    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4. Not compute capability
+    12.x (RTX 50-series, RTX PRO 6000): FA4 does not run there (human-docs/supported-matrix.md)."""
+    return torch.cuda.is_available() and (major := torch.cuda.get_device_capability()[0]) >= 10 and major != 12
 
 
 def is_hopper_gpu() -> bool:
