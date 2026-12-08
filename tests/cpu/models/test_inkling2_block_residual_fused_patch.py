@@ -151,7 +151,7 @@ def test_the_forward_dispatches_to_the_fused_kernel_only_when_supported(monkeypa
 def test_a_one_query_residual_keeps_the_eager_chain_and_three_queries_fuse(monkeypatch, modeling, prefix):
     """A sublayer's input stores its query as ``[hidden]``, which the kernel's shape check refuses, so it stays eager;
     a full layer's three-query ``q/k/v`` read still takes the fused kernel. The row measured 23.4 percent faster with
-    the one-query and message reads eager (``ink2-regression-probe-20261204-161849``)."""
+    the one-query and message reads eager."""
     block_states = torch.zeros(1, 5, 2, _HIDDEN, dtype=torch.bfloat16)
     partial = torch.zeros(1, 5, _HIDDEN)
     taken = []
