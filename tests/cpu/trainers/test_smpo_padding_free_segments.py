@@ -39,7 +39,8 @@ ISOLATION_TOL = 1e-5
 # Without markers the mixers carry state across documents; the drift must clear the isolation tolerance by orders of
 # magnitude, or the equality would hold for a leaky model too.
 LEAK_FLOOR = 1e-3
-BASE_FORWARD_KWARGS = {"input_ids", "position_ids", "use_cache"}
+# logits_to_keep: the prompt skip (HALO_SMPO_PROMPT_SKIP, on by default) hands the head the scored positions only.
+BASE_FORWARD_KWARGS = {"input_ids", "position_ids", "use_cache", "logits_to_keep"}
 VARLEN_KWARGS = {"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"}
 # Ring's Lightning Attention-2 layers read no segment marker; Qwen3 has softmax layers only.
 CROSSING_MODELS = {
