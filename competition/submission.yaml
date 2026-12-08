@@ -41,14 +41,15 @@ description: >-
   the real completion positions); this branch packs the rows of a micro batch into one FA4 varlen call of their real tokens
   (HALO_OFFLINE_GRPO_PACK_ROWS, default auto: packs when attention resolved to FA4, batch above 1, no dropout, no CP, PP or
   cross domain EP, a position only rope; otherwise the padded forward stays and one line says why). The loss, the batch digests
-  and the data order are untouched. The lever is +143/-8 lines and is the whole gain of the row. The kit's own run of an earlier
-  head carrying the same lever (compare.py run, 3 repeats a side, 8x B300) reads 16.9 against 33.5 samples/s/GPU, 1.978x, peak
-  allocated 39.8 against 66.7 GiB, all four checks passing on every repeat; the shipped head itself is not yet measured on B300.
+  and the data order are untouched. The lever is +143/-8 lines (commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 of this history; +183/-12 in four files with the two
+  default-off switches of the shipped head) and is the whole gain of the row. The kit's own run of the tree of that commit
+  (compare.py run, 3 repeats a side, 8x B300, figures in competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU, 1.978x, peak
+  allocated 39.8 against 66.7 GiB, all four checks passing on every repeat; the shipped head is 23 commits later and is not yet measured on B300.
   Side rows on the same branch, each switched and off for the declared command: the SFT step set for gpt-oss-20b-sft-ep8 on 8x H200
   (expert placement on measured load behind a memory gate, expert activation recompute, QuACK varlen expert GEMMs, fused linear
   cross entropy as the default with a supervised rows gather, Hopper AdamW multi tensor launch), and the compiled o200k tokenization
   and data stack for the CPU rows gpt-oss-20b-tokenization-cpu16 and gpt-oss-20b-data-processing-cpu16. Their numbers and reproduce
-  lines are in the side rows table of the writeup; they are not what the declared row measures.
+  lines are in the side rows table of the writeup and in competition/results/side-rows/result.md; they are not what the declared row measures.
 
 base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 
@@ -69,7 +70,7 @@ run:
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-offline-grpo-ep8.yaml"
   gpus: 8           # the row's EP8 DP8 layout: one node, one GPU per rank
   hardware: "B300"  # GPU type measured on
-  minutes: 4.6      # one execution of the slower side, cold: the base's launch wall 254.6 s (the pair run on 8x B300 of 2026-12-06) plus the 20 s data build the measure runs when the data is missing = 274.6 s; the model fetch of the judges' rerun (394 s) is in no launch clock
+  minutes: 4.6      # one execution of the slower side, cold: the base's launch wall 254.6 s (the kit run on 8x B300 of 2026-12-06, competition/results/offline-grpo-ep8-6144x8/result.md) plus the 20 s data build the measure runs when the data is missing = 274.6 s; the model fetch of the judges' rerun is in no launch clock
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -81,21 +82,21 @@ run:
 result:
   metric: "samples per second per GPU of the kit's compare.py measure at point 6144x8 (kit window, steps 6 to 100); the gain is the kit's speedup, head over base"
   unit: "samples/s/GPU"
-  baseline: 16.914   # M, base median of 3 repeats (16.883, 16.919, 16.914), the kit's run on 8x B300 on 2026-12-06 (result.json points[0].base_rate)
-  value: 33.456      # M, earlier head (same lever), median of 3 repeats (33.456, 33.694, 33.249), result.json points[0].head_rate; verdict.gain 1.97797 (1.978x), all four checks pass on every repeat
+  baseline: 16.914   # M, base median of 3 repeats (16.883, 16.919, 16.914), the kit's run on 8x B300 on 2026-12-06 (competition/results/offline-grpo-ep8-6144x8/result.md)
+  value: 33.456      # M, tree of commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 (the lever), median of 3 repeats (33.456, 33.694, 33.249), competition/results/offline-grpo-ep8-6144x8/result.md; verdict.gain 1.97797 (1.978x), all four checks pass on every repeat
   repeats: 3         # the kit's own run: 3 interleaved repeats a side after one discarded warm-up a side (warm_up "point")
   seed: 42           # the row's own seed and data_seed, fixed by scripts/benchmarks/reference/configs/gpt-oss-20b-offline-grpo-ep8.yaml
   conditions: >-
     The kit's own measure of the stock reference row gpt-oss-20b-offline-grpo-ep8 on one node of 8 B300, EP8 DP8, 100 steps at
     6144x8, seed and data_seed 42, 2,048 UltraFeedback groups of 4 completions (8,192 rows, sha256 41fa6a12). The kit's run of
-    the earlier head with the same lever (compare.py run, 3 repeats a side, one discarded warm-up a side) reads 16.9 against 33.5 samples/s/GPU, gain 1.978,
-    peak allocated 66.7 against 39.8 GiB, all four checks passed on every repeat; the shipped head itself is not yet measured on B300. Reference run clock
-    (one full run of the 100k sample, launch out) 1,447 against 740 s, 1.956x (D, 2,985 steps at the measured step rates plus the base's 25.84 s data step on both sides); with the
-    stack's data slice of 0.51 s on the head the same arithmetic reads 2.025x (E, the data slice is not yet re-measured on this head).
+    the tree of commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 (compare.py run, 3 repeats a side, one discarded warm-up a side, competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU, gain 1.978,
+    peak allocated 66.7 against 39.8 GiB, all four checks passed on every repeat; the shipped head, 23 commits later, is not yet measured on B300. Run clock
+    (launch out) 1,438 against 740 s, 1.943x (E: an assumed 2,985 steps at the measured kit window step rates, 0.4729 and 0.2392 s, plus an assumed 25.84 s data step on both sides; 1.935x at the steps 2 to 100 rates); with an
+    assumed data slice of 0.51 s on the head the same arithmetic reads 2.012x (E, the slice is not measured on this head).
     Side evidence only, derived and not the declared clock:
     data build plus launch wall 157.6 against 112.1 s (1.406x, D), cold first launch 2.030x with the base first and 0.742x with the head first.
   points:
-    - {label: "seq 6144, batch 8 (6144x8)", baseline: 16.914, value: 33.456}   # M, same run and medians as above (earlier head, same lever)
+    - {label: "seq 6144, batch 8 (6144x8)", baseline: 16.914, value: 33.456}   # M, same run and medians as above (tree of commit 3e7f8ee3b)
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -181,25 +182,25 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/results/offline-grpo-ep8-6144x8/result.md", "competition/results/side-rows/result.md"]       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-          # free form: anything else the judges should know
   Compute: the runs on 8x B300 were on preemptible nodes of a cloud provider, GPU compute only; the full spend of the entry is not tallied.
-  Main row, offline GRPO. The kit's own run of an earlier head carrying the same lever (3 repeats a side, run on
-  8x B300 on 2026-12-06) reads 16.9 against 33.5 samples/s/GPU (1.978x), peak allocated
-  66.7 against 39.8 GiB, finite_loss, batch_digests, step1_loss and loss_mean ok on every repeat. That head carries the same SFT step set
-  as the shipped head, switched as below. The shipped head is it plus the tokenization and data stack and cuts of dead and inert
-  code: the diff between the two over halo/trainers/grpo, halo/models and halo/optimizers is empty; the shipped head itself is not yet measured on B300. Loss checks on the kit's own formulas: step1_loss head 0.033165 against base
-  0.033465 (0.90 percent under, a bf16 difference between the padded and the packed forward, bit stable on 4 launches and 2 VMs, the
-  1 percent floor holds), loss mean of steps 2 to 100 within 0.15 percent. One step reads 0.476 to 0.242 s over steps 2 to 100
+  Main row, offline GRPO. The kit's own run of the tree of commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 (3 repeats a side, run on
+  8x B300 on 2026-12-06, competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU (1.978x), peak allocated
+  66.7 against 39.8 GiB, finite_loss, batch_digests, step1_loss and loss_mean ok on every repeat. The shipped head is that commit plus 23
+  commits: the two default-off pack switches in halo/trainers/grpo (+43/-7), the tokenization and data stack in halo/data, cuts of dead
+  code in halo/distributed, halo/kernels and halo/trainers, docs and tests; halo/models and halo/optimizers are unchanged. The shipped head is not yet measured on B300. Loss checks on the kit's own formulas: step1_loss head 0.033165 against base
+  0.033465 (0.895 percent under, a bf16 difference between the padded and the packed forward, the
+  1 percent floor holds), the kit's loss_mean check passed. One step reads 0.476 to 0.242 s over steps 2 to 100
   (47.16 s and 23.96 s over 99 steps) and 0.473 to 0.239 s over the kit window, steps 6 to 100 (44.93 s and 22.72 s over 95 steps).
 
   Side rows, SFT gpt-oss-20b-sft-ep8 on 8x H200 (not the declared row): placement, activation recompute, quack, the fused head and the Hopper AdamW launch.
   The levers are switched: placement runs only with HALO_EP_PLACEMENT_WARMUP set (unset for the declared command), quack is auto and off on
-  non Hopper GPUs, the Hopper AdamW change adds only sm_90 to the base's own gate. Measured single launch pair on the earlier head, kit window, 8192x2 1.304x,
-  16384x1 1.280x, 1024x1 1.019x (D); on the reference run clock 1.337x, 1.310x, 1.030x (D, with the
-  stack's data slice). Reproduce line of the side row, not the declared command: HALO_EP_PLACEMENT_WARMUP=4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2. Tokenization and data processing CPU rows: 64.5x and 60.1x (M, the kit's `run`, 3 repeats a side, verdict pass, on the shipped head in the judges' image with empty caches on one die of one CPU, not the judges' machine). Single launch diagnostics are not a result.
+  non Hopper GPUs, the Hopper AdamW change adds only sm_90 to the base's own gate. Measured single launch pair (one repeat) on the measured tree, kit window, 8192x2 1.304x,
+  16384x1 1.280x, 1024x1 1.019x (D); on the run clock 1.337x, 1.310x, 1.030x (E, with an assumed
+  data slice of the stack); figures in competition/results/side-rows/result.md. Reproduce line of the side row, not the declared command: HALO_EP_PLACEMENT_WARMUP=4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 8192x2. Tokenization and data processing CPU rows: 64.5x and 60.1x (M, the kit's `run`, 3 repeats a side, verdict pass, on the shipped head in the judges' image with empty caches on one die of one CPU, not the judges' machine; competition/results/side-rows/result.md). Single launch diagnostics are not a result.
 
   Not bit identical to the base (side row levers): the placement (the grouped GEMM and the combine sum a different row set per expert
   slot), the fused linear cross entropy and the row gather (the loss values move). Bitwise equal to the stock step on
@@ -210,29 +211,26 @@ notes: >-          # free form: anything else the judges should know
   Provenance: the diff against base_commit carries the compiled o200k encoder, the Parquet decoder, the in process packer, one pass artifact write and the data source changes behind them, with three committed libraries. The offline row's bake runs the chat path and does not reach them.
 
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  step1_loss: the pack moves the step 1 loss by 0.895 percent of the base's (0.033165 against 0.033465, 1 percent band), the cause is the restarted rope positions of the packed rows (bf16 tables differ from the padded forward's); a default-off switch HALO_OFFLINE_GRPO_PACK_COLUMN_POSITIONS=1 cut the packed vs padded step 1 shift 5x to 16x in a one rank read of the real 20B on 1x B200 (batches 2 to 8, 2026-12-08), and is not enabled in this submission: its effect on the 6144x8 point has no read.
-  sm120 (RTX PRO 6000, capability 12.0), measured 2026-12-08: the row's pinned FA4 (b37) refuses learnable sinks there ("Learnable sink is not supported in this kernel"), so the row's first attention call fails on the base and on this head alike; no sm120 run of the row can exist, and the head changes nothing about it.
+  step1_loss: the pack moves the step 1 loss by 0.895 percent of the base's (0.033165 against 0.033465, 1 percent band), the cause is the restarted rope positions of the packed rows (bf16 tables differ from the padded forward's); two default-off switches, not enabled in this submission, address it: HALO_OFFLINE_GRPO_PACK_COLUMN_POSITIONS=1 keeps each packed row's padded column positions and HALO_OFFLINE_GRPO_PACK_BF16_LOGITS=1 rounds the packed head's logits to bf16 (tests/cpu/grpo/test_offline_grpo_pack_column_positions.py); neither has a GPU read and no effect size is claimed.
+  sm120 (RTX PRO 6000, capability 12.0), one try on 2026-12-08 (competition/results/side-rows/result.md, no log kept): the row's pinned FA4 (4.0.0b37, Dockerfile) refused learnable sinks there ("Learnable sink is not supported in this kernel"), so the row's first attention call stops on the base and on this head alike; the head changes nothing about it.
   Declared row. The lever shortens the steps and the compile at start-up, not the data build (20 s) or the exit (14.9 s base, 15.4 s head). It packs only on FA4 with batch above 1, no dropout, no CP, PP or cross
   domain EP; elsewhere the padded forward stays. step1_loss sits 0.104 percent of the base inside the kit's 1 percent floor
-  on this hardware (deterministic, but another kit version could move it). loss_mean passes with probability 0.97 to 0.99 at 3 repeats on the earlier head (0.965 with the sample's parameter
-  uncertainty, 10 to 90 percent 0.92 to 0.99, bar 0.9); it falls under 0.9 only for a real bias above +0.0011, and with one repeat and the
-  floor alone it is 0.24 to 0.49. A discarded cold run of each side keeps compile time out of the timed run; a single first launch is order dependent, 2.030x with the base first and
+  on this hardware (another kit version could move it). loss_mean passed; the kit allows the larger of 0.5 percent of the base's mean and 4.55 standard errors of the difference at 3 launches a side (LOSS_MEAN_FLOOR, LOSS_MEAN_SE_K in judging.py) and refuses the check below 3 launches; no pass probability for a rerun is claimed. A discarded cold run of each side keeps compile time out of the timed run; a single first launch is order dependent, 2.030x with the base first and
   0.742x with the head first. Side evidence, not the declared clock: data build plus launch wall 157.6 and 112.1 s (1.406x, D) is lower than the kit window
-  (1.978x, M) because the fixed 20 s of data and the start-up are in it. The reference run clock 1.956x is arithmetic on measured step
-  rates (D). The step reaches 14.9 percent of the bf16 peak; no B300 trace of the row exists. The row was measured on 8x B300 only. The shipped head itself has no GPU read yet; its gates
-  were CPU only (ruff, tests/cpu/grpo, the stack and lever test sets; not run: the whole tests/cpu, GPU tests, the kit CPU rows and the SFT or GRPO rows on this head),
-  and the Triton kernels lost their unused bias arguments in the dead code cut: identical TTIR and PTX opcodes on a no GPU compile, a GPU parity read has not been run.
+  (1.978x, M) because the fixed 20 s of data and the start-up are in it. The run clock 1.943x is arithmetic on measured step
+  rates and two assumed inputs (2,985 steps, a 25.84 s data step) (E). The step reaches 14.9 percent of the bf16 peak; no B300 trace of the row exists. The row was measured on 8x B300 only. The shipped head itself has no GPU read yet; its gates
+  were CPU only (tests/cpu/grpo with no network: 2,435 passed, 118 skipped, 27 not passing because they load a hub model; not run: the whole tests/cpu, GPU tests and the SFT or GRPO rows on this head),
+  and the Triton kernels of halo/kernels/fused_glu.py and moe_permute.py changed in the dead code cut: a GPU parity read has not been run.
 
-  Step levers tried on the B300 offline row, switched off for it: the step arms retry (8x B300) admitted placement (predicted 123.0 GB against a 273.1 GB limit)
+  Step levers tried on the B300 offline row, switched off for it: the step arms retry (8x B300, competition/results/side-rows/result.md) admitted placement (predicted 123.0 GB against a 273.1 GB limit)
   and read 30.75 samples/s/GPU against a control of 28.56 that was the node's cold first launch, a warm control of 33.978 and the kit head of 33.456, so no gain is established; the quack GEMMs exit at step 0 with
   an illegal memory access on sm103. Placement stays off without HALO_EP_PLACEMENT_WARMUP and quack auto is off on non Hopper GPUs. The token balance across ranks is not shipped (no measured gain).
 
-  Side rows. SFT, gpt-oss-20b-sft-ep8: one launch a side on H200, no repeats. At 4096x5 the base does not fit in that pair (CUDA out of memory on rank 7; the head ran 15,316.8 tokens/s/GPU at 101.4 GiB allocated); a base side that does not fit
-  withholds the result block, a fit question for the organizers that no lever of this entry changes. 1024x1 reads 1.019x on the earlier head's pair and 1.160x for the AdamW lift alone on its own branch (3 launches a side), cause not investigated. The recompute
+  Side rows. SFT, gpt-oss-20b-sft-ep8: one launch a side on H200, no repeats. At 4096x5 the base does not fit in that pair (CUDA out of memory on rank 7; the head ran 15,316.8 tokens/s/GPU at 101.4 GiB allocated); the kit takes the gain over the points both sides fit and fails a point where a side fits in some repeats only (fit_problems in judging.py), a fit question for the organizers that no lever of this entry changes. 1024x1 reads 1.019x on the measured tree's pair and 1.160x for the AdamW lift alone on its own branch (3 launches a side), cause not investigated. The recompute
   costs one extra GLU pass a layer, 0.62 percent of a step at 8192x2 on one launch each (13,300.01 against 13,383.18 tokens/s/GPU), inside the spread of two launches of one arm. Placement is calibrated on one row and one model: a line in the tokens a rank
   trains, so it admits a point it prices under 95 percent of the card, about 21,300 tokens a rank on the H200 with the LPT credit and 23,600 with the recompute too, and a second model or a different card needs its own numbers. The four warm-up
   steps it counts cost launch time outside the measured window. The quack GEMMs hold an interleaved copy of the gate and up weights for backward (132.7 MB a layer, 2.97 GiB over 24) and read +2.17 GiB (8192x2) and +3.25 GiB (4096x5)
   of peak allocated over their twin in one launch a side on 8x H200; they were measured on H200 only, with quack 0.6.4 only, and elsewhere the stock grouped GEMMs run. A quack launch that raises in a backward pass is not caught. The SFT
-  numbers are on the earlier head and are not re-measured on the shipped head. CPU rows: 64.5x (tokenization) and 60.1x (data processing) are the kit's own `run` of the shipped head, 3 repeats a side, verdict pass, on one die of one CPU, not the judges' CPU.
-  On the reference run clock the stack is worth 1.035x end to end (E, 2.025x over 1.956x), and the declared row's kit window does not change.
+  numbers are on the measured tree (one launch a side, competition/results/side-rows/result.md) and are not re-measured on the shipped head. CPU rows: 64.5x (tokenization) and 60.1x (data processing) are the kit's own `run` of the shipped head, 3 repeats a side, verdict pass, on one die of one CPU, not the judges' CPU.
+  On the run clock the stack is worth 1.035x end to end (E, 2.012x over 1.943x), and the declared row's kit window does not change.
 extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-offline-grpo-ep8", side_rows: "gpt-oss-20b-sft-ep8 (8x H200), gpt-oss-20b-tokenization-cpu16, gpt-oss-20b-data-processing-cpu16"}
