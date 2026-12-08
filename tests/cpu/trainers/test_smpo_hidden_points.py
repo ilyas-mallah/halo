@@ -27,6 +27,7 @@ from halo.models import segment_markers
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing_plan import (
     StepMemory,
+    apply_checkpointing_policy,
     plan_layers,
     price_at_token_bound,
     resolve_kept_layers,
@@ -226,10 +227,10 @@ def _train_pairs(tmp_path, pairs: int, *, callback=None, steps: int = 3):
 
 
 @pytest.mark.parametrize("pairs", BATCHES)
-def test_the_plan_at_the_exact_bound_keeps_the_numbers_and_the_guard_raises_past_it(tmp_path, pairs, capsys, caplog):
+def test_the_plan_at_the_exact_bound_keeps_the_numbers_and_the_guard_degrades_past_it(tmp_path, pairs, capsys, caplog):
     """A plan priced at the exact bound of ``pairs`` pairs keeps layers and leaves the losses where full checkpointing has
-    them; a micro-batch above the bound raises in the guard while a layer is kept; a bound the first measured step already
-    exceeds keeps every layer checkpointed and warns."""
+    them; a micro-batch above the bound runs every layer checkpointed and never raises, and the next one has the kept
+    layers again; a bound the first measured step already exceeds keeps every layer checkpointed and warns."""
     _, _, reference = _train_pairs(tmp_path / "full", pairs)
     vocab = _plan_model().config.vocab_size
     rows = [row for step in range(3) for row in _plan_rows(vocab, step, pairs)]
@@ -245,9 +246,19 @@ def test_the_plan_at_the_exact_bound_keeps_the_numbers_and_the_guard_raises_past
 
     over = _flat_inputs(vocab, 99, pairs=pairs + 1 + pairs)
     assert int(over[1].sum()) > bound
-    with pytest.raises(RuntimeError, match=rf"past the {bound} the checkpointing plan priced") as raised:
+    layers, kept = plan_layers(model), set(callback.plan.kept_layers)
+
+    def kept_now():
+        return {index for index, layer in enumerate(layers) if not layer.gradient_checkpointing}
+
+    assert kept_now() == kept
+    with caplog.at_level(logging.WARNING):
         flat._forward_padding_free(model, *over)
-    print(f"batch {pairs}: bound {bound}, guard: {str(raised.value)[:90]}...")
+    assert kept_now() == set(), "past the bound every layer is checkpointed, and nothing raises"
+    assert f"past the {bound} the checkpointing plan priced" in caplog.text
+    flat._forward_padding_free(model, *_flat_inputs(vocab, 0, pairs))
+    assert kept_now() == kept, "the next micro-batch within the bound has the plan's layers again"
+    print(f"batch {pairs}: bound {bound}, past it every layer checkpointed, then {len(kept)} kept again")
     callback.on_train_end(_Args(tmp_path / "plan"), SimpleNamespace(), None)
 
     tight = _callback(len(plan_layers(_plan_model())), 2**40, 1)
@@ -257,14 +268,18 @@ def test_the_plan_at_the_exact_bound_keeps_the_numbers_and_the_guard_raises_past
     assert capsys.readouterr().out.startswith(f"batch {pairs}:")
 
 
-def test_the_guard_is_a_forward_pre_hook_that_a_removed_handle_ends(tmp_path):
+def test_the_guard_is_a_forward_pre_hook_that_a_removed_handle_ends():
     model = _plan_model()
-    handle = install_token_bound_guard(model, 1)
+    layers = plan_layers(model)
+    apply_checkpointing_policy(model, {0})
+    handle = install_token_bound_guard(model, 1, {0})
     flat = _flat_trainer(model)
-    with pytest.raises(RuntimeError, match="past the 1"):
-        flat._forward_padding_free(model, *_flat_inputs(model.config.vocab_size, 0, 1))
-    handle.remove()
     flat._forward_padding_free(model, *_flat_inputs(model.config.vocab_size, 0, 1))
+    assert all(layer.gradient_checkpointing for layer in layers)
+    handle.remove()
+    apply_checkpointing_policy(model, {0})
+    flat._forward_padding_free(model, *_flat_inputs(model.config.vocab_size, 0, 1))
+    assert not layers[0].gradient_checkpointing
 
 
 def test_the_replay_at_one_pair_a_batch_is_the_largest_single_pair():

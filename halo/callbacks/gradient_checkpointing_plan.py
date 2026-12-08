@@ -264,28 +264,39 @@ def agree_plan(plan: GradientCheckpointingPlan) -> None:
     )
 
 
-def install_token_bound_guard(model, token_bound: int) -> torch.utils.hooks.RemovableHandle:
-    """Raise on a training forward whose micro-batch feeds the decoder more tokens than the plan priced: the kept
-    layers would outgrow the budget the plan fits them in.
+def install_token_bound_guard(
+    model, token_bound: int, kept_layers: frozenset[int] | set[int]
+) -> torch.utils.hooks.RemovableHandle:
+    """COLLECTIVE on every training forward: when any rank feeds the decoder more tokens than the plan priced, every
+    rank runs that micro-batch with all layers checkpointed, and the next micro-batch within the bound restores
+    ``kept_layers``. The kept layers would outgrow the budget the plan fits them in; recomputing every layer is the
+    same math, so losses and gradients do not move.
 
-    The raise is deliberate and rank-local: this rank fails with this message, where it would otherwise run out of
-    memory somewhere in the step. The bound a trainer prices (SMPO's replayed batches) is exact only while the order it
-    replayed is the order the sampler yields, so a rank that sees a larger batch is one whose order differed. Degrading
-    to full checkpointing instead is not possible from here: a layer's policy is a world decision (kept and
-    checkpointed layers run FSDP's gathers and the EP collectives at different times), and a rank cannot flip it inside
-    its own forward without hanging the others; a step-begin collective would have to know the next batch first."""
+    The decision is the world's, one all-reduce (MAX) of the tokens before the first layer: a kept layer and a
+    checkpointed one run FSDP's gathers and the EP collectives at different times, so a rank that kept its policy
+    while another flipped would hang the world, and a rank that raised alone would leave the others in a collective
+    until the NCCL timeout. The bound a trainer prices (SMPO's replayed batches) is exact only while the order it
+    replayed is the order the sampler yields, so a larger batch means the order differed. The first layer's pre-hook
+    runs once per forward (the recompute replays the checkpointed function inside the layer's hooks), so every rank
+    reaches the reduce the same number of times."""
+    kept = frozenset(kept_layers)
+    degraded = False
 
     def guard(_module, args, kwargs):
+        nonlocal degraded
         hidden = _decoder_input(args, kwargs)
         if not torch.is_grad_enabled() or hidden is None:
             return
-        tokens = hidden.numel() // hidden.shape[-1]
-        if tokens > token_bound:
-            raise RuntimeError(
-                f"A micro-batch fed the decoder {tokens} tokens, past the {token_bound} the checkpointing plan priced "
-                f"its kept layers at, so it may run out of memory. The rows outgrew per_device_train_batch_size "
-                f"times max_length. {PLAN_OFF_REMEDY}."
+        most = rank_max([hidden.numel() // hidden.shape[-1]])[0]
+        over = most > token_bound
+        if over and is_global_main_process():
+            logger.warning(
+                f"A micro-batch fed the decoder {most} tokens, past the {token_bound} the checkpointing plan priced "
+                f"its kept layers at: this micro-batch runs every layer checkpointed on every rank."
             )
+        if over != degraded:
+            apply_checkpointing_policy(model, frozenset() if over else kept)
+            degraded = over
 
     return plan_layers(model)[0].register_forward_pre_hook(guard, with_kwargs=True)
 
@@ -474,7 +485,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         agree_plan(self.plan)
         apply_checkpointing_policy(model, kept)
         if kept:
-            self._guard = install_token_bound_guard(model, self.context.row_token_bound)
+            self._guard = install_token_bound_guard(model, self.context.row_token_bound, kept)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
 
     def on_train_end(self, args, state, control, **kwargs):

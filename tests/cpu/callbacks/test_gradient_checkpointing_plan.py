@@ -1013,17 +1013,33 @@ def test_the_plan_line_names_its_budget_fraction_and_allocator_state(tmp_path, c
     assert line.endswith(f"budget fraction {DENSE_BUDGET_FRACTION} with expandable segments {state}).")
 
 
-def test_the_token_bound_guard_raises_on_a_training_forward_past_the_bound_only():
+def test_the_token_bound_guard_checkpoints_every_layer_of_a_micro_batch_past_the_bound_and_never_raises(caplog):
     model = _enabled("dense")
-    handle = install_token_bound_guard(model, SEQ)
+    kept = frozenset({0, 2})
+    apply_checkpointing_policy(model, kept)
+    handle = install_token_bound_guard(model, SEQ, kept)
+    layers = plan_layers(model)
     ids = torch.randint(0, VOCAB, (1, SEQ + 1))
+
+    def kept_now():
+        return frozenset(i for i, layer in enumerate(layers) if not layer.gradient_checkpointing)
+
     with torch.no_grad():
-        model(input_ids=ids)  # an eval forward holds no activations
+        model(input_ids=ids)  # an eval forward holds no activations and decides nothing
+    assert kept_now() == kept
     model(input_ids=ids[:, :SEQ], labels=ids[:, :SEQ])
-    with pytest.raises(RuntimeError, match=f"{SEQ + 1} tokens, past the {SEQ}"):
-        model(input_ids=ids, labels=ids)
+    assert kept_now() == kept
+    with caplog.at_level(logging.WARNING, logger=plan_callback.__name__):
+        loss = model(input_ids=ids, labels=ids).loss
+    loss.backward()
+    assert kept_now() == frozenset(), "the micro-batch past the bound runs every layer checkpointed"
+    (line,) = [record.message for record in caplog.records if "past the" in record.message]
+    assert f"{SEQ + 1} tokens, past the {SEQ}" in line and "every layer checkpointed on every rank" in line
+    model(input_ids=ids[:, :SEQ], labels=ids[:, :SEQ])
+    assert kept_now() == kept, "the next micro-batch within the bound has the plan's layers again"
     handle.remove()
     model(input_ids=ids, labels=ids)
+    assert kept_now() == kept
 
 
 def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserve():
