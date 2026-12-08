@@ -69,10 +69,9 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-g
 command. The rerun clock follows the organizers' answer that the 30 minutes count one repeat's test only, with process
 startup and the torch launch out of them; that answer is not in this repository.
 
-## What it builds on
+## What it reuses from Halo
 
-Halo's own packed scorer and FlashAttention 4 variable-length kernel are reused as they are. The manifest lists no work
-of another participant (`builds_on` is empty).
+Halo's own packed scorer and FlashAttention 4 variable-length kernel are reused as they are.
 
 ## Limits
 
