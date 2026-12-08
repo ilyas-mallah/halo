@@ -62,7 +62,7 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 -
 
 ## What it builds on
 
-- vipshop/ffpa-attn (SFT extra row only): the FFPA attention kernel, pinned 8439aeb3479aad4999789391617f3688f0411406 and fetched and built by the SFT row's command; the dispatch, the GQA handling and the short-row floor are ours. The windowed sliding flash runs on the flash-attn the image itself carries.
+- vipshop/ffpa-attn (pinned 8439aeb3479aad4999789391617f3688f0411406): the FFPA attention kernel the SFT row fetches and builds; the dispatch, the GQA handling and the short-row floor are ours.
 
 ## Limits
 
