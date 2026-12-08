@@ -418,5 +418,53 @@ def test_a_single_row_micro_batch_takes_the_stock_path(tmp_path, flash_calls, ga
     torch.testing.assert_close(packed, stock, rtol=0, atol=2e-6)
 
 
+@pytest.mark.parametrize(
+    ("rows", "setting", "reason"),
+    [
+        (4, {"disable_dropout": False}, "disable_dropout is false"),
+        (4, {"rope_type": "dynamic"}, "rope type 'dynamic'"),
+        (4, {"rope_type": "linear"}, "rope type 'linear'"),
+        (1, {}, "per_device_train_batch_size is 1"),
+    ],
+    ids=["dropout_on", "dynamic_rope", "linear_rope", "batch_one"],
+)
+def test_a_refused_gate_takes_the_stock_scorer_and_says_why(
+    tmp_path, flash_calls, gate_log, monkeypatch, rows, setting, reason
+):
+    """Every reason the gate refuses a Mistral4 row leaves the trainer on the base's per-row forwards, with one warning
+    line naming the reason, and the loss it computes is finite."""
+    trainer, model, tokenizer = _scoring_trainer(tmp_path, rows, **setting)
+    assert trainer._pack_mistral_rows is False
+    lines = [record.getMessage() for record in gate_log.records if "row packing is off" in record.getMessage()]
+    assert len(lines) == 1 and reason in lines[0] and "each row runs its own forward" in lines[0], lines
+    assert gate_log.records[-1].levelno == logging.WARNING
+    packing = []
+    scorer = trainer._chunked_completion_logps
+    monkeypatch.setattr(
+        trainer,
+        "_chunked_completion_logps",
+        lambda *args, **kwargs: packing.append(kwargs.get("pack_fa4_rows", False)) or scorer(*args, **kwargs),
+    )
+    shape = ODD_ROWS[:rows] if rows > 1 else ODD_ROWS[:1]
+    layers = model.config.get_text_config().num_hidden_layers
+    flash_calls.clear()
+    loss = trainer.compute_loss(model, _batch(tokenizer, shape))
+    assert torch.isfinite(loss)
+    assert True not in packing
+    assert flash_calls == [(max(sum(row), 2),) for row in shape for _ in range(layers)]
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [{"rope_type": None}, {"rope_type": "default"}, {"rope_type": "yarn"}, {"use_chunked_grpo_logprobs": False}],
+    ids=["row_rope", "default_rope", "yarn_rope", "chunked_scoring_asked_off"],
+)
+def test_what_the_gate_accepts_packs(tmp_path, setting):
+    """The rope types it packs, and chunked scoring switched off in the config: a Mistral4 tower reads row positions,
+    which forces the chunked scorer on, so that refusal never fires on this row."""
+    trainer, _, _ = _scoring_trainer(tmp_path, 3, **setting)
+    assert trainer._pack_mistral_rows is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
