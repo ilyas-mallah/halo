@@ -20,7 +20,7 @@ Reading:
 ## Cause of the step-60 hitch
 
 The balance arms' run.log shows at step 59/60: "DeepEP arena grew 6912 -> 11520 tokens/rank; the previous arena is retired rather than freed" followed by an ElasticBuffer rebuild (`halo/distributed/expert_parallel/deepep/backends.py` `_ElasticArena.ensure`, sized by `arena_capacity` = needed x `ARENA_HEADROOM` 1.5 in `deepep/capacity.py`). The control arms have the same event later: "grew 10752 -> 16640" at step 91/92 (3.78 s in ctl and ctl-b, a hitch of 8% of the 46.6 s window). Balance alone paid 22.6 s for its rebuild, all-three 3.4 s. A rebuild happens in every process whenever a step needs more tokens/rank than the first build, so the kit's warm-up launch (a separate process) does not cover it and the hitch lands in the judged window on both sides. Not a slow rank, a GC pause or a compile. Fix (built into the final head): size the first arena for the whole run (`HALO_DEEPEP_ARENA_HEADROOM`, SMPO default), bits unchanged (capacity only); E +8% on the control window and the balance arm's 22 s; the final preview shows the step-time series without the spike if it works.
-Also from the logs: with rank balance the plan kept 52 of 52 layers (the exact bound fell, so nothing is recomputed), against 16 of 52 without it: this, more than the balance of the all-to-all alone, explains the -24% median step; peak reserved 66.4 GiB.
+Also from the logs: with rank balance the plan kept 52 of 52 layers (the exact bound fell, so nothing is recomputed), against 16 of 52 without it. The arms do not separate the two effects: no arm ran rank balance with the plan off. The plan's own estimate of the recompute that 52 kept layers remove is at most 67 ms of the 0.341 s step. Peak reserved 66.4 GiB.
 
 ## loss_mean exposure
 
