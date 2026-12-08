@@ -38,18 +38,18 @@ def base_transformers_model(model: torch.nn.Module) -> torch.nn.Module:
     return unwrap_toolkit_wrappers(base.get_base_model()) if is_peft_model(base) else base
 
 
-_BASE_MODELS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_base_models: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def cached_base_transformers_model(model: torch.nn.Module) -> torch.nn.Module:
     """:func:`base_transformers_model`, walked once per model object: the unwrap visits every submodule, and the step
     loop asks for it every micro-batch on a tree fixed since the trainer was built. A caller that rewraps a live model
     in place takes the uncached one."""
-    ref = _BASE_MODELS.get(model)
+    ref = _base_models.get(model)
     base = ref() if ref is not None else None
     if base is None:
         base = base_transformers_model(model)
-        _BASE_MODELS[model] = weakref.ref(base)
+        _base_models[model] = weakref.ref(base)
     return base
 
 

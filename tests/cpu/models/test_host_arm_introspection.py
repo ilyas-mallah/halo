@@ -63,9 +63,9 @@ def test_a_dropped_model_takes_its_cache_entry_with_it():
     cached_base_transformers_model(_Wrapper(model))
     wrapper = _Wrapper(model)
     cached_base_transformers_model(wrapper)
-    count = len(unwrapping._BASE_MODELS)
+    count = len(unwrapping._base_models)
     del wrapper
-    assert len(unwrapping._BASE_MODELS) == count - 1
+    assert len(unwrapping._base_models) == count - 1
 
 
 @pytest.mark.parametrize("child_training", [True, False])
