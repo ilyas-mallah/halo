@@ -43,7 +43,7 @@ def _warn_capability_12() -> None:
 
 def is_capability_12_gpu() -> bool:
     """RTX 50-series and RTX PRO 6000. Says so once per process, since each predicate that moves off the data-center
-    path here is a pick nothing else would report (R7.2)."""
+    path here is a pick nothing else would report (the rule to fail loud)."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
         return False
     _warn_capability_12()
