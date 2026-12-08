@@ -42,7 +42,7 @@ Loss. Mean loss over steps 2 to 100 is 1.38720 on the judged head and 1.39062 on
 ### Levers added after the kit block (measured, not kit-judged, n 1 per arm)
 HF Jobs, 8x H200, 4096x4, 100 steps, control run twice. Rates differ from the Nebius kit block by host; only deltas inside one job are comparable.
 
-Arms2, job ``, tree `nemo-h6-smpo-arms2` `4c41990a6` (`competition/results/20261207-smpo-arms2/result.md`):
+Arms2, one 8x H200 job, tree `nemo-h6-smpo-arms2` `4c41990a6` (`competition/results/20261207-smpo-arms2/result.md`):
 
 | Arm | tokens/s/GPU | Over control (mean 6,839.8) | Peak allocated / reserved, GiB |
 |---|--:|--:|--:|
@@ -52,7 +52,7 @@ Arms2, job ``, tree `nemo-h6-smpo-arms2` `4c41990a6` (`competition/results/20261
 
 The plan kept 16 of 52 layers (the worst-case bound kept 0). Measured peak allocated 50.4 GiB against 114.66 GiB predicted, so its per-layer price is pessimistic. Prompt skip and W26 are not separable in this read.
 
-Final1 arms, job ``, tree `nemo-h6-smpo-final-cand` `c4c5c8203`, every arm on skip + W26 + plan3 (`competition/results/20261207-smpo-final1-arms/result.md`):
+Final1 arms, one 8x H200 job, tree `nemo-h6-smpo-final-cand` `c4c5c8203`, every arm on skip + W26 + plan3 (`competition/results/20261207-smpo-final1-arms/result.md`):
 
 | Arm | tokens/s/GPU (window) | median step, s | peak reserved, GiB | step 1 loss |
 |---|--:|--:|--:|--:|
@@ -69,12 +69,12 @@ Step-time spike. In the rank-balance arm step 60 took 22.58 s; the control has o
 |---|---|---|
 | Kit block, 4.955x | run `nemotron-smpo-kitrun-20261207-080924`, Nebius | `competition/results/20261207-smpo-kitrun/` |
 | Split: padded head 1.774x, unpadded 4.950x | run `nemotron-smpo-pf-pair-20261206-130131` | `competition/results/20261206-smpo-pf-pair/result.md` |
-| plan3 +4.74%, skip + W26 +1.57% | HF job `` | `competition/results/20261207-smpo-arms2/result.md` |
-| Rank balance -23.8%; bf16 and width inert | HF job `` | `competition/results/20261207-smpo-final1-arms/result.md` |
-| Hidden points 4096x1 to x3, final head | HF job `` | `competition/results/20261208-hidden-points/result.md` |
+| plan3 +4.74%, skip + W26 +1.57% | 8x H200 job, 5 launches | `competition/results/20261207-smpo-arms2/result.md` |
+| Rank balance -23.8%; bf16 and width inert | 8x H200 job, 7 launches | `competition/results/20261207-smpo-final1-arms/result.md` |
+| Hidden points 4096x1 to x3, final head | 8x H200 job, 4 launches | `competition/results/20261208-hidden-points/result.md` |
 | Base re-pin: judging files, rows, configs equal at `db5cca3f2` and `12fac07e1` | | `competition/results/20261207-base-repin-check/result.md` |
 | Tokenization 51.81x, data processing 48.51x | run `nemotron-b200-cpu-20261206-032239` | `competition/results/20261206-b200-cpu/result.md` |
-| SFT 1.945x | HF job `` | `competition/results/20261203-sft-f0/result.md` |
+| SFT 1.945x | 8x H200 job, 3 repeats a side | `competition/results/20261203-sft-f0/result.md` |
 
 ## Other rows declared (modularity)
 Not part of the 4.955x; they run on the same branch and the final head has no run of them. The Tekken encoder, packer and Parquet reader behind the CPU rows (5,683 added lines) are on the final head, count in the line totals, and do nothing in the SMPO row's timed window; they were measured on a Nebius VM, not on the judges' machine.
@@ -97,7 +97,7 @@ Counted as the judges count them, `git diff --numstat` of `halo/` and `scripts/`
 ## Limits
 - The final head is not kit-judged; the claimed 4.955x is the judged head. The later levers have one launch per arm on another host, and the final1 read was taken on `c4c5c8203`, which predates the final head's default switches, the SMPO-only W26 default and the buffer sizing. The 1-repeat preview of `71d4fe96d` has not run, so the final head has no kit block. No GPU run covers the final head's switches together; the arms2 read recorded no digests or signals.
 - Base: the kit block ran on `db5cca3f2`; the manifest pins `12fac07e1` (74 organizer commits newer, an ancestor of this branch). The kit's judging files, row definitions and configs are byte-equal at both (`competition/results/20261207-base-repin-check/result.md`), but the rules say to measure again after the base moves. The block has not been re-run on `12fac07e1`.
-- Hidden points: the row may be judged at 4096x1, 4096x2 and 4096x3. The final head ran all three on 8x H200 (HF job ``, 100 steps, one launch each after a discarded warm-up): no crash, out-of-memory or hang; 3,328, 6,347 and 8,825 tokens/s/GPU; peak reserved 39.6, 49.4 and 62.2 GiB against the 131 GiB gate. Not read: the base at these shapes and digest equality with the base. Rank balance is a no-op at batch 1.
+- Hidden points: the row may be judged at 4096x1, 4096x2 and 4096x3. The final head ran all three on 8x H200 (one 8x H200 job, 100 steps, one launch each after a discarded warm-up): no crash, out-of-memory or hang; 3,328, 6,347 and 8,825 tokens/s/GPU; peak reserved 39.6, 49.4 and 62.2 GiB against the 131 GiB gate. Not read: the base at these shapes and digest equality with the base. Rank balance is a no-op at batch 1.
 - Memory: the base fits the H200 by 9.6 GiB (130.82 GiB reserved in the pair control launch against 140.4; 130.2 to 130.3 in the kit run); a node with less free memory would not fit it. The arms2 tree with plan3 reserved 53.6 GiB and the final1 rank-balance arm 66.4 GiB (neither is the final head).
 - Buffer headroom 3.0 was chosen from two runs' needs (first need 4,608 and 7,168 tokens per rank, largest 11,008); a first batch under 3,712 tokens would still regrow once. W26 averages in flat fp32 buckets, so it agrees with the per-parameter hooks to fp32 rounding, not bit for bit (the kit's checks read float sums with tolerance; `HALO_EP_DEFER_DP_PARAMS=0` keeps the hooks). Rank balance adds two all-gathers a step; a rank with fewer pairs than its peers would hang the equal-shape gather, and the kit's 100 steps are far below one epoch.
 - Category: whether a preference row counts as a step-time row is the organizers' decision (the question has not been sent). H200 only; the kit lists the row for B300, not run there. Padding-free, plan3, rank balance and W26 apply only to a padding-free SMPO run; every other run keeps its previous path.
@@ -110,7 +110,7 @@ python scripts/benchmarks/reference/compare.py run nemotron-3.5-lightning-smpo-e
 python scripts/benchmarks/reference/compare.py report results/smpo
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4
 ```
-The first two commands are the kit's run (base and head, interleaved, 3 repeats a side, prints the ratio); the last is one launch of this tree, one side only: tokens/s/GPU, not a ratio (`run.command` in the manifest). Config: `scripts/benchmarks/reference/configs/nemotron-3.5-lightning-smpo-ep8.yaml`. The commands patch no file and set no variable. The kit block ran with `--base db5cca3f2f529557a50dc9c76d116469dfbbdb32` on the judged head and took 1,778.2 s for 8 launches on Nebius. `run.minutes` is 3, from measured launch walls, not a separate timed run: a cold 8-GPU launch took 172.5 s and 128.9 s, a warm one 117 to 121 s, the data build 41 s (HF jobs ``, ``).
+The first two commands are the kit's run (base and head, interleaved, 3 repeats a side, prints the ratio); the last is one launch of this tree, one side only: tokens/s/GPU, not a ratio (`run.command` in the manifest). Config: `scripts/benchmarks/reference/configs/nemotron-3.5-lightning-smpo-ep8.yaml`. The commands patch no file and set no variable. The kit block ran with `--base db5cca3f2f529557a50dc9c76d116469dfbbdb32` on the judged head and took 1,778.2 s for 8 launches on Nebius. `run.minutes` is 3, from measured launch walls, not a separate timed run: a cold 8-GPU launch took 172.5 s and 128.9 s, a warm one 117 to 121 s, the data build 41 s (two 8x H200 jobs).
 
 ## Third-party materials
 - Model nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16, revision a9904d24bcc1d289a1950fa9d2b978c47cf903b9. Data: allenai/llama-3.1-tulu-3-8b-preference-mixture, revision 78a6f00785946cd24276c5dd075f83a143a3b1e6, `data/train-00000-of-00004.parquet`, the row's pairs (the first in file order with prompt within 2,048 tokens and each reply within the rest of 4,096); HuggingFaceFW/fineweb-edu, sample-10BT, revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9, `sample/10BT/000_00000.parquet`, first 100,000 rows (the two CPU side rows); HuggingFaceH4/ultrachat_200k, train_sft, revision 8049631c405ae6576f93f445c6b8166f76f5505a (the SFT side row).
@@ -119,12 +119,12 @@ The first two commands are the kit's run (base and head, interleaved, 3 repeats 
 TODO: versions of DeepEP, FlashAttention and Triton as shipped in the kit image (not printed in `result.json`). TODO: third-party sources of the data stack (Tekken encoder, Parquet decoder) against the reuse register. Team lead: @ilyas-mallah (TODO: confirm).
 
 ## Platforms used
-Figures are from our records; Hugging Face Hub downloads cost nothing. Nebius numbers are sums of the settled ledger rows of stages named `nemotron-*` (GPU hours = minutes / 60 times the node's GPUs: 8 for H200, 1 for the B200 read; the 20.5 min of two arms2 attempts that never got a node are not counted as GPU time).
+Figures are from our records; Hugging Face Hub downloads cost nothing. Nebius numbers are sums of the settled cost rows of stages named `nemotron-*` (GPU hours = minutes / 60 times the node's GPUs: 8 for H200, 1 for the B200 read; the 20.5 min of two arms2 attempts that never got a node are not counted as GPU time).
 
 | Platform | Used for | Hours and spend |
 |---|---|---|
 | Nebius AI Cloud | GPU compute on preemptible nodes with the kit's driver: kit block `nemotron-smpo-kitrun-20261207-080924` (55.3 min, $8.13), SMPO pair (45.1 min, $4.77), SFT pairs and hidden-point gap runs (133.5 min, $14.30), an end-to-end wall-clock run (52.0 min, $5.50), a B200 CPU read (31.0 min, $0.79) | 337.4 min in 11 settled rows, $33.51. About 38.6 GPU hours: 285.9 min on 8-GPU nodes (38.1) plus 31.0 min on one B200 (0.5). Included: two arms2 attempts without a node (20.5 min, $0.02) and two gap attempts that failed at instance creation (12.0 min, $1.45). |
-| Hugging Face Jobs | `h200x8`: SFT block (`f0`, job ``), SMPO lever reads (arms2 jobs ``, failed at launch 00, and ``; final1 arms ``), and 8 other jobs of stages named `nemotron-*` (kernel tier, fit sweep, quack microbench, small-shape pair, offline GRPO probe and k1, 2026-12-05; flavors not listed) | SFT block 11,526 s, about $128.67. SMPO reads: 109 s ($1.33), 770 s ($8.67) and 1,021 s ($12.00), $22.00 together. All 11 `nemotron-*` jobs: 6,265 s, $57.66. Estimates from the ledger's `cost_estimate_usd`; the usage page settles them. The other SFT stages of 2026-12-02 and 12-03 (`j1`, `j2`, `j3`, `j4`, `r1-wide` and others) are in the same ledger without a track field; the totals above count the `nemotron-*` stages only |
+| Hugging Face Jobs | `h200x8`: SFT block (`f0`), SMPO lever reads (two arms2 attempts, the first failed at launch 00; the final1 arms), and 8 other jobs of stages named `nemotron-*` (kernel tier, fit sweep, quack microbench, small-shape pair, offline GRPO probe and k1, 2026-12-05; flavors not listed) | SFT block 11,526 s, about $128.67. SMPO reads: 109 s ($1.33), 770 s ($8.67) and 1,021 s ($12.00), $22.00 together. All 11 `nemotron-*` jobs: 6,265 s, $57.66. Estimates from each job's cost estimate; the usage page settles them. Other SFT stages of 2026-12-02 and 12-03 are not tagged with this track and are not in these totals, which count the `nemotron-*` stages only |
 | Modal | 8x H200 screens of the head's levers (run `20261205-195737-nemotron-screen-h200`, 10 launches, 2,162 s, metered $26.53, plus an earlier app, $4.86), a Modal copy of the SMPO kit run that hit its step limit before the third head repeat (about 2,615 s, $33.08, no result block, interim 4.60x with 3 base and 2 head repeats), a 3-arm lever read (774 s, $10.54) | metered total $75.01 (26.53 + 4.86 + 33.08 + 10.54); about 1.6 node hours on 8x H200 (2,162 s, the first app's 332 s, 2,615 s, 774 s) |
 | vast.ai | Single-GPU Hopper rentals for kernel timing during development | TODO: hours and spend |
 | Baseten | Open models through Baseten Model APIs for lever research and the writeup's claim check, 43 logged agent runs. No sandboxes, no rollouts, no data generation. | tokens and spend TODO |

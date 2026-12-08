@@ -1,6 +1,6 @@
 # Halo f0, full reference row on j4-head (1cd47b8a), 2026-12-03
 
-Job  on h200x8, 11,526 s, about $128.67 (usage page settles it), 3 repeats, 25 steps, seed 42, base db5cca3f2. Raw: `halo-results/hf/f0-20261203-182546/`. Passed True, every check ok on every repeat.
+An 8x H200 Hugging Face Jobs run (flavor h200x8), 11,526 s, about $128.67 (usage page settles it), 3 repeats, 25 steps, seed 42, base db5cca3f2. Passed True, every check ok on every repeat.
 
 ```
 nemotron-3.5-lightning-sft-ep8: base db5cca3f2f52, head 1cd47b8a65b0

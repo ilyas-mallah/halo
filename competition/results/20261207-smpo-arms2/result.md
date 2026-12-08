@@ -1,6 +1,6 @@
 # SMPO arms2 on HF (2026-12-07): plan3, prompt skip, W26 on the shipping head's branch
 
-Job `` (HF Jobs h200x8, attempt 2 of `nemotron-smpo-arms2`; attempt 1 failed at launch 00 on a missing `arms` map, $1.33), COMPLETED, 5 of 5 launches ok, 770 s running, $8.67 estimate (usage page settles it). Tree `nemo-h6-smpo-arms2` 4c41990a6, point 4096x4, 100 steps, one launch per arm in this order (n = 1 each, control twice).
+An HF Jobs run (h200x8, attempt 2 of `nemotron-smpo-arms2`; attempt 1 failed at launch 00 on a missing `arms` map, $1.33), COMPLETED, 5 of 5 launches ok, 770 s running, $8.67 estimate (usage page settles it). Tree `nemo-h6-smpo-arms2` 4c41990a6, point 4096x4, 100 steps, one launch per arm in this order (n = 1 each, control twice).
 
 | Arm (env) | tokens/s/GPU (window) | vs control mean 6,839.8 | peak allocated / reserved GiB | step 1 loss |
 |---|--:|--:|--:|--:|

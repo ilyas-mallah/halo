@@ -1,6 +1,6 @@
 # SMPO kit block, head nemo-h6-smpo-pf 416166b4 (2026-12-07)
 
-Run `nemotron-smpo-kitrun-20261207-080924` (, 8x H200 preemptible): DONE, settled 55.3 min, $8.13. The kit's `result.json` and `report.txt` of the run are in this directory. The kit's own `compare.py run`, row `nemotron-3.5-lightning-smpo-ep8`, 4096x4, 100 steps, 1 discarded warm-up launch a side, 3 interleaved repeats a side, base db5cca3f2, head 416166b4 (unmodified), kit files equal on both sides, `pass: true`.
+Run `nemotron-smpo-kitrun-20261207-080924` (a cloud node, 8x H200 preemptible): DONE, settled 55.3 min, $8.13. The kit's `result.json` and `report.txt` of the run are in this directory. The kit's own `compare.py run`, row `nemotron-3.5-lightning-smpo-ep8`, 4096x4, 100 steps, 1 discarded warm-up launch a side, 3 interleaved repeats a side, base db5cca3f2, head 416166b4 (unmodified), kit files equal on both sides, `pass: true`.
 
 | | base | head |
 |---|--:|--:|

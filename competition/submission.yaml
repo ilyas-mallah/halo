@@ -16,8 +16,8 @@ description: >-
   all-reduce of the router and shared-expert gradients after backward), a checkpoint plan priced on the real largest micro batch
   (plan3) and a regrouping of the 32 pairs of a step so each rank gets near-equal tokens (rank balance), and sizes the DeepEP buffer
   for the whole run at step 1. These were measured in separate launches, one per arm, and are not in the kit block: prompt skip +
-  W26 +1.57%, plan3 +4.74% on top (HF job ), rank balance -23.8% median step (HF job
-  ). The final head has no kit block yet.
+  W26 +1.57%, plan3 +4.74% on top (one 8x H200 job), rank balance -23.8% median step (a second 8x H200
+  job). The final head has no kit block yet.
 base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f"
 run:
   command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4"
@@ -85,7 +85,7 @@ agents:
 notes: >-
   Main row: nemotron-3.5-lightning-smpo-ep8 as a kit step row, the kit's own block (4.955x, 1 of 1 points, 3 repeats, seed 42, judged
   head 416166b4f). run.minutes is written from measured launch walls, not from a separate timed run: the first (cold) launch of an 8
-  GPU job took 172.5 s wall (HF job ) and 128.9 s (job ), a warm launch 117 to 121 s,
+  GPU job took 172.5 s wall (one job) and 128.9 s (another job), a warm launch 117 to 121 s,
   the data build is 41 s; one `measure` of the command is about 3 minutes. The kit run's own wall was 1778.2 s for 8 launches of both
   sides (result.json wall_seconds). Other rows declared for modularity, not part of the 4.955x: nemotron-3.5-lightning-sft-ep8 1.945x
   over 11 of 11 points, 3 repeats, kit-judged on head 1cd47b8a65b0 (competition/results/20261203-sft-f0/result.md);

@@ -1,6 +1,6 @@
-# SMPO padding-free, base against head,  8x H200, 2026-12-06
+# SMPO padding-free, base against head, cloud 8x H200, 2026-12-06
 
-Run `nemotron-smpo-pf-pair-20261206-130131` (, preemptible), status DONE, verdict PASS (5 ok, 0 failed), row `nemotron-3.5-lightning-smpo-ep8` at 4096x4, 100 steps, base db5cca3f2 against `nemo-h6-smpo-pf` 416166b4f (nemo-h6 plus the padding_free default, 49 net lines). One launch per cell; the kit's judge (3 repeats a side) has not run. Order: base, head (both discarded warm-ups), base control, head, head padded.
+Run `nemotron-smpo-pf-pair-20261206-130131` (a cloud node, preemptible), status DONE, verdict PASS (5 ok, 0 failed), row `nemotron-3.5-lightning-smpo-ep8` at 4096x4, 100 steps, base db5cca3f2 against `nemo-h6-smpo-pf` 416166b4f (nemo-h6 plus the padding_free default, 49 net lines). One launch per cell; the kit's judge (3 repeats a side) has not run. Order: base, head (both discarded warm-ups), base control, head, head padded.
 
 | Launch | Arm | tokens/s/GPU | Launch wall s | ttfs s | Steps sum s | Steady step s | Peak reserved GiB | Step 1 loss | Mean logps chosen / rejected |
 |---|---|--:|--:|--:|--:|--:|--:|--:|---|

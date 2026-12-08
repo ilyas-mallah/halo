@@ -1,6 +1,6 @@
 # SMPO final1 arms (HF, 2026-12-07): bf16 reduce-scatter, FSDP unit width, rank balance on top of skip + W26 + plan3
 
-Job `` (HF Jobs h200x8, stage `nemotron-smpo-final1-arms`, attempt 1), COMPLETED, 7 of 7 launches ok, 1,021 s, $12.00 estimate (usage page settles it). Tree `nemo-h6-smpo-final-cand` c4c5c8203, base db5cca3f2, point 4096x4, 100 steps, every arm on the shipping config (`HALO_EP_DEFER_DP_PARAMS=1`, `HALO_SMPO_CHECKPOINT_PLAN=1`), n = 1 per arm, control twice. Digests by the kit driver's compare (all ok, no problems).
+An HF Jobs run (h200x8, stage `nemotron-smpo-final1-arms`, attempt 1), COMPLETED, 7 of 7 launches ok, 1,021 s, $12.00 estimate (usage page settles it). Tree `nemo-h6-smpo-final-cand` c4c5c8203, base db5cca3f2, point 4096x4, 100 steps, every arm on the shipping config (`HALO_EP_DEFER_DP_PARAMS=1`, `HALO_SMPO_CHECKPOINT_PLAN=1`), n = 1 per arm, control twice. Digests by the kit driver's compare (all ok, no problems).
 
 | Arm | tokens/s/GPU (kit window, as recorded) | median step s | peak reserved GiB | step 1 loss (gap to ctl) | signals mean gap chosen / rejected |
 |---|--:|--:|--:|--:|--|

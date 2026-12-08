@@ -1,6 +1,6 @@
 # SMPO hidden points on the final head (HF, 2026-12-08)
 
-Job `` (HF Jobs h200x8, stage `nemotron-smpo-hidden-points` attempt 1), COMPLETED, 4 of 4 launches ok, 585 s, $6.67 estimate. Tree `nemo-h6-smpo-final3` 75f55f529, no env, head only (no base launch: digests printed, not compared), 100 steps per point, one discarded warm-up at 4096x1.
+An HF Jobs run (h200x8, stage `nemotron-smpo-hidden-points` attempt 1), COMPLETED, 4 of 4 launches ok, 585 s, $6.67 estimate. Tree `nemo-h6-smpo-final3` 75f55f529, no env, head only (no base launch: digests printed, not compared), 100 steps per point, one discarded warm-up at 4096x1.
 
 | Shape | Result | tokens/s/GPU | peak reserved GiB (gate 131) | median step s, max | plan line | batch digest |
 |---|---|--:|--:|---|---|---|
