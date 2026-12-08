@@ -54,6 +54,8 @@ _ATTENTION_CLASSES = (
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 # One tiling has served every signature and every device since they were pinned; a sweep measures per signature instead.
 _PINNED_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Where a device refuses even those for its shared memory (a 99 KiB block), a signature with no sweep entry takes these.
+_COMPACT_KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 32, "BLOCK_M2": 32, "BLOCK_N2": 32}
 
 # Compiled graphs one call keeps: a graph per option set (full, windowed) and input kind (training, forward only,
 # singleton, batched).
@@ -95,7 +97,8 @@ _MEASURED_KERNEL_OPTIONS: dict[tuple[int, _WarmupCall], dict[str, int]] = {
     },
 }
 
-# The (major, signature) pairs whose measured tiles this device refused at the warm-up, which keep the pinned tiles.
+# The (major, signature) pairs whose tiles this device refused at the warm-up: the pinned tiles replace a sweep's, the
+# compact tiles replace the pinned ones.
 _refused_kernel_options: set[tuple[int, _WarmupCall]] = set()
 
 # Which attention calls run the forward tile of `_MEASURED_FORWARD_TILES`: "off" none, "full" the calls of full layers
@@ -177,15 +180,15 @@ def _options_of(
     major: int, signature: _WarmupCall, windowed: bool, dtype: torch.dtype, length: int
 ) -> dict[str, int] | None:
     """The FlexAttention options of one call: the backward tiles of the sweep's entry where one was measured and this
-    device kept it, else the pinned tiles, with the forward tile merged in; no option at all for an fp32 query."""
+    device kept it, else the pinned tiles (the compact ones where the device refused those), with the forward tile
+    merged in; no option at all for an fp32 query."""
     if dtype == torch.float32:
         return None
     entry = (major, signature)
-    backward = (
-        _PINNED_KERNEL_OPTIONS
-        if entry in _refused_kernel_options
-        else _MEASURED_KERNEL_OPTIONS.get(entry, _PINNED_KERNEL_OPTIONS)
-    )
+    if entry in _refused_kernel_options:
+        backward = _PINNED_KERNEL_OPTIONS if entry in _MEASURED_KERNEL_OPTIONS else _COMPACT_KERNEL_OPTIONS
+    else:
+        backward = _MEASURED_KERNEL_OPTIONS.get(entry, _PINNED_KERNEL_OPTIONS)
     forward = _forward_tile(major, signature, windowed, length)
     return backward if forward is None else {**backward, **forward}
 
@@ -453,8 +456,8 @@ def _demote_after(
 ) -> bool:
     """Drop what a failed warm-up compile can blame and say so: the forward tile first (any failure, the retry tells a
     tile's fault from a defect; Triton's ``OutOfResources`` and Inductor's "out of resource" refusal for shared memory
-    are among them), then the swept backward tiles on a shared memory refusal. False when nothing is left to drop, so
-    the failure stands."""
+    are among them), then the swept backward tiles, or the pinned ones where none was swept, on a shared memory
+    refusal. False when nothing is left to drop, so the failure stands."""
     forward = _forward_tile(major, call, windowed, length) if dtype != torch.float32 else None
     if forward is not None:
         _refused_forward_tiles.add((major, call, windowed))
@@ -464,11 +467,12 @@ def _demote_after(
         )
         return True
     measured = _MEASURED_KERNEL_OPTIONS.get((major, call))
-    if _is_shared_memory_refusal(failure) and measured is not None and (major, call) not in _refused_kernel_options:
+    if _is_shared_memory_refusal(failure) and (major, call) not in _refused_kernel_options:
         _refused_kernel_options.add((major, call))
+        kept = "pinned" if measured is not None else "compact"
         logger.warning(
-            f"The swept tiles {measured} of {call} exceed this device's shared memory per block; "
-            "the run keeps the pinned tiles for that signature."
+            f"The {'swept' if measured is not None else 'pinned'} tiles {measured or _PINNED_KERNEL_OPTIONS} of {call} "
+            f"exceed this device's shared memory per block; the run keeps the {kept} tiles for that signature."
         )
         return True
     return False

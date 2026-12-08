@@ -645,10 +645,51 @@ def _raise_out_of_resources(*args):
     raise _out_of_resources()
 
 
+@pytest.mark.parametrize("refusal", [_out_of_resources, lambda: _inductor_error(_INDUCTOR_SHARED_MEMORY_REFUSAL)])
+def test_the_warm_up_takes_the_compact_tiles_when_the_device_refuses_the_pinned_ones(monkeypatch, caplog, refusal):
+    """A compute capability with no sweep entry (an sm120 block holds 99 KiB): the pinned tiles refused, the compact ones
+    serve every later call of the signature, and the signatures the sweeps measured keep their tiles."""
+    model = _model()
+    signature = _signature(model)
+    query, key = _planes(signature)
+    monkeypatch.setattr(kernel, "_device_major", lambda device: 12)
+    monkeypatch.setattr(kernel, "_refused_kernel_options", set())
+    compiled: list = []
+
+    def refuse_the_first_compile(call, device, dtype, position_ids):
+        compiled.append(resolve_kernel_options(query, key, signature.extent, signature.scaling))
+        if len(compiled) == 1:
+            raise refusal()
+
+    monkeypatch.setattr(kernel, "_compile_signature", refuse_the_first_compile)
+    with caplog.at_level("WARNING", logger=kernel.logger.name):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert compiled[0] == kernel._PINNED_KERNEL_OPTIONS
+    assert compiled[1:] and all(tiles == kernel._COMPACT_KERNEL_OPTIONS for tiles in compiled[1:])
+    assert {(12, signature)} == kernel._refused_kernel_options
+    assert "keeps the compact tiles" in caplog.text
+    # A second refusal, of the compact tiles, ends the warm-up as it did before.
+    monkeypatch.setattr(kernel, "_compile_signature", _raise_out_of_resources)
+    with pytest.raises(kernel.OutOfResources):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+
+
+def test_the_measured_signatures_resolve_to_their_sweep_until_a_refusal(monkeypatch):
+    """The (9, 0) and (10, 3) calls: no refusal at import, and each entry's tiles reach the call unchanged."""
+    assert not kernel._refused_kernel_options
+    for (major, signature), tiles in kernel._MEASURED_KERNEL_OPTIONS.items():
+        assert kernel._options_of(major, signature, False, torch.bfloat16, 1) == tiles
+        monkeypatch.setattr(kernel, "_refused_kernel_options", {(major, signature)})
+        assert kernel._options_of(major, signature, False, torch.bfloat16, 1) == kernel._PINNED_KERNEL_OPTIONS
+        # A device with no entry (sm103) keeps the pinned tiles until it refuses them.
+        assert kernel._options_of(10, signature, False, torch.bfloat16, 1) == kernel._PINNED_KERNEL_OPTIONS
+
+
 def test_a_refusal_with_no_measured_tile_to_demote_reaches_the_join(monkeypatch):
     model = _model()
     _signature(model)
     monkeypatch.setattr(kernel, "_device_major", lambda device: 9)
+    monkeypatch.setattr(kernel, "_refused_kernel_options", set())
     monkeypatch.setattr(kernel, "_compile_signature", _raise_out_of_resources)
     with pytest.raises(kernel.OutOfResources):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
