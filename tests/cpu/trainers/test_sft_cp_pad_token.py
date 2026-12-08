@@ -36,6 +36,7 @@ def _trainer(processing_class, cp_size=2):
         processing_class=processing_class,
         model=SimpleNamespace(training=True),
         _loss_metrics={"train": WorldMetrics()},
+        _micro_batch_loss_weight=None,
     )
 
 
