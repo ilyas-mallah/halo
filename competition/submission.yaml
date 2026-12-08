@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 13, 11:59 PM Pacific time (Dec 14, 07:59 UTC; reference/notion/diffs/20261205-160023-discord-faq.diff).
+# Dec 13, 11:59 PM Pacific time (Dec 14, 07:59 UTC).
 # Pull requests are not submissions, and nothing replies when you push. A push after `final_review: true` is
 # allowed until then. The judges rerun and measure your submission after the cutoff.
 #
