@@ -299,12 +299,12 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
     )
     fused_loss_head_chunk_floor: bool = field(
         default=True,
-        metadata={"help": "Arm switch for paired launches: False gives the fused loss Liger's own chunk size."},
+        metadata={"help": "Floor on the fused loss chunk size: False gives the fused loss Liger's own chunk size."},
     )
     step_walk_memo: bool = field(
         default=True,
         metadata={
-            "help": "Arm switch for paired launches: False walks the module tree in the clip and sweep each step."
+            "help": "Reuse of the module-tree walk in the clip and sweep: False walks the module tree each step."
         },
     )
     enable_efficiency_metrics: bool = field(
