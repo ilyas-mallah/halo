@@ -92,11 +92,9 @@ _TEXT_COLUMNS = ("prompt_input_ids", "chosen_input_ids", "rejected_input_ids")
 _VLM_COLUMNS = tuple(VLM_SMPO_FEATURES)
 # The raw columns both tokenize maps read; a dataset without them cannot be tokenized again.
 _RAW_PAIR_COLUMNS = ("chosen", "rejected")
-# The padding-free forward's tokens a rank, so the DeepEP arena a step needs, vary from step to step (the first
-# dispatch of the Nemotron-H 4096 x 4 row needs 4,608 to 7,168 tokens a rank, a later step up to 11,008), and each
-# regrow stalls the whole group for seconds. The default 1.5 regrew once a run; 3.0 holds the largest need seen
-# (11,008) from the first dispatch of either run (4,608 x 3 = 13,824; 7,168 x 3 = 21,504) at about 0.9 GiB an arena
-# (ep_size x tokens x (2 x 2816 + 4 x 6) bytes). ``HALO_DEEPEP_ARENA_HEADROOM`` overrides it.
+# The padding-free forward's tokens a rank vary from step to step (4,608 to 11,008 on the Nemotron-H 4096 x 4 row), and
+# each DeepEP arena regrow stalls the group for seconds: the default 1.5 regrew once a run, 3.0 holds the largest need
+# seen (11,008) from the first dispatch, at about 0.9 GiB an arena. ``HALO_DEEPEP_ARENA_HEADROOM`` overrides it.
 PADDING_FREE_ARENA_HEADROOM = 3.0
 
 

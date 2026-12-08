@@ -583,7 +583,7 @@ def mamba2_scan(
     accumulation. The time step is ``dt + dt_bias``, through softplus when ``dt_softplus``, clamped to ``dt_limit``,
     each step rounded to ``dt``'s dtype as the eager ops round it. ``recompute_scores`` rebuilds each chunk's
     ``C B^T`` plane in the kernels that read it, so nothing of it is saved for the backward. ``False`` keeps the
-    plane in an fp32 buffer instead, which the equality harness compares against.
+    plane in an fp32 buffer instead, which the equality tests compare against.
 
     ``cu_seqlens`` (``[sequences + 1]`` offsets into the ``batch * length`` tokens in row-major order, ``cu_seqlens_cpu``
     its host copy) makes each span a sequence of its own from a zero state, however the rows cut it."""

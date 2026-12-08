@@ -95,8 +95,8 @@ def _tokenizer_load_kwargs(model_name_or_path: str, trust_remote_code: bool) -> 
     """``AutoTokenizer.from_pretrained``'s keywords, with the legacy added-token read of ``tokenizer.json`` skipped.
 
     A saved ``tokenizer_config.json`` that carries no ``added_tokens_decoder`` sends ``from_pretrained`` down a branch
-    that parses the whole ``tokenizer.json`` in Python only to rebuild that map: 0.22 s of Mistral's 17 MB, and 0.3 s
-    of Gemma 4's 32 MB, on top of the Rust load of the same file. The fast backend built from that file already holds
+    that parses the whole ``tokenizer.json`` in Python only to rebuild that map: 0.22 s for a 17 MB file, and 0.3 s
+    for a 32 MB one, on top of the Rust load of the same file. The fast backend built from that file already holds
     those tokens, so the empty map the branch would have filled leaves every id, the vocabulary, the special tokens and
     the backend's serialization unchanged. A config that does carry the map is passed nothing: its tokens are not the
     ones the file alone would give.
@@ -147,7 +147,7 @@ _collector = _CollectorHold()
 @contextlib.contextmanager
 def _collector_paused() -> Iterator[None]:
     """Holds off the cyclic collector while a tokenizer builds its vocabulary, an acyclic graph of up to a few hundred
-    thousand objects it would otherwise walk again at each young collection (about 1 s of Gemma 4's load). When the
+    thousand objects it would otherwise walk again at each young collection (about 1 s of a 32 MB tokenizer's load). When the
     last overlapping load succeeds, one young collection frees the garbage cycles and the heap is frozen, so later
     collections here and in the forked workers skip the vocabulary; ``HALO_TOK_GC_FREEZE=0`` pauses without freezing."""
     _collector.enter()

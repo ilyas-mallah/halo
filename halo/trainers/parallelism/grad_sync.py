@@ -61,7 +61,7 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
-# Arm switch (step_walk_memo): False walks the module tree in the clip and the sweep every step.
+# The ``step_walk_memo`` switch: False walks the module tree in the clip and the sweep every step.
 STEP_WALK_MEMO = True
 
 
@@ -186,7 +186,8 @@ class GradientSyncMixin:
         if not ep_cfg.sweep_reduces_across_replicas:
             if ep_cfg.defers_dp_params and ep_cfg.has_grad_sync_peers:
                 self._sweep_dp_averaged_params(ep_cfg)
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
+            # One EP group, its router averaged by the in-backward hook (or by the sweep above, when the params defer it): the
+            # combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.

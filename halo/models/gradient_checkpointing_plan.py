@@ -23,7 +23,7 @@ EP_BUDGET_FRACTION = 0.75
 # A reading is scaled linearly from the world's fewest tokens to the priced bound, so the larger the scale the more a
 # nonlinear term (a fixed buffer, an arena, an allocator's rounding) can hide in the reading. Up to FREE_EXTRAPOLATION times
 # the measured tokens the plan trusts the scale; beyond it the budget shrinks by MARGIN_PER_EXTRAPOLATION of itself for
-# each further unit of ratio, at most MAX_EXTRAPOLATION_MARGIN. At the kit's 4096 x 4 a plan prices 3.97x.
+# each further unit of ratio, at most MAX_EXTRAPOLATION_MARGIN. At the 4096 x 4 row a plan prices 3.97x.
 FREE_EXTRAPOLATION = 4
 MARGIN_PER_EXTRAPOLATION = 0.04
 MAX_EXTRAPOLATION_MARGIN = 0.10

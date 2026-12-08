@@ -184,7 +184,7 @@ class HaloArgumentParser(HfArgumentParser):
         ends in .yaml/.yml and the rest its ``--key=value`` overrides, else ``argv`` is a flags-only command line."""
         argv = sys.argv[1:] if argv is None else argv
         if argv and argv[0].endswith((".yaml", ".yml")):
-            # A launcher that passes no arguments (the benchmark kit) sets one launch's overrides here.
+            # A launcher that cannot pass arguments sets one launch's overrides here.
             extra = shlex.split(env_str("HALO_CONFIG_OVERRIDES", ""))
             values = self._merge_cli_overrides(_load_yaml(os.path.abspath(argv[0])), [*argv[1:], *extra])
         else:

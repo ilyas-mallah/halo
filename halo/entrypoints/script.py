@@ -234,7 +234,7 @@ def configure_balancing_and_build_callbacks(
     )
     if teacher_is_student_checkpoint:
         warn_bias_update_against_teacher_copy(balancing_mode)
-    # Arm switches for paired launches: process wide, read where each lever runs.
+    # Switches for A/B comparisons: process wide, read where each lever runs.
     if not args.fused_loss_head_chunk_floor:
         liger_cross_entropy.HEAD_CHUNK_ROWS = 0
     grad_sync.STEP_WALK_MEMO = args.step_walk_memo

@@ -44,18 +44,12 @@ class PairShares:
     """What a regrouped batch's loss needs to stay the sampler's: per document of its concat (the chosen sides of the
     pairs, then the rejected sides), the original rank of the pair and the weight of one of its tokens.
 
-    A rank's loss reads its own pairs three ways: the mean of their margin losses, two token means (SFT over its chosen and
-    its rejected tokens), and the percentile clip bounds taken over its rejected (chosen) tokens. Pair ``p`` keeps the rank
-    ``o(p)`` it came from for all three. With ``B`` pairs a rank, ``T_o`` rank ``o``'s count of a side's tokens and ``a`` the
-    SFT ratio, the rank that now holds a set ``S`` of pairs has the loss
-
-        sum_{p in S} m_p / B  +  a * sum_{p in S} N^chosen_p / T^chosen_{o(p)}  +  (1 - a) * sum_{p in S} N^rejected_p / T^rejected_{o(p)}
-
-    with ``N_p`` the pair's NLL sum over a side's tokens and ``m_p`` its margin loss, scored with the clip bounds of
-    ``o(p)``'s own tokens (:meth:`PairShares.clip_bound`). The regroup puts every pair on exactly one rank, so the sum over
-    ranks of these losses is, term for term, the sum of the sampler's per-rank losses; the logged log-prob signals are
-    rank means of per-pair means over ``B`` pairs, and the SFT and logit means are the same weighted sums, so each world mean
-    is unchanged. Gradients agree because every rank reduction is the same symmetric mean or sum. Only summation order moves.
+    A rank's loss is the mean of its pairs' margin losses ``m_p``, two token means (SFT over its chosen and its rejected
+    tokens, ratio ``a``, ``T_o`` rank ``o``'s count of a side's tokens, ``N_p`` the pair's NLL sum) and the percentile clip
+    bounds over its rejected (chosen) tokens. A regrouped pair keeps the rank ``o(p)`` it came from for all three, so its
+    terms are ``m_p / B``, ``a N^chosen_p / T^chosen_{o(p)}`` and ``(1 - a) N^rejected_p / T^rejected_{o(p)}``, with the
+    clip bounds of ``o(p)``'s own tokens (:meth:`PairShares.clip_bound`). Every pair lands on one rank, so the sum over
+    ranks is, term for term, the sampler's, and each world mean and gradient is unchanged but for summation order.
     """
 
     weight: torch.Tensor  # [2 * pairs] fp32: 1 / the original rank's token count of the document's side
