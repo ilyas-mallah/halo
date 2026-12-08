@@ -66,7 +66,7 @@ python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-g
 ```
 
 8 GPUs, measured on B300, 11 minutes for the slower base side of one execution. The 30 minutes count the test only, per
-repeat; process startup and the torch launch are out of them (admin statements S0018 and S0019), and the one time FP8
+repeat; process startup and the torch launch are out of them (the organizers' answers on the rerun clock), and the one time FP8
 download and bf16 conversion of the release run before the command (`submission.yaml` notes).
 
 ## What it builds on

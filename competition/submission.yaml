@@ -230,7 +230,7 @@ notes: >-     # free form: anything else the judges should know
   says true. The base_commit is the competition commit 12fac07e1; its 74 commits over db5cca3f2 change no kit file, so
   the section 3 pair, measured against db5cca3f2, compares the same kit and the same row config.
   The rerun clock: the admins said the 30 minutes count the test only, per repeat, and that process startup, the torch
-  launch are out of it (statements S0018 and S0019). The row loads the bf16 copy of the release, converted once from the
+  launch are out of it (their answers on the rerun clock). The row loads the bf16 copy of the release, converted once from the
   FP8 download before the command, so run.minutes counts one launch of the test and not that conversion.
   Section 3 reports the entry commit's pair, the only recorded kit pair (kit_modified true in its record: the archived
   head's files had CRLF line ends against the base export's LF in 71 of 74 kit entries), because this head has no pair
