@@ -10,7 +10,7 @@ except the side rows. The long form is the writeup page (Lovable); sections poin
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: modal, lovable, baseten (see Platforms used)
 - Team lead: <!-- TODO: the team lead's GitHub handle -->
-- Branch of the public fork that holds the final code: <!-- TODO: name of the public fork branch that holds the final code. The submitted code head is 4ac55c59197d9681c6f0cfb91c7d95c45db47ab9 (branch opt-inkling-final-5), `inkling-final-7` ea0874abaceb785618f0a870589b85b6d652b055 plus two test-only commits, trailers stripped (counted diff +10,725 -293 against db5cca3f2, of which `halo/data` +5,684 -99, declared side rows) -->
+- Branch of the public fork that holds the final code: <!-- TODO: name of the public fork branch that holds the final code -->
 
 ## What changed and why
 The judged row trains Inkling-2-Mini with LoRA r16 on the text tower's attention linears, on one H200, with reentrant
@@ -41,7 +41,7 @@ Main row under the reference run clock: the e2e gain is one full run of the kit'
 FineWeb-Edu sample, launch out, so basically the step ratio: about 2.2x (E). Measured (M,
 `competition/results/step-pair-nine-points.md`): the 9-point step pair of `inkling-final-6a`
 f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e over base `db5cca3f2`, one launch a side (the first, cold), judged with the
-kit's `judge_point`, HF job : geomean of the raw ratios **2.2324x**, every kit check the pair can
+kit's `judge_point`, one job on one H200: geomean of the raw ratios **2.2324x**, every kit check the pair can
 feed passes at all nine points, no OOM. Head over base, one launch:
 
 | 1024x1 | 2048x1 | 4096x1 | 8192x1 | 16384x1 | 1024x16 | 2048x8 | 4096x5 | 8192x2 | geomean |
@@ -59,10 +59,10 @@ one repeat block waits for a kit commit that accepts one repeat a side, which th
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-One H200. A launch took 80.7 s on the base and 57.9 s on the head at 4096x1 (cold first launch, HF job 6b16f42c, n=1);
+One H200. A launch took 80.7 s on the base and 57.9 s on the head at 4096x1 (cold first launch, n=1);
 over the nine points a whole run of 1.4724x (D, `wall_s` geomean). `run.minutes` carries that wall until the block: 1.5
-minutes for one launch, about 4.6 for two repeats a side (D), inside the 30 minute window. Submitted code head
-`4ac55c59` (branch opt-inkling-final-5); the pair ran on its ancestor `f0bdf172`.
+minutes for one launch, about 4.6 for two repeats a side (D), inside the 30 minute window. Submitted code: the tip of
+branch opt-inkling-final-6; the pair ran on its ancestor `f0bdf172`.
 
 ## Limits and open items
 - n=1 per side, cold first launches, 25 steps, no result block. One launch carries 2 to 3 percent noise at GPU bound
@@ -77,7 +77,7 @@ minutes for one launch, about 4.6 for two repeats a side (D), inside the 30 minu
   below 4096 tokens.
 - Other GPUs, E, not measured: the far key split needs Hopper and falls back to FlexAttention with a logged reason; on
   SM100 the plan budget is larger. On SM120 (96 GB) the
-  fix is in the submitted head; a smoke on one RTX PRO 6000 Blackwell (HF job 6b17bf72) ran 25 steps of the 1024x1
+  fix is in the submitted head; a smoke on one RTX PRO 6000 Blackwell (a Hugging Face job) ran 25 steps of the 1024x1
   launch (1,361.9 tokens/s, peak 64.93 GiB), no base side.
 - Memory: the head peaks at most 121.46 GiB over the nine points of a 140.4 GiB card (the base 137.73 GiB); over 94 GiB
   at 7 of 9 points (base 5 of 9), and the row text says an H200 capped at 94 GiB (open question to the organizers).
@@ -98,23 +98,23 @@ and data lines are declared side rows of this entry. Per point rates and kit che
 
 | Row | Reading (label, host) | Source |
 | --- | --- | --- |
-| Step pairs of earlier heads: `1bcc22c5` (no LoRA epilogue, HF job 6b16d162); `6bc6cdac` (HF job 6b13f438) | 2.2051x raw (M, n=1); 1.9666x raw, 1.9741x kit rule (M) | the two jobs' judged output (not carried in this branch) |
-| Custom whole command, 16384x1, 100 steps, head `6920ced7`, HF job  | 1.847x (M, n=1) | the job's printed output (not carried in this branch) |
+| Step pairs of earlier heads: `1bcc22c5` (no LoRA epilogue, a nine point pair on one H200); `6bc6cdac` (a nine point pair on one H200) | 2.2051x raw (M, n=1); 1.9666x raw, 1.9741x kit rule (M) | the two jobs' judged output (not carried in this branch) |
+| Custom whole command, 16384x1, 100 steps, head `6920ced7`, one job on one H200 | 1.847x (M, n=1) | the job's printed output (not carried in this branch) |
 | Tokenization and data processing, head `6920ced7` over `db5cca3f2`, Modal 16 core container, 3 repeats a side, kit checks pass | 7.05x and 7.37x (M; margins 29.0% and 4.8%) | `competition/results/cpu-rows-timing.md` section 1 |
 | Same rows on `inkling-final-7`, kit `run` through a thin driver script, 16 pinned cores of a dual socket server with SMT siblings, 3 repeats after 2 warm-ups, host load 15 to 46, base `f08583f65` (the cached `db5cca3f2` tree failed its export check), PASS | 37.79x and 30.72x (M, loaded server, not the judges' node; the old head 19.06x and 28.75x; the carve 2.0x and 2.1x the old head's rate, no per row switch). The host moves the figure: 13.105x on a pinned die and 8.595x in a 16 core container on the Mistral tokenization row | `competition/results/cpu-rows-timing.md` section 2 |
 | Memory: `--point 2048x10`; the 20 hidden shapes before the LoRA epilogue (`inkling-final-5k`, `TODO:` not re-run on 6a) | 104.23 GiB reserved of 140.40 GiB (M); all 20 complete 25 steps, worst 123.2 GiB at 1024x8 (M) | the jobs' own output (not carried in this branch) |
 
 ## Platforms used
-- **Hugging Face Jobs (H200):** every step time measurement, OOM probe and ablation, job ids and costs in writeup
-  section 7 (the 6a pair 6b16f42c about $3.75, the previous pair 6b16d162 about $4.08). One job, 6b17bf72 on `rtx-pro-6000`
+- **Hugging Face Jobs (H200):** every step time measurement, OOM probe and ablation, costs in writeup
+  section 7 (the 6a pair about $3.75, the previous pair about $4.08). One job on `rtx-pro-6000`
   (about $0.18, pinned `halo:hopper-1.3.0` image), ran the sm120 smoke named under Limits.
-- **Modal:** the two CPU rows on a 16 core CPU container, the closest to the judges' CPUs (job 20261205-212535,
-  $0.359): 7.05x and 7.37x on head `6920ced7`; a container pass on final-7 is `TODO:`.
+- **Modal:** the two CPU rows on a 16 core CPU container, the closest to the judges' CPUs
+  ($0.359): 7.05x and 7.37x on head `6920ced7`; a container pass on final-7 is `TODO:`.
 - **Lovable:** hosts this writeup (route /inkling), the charts and the end to end command
   (the custom command row above). TODO: URL once the Lovable project exists.
-- **Baseten:** an Inkling builder on `bt2-deepseek-v4-pro` measured the L2 clip lever at 1.1246x at 4096x1 (job
-  ``) and the head-ce build 1.115x at 4096x1 (job `6b120b21`, $1.67); the log does not split
-  these builds between Baseten agents and Codex (`TODO:`). Halo was the trainer; no sandbox, rollout or data generation.
+- **Baseten:** an Inkling builder on `bt2-deepseek-v4-pro` measured the L2 clip lever at 1.1246x at 4096x1 and the
+  head-ce build 1.115x at 4096x1 ($1.67); the log does not split these builds between Baseten agents and Codex
+  (`TODO:`). Halo was the trainer; no sandbox, rollout or data generation.
 - **Compute, not a best-use track: Nebius AI Cloud.** Three stages on 1x preemptible H200 nodes, 1.69 GPU hours, $1.40;
   two closed a lever, one measured nothing. GPU compute only, no Token Factory or inference API.
 

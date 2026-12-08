@@ -3,11 +3,11 @@
 Rows `inkling2-small-tokenization-cpu16` and `inkling2-small-data-processing-cpu16`. Side rows of this entry; the main row is the
 kit step row.
 
-## 1. Modal container, head 6920ced7, 2026-12-05 (job 20261205-212535)
+## 1. Modal container, head 6920ced7, 2026-12-05
 
 Head `inkling-cut-2` 6920ced7491c03734c80b04946e088cc78683e40 against the stock base db5cca3f2f529557a50dc9c76d116469dfbbdb32, one
 16 core container (cpu 16 = 32 vCPUs, image hopper-1.3.0), 3 repeats a side, kit pin on cores 0 to 15. The kit's four checks pass in
-both rows, 0 stock fallback or refusal lines. Cost $0.359 (an earlier attempt, job 20261205-210605, died at the tokenizer fetch,
+both rows, 0 stock fallback or refusal lines. Cost $0.359 (an earlier attempt died at the tokenizer fetch,
 $0.054).
 
 | Row | Control (stock base) | Head | Kit gain | Margin | Head per repeat |

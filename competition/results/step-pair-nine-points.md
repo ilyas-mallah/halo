@@ -1,8 +1,8 @@
 # Nine point step pair of `inkling-final-6a`
 
 Head `inkling-final-6a` f0bdf1720efe559b424d01750b5dd1e2c7b3ae8e (the final stack plus the cost ordered keep set plus the
-exact LoRA epilogue) against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, row `inkling2-mini-sft-lora-1gpu`, one H200, HF job
- (about $3.75, 34 of 34 steps ok, 25 steps a launch). Judged with the kit's own `judge_point`, first
+exact LoRA epilogue) against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, row `inkling2-mini-sft-lora-1gpu`, one H200, one job
+(about $3.75, 34 of 34 steps ok, 25 steps a launch). Judged with the kit's own `judge_point`, first
 launch of each side (cold). One launch a side per point; the job also ran repeats at 1024x1 and 2048x1.
 
 | Point | step1_loss gap % (margin) | loss_band max gap % (step), thinnest margin % | loss_mean gap % (floor 0.5) | rate ratio head/base | peak head GiB |

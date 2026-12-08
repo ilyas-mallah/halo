@@ -155,7 +155,7 @@ def test_the_call_ladder_runs_from_every_call_unchecked_to_none():
 
 
 def _plan_arms_16384x1_step() -> StepMemory:
-    """The 16384x1 measured step behind the plan-arms read (HF job 6b157f355f905d980061424a):
+    """The 16384x1 measured step behind the plan-arms read (one H200 job):
     48 calls, 16384 tokens a micro-batch, fully checkpointed peak
     62.81 GiB, one call's activations 3.292 to 7.290 GiB, on the job's 140.4 GiB device. The tail calls cost what
     the job's own predictions pin down (92.96 GiB at 8 unchecked, 111.70 at 11, 118.16 at 12: a call 6.24 GiB, the
@@ -190,7 +190,7 @@ def _plan_arms_16384x1_step() -> StepMemory:
 def test_the_16384x1_plan_arms_numbers_keep_11_to_12_of_48_calls_unchecked():
     """The defaults the plan-arms read measured (ladder 48, budget fraction 0.90): the old defaults left 8 of the
     16384x1 point's 48 calls unchecked against a 117.68 GiB budget, the finer ladder keeps 11 under the same
-    fraction, and the 0.90 fraction's 124.76 GiB budget keeps 12 (HF job 6b157f355f905d980061424a)."""
+    fraction, and the 0.90 fraction's 124.76 GiB budget keeps 12 (the same job)."""
     step = _plan_arms_16384x1_step()
     total_device_bytes = round(140.4 * 2**30)
     assert gradient_checkpointing_plan.CALL_LADDER_STEPS == 48

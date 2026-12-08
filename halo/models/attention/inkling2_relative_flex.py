@@ -118,11 +118,11 @@ _FORWARD_TILE_MIN_TOKENS = 4096
 _MEASURED_FORWARD_TILES: dict[tuple[int, _WarmupCall, bool], dict[str, int]] = {
     # H200, one full layer at 4096, 8192 and 16384 tokens: the forward 0.542 of the layer's own tiles (geomean), forward
     # plus backward 0.831, output and gradients within 0.0032 of the largest value (not bit equal), only full layers timed
-    # (HF job 6b13807b).
+    # (one job).
     (9, _WarmupCall(24, 8, 128, 1024, 0.08838834764831845), False): {"BLOCK_M": 64, "BLOCK_N": 128},
     # H200, one sliding layer (window 1,024) at 4096, 8192 and 16384 tokens: the forward 0.60, 0.57 and 0.56 of the layer's
     # own tiles, forward plus backward 0.822, 0.818 and 0.823, values within 0.0061 of the largest on rows of 129 to 1,500
-    # tokens, batch 2 and unequal documents (HF job 6b13b33e).
+    # tokens, batch 2 and unequal documents (one job).
     (9, _WarmupCall(24, 8, 128, 1024, 0.08838834764831845), True): {"BLOCK_M": 64, "BLOCK_N": 128},
 }
 
