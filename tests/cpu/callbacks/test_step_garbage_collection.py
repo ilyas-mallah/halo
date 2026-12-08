@@ -52,3 +52,7 @@ def test_the_offline_script_registers_it_behind_its_switch():
         if isinstance(node, ast.If) and "callbacks.append(StepGarbageCollection())" in ast.unparse(node)
     ]
     assert registered == ["env_flag('HALO_GC_FREEZE', True)"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -76,3 +76,7 @@ def test_the_set_changes_no_bit_and_no_kernel_argument(monkeypatch, attn_impleme
     assert torch.equal(on_logps, off_logps) and torch.equal(on_entropies, off_entropies)
     assert len(on_grads) == len(off_grads)
     assert all(torch.equal(on, off) for on, off in zip(on_grads, off_grads, strict=True))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

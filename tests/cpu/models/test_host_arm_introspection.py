@@ -91,3 +91,7 @@ def test_eval_and_a_restored_mode_go_through_the_stock_train():
     assert all(module.training for module in model.modules())
     model.train(False)
     assert not any(module.training for module in model.modules())
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
