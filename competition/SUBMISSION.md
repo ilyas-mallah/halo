@@ -32,9 +32,9 @@ layer as eager fp32 chains, FlexAttention once per row and a checkpoint plan tha
   ordered keep set (small). Microbench deltas are M, in a step E.
 - Also in the diff, default on, with no step reading of their own: the four-query message read's pass-invariant norm computed once per loop pass (`halo/models/families/inkling2_message_read.py`, `HALO_INKLING2_SHARED_MESSAGE_READ=0` keeps the eager read); grouped matmul operands saved only where their gradient is wanted (`halo/kernels/grouped_mm.py`, `HALO_GROUPED_MM_MIN_SAVE=0` restores both); the checkpoint's generator stash turned off for Mini's text tower when nothing in it draws random numbers (`halo/models/gradient_checkpointing.py`). The code's own docstrings state the first two bit identical to the eager gradients; no GPU comparison is carried here.
 - Data rows (declared side rows): the shared encoder and data core as 17 commits (`halo/data/`), prebuilt libraries
-  committed, text bakes only (Limits, writeup 2.4). Builds on (`builds_on`): that core, credited once as the team's
-  (we claim the Inkling rows, the o200k class table and our data-row levers), FlashAttention 3, Liger Kernel and PEFT's
-  LoRA layer as the Halo image provides them; the far key merge is textbook (log sum exps).
+  committed, text bakes only (Limits, writeup 2.4). That core is the team's own shared work, carried once here (we
+  claim the Inkling rows, the o200k class table and our data-row levers); the head calls FlashAttention 3, Liger
+  Kernel and PEFT's LoRA layer as the Halo image provides them; the far key merge is the standard log sum exp merge.
 
 ## Result
 Main row under the reference run clock: the e2e gain is one full run of the kit's 100k

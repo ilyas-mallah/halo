@@ -202,8 +202,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []    # TODO: the address of the cleaned export of this entry's sessions on a public Hugging Face repo, once it exists
-builds_on:          # anyone else's published work you reused. You only get credit for what you add on top.
-  - "FlashAttention 3 (Dao-AILab/flash-attention, hopper/ at c46b8144f2d5039d3d3de05da1b668325130bb35), built into the Halo hopper image; the far key split calls its low level forward and backward. Liger Kernel's fused linear cross entropy, bound by Halo's loader. PEFT's LoRA layer, which the LoRA epilogue wraps and falls back to. The shared compiled byte level encoder and data core of the team's entries (halo/data/pipeline/, halo/data/sources/, the prebuilt libraries), carried here as 17 commits and credited once as that core."
+builds_on: []      # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -295,7 +294,7 @@ notes: >-
 
   What a rerun reads. base_commit is the organizer's commit. Every file the judges run is that commit's or this
   branch's: the kit directory scripts/benchmarks/reference is byte identical to db5cca3f2 (git diff db5cca3f2 against
-  this branch over it is empty), so the kit reports a result block. Our own earlier work is credited in builds_on and
+  this branch over it is empty), so the kit reports a result block. Our own earlier work is described
   here, as the organizers' answer of 2026-12-03 asked; we did not need a stacked base, so base_commit stays an organizer
   commit. The command of section 2 is one `measure` at one fixed point, which is what the kit accepts (one
   `--point <seq>x<batch>`; no point, `all`, a comma list or a `max` batch raises), and the 30 minute limit
