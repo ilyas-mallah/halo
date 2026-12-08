@@ -648,8 +648,9 @@ def test_capability_12_picks_fa2_and_says_so():
         patch.object(hardware.torch.cuda, "is_available", lambda: True),
         patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
         patch.object(attention_mod.logger, "info"),
-        patch.object(attention_mod.logger, "warning") as warning,
+        patch.object(hardware.logger, "warning") as warning,
     ):
+        hardware._warn_capability_12.cache_clear()
         assert attention_mod.preferred_flash_impl() == "flash_attention_2"
         assert attention_mod._detect_attention_impl() == "flash_attention_2"
-    assert "12.x" in warning.call_args.args[0]
+    assert warning.call_count == 1 and "12.x" in warning.call_args.args[0]

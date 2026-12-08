@@ -117,8 +117,6 @@ def _detect_attention_impl() -> str:
     if not torch.cuda.is_available():
         return "flash_attention_2"  # CPU host; the choice is re-validated against the model downstream
     preferred = preferred_flash_impl()
-    if torch.cuda.get_device_capability()[0] == 12 and is_global_main_process():
-        logger.warning("Compute capability 12.x: FA3 and FA4 do not run here, FlashAttention-2 is the flash backend.")
     if preferred == "flash_attention_2" and not supports_flash_attention():
         if is_global_main_process():
             logger.info(

@@ -1,6 +1,7 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
+import functools
 import logging
 import math
 import os
@@ -31,10 +32,20 @@ def device_total_bytes(device: str) -> int | None:
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
+@functools.cache
+def _warn_capability_12() -> None:
+    logger.warning("Compute capability 12.x: FA3 and FA4 do not run here, FlashAttention-2 is the flash backend.")
+
+
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4. Not compute capability
     12.x (RTX 50-series, RTX PRO 6000): FA4 does not run there (human-docs/supported-matrix.md)."""
-    return torch.cuda.is_available() and (major := torch.cuda.get_device_capability()[0]) >= 10 and major != 12
+    if not torch.cuda.is_available():
+        return False
+    major = torch.cuda.get_device_capability()[0]
+    if major == 12:
+        _warn_capability_12()
+    return major >= 10 and major != 12
 
 
 def is_hopper_gpu() -> bool:
