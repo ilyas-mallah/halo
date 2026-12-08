@@ -214,6 +214,107 @@ print("FP32_ADAMW_ERRORS:" + "|".join(errors))
     assert probe_findings(script, "FP32_ADAMW_ERRORS:") == []
 
 
+def test_fp32_kernel_interpreted_on_shards_that_are_not_a_multiple_of_the_block():
+    """Shard sizes either side of the 1,024 element block and of a program's 16 blocks, laid out in one buffer with
+    guard elements between them at offsets of every alignment: the launch groups them as the step does, each element
+    matches the eager update bit for bit, a launch skipped by the device flag changes nothing, and no guard moves."""
+    script = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+
+from collections import defaultdict
+
+import torch
+from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update, _launch_fused, _launch_tables
+
+SIZES = (1, 2, 3, 7, 15, 16, 17, 1023, 1024, 1025, 2047, 2049, 16383, 16384, 16385)
+GUARD, GAP = 7.0, 3
+gen = torch.Generator().manual_seed(5)
+# Values the interpreter's arithmetic keeps exact: integer weights, gradients of -0.5 or 2.0, lr 0.125, no moments' decay.
+hyper = dict(lr=0.125, betas=(0.0, 0.0), eps=0.0, weight_decay=0.0)
+start = [torch.randn(n, generator=gen).round() for n in SIZES]
+
+
+def laid_out(values):
+    buffer = torch.full((sum(len(v) + GAP for v in values) + GAP,), GUARD)
+    shards, at = [], GAP
+    for value in values:
+        shards.append(buffer[at : at + len(value)])
+        shards[-1].copy_(value)
+        at += len(value) + GAP
+    return buffer, shards
+
+
+(p_buffer, p_shards), (ea_buffer, ea_shards), (easq_buffer, easq_shards) = (
+    laid_out(start), laid_out([torch.zeros(n) for n in SIZES]), laid_out([torch.zeros(n) for n in SIZES])
+)
+(g_buffer, g_shards) = laid_out(start)
+params = [torch.nn.Parameter(shard) for shard in p_shards]
+for param, shard in zip(params, g_shards):
+    param.grad = shard
+eager_params = [torch.nn.Parameter(w.clone()) for w in start]
+eager = AdamWBF16([(f"w{i}", p) for i, p in enumerate(eager_params)], **hyper)
+group = AdamWBF16([("w", torch.nn.Parameter(torch.zeros(1)))], **hyper).param_groups[0]
+states = [{"step": 0, "exp_avg": ea, "exp_avg_sq": easq} for ea, easq in zip(ea_shards, easq_shards)]
+errors = []
+launch_sizes = []
+
+
+def launch_all(step, scale, skipped):
+    pending = defaultdict(list)
+    for i, (param, state) in enumerate(zip(params, states)):
+        state["step"] = step
+        update = _fused_update(param, f"w{i}", state, group)
+        pending[update.group_key].append(update)
+    for launch in pending.values():
+        index, hparams, programs = _launch_tables(launch)
+        table = 1
+        while table < len(launch):
+            table *= 2
+        _launch_fused(launch, index, hparams, programs, scale, torch.tensor(skipped), table)
+        launch_sizes.append([update.tensors[0].numel() for update in launch])
+
+
+def guards_intact(buffer, shards):
+    mask = torch.ones_like(buffer, dtype=torch.bool)
+    for shard in shards:
+        start = (shard.data_ptr() - buffer.data_ptr()) // 4
+        mask[start : start + len(shard)] = False
+    return bool((buffer[mask] == GUARD).all())
+
+
+for step in range(1, 4):
+    grads = [torch.where(torch.randn(n, generator=gen) < 0, -0.5, 2.0) for n in SIZES]
+    scale = torch.tensor(0.5 if step % 2 else 0.25)
+    for eager_param, grad_shard, grad in zip(eager_params, g_shards, grads):
+        eager_param.grad = grad.clone()
+        grad_shard.copy_(grad)
+    eager.defer_grad_scale(scale)
+    eager.step()
+    if step == 1:
+        before = [t.clone() for shards in (p_shards, ea_shards, easq_shards) for t in shards]
+        launch_all(step, scale, skipped=True)
+        after = [t for shards in (p_shards, ea_shards, easq_shards) for t in shards]
+        errors += [f"skipped launch moved shard {i}" for i, (a, b) in enumerate(zip(before, after)) if not torch.equal(a, b)]
+    launch_all(step, scale, skipped=False)
+    for i, (eager_param, param, state) in enumerate(zip(eager_params, params, states)):
+        for name, got, want in (
+            ("p", param.detach(), eager_param.detach()),
+            ("exp_avg", state["exp_avg"], eager.state[eager_param]["exp_avg"]),
+            ("exp_avg_sq", state["exp_avg_sq"], eager.state[eager_param]["exp_avg_sq"]),
+        ):
+            if not torch.equal(got, want):
+                errors.append(f"{step=} n={SIZES[i]} {name}")
+    for name, buffer, shards in (("p", p_buffer, p_shards), ("exp_avg", ea_buffer, ea_shards), ("exp_avg_sq", easq_buffer, easq_shards)):
+        if not guards_intact(buffer, shards):
+            errors.append(f"{step=} a guard element of {name} moved")
+if not any(len(sizes) > 1 for sizes in launch_sizes):
+    errors.append("no launch held more than one tensor")
+print("ODD_FP32_ERRORS:" + "|".join(errors[:8]))
+"""
+    assert probe_findings(script, "ODD_FP32_ERRORS:") == []
+
+
 @pytest.fixture
 def fp32_log(caplog, monkeypatch):
     adamw_bf16._fp32_eager_logged.clear()
