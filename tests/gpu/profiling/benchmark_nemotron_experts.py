@@ -36,7 +36,7 @@ SECTIONS = ("shared", "routed", "layer")
 LAYER_ROUNDS = 5
 fused_relu2 = FusedReLUSquared()
 # Tiles of the two fused GEMMs (rows, columns, contraction, warps, stages, descriptor loads), within an H100's shared
-# memory. The pointer tiles are the fastest four of the first H100 sweep (competition/notes/e13/h100-run1.jsonl).
+# memory. The pointer tiles are the fastest four of the first H100 sweep.
 GEMM_TILES = (
     GemmTile(128, 256, 64, 8, 3),
     GemmTile(256, 128, 64, 8, 3),
