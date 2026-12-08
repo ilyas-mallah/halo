@@ -34,18 +34,25 @@ def device_total_bytes(device: str) -> int | None:
 
 @functools.cache
 def _warn_capability_12() -> None:
-    logger.warning("Compute capability 12.x: FA3 and FA4 do not run here, FlashAttention-2 is the flash backend.")
+    logger.warning(
+        "Compute capability 12.x: FA3 and FA4 do not run here and the image's FlashAttention-2 may carry no kernel for "
+        "it, so an unpinned attention is sdpa. With no varlen kernel, offline GRPO's unpadded rows stay on the padded path."
+    )
+
+
+def is_capability_12_gpu() -> bool:
+    """RTX 50-series and RTX PRO 6000. Says so once per process, since each predicate that moves off the data-center
+    path here is a pick nothing else would report (R7.2)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        return False
+    _warn_capability_12()
+    return True
 
 
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4. Not compute capability
     12.x (RTX 50-series, RTX PRO 6000): FA4 does not run there (human-docs/supported-matrix.md)."""
-    if not torch.cuda.is_available():
-        return False
-    major = torch.cuda.get_device_capability()[0]
-    if major == 12:
-        _warn_capability_12()
-    return major >= 10 and major != 12
+    return torch.cuda.is_available() and not is_capability_12_gpu() and torch.cuda.get_device_capability()[0] >= 10
 
 
 def is_hopper_gpu() -> bool:

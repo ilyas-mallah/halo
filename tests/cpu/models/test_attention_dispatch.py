@@ -138,7 +138,13 @@ def test_below_sm80_only_an_unpinned_pick_moves_off_fa2(capability, requested, r
 
 @pytest.mark.parametrize(
     ("capability", "is_blackwell", "is_hopper"),
-    [((9, 0), False, True), ((10, 0), True, False), ((10, 3), True, False), ((11, 0), True, False), ((12, 0), False, False)],
+    [
+        ((9, 0), False, True),
+        ((10, 0), True, False),
+        ((10, 3), True, False),
+        ((11, 0), True, False),
+        ((12, 0), False, False),
+    ],
 )
 def test_arch_predicates_classify_the_capability_range(capability, is_blackwell, is_hopper):
     """A test stopping at major 10 makes the attention dispatch pick FA4 while the CP resolver falls back to FA2."""
@@ -638,12 +644,9 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
     assert resolved == "flash_attention_4"
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
-def test_capability_12_picks_fa2_and_says_so():
-    """RTX PRO 6000 (12.0): FA4 does not run and FA3 is Hopper only, so the unpinned pick is FA2, with a warning."""
+def test_capability_12_picks_sdpa_and_says_so():
+    """RTX PRO 6000 (12.0): FA4 does not run, FA3 is Hopper only and the image's FA2 has no sm120 kernel, so the unpinned
+    pick is sdpa, with one warning that names it and the offline GRPO decline."""
     with (
         patch.object(hardware.torch.cuda, "is_available", lambda: True),
         patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
@@ -651,6 +654,11 @@ def test_capability_12_picks_fa2_and_says_so():
         patch.object(hardware.logger, "warning") as warning,
     ):
         hardware._warn_capability_12.cache_clear()
+        assert attention_mod._detect_attention_impl() == "sdpa"
         assert attention_mod.preferred_flash_impl() == "flash_attention_2"
-        assert attention_mod._detect_attention_impl() == "flash_attention_2"
-    assert warning.call_count == 1 and "12.x" in warning.call_args.args[0]
+    assert warning.call_count == 1
+    assert "sdpa" in warning.call_args.args[0] and "unpadded" in warning.call_args.args[0]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
