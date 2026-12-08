@@ -46,19 +46,21 @@ Side rows (the kit's `compare.py`, `f08583f65e` as base, 5 repeats a side after 
 
 ## Uniqueness
 
-Author dates of commits in this branch's history (`git log -1 --format='%h %ad' --date=iso-strict <commit>`):
+Author dates of commits in this branch's history, preserved from the original commits (`git log -1 --format='%h %ad' --date=iso-strict <commit>`); an author date is the date the commit records:
 
 | Change | Commit | Author date | What we claim |
 | --- | --- | --- | --- |
 | Offline GRPO scored on real tokens as one packed row | `42d07696b` | 2026-12-02 21:40 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
+| Chunked scorer as the default for the packed step | `d44f4485e` | 2026-12-03 19:32 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
+| Flash kernel as the default for the packed step (the kernel is the image's) | `ace7c4b24` | 2026-12-03 20:13 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
 | Compiled byte level BPE encoder, o200k grammar (side rows) | `3929270fe` | 2026-12-07 13:52 +01:00 | no claim of first |
-| Pack and write the artifact in one pass (side rows) | `82d62d77f` | 2026-12-05 04:59 +01:00 | first, narrow: 7 h 33 min before the nearest similar public commit |
-| Cached model unwrap | `8555eda63` | 2026-12-07 08:47 +01:00 | first: no public entry found by a text search on 2026-12-08 |
+| Pack and write the artifact in one pass (side rows) | `82d62d77f` | 2026-12-05 04:59 +01:00 | no claim of first |
+| Cached model unwrap | `8555eda63` | 2026-12-07 08:47 +01:00 | no claim of first; it removes four recursive unwraps a step (the 22 to 30 ms is an estimate, measured only together with the other host levers) |
 | Varlen set built once | `c66632907` | 2026-12-07 13:19 +01:00 | the measured 5.05 percent; no claim of first, a public entry committed a similar change on 2026-12-06 |
 | Rank balance, operator selective checkpoint | `42a239426`, `0cb3d33ba` | 2026-12-05 06:46 and 05:57 +01:00 | the measured +29.65 percent together; no claim of first |
 | Liger roles for Muse Glimmer | `a615b4008`, `a7b08072e` | 2026-12-05 05:35 and 06:08 +01:00 | the role declaration for this model family and the default wiring for offline GRPO on Hopper; the kernels are the library's and nothing is claimed about them |
 
-On 2026-12-08, a review of the public forks found fifteen optimization entries on the Meta track; none declares this row. The compiled encoder core is also part of this team's `opt-mistral` submission. This entry's stack implements the o200k grammar and carries the Glimmer and Spark rows. No claim of first for the compiled packer (a public entry committed a similar change on 2026-12-04), the header-only tokenizer backend and the native Parquet decoder (public entries committed similar changes on 2026-12-04), the committed libraries, forward prefetch, the AdamW multi-tensor launch, the GC freeze, the flash kernel and the Liger kernels.
+On 2026-12-08, a review of the public forks found seventeen optimization entries on the Meta track; none declares this row. The compiled encoder core is also part of this team's `opt-mistral` submission. This entry's stack implements the o200k grammar and carries the Glimmer and Spark rows. No claim of first for the compiled packer (a public entry committed a similar change on 2026-12-04), the header-only tokenizer backend and the native Parquet decoder (public entries committed similar changes on 2026-12-04), the committed libraries, forward prefetch, the AdamW multi-tensor launch, the GC freeze, the flash kernel and the Liger kernels, which are used as in public code.
 
 ## Limits
 
