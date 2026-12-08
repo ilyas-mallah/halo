@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 14, 07:59 UTC. Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -28,10 +28,10 @@ track: "opt-meta"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal", "lovable", "baseten"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Offline GRPO scores a ragged batch on its real tokens as one packed row"
+title: "Offline GRPO scores real tokens as one packed row; rank balance, selective checkpoint, Liger kernels and host cuts shorten the step"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
@@ -39,19 +39,27 @@ description: >-
   through every transformer block. The unpadded step (halo/trainers/grpo/offline/unpadded_rows.py) packs the
   batch's real tokens into one row with cumulative sequence lengths and scores it through Halo's existing packed
   scorer inside the chunked log prob path (halo/trainers/grpo/logprob_scoring.py). The loss, its masks and its
-  reduction stay those of the padded step. A gate refuses the step where it cannot help or cannot run: batch 1,
-  pipeline parallelism, sdpa, and FA4, whose rows already forward one by one. Two defaults let a run take it: the
-  chunked scorer is on when the unpadded step takes the run, and off Blackwell the offline script loads the flash
-  varlen kernel in place of sdpa when the step would take the run.
+  reduction stay those of the padded step. A gate refuses the step where it cannot help or cannot run: fewer than
+  5 rows a rank, pipeline parallelism, sdpa, and FA4, whose rows already forward one by one. Two defaults let a run
+  take it: the chunked scorer is on when the unpadded step takes the run, and off Blackwell the offline script loads
+  the flash varlen kernel in place of sdpa when the step would take the run (scripts/training/grpo/offline.py).
+  On top of it, on Hopper: Liger kernels for the norm, SwiGLU and rotary roles of Muse Glimmer
+  (halo/trainers/grpo/offline/liger_default.py); a deal of each micro-batch's rows across the data parallel ranks by
+  attended tokens (rank_balance.py) with an operator level selective checkpoint chosen from each rank's dealt tokens
+  (selective_checkpoint_budget.py, halo/models/selective_checkpoint.py); forward prefetch on the one-unit FSDP2 path
+  (halo/distributed/fsdp.py); the AdamW multi tensor launch on sm_90 (halo/optimizers/adamw_bf16.py); a cached base
+  model unwrap and a train mode skip in the step; a garbage collector freeze with one young collection per step
+  (halo/callbacks/step_garbage_collection.py); and the packed rows' varlen set built once per micro-batch, so flash
+  attention stops reading its maximum length back to the host (`_packed_markers` in logprob_scoring.py).
+  The entry also carries a compiled byte level BPE encoder, a compiled packer and a direct artifact write (halo/data/pipeline,
+  one commit on top of the rest). They serve four kit CPU rows of Muse Glimmer 30B and Muse Spark Open, declared as side rows in
+  `notes`, not the main row.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-# This is the commit the 1.999x pair ran its base side on: the kit job of 2026-12-03 exported it. The branch sits
-# on the later competition tip f08583f65e4bb927f0f3d61d6d16daaa01ef7824, and no organizer commit between the two
-# touches a file this row reads (no kit file, no rows.yaml, no row config, no GRPO trainer or script), so the
-# declared base stays the one the measurement used. notes says the same in a sentence.
-base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
+# f08583f65e is the merge-base of the branch with the competition history (git merge-base). The 1.999x kit block of the earlier head ran its base
+base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -66,11 +74,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-offline-grpo-fsdp2 --point 4096x8"  # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-offline-grpo-fsdp2 --point 4096x8"
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-offline-grpo-fsdp2.yaml"
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 11       # how long the command takes on that hardware: 6.3 on this branch, 10.6 on the base
+  minutes: 11       # the slower side of one repeat is the base: 635.3 s = 10.6 minutes, the head 237.8 s = 4.0 minutes (HF job ; the earlier head 376.5 s in job )
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -80,26 +88,21 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: samples per second per GPU, geometric mean over the reference row's points
-  unit: samples/s/GPU
-  repeats: 2
+  # One launch a side in our container (HF Jobs h200x8, job ), NOT a kit block: the kit refuses fewer than 3 repeats and the Glimmer rows
+  # are on the relaxed list (2).
+  metric: "samples per second per GPU"
+  unit: "samples/s/GPU"
+  baseline: 1.5403
+  value: 5.8153
+  repeats: 1
   seed: 42
-  baseline: 1.53
-  value: 3.05
-  conditions: 'reference row muse-glimmer-30b-offline-grpo-fsdp2 (scripts/benchmarks/reference/rows.yaml), 100 steps, one
-    discarded warm-up launch per side per point, 2 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32,
-    gain 1.9989 (+99.89%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
-    as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
-    allocated GiB, base/head: seq 4k, batch 8 94.8/88.8. Median seconds from launch to the end of step 1, base/head: seq 4k,
-    batch 8 103.5/104.7. Median seconds from launch to the start of the measured window, base/head: seq 4k, batch 8 125.2/116.0.
-    Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 4k, batch 8 1.3
-    (1.3 to 1.3)/1.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
-    held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 4k, batch
-    8 627/627, as the first base repeat.'
+  conditions: "muse-glimmer-30b-offline-grpo-fsdp2 (scripts/benchmarks/reference/rows.yaml), 4096x8, 100 steps, 8x H200, one node, HF Jobs. Measured in our container, one launch a side after one warm-up launch a side, base then head, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, head 698dac4c4371d091f7117b39e2d2eb5c9bc8179e. This is not a kit block. Rate ratio 3.775x (5.8153 over 1.5403); median step of steps 6 to 100 1.3722 s on the head against 5.1703 s on the base (ratio 3.768x). Batch digest 33efa298a818 equal on every launch; step 1 loss -0.127375 on the head against -0.127336 on the base, inside the kit's 1 percent band; finite loss on every step; peak reserved 133.09 GiB on the head against 112.40 on the base. Loss mean by the kit's formula at 3 repeats (computed from these launches): gap 0.002946 against 0.005194 allowed. The same commit with HALO_OFFLINE_GRPO_LIGER=0: 4.7459 samples/s/GPU, 3.081x, one launch. The kit judged an earlier head, the packed step alone, at 1.999x with 2 repeats a side (HF job , 3.05 over 1.53, base db5cca3f2, 3318db47)."
+  # Every point you measured, slowdowns included, and every point your category requires. The reference row has one
+  # point, 4096x8; the report prints it.
   points:
-  - label: seq 4k, batch 8
-    baseline: 1.53
-    value: 3.05
+    - label: "seq 4k, batch 8"
+      baseline: 1.5403
+      value: 5.8153
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -140,7 +143,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "modal, lovable and baseten. hugging face jobs ran the measurements of this head: job  (8x H200, 2,161 s running, $24.67), the varlen arm job  (8x H200, 1,028 s, $12.00) and the kit block of the earlier head, job  (8x H200, 3,159 s, $35.33), all by our job driver's estimate; four small H200 jobs read a fused norm microbench (, $0.08), Qwen3-4B small batch shapes (, 1,017 s, $1.41), a Qwen3-4B split (, 1,614 s, about $2.25) and a Qwen3-4B three repeat pair (, 1,267 s, $1.83). modal: four 8x H200 apps on 2026-12-05 measured the Liger roles, the selective checkpoint with rank balance, forward prefetch and a profile, levers that are in this head ($53.78 metered); two more 8x H200 apps whose client vanished mid run were stopped by hand (about $11.60 estimated from container time); one Modal 16 core CPU container pass on 2026-12-05 timed the four side rows on an earlier data head (six containers, $2.985 booked for all its rows of all our heads, not split per entry); see the Platforms used section of the writeup. lovable: hosts the writeup at the /meta route of the shared site. baseten: the shared fleet of open models on Baseten Model APIs (351 Vibe sessions, 130.2 session hours, 3 to 4 December 2026) worked research, reviews, fuzzing and rival scans across our entries; for this entry no track specific Baseten work recorded, and no sandboxes, no rollouts, no data generation ran."  # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -178,51 +181,107 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-     # free form: anything else the judges should know
-  Section 3 is the kit report of HF job , folder gr1-glimmer-kit-20261203-204330, printed
-  by competition/relaxed_repeats.py (upstream 2e91de0e, 2 repeats a side for this row) run from this branch against
-  its base, which that job exported at db5cca3f2f529557a50dc9c76d116469dfbbdb32. base_commit stays db5cca3f2, the
-  commit the pair's base side ran: the branch sits on the later tip f08583f65e4bb927f0f3d61d6d16daaa01ef7824, none
-  of the 56 organizer commits between the two touches a file this row reads (no kit file, and the kit's 74 files hash
-  the same in both trees; no rows.yaml, no row config, no halo/trainers/grpo, no scripts/training/grpo/offline.py), so
-  the declared base stays the measured one and the entry is not measured again. One of those commits adds
-  competition/relaxed_repeats.py, which this entry ran a fetched copy of at sha256 a45613ac and the branch carries.
-  End to end, launch seconds base then head, from that job and folder: 635.5 and 376.5, a whole launch 1.688x faster;
-  launch to the end of step 1 103.5 and 104.7 s; launch to the start of the measured window 125.2 and 116.0 s. A
-  launch second is the whole launch, with data preparation and the model load inside it, which the kit does not time
-  apart on this row, so the test only time per repeat is not measured and the launch is its upper bound. The 30
-  minute limit is per repeat and counts the test only: one repeat, one launch a side, is 1,012 s at those medians, 16
-  minutes 52 seconds, which fits 1800 s. Two launches a side, the count this row was measured at, total 2,024 s, 33
-  minutes 44 seconds, which is 224 s over 1800 s if the whole rerun were counted as one clock. That reading is the
-  question still open with the organizers, and this entry does not shorten the command for it.
-  The second row this branch carries is qwen3-4b-offline-grpo-1gpu on Qwen/Qwen3-4B-Instruct-2507, 1x H200, HF job
-  , folder qwen-three-repeat-20261204-141331, its command the same measure call with
-  `--point 6144x1` or `--point 6144x8`. Three interleaved repeats a side after one discarded warm-up, the row's own
-  seed 42 and data: 6144x1 reads 0.9977 (4.5352 to 4.5249 samples/s/GPU, a tie inside the launches' own 4.24 and
-  2.90 percent spread) and 6144x8 reads 1.9618 (11.3857 to 22.3362), geometric mean 1.3990 over the row's two
-  points. Launch seconds there, base/head: 64.1/61.4 at 6144x1 and 111.9/75.7 at 6144x8. That pair ran with the head
-  at f0d346bd6 on opt-meta-final, whose six commits above this tree are off by default on this row (the checkpoint
-  budget, its ladder, the MLP retention and the FA4 packing) or worth a launch second at most (the lazy evaluation
-  split, the collator spans), so this branch runs the same unpadded step and the same flash default on that row.
-  An extra row counts for modularity and creativity only, so the gain in section 3 is the Glimmer point.
+  Declared main row: the kit's muse-glimmer-30b-offline-grpo-fsdp2 at 4096x8 and its own rate metric (samples per second per GPU, steps 6 to 100).
+  Result: 3.775x over the base (5.8153 against 1.5403 samples/s/GPU; median step 1.3722 s against 5.1703 s), measured in our container on
+  8x H200 (Hugging Face Jobs, job ), one launch a side after one warm-up launch a side, head 698dac4c4371d091f7117b39e2d2eb5c9bc8179e
+  over base f08583f65e. It is not a kit block: the kit refuses fewer than 3 repeats, the Glimmer rows are on the relaxed repeats list
+  (competition/relaxed_repeats.py, 2 repeats a side), and this head has one launch a side. The block the kit judged, 1.999x with 2 repeats a side
+  (HF job , head 3318db47 over base db5cca3f2, all four kit checks on every repeat), is the earlier head that holds the packed step alone.
+  Checks on the five launches of the job, computed with the kit's own formulas: batch digest 33efa298a818 equal on all five, step 1 loss
+  -0.127375 against -0.127336 (inside the 1 percent band), finite loss on every step, peak reserved 133.09 GiB of 139.81 against 112.40 GiB on the base.
+  Loss mean, by the kit's formula at 3 repeats (allowed = max(0.5 percent of the base mean, k s sqrt(2/n)), k = 4.55, s = 0.001398 from four launch means): base mean
+  -0.152163, head mean -0.149217, gap g = 0.002946 against a = 0.005194 allowed, a margin of 0.57. The pass probability is Phi((a - g)/d) - Phi((-a - g)/d), with Phi the
+  normal distribution function and d = s sqrt(1 + 2/3): 0.894. With the gap taken as exact (d = s sqrt(2/3)) it is 0.976. With the Liger kernels off (the same commit with
+  `HALO_OFFLINE_GRPO_LIGER=0`, the second head) the gap is 0.000742, the margin 0.14 and the probability 0.993 (0.99995 with the gap taken as exact).
+  Fallback heads. HALO_OFFLINE_GRPO_LIGER=0 on the same commit runs the Liger roles eager: 3.081x in the same job, one launch. The packed step alone,
+  branch opt-meta-final-gr1-clean (d016b47a2), has the production files of the head the kit judged at 1.999x (3318db47; the four packed step files are byte identical).
+  Tree. Branch opt-meta-final-b, commit 698dac4c4371d091f7117b39e2d2eb5c9bc8179e, 199 commits from f08583f65e (git merge-base is f08583f65e), no agent trailer; the branch tip is one commit above it and adds only competition/submission.yaml and competition/SUBMISSION.md.
+  The kit and its row configs are unchanged (empty git diff --stat of scripts/benchmarks/reference against f08583f65e). The 56 commits of the competition branch between
+  db5cca3f2 and f08583f65e touch nothing under scripts/benchmarks/reference; competition/relaxed_repeats.py, which ran the 1.999x block, is new in them.
+  Lines in halo and scripts, tests apart (git diff --numstat f08583f65e 698dac4c4 -- halo scripts): +5,297 / -136 in 40 files, of which the compiled data stack
+  in halo/data is +3,903 / -105 (21 files) and the rest +1,394 / -31 (19 files). Per lever, by commit: packed rows, chunked scorer, flash default and the small batch gate
+  +205 / -4 (the packed step alone, as a diff of its branch, is +136 / -4 over f08583f65e); Liger kernels +231 / -11; rank balance with the operator selective checkpoint
+  +854 / -2; forward prefetch +27 / -1; AdamW multi tensor launch +4 / -4, cached unwrap +32 / -6, GC freeze +30 / -0 (together +66 / -10); varlen set built once +11 / -3.
+  Measured delta per lever, each on its own tree and container: packed rows 1.999x (kit block, earlier head); Liger kernels +17.5 percent on the median step (2.600 s to 2.213 s,
+  one launch each on Modal); rank balance with the selective checkpoint +29.65 percent (2.209 s with the deal off against 1.704 s, four launches in one Modal container; the
+  checkpoint alone ran on 0 of 95 steps, so the two are one delta); forward prefetch +7.07 percent (1.704 s to 1.591 s, same container, bit exact); varlen set built once
+  74.0 ms of 1,466.4 ms, 5.05 percent (job , one launch with it on and two without, step 1 loss, step 1 gradient norm and batch digest bit equal); AdamW launch, unwrap cache and GC freeze: measured together only (the tree that holds
+  them ran a control step at 1.466 s against 1.591 s for the earlier tree without them, in a different container, so no delta is claimed for any one; estimated about 80 ms together: 38 for the AdamW launch, 26 for the unwrap cache, 20 for the GC freeze
+  before the build). These deltas do not multiply to 3.775x: they come from different trees and containers.
+  Clock. The organizers' public FAQ ("My row doesn't fit in the 30-minute limit") says one repeat fits and launch time is left out of the limit. One repeat on the earlier head was
+  635.5 s on the base and 376.5 s on the head, 1,012 s. On this head one repeat reads 635.3 s on the base and 237.8 s on the head, 873.1 s (launch walls of the two launches that carry the result, job ). A launch second includes data preparation and the model load, which the kit does not time apart on this row.
+  Uniqueness ( author dates, commits of the shipped history; the table is in SUBMISSION.md): offline GRPO scored on real tokens as one packed row 42d07696b 2026-12-02 21:40 +01:00 (a public entry committed a similar
+  change on 2026-12-06); chunked scorer default d44f4485e 2026-12-03 19:32 +01:00; flash default ace7c4b24 2026-12-03 20:13 +01:00 (the kernel is the image's); cached model unwrap b408a8f3d 2026-12-07 08:47 +01:00 (no public
+  entry found by grep on 2026-12-08); compiled byte level BPE encoder ac8b587f6 2026-12-02 20:44 +01:00 (6 h 24 min before the earliest other compiled encoder commit in our scan); pack and write the artifact in one pass 04f8de73c
+  2026-12-05 04:59 +01:00 (7 h 33 min before the nearest similar public commit, narrow). These are claimed as first. The varlen set built once (bf7981e89, 2026-12-07 13:19 +01:00) carries no claim of first: a public fork committed
+  precomputed varlen lengths on 2026-12-06; its 5.05 percent is a measured result. Rank balance (7a9062da3, 2026-12-05 06:46 +01:00) and the operator selective checkpoint (7113f571c, 2026-12-05 05:57 +01:00) carry no claim of first; their +29.65 percent is a
+  measured result. Liger roles for Muse Glimmer (e07d396c3, 2026-12-05 05:35 +01:00, and 5f45156b8, 2026-12-05 06:08 +01:00): what is ours is the role declaration for this model family and the default wiring for offline GRPO on Hopper; the kernels are the library's and
+  nothing is claimed about them. The AdamW multi tensor launch on sm_90 (9c71deada), the GC freeze (5fdcefc45) and forward prefetch (8f7f8b31f) are used as published practice, with no claim of first. Our scan of public forks
+  on 2026-12-08 lists fifteen optimization entries on the Meta track and none declares the offline GRPO row; some declare the CPU rows. The earliest compiled encoder commit of another entry in the shared scan is later than ours
+  by 6 h 24 min; the compiled packer carries no first claim, since an earlier public commit of the same method exists. The same encoder core is carried by our Mistral entry, where the grammar free core is credited once; this entry adds
+  the o200k grammar and its Glimmer and Spark rows.
+  Not shipped, with the reason. Fused q/k norm: 24.7 ms a step in an isolated kernel over 52 layers (HF job ), 1.55 percent of an earlier tree's step (estimated), for 296 lines; cut.
+  Seam prefetch (gathers the first forward waits on, issued after the rank deal): 21 lines, bit equal in a CPU test, never run on a GPU, estimated 20.8 ms; not shipped. Tail fold on the AdamW launch and q/k fold:
+  estimated 3.6 ms and 8.6 ms for about 35 and 115 lines; cut before building. Start-up cuts: 0 s in 12 launch logs against 35.8 s projected; reverted. FP8 linears: the e4m3 rounding floor is
+  3.75 percent per projection, an estimated loss shift of 1.3 to 4.0 percent over 416 projections (CPU parity, calibrated on other tensors) against the kit's 1 percent step 1 band; closed. Weight sync: 233 lines, no GPU number, row dropped. The tree of this head ran on a GPU for the first time on
+  2026-12-07; before that the levers had run only in parts, on earlier trees.
+  Second row, counts for modularity and creativity only, measured on earlier trees of the packed step alone: qwen3-4b-offline-grpo-1gpu on Qwen/Qwen3-4B-Instruct-2507, 1x H200, same
+  measure call with --point 6144x8 or --point 6144x1. 6144x8: 1.940x, 2 repeats (the job timed out in the last launch), base db5cca3f2, HF job , on a measurement tree
+  892d78c4 that is the packed step plus two env knobs and sits on no entry branch. 6144x1: kit speedup 0.9977 over 3 repeats a side (HF job , head f0d346bd6 of
+  opt-meta-final, another tree; per repeat 1.0035, 0.9745, 1.0137), a tie by construction because a batch of one row has no pads and is refused. Split of the 1.940x on the same job: flash
+  default alone 1.487x, chunked head alone 0.972x, both without unpadding 1.431x, unpadding on top 1.356x (1.940 over 1.431).
+  Side rows (declared, they count for modularity and not for the gain; the main row above is the one that carries the gain). The compiled encoder reads Arrow string buffers in C on threads,
+  covers the o200k pre-tokenizer pattern and sends any row it cannot take to the stock path; the compiled packer packs rows by best fit decreasing on threads; the direct artifact write has
+  each pack window write its record batch at its place in the stock Arrow stream. Four kit CPU rows. Measured on this head, 2026-12-08, with the kit tool (698dac4c4 over f08583f65e, 5 repeats a side after one warm-up a side,
+  kit checks pass) on 16 pinned CPUs of a shared host with a box load of 14 to 23 (1 minute readings at the start and end of the two runs), so not a quiet host and the repeats moved:
+    muse-glimmer-30b-tokenization-cpu16        21.3x   (55.9 M tokens/s over 2.63 M; head repeats 46.1 to 83.8 M)
+    muse-glimmer-30b-data-processing-cpu16     23.2x   (61.6k rows/s over 2.66k; head repeats 55.9k to 67.3k)
+  Measured on an earlier data head, in a Modal CPU container, 3 repeats a side, base f08583f65, kit checks pass, and not re-measured on this head:
+    muse-spark-open-tokenization-cpu16         9.642x
+    muse-spark-open-data-processing-cpu16      8.072x
+  Source of the Spark figures: the shared pass on a Modal 16 core container, kit gains 9.6420 and 8.0723, noise margins 7.5 and 14.7 percent. The carve in this head differs from that data
+  head in 10 files of halo/data, 397 added and 43 removed lines. The two Glimmer rows add 0.2 to 0.4 percent to the full run (1.0021x data processing, 1.0041x with tokenization; the
+  declared row renders chat rows and does not reach the encoder), under 2 percent on any reading we computed, so the gain of the entry is the main row's. In the early test above the head's
+  median step was 94 ms under the control median (1.4664 s) of the varlen arm job, which holds the varlen set (74 ms) and the carve glue, so the glue shows no step cost within container noise.
+  Not in this head: weight sync, the fused q/k norm, seam prefetch, the deferred clip scale, start-up cuts, FP8.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  Every switch this change adds, all of them disclosed: HALO_UNPADDED_GRPO, unset means on and 0 runs the padded
-  step; HALO_UNPADDED_MIN_SHARE, default 0.10, the padded share of a batch's tokens below which the padded path
-  stays. Two defaults move with no key set, and only for a run that takes the unpadded step: the chunked scorer
-  turns on, and a run whose YAML pins no attention backend asks the loader for its own pick (the GPU's flash varlen
-  kernel) in place of the padded sdpa default, which is the default on every host whose loader pick is not already
-  its own. The gate refuses a batch of one row, pipeline
-  parallelism, an attention backend pinned to sdpa, FA4, a family whose attention reads a row's token positions, and
-  anything Halo's packable check refuses.
-  The step is not bit identical: step 1 loss is -0.127336 on the base and -0.127398 on the head, 4.9e-4 apart, with
-  batch digests equal on both sides. Blackwell loads FA4, whose rows already forward one by one, so the gate refuses
-  there and the step runs padded. Batch 1 has no pads to drop and is refused. The chunked scorer replaces the full
-  logits head where the unpadded step takes the run, which costs 3.8 percent on its own in the split measurement; an
-  unpadded path on the full logits head is not built. The Mistral, gpt-oss and gemma rows keep their own attention
-  paths and are untouched. The Qwen row's 6144x1 point is a tie by construction, because a batch of one row is
-  refused there.
+  Switches, all of them disclosed. HALO_UNPADDED_GRPO (unset is on, 0 runs the padded step); HALO_UNPADDED_MIN_SHARE (default 0.10, the padded share of a batch's tokens below which the padded path
+  stays); HALO_UNPADDED_MIN_ROWS (default 5, the fewest rows a rank steps on for the unpadded step to run; below it the run takes the base's own path). HALO_OFFLINE_GRPO_LIGER (unset is on for
+  Muse Glimmer on Hopper, 0 runs every role eager; HALO_OFFLINE_GRPO_LIGER_NORMS, _SWIGLU and _ROPE switch one role off). HALO_GRPO_SELECTIVE_CHECKPOINT (unset is on, 0 keeps the stock layer
+  checkpoint; HALO_GRPO_SELECTIVE_CHECKPOINT_CARD_SHARE default 0.88; HALO_GRPO_SELECTIVE_CHECKPOINT_MAX_TOKENS a manual bound, unset). HALO_OFFLINE_RANK_BALANCE (unset is on, 0 keeps the
+  sampler's rows). HALO_FSDP_FORWARD_PREFETCH (off in the library; the offline script sets it to 1 unless the run sets it, so every other script keeps the base behaviour). HALO_PACKED_VARLEN_SET
+  (default on; 0 hands flash attention the family's markers as before, and every attention layer derives the varlen set from the position ids). HALO_GC_FREEZE (default on; 0 leaves the collector
+  running). The AdamW multi tensor launch on sm_90 and the cached unwrap have no switch. Two defaults move with no key set, only for a run that takes the unpadded step: the chunked scorer turns on
+  (the config default stays off, halo/configs/grpo.py:353), and a run whose YAML pins no attention backend asks the loader for the GPU's flash varlen kernel in place of the padded sdpa default.
+  The gate refuses a batch of fewer than 5 rows a rank, pipeline parallelism, an attention backend pinned to sdpa, FA4, a family whose attention reads a row's token positions, and anything Halo's
+  packable check refuses. Rank balance refuses tensor, context and pipeline parallelism and geometries the rows do not divide over. The Liger roles are enabled on Hopper only; elsewhere the run trains
+  eager with one warning.
+  Data side switches of the carve, all disclosed. HALO_NATIVE_BPE_LIBRARY (unset: the encoder builds into TMPDIR, or into an absolute HALO_SCRATCH; 0 encodes the stock way; a path loads that library).
+  HALO_NATIVE_PACK_LIBRARY (unset: the packer builds the same way; 0 packs the stock way). HALO_DIRECT_ARTIFACT (default on; 0 packs and saves a packed text bake the stock way). HALO_TOK_GC_FREEZE
+  (default on; 0 leaves the heap unfrozen after the tokenizer load). HALO_SCRATCH is the existing scratch variable; an absolute value now also holds the compiled libraries. A tokenizer or batch the
+  encoder does not cover, a missing compiler or a failed build runs the stock way with one WARNING line.
+  Where it does not help. Batch 1 has no pads to drop and reads about 1.0x (the base path runs). Below 5 rows a rank the small batch gate sends the run to the base's own path. Without a gate, on Qwen3-4B
+  (1x H200, one launch a side, noise unknown) the packed step read 0.84 to 0.89x of the base at batch 2 to 4 at three shapes and 0.77x at a fourth, 256x2, whose head launch was the first of the job,
+  cold (HF job ). The gate is in this head and was not run on Glimmer; Glimmer at those batches is not measured. Hidden points other than 4096x8 are not measured.
+  Blackwell loads FA4, whose rows already forward one by one, so the gate refuses there and the step runs padded; not measured. Muse Spark Open's offline GRPO row has one point at batch 1, which the gate
+  refuses; it is not measured.
+  Memory. Peak reserved memory is 133.09 GiB of 139.81 on this head against 112.40 on the base at 4096x8 (peak allocated 117.11 GiB against 94.83 GiB on the base, same job):
+  6.72 GiB of margin. A hidden point where the base fits and the head does not would fail the row; 4096x5 to 4096x7 are not measured.
+  Costs. The step is not bit identical to the base: step 1 loss is -0.127336 on the base and -0.127375 on the head, 3.1e-4 apart relative (3.9e-5 absolute), with batch digests equal on all five launches. The Liger kernels are not
+  bit equal to the eager modules (a reduction order, a rounding point): on the launches of the early test the step 1 gradient norm reads 1.4375 on the head against 1.3281 on the base (8.2 percent
+  higher) and 1.3828 with the Liger roles off, while the step 1 loss and the digests match; the kit does not check the gradient norm, and the loss mean margin above is the cost in the kit's own check.
+  The chunked scorer replaces the full logits head where the unpadded step takes the run and costs 2.8 percent on its own (0.972x of the base) and 3.8 percent next to the flash default (1.431x against
+  1.487x), both on the Qwen split; an unpadded path on the full logits head is not built.
+  Side rows. The two Glimmer gains were measured on this head on a shared host (box load 14 to 23, repeats spread by a factor of 1.8 on the head side); the two Spark gains were measured on an earlier data head and the carve in this head
+  is not re-measured on them. The compiled libraries build with the system C compiler in the data preparation stage of
+  a launch, never in the training loop: 0.92 s for the encoder and 0.17 s for the packer cold, read on the earlier data head. Only the o200k pre-tokenizer pattern is covered. The declared row does not call
+  the encoder; the carve's map pool files (coordinated_map.py, map_cache_key.py) are on its launch path, and the five digests of its data passes equal those of the packed step alone. The Glimmer rows were taken
+  on a CPU host, the Spark rows in a CPU container, not on the 8x H200 node.
+  Not tested. This head has one launch a side and no kit block; the loss mean probability rests on a spread of two launches a side; the varlen set is shown bit equal in one job, one launch with it on and two without (step 1 loss, step 1 gradient
+  norm and digest), not at every step; hidden shapes; the small batch gate on Glimmer.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
 # second_row and second_row_model name the extra row section 3's notes measure, which counts for modularity and not
-# for the gain.
-extra: {model: "meta-models/Muse-Glimmer-30B", reference_row: "muse-glimmer-30b-offline-grpo-fsdp2", second_row: "qwen3-4b-offline-grpo-1gpu", second_row_model: "Qwen/Qwen3-4B-Instruct-2507"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+# for the gain. side_rows names the four kit CPU rows the notes declare as side rows (modularity, not the gain).
+extra: {model: "meta-models/Muse-Glimmer-30B", reference_row: "muse-glimmer-30b-offline-grpo-fsdp2", second_row: "qwen3-4b-offline-grpo-1gpu", second_row_model: "Qwen/Qwen3-4B-Instruct-2507", side_rows: "muse-glimmer-30b-tokenization-cpu16, muse-glimmer-30b-data-processing-cpu16, muse-spark-open-tokenization-cpu16, muse-spark-open-data-processing-cpu16"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
