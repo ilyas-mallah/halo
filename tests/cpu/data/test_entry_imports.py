@@ -21,7 +21,7 @@ _PROBE = (
     "import sys\n"
     "import scripts.training.grpo.offline\n"
     f"watched = {_GENERATION_STACK!r}\n"
-    "print(' '.join(name for name in watched if name in sys.modules))\n"
+    "print('imported:', *(name for name in watched if name in sys.modules))\n"
 )
 
 
@@ -34,7 +34,9 @@ def _run_probe(code: str) -> subprocess.CompletedProcess:
 def test_the_entry_imports_no_part_of_the_generation_stack():
     out = _run_probe(_PROBE)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.split() == [], f"the entry imported {out.stdout.split()}"
+    lines = [line for line in out.stdout.splitlines() if line.startswith("imported:")]  # a library may print too
+    assert len(lines) == 1, out.stdout
+    assert lines[0].split()[1:] == [], f"the entry imported {lines[0].split()[1:]}"
 
 
 def test_the_generation_callback_is_importable_where_the_run_builds_it():

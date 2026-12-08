@@ -171,10 +171,10 @@ notes: >-          # free form: anything else the judges should know
   measured head with the optimizer step put back; the final block has not run), and the CPU rows below.
 
   What the head holds over the competition tip b33183caa, counted halo/ and scripts/ lines (manifest, writeup and tests not
-  counted; D, git diff --numstat b33183caa HEAD -- halo scripts): +6,913 / -172, net 6,741, of which the shared
+  counted; D, git diff --numstat b33183caa HEAD -- halo scripts): +6,915 / -173, net 6,742, of which the shared
   data stack in halo/data 5,236 (kit rows 18.0x and 17.95x below), the attention levers 619 (windowed sliding flash,
   FFPA dispatch and install fallback, shape gate, chunked exact global backward), expert placement with its MoE
-  plumbing 581 (built and CPU-tested, off), the SMPO trainer levers and glue 223, other 82. Levers cut from the head
+  plumbing 581 (built and CPU-tested, off), the SMPO trainer levers and glue 223, other 83. Levers cut from the head
   for no gain shown: 1,678 counted lines after the line census and 760 before it.
 
   Extra rows on the compiled data stack, the kit's own `compare.py run` of each CPU row against b33183caa, 3 repeats a side (judge simulation of the

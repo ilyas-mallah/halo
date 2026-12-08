@@ -3,7 +3,6 @@
 
 from functools import partial
 
-from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
@@ -184,6 +183,8 @@ def main():
         args,
         offline_grpo_config,
     )
+
+    from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415
 
     callbacks = configure_balancing_and_build_callbacks(
         args,
