@@ -85,7 +85,7 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - Baseten: Baseten Model APIs drove coding agents on two days; no GPU work ran there.
 - Lovable: the entry page.
 
-## 8. Third-party materials
+## 8. What the row calls
 
 - FlashAttention-4 varlen attention (the base image's own kernel, unchanged): the packed forward calls it.
 - Liger Kernel 0.8.4 (LinkedIn, BSD 2 Clause): the fused linear cross entropy of the SFT row's loss.
