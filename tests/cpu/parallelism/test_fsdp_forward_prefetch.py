@@ -5,6 +5,7 @@ schedules nothing. The switch is off unless asked for, and only the offline GRPO
 
 import ast
 import inspect
+import os
 import textwrap
 
 import pytest
@@ -14,6 +15,7 @@ import torch.nn as nn
 import scripts.training.grpo.offline as offline_grpo_script
 from halo.distributed import fsdp
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
+from halo.env import env_default
 
 
 class _Layer(nn.Module):
@@ -90,6 +92,23 @@ def test_an_explicit_zero_turns_the_schedule_off(monkeypatch):
     assert _wrap(_Model(6)) == {index: [] for index in range(6)}
 
 
+def test_the_script_default_is_set_when_unset_and_the_schedule_follows():
+    env_default("HALO_FSDP_FORWARD_PREFETCH", "1")
+
+    assert os.environ["HALO_FSDP_FORWARD_PREFETCH"] == "1"
+    assert [index for index, targets in _wrap(_Model(7)).items() if targets] == [0, 2, 4]
+
+
+@pytest.mark.parametrize("preset", ["0", "false", ""])
+def test_the_script_default_leaves_a_preset_value_as_it_is(monkeypatch, preset):
+    monkeypatch.setenv("HALO_FSDP_FORWARD_PREFETCH", preset)
+
+    env_default("HALO_FSDP_FORWARD_PREFETCH", "1")
+
+    assert os.environ["HALO_FSDP_FORWARD_PREFETCH"] == preset
+    assert _wrap(_Model(6)) == {index: [] for index in range(6)}
+
+
 def test_the_offline_grpo_script_turns_the_schedule_on_before_the_wrap():
     """The step the overlap was measured on, and the only one: ``main`` sets the variable before the model load, which
     is where ``apply_fsdp2_per_layer`` reads it, and ``setdefault`` leaves an explicit ``=0`` on the command line."""
@@ -98,7 +117,7 @@ def test_the_offline_grpo_script_turns_the_schedule_on_before_the_wrap():
     switches = [
         index
         for index, statement in enumerate(main.body)
-        if ast.unparse(statement) == "os.environ.setdefault('HALO_FSDP_FORWARD_PREFETCH', '1')"
+        if ast.unparse(statement) == "env_default('HALO_FSDP_FORWARD_PREFETCH', '1')"
     ]
     model_load = next(
         index for index, statement in enumerate(main.body) if "load_model_and_tokenizer(" in ast.unparse(statement)

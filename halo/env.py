@@ -161,6 +161,12 @@ def env_pinned(name: str, value: str) -> Iterator[None]:
             os.environ[name] = previous
 
 
+def env_default(name: str, value: str) -> None:
+    """Sets ``name`` to ``value`` unless the process already holds it, an exported-empty value included, so a setting
+    the run made always wins. Call before the first read of ``name``."""
+    os.environ.setdefault(name, value)
+
+
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.
 HALO_DATA_ROOT = env_str("HALO_DATA_ROOT") or os.path.join(os.path.expanduser("~"), ".cache", "halo")
 

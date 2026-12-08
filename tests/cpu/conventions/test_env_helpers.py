@@ -5,7 +5,16 @@ import os
 import pytest
 
 import halo.env as env_mod
-from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_positive_float, env_positive_int, env_str
+from halo.env import (
+    env_default,
+    env_flag,
+    env_float,
+    env_int,
+    env_non_negative_int,
+    env_positive_float,
+    env_positive_int,
+    env_str,
+)
 from tests.common.repo import probe_findings
 
 _THREADS_MARKER = "TORCH_THREADS:"
@@ -136,6 +145,15 @@ def test_env_str_present_absent_and_empty():
     assert env_str("HALO_TEST_A", "fallback") == ""
     os.environ["HALO_TEST_A"] = "value"
     assert env_str("HALO_TEST_A", "fallback") == "value"
+
+
+def test_env_default_sets_an_absent_name_and_keeps_any_value_already_there():
+    env_default("HALO_TEST_A", "1")
+    assert os.environ["HALO_TEST_A"] == "1"
+    for held in ("0", "off", ""):
+        os.environ["HALO_TEST_A"] = held
+        env_default("HALO_TEST_A", "1")
+        assert os.environ["HALO_TEST_A"] == held
 
 
 def test_env_str_nested_fallback_chain():

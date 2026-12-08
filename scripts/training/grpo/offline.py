@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
-import os
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -33,7 +32,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.env import env_flag
+from halo.env import env_default, env_flag
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
@@ -87,7 +86,7 @@ def _load_kl_reference(
 
 
 def main():
-    os.environ.setdefault("HALO_FSDP_FORWARD_PREFETCH", "1")
+    env_default("HALO_FSDP_FORWARD_PREFETCH", "1")
     args, offline_grpo_config, model_config, dist_args = parse_script_args(
         OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments
     )
