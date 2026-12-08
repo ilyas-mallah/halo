@@ -241,9 +241,9 @@ notes: >-     # free form: anything else the judges should know
   -0.115518, peak allocated 206.20 against 240.77 GiB. With HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131
   (7.35x), so the native norm is worth 1.083x there. loss_mean (mean of steps 2 to 100) sits -0.000493 from the base's
   -0.152480, 65 percent of the floor of 0.000762, one launch each; the kit needs 3 launches a side, so that check has no
-  kit verdict, and P(pass) at 3 launches a side is about 0.95, an estimate by the kit's formula. r11's step path is this
+  kit verdict, and P(pass) at 3 launches a side is estimated at 0.93 to 0.98 by the kit's formula. r11's step path is this
   head's except for three pieces this head cut as inert (estimated at 7 ms or less of r11's 547 ms step) and the start-up
-  cuts act before step 1, so this head's own pair is TODO, as is the 3 repeat block that gives the result block.
+  cuts act before step 1, so this head's own pair has not been run and no 3 repeat kit block exists for it: the result block is the entry commit's pair.
   The Nebius node was plain AI Cloud GPU compute, not Token Factory: 61 minutes, $12.27, FP8 download and bf16
   conversion included.
   The data stack (the compiled Tekken byte-pair encoder core with its committed prebuilt library and loud rebuild, the
@@ -252,7 +252,7 @@ notes: >-     # free form: anything else the judges should know
   side rows; the main row stays mistral-small-4-offline-grpo-ep8, and its launch does not call the encoder. The CPU
   numbers on record, 27.2x tokenization (27.362 to 1.005 s) and 21.1x data processing (29.280 to 1.386 s), are container
   reads of an earlier build of the stack (5 repeats a side on one host, not kit pairs), not of this head; this head's
-  own CPU row reads: TODO.
+  own CPU row reads have not been taken.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. This head never ran on a GPU: its nearest read is one launch each of
   the earlier head r11 on one Nebius node (7.96x, notes), not a 3 repeat kit block, and the section 3 numbers are the

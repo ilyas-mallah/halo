@@ -36,7 +36,7 @@ The branch also ships a data stack as extras for the tokenization and data-proce
 library that does not load is rebuilt in the run and says so on stderr), a native packer, a native Parquet decoder and a
 slice of the map cache key. The offline row's launch does not call the encoder (it tokenizes with the Hugging Face
 tokenizer), so none of this is in the main row's number. The CPU numbers on record, 27.2x tokenization and 21.1x data
-processing, are container reads of an earlier build of the stack, not kit pairs and not of this head (this head's own: TODO).
+processing, are container reads of an earlier build of the stack, not kit pairs and not of this head (this head's own reads have not been taken).
 Three of five start-up cuts of the launch are in: the eval split and the generation pass dropped for a run that never
 evaluates, the generation callback imported where it is built, and the default map worker count fitted to the rows (8 on
 this row). The prepared-data read-back and the prompt fold are not in. They act before step 1 and the judged window is
@@ -53,9 +53,9 @@ The head's own read is one launch each on one Nebius 8x B300 node (2026-12-07, k
 Linux worktrees, same data and batch digests), on the earlier head r11: 1.8391 against 14.6368 samples/s/GPU,
 7.96x, step 0.547 s, peak allocated 206.20 against 240.77 GiB, step 1 loss -0.115095 against -0.115518. With
 `HALO_MISTRAL_NATIVE_RMSNORM=0` the same head reads 13.5131 (7.35x). `loss_mean` sits -0.000493 from the base's, 65
-percent of its 0.000762 floor; P(pass) is about 0.95 at 3 launches a side, an estimate. r11 carries three step-path
+percent of its 0.000762 floor; P(pass) is estimated at 0.93 to 0.98 at 3 launches a side. r11 carries three step-path
 pieces this head cut as inert (an estimated 7 ms or less of its 547 ms step) and none of the three start-up cuts, which
-act before step 1, so this head's own pair is TODO, as is the 3 repeat block that replaces this section before the cutoff.
+act before step 1, so this head's own pair has not been run and no 3 repeat kit block exists for it; the result block above is the entry commit's pair.
 
 - seq 6k, batch 8: 1.55 to 8.23 samples/s/GPU
 
