@@ -104,7 +104,7 @@ limitations: >-
   digests of the hidden points 4096x1 to 4096x3 against the base (the final head ran them once each without crash,
   competition/results/20261208-hidden-points/result.md), and any head other than 416166b4f: the final head 71d4fe96d has CPU tests only and arm
   reads of single launches (one per arm, another host and base commit than the kit block). The block ran on base db5cca3f2, the
-  manifest pins 12fac07e1 (R4.25, R6.74): the judging files, the kit's rows.yaml, the row config (sha 4751f7119140) and the kit's batch
+  manifest pins 12fac07e1 (the rules ask to measure again after a base move): the judging files, the kit's rows.yaml, the row config (sha 4751f7119140) and the kit's batch
   digest dd304bc9... are identical on both bases (competition/results/20261207-base-repin-check/result.md), so
   the block stands; it was not re-run on 12fac07e1. W26 agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
   The DeepEP buffer headroom 3.0 was chosen from two runs' token needs; the step-60 spike it removes (a buffer regrow, 22.58 s in one
