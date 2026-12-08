@@ -137,18 +137,14 @@ def _sft_entry_in_argv() -> bool:
 
 def mistral4_rms_norm_kernel() -> _RmsNormKernel:
     """The norm kernel of the Mistral 4 spec: torch's fused ``F.rms_norm`` (``native``) under the same llama casting
-    mode, on by default on the final step time head, and Liger's Triton kernel where ``HALO_MISTRAL_NATIVE_RMSNORM=0``.
-    On by default because B300 job 20261205-135656-mistral-b300-job2-b300 measured it on the r4 head, one launch a side,
-    at a median step of 0.6171 s against 0.7194 s (1.166x): the Triton launch costs the main thread 456 us a call where
-    the native norm costs an aten launch. It is not bit equal to Liger's path: it shifts the step 1 forward (a few
-    activations one ulp apart reroute top 4 of 128 experts) and with it the step 1 loss, +0.0008 there with the grad
-    norm 2.2778 against 2.8662, so a run on it needs its own loss band check. The two agree to bf16 rounding, not to
-    the bit: Liger and torch reduce the fp32 sum of squares and take the reciprocal root in their own order, so a few
-    activations land one bf16 ulp apart. Off by default on the SFT trainer and on for the offline GRPO path: the
-    benchmark's ``recording.py`` imports this module before the entry's first line, so the SFT entry's path riding
-    ``sys.argv`` marks the process, and that row's loss checks are the base's, so its forward must stay Liger and bit
-    identical; an explicit value still wins. Read once, when this module imports; torch without ``F.rms_norm`` keeps
-    Liger and says so."""
+    mode, or Liger's Triton kernel (``HALO_MISTRAL_NATIVE_RMSNORM=0``). Native is the default on the offline GRPO path
+    because the Triton launch costs the main thread a host launch per call where the native norm costs an aten launch.
+    It is not bit equal to Liger's path: the two reduce the fp32 sum of squares and take the reciprocal root in their
+    own order, so a few activations land one bf16 ulp apart, which can reroute a top 4 expert choice and shifts the step
+    1 loss, so a run on it needs its own loss check. It is off by default on the SFT trainer, whose loss checks are the
+    base's and whose forward must stay Liger and bit identical: the benchmark's ``recording.py`` imports this module
+    before the entry's first line, so the SFT entry's path riding ``sys.argv`` marks the process. An explicit value
+    still wins. Read once, when this module imports; torch without ``F.rms_norm`` keeps Liger and says so."""
     if not env_flag(MISTRAL4_NATIVE_RMSNORM_ENV, default=not _sft_entry_in_argv()):
         return "liger"
     if not hasattr(functional, "rms_norm"):
