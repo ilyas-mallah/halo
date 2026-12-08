@@ -163,9 +163,9 @@ def test_the_regroup_is_built_only_from_two_pairs_a_rank(pairs, applies):
 
 
 def _logged_step(tokens: int = 2734) -> StepMemory:
-    """A step measured at ``tokens`` (2,734 in the kit's logged one) in the shape of the kit's logged step (final1 ctl:
-    24.41 GiB static, 36.85 GiB fully checkpointed peak at 2,734 tokens, 52 layers whose recompute holds 1 to 3 GiB at
-    10,849 tokens), its activations scaled to ``tokens``."""
+    """A step measured at ``tokens`` (2,734 in the kit's logged one) in the shape of the kit's logged step
+    (a control run: 24.41 GiB static, 36.85 GiB fully checkpointed peak at 2,734 tokens, 52 layers whose recompute
+    holds 1 to 3 GiB at 10,849 tokens), its activations scaled to ``tokens``."""
     gib = 2**30
     recompute = [int((1.9 + 0.02 * (i % 7)) * gib * tokens / 10_849) for i in range(52)]
     peak = int((24.41 + (36.85 - 24.41) * tokens / 2734) * gib)

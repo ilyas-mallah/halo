@@ -179,8 +179,9 @@ def test_the_headroom_is_one_of_the_rank_uniform_settings(unset_headroom, monkey
     assert rank_uniform_settings()["HALO_DEEPEP_ARENA_HEADROOM"] == 3.0
 
 
-# Per-forward capacities of the final1 arms on the Nemotron-H 4096 x 4 row: the first dispatch of each arm and the
-# grows its log shows (balance 6912 -> 11520 at step 59, control 10752 -> 16640 at step 91), as the capacity needed.
+# Per-forward capacities of two logged runs of the Nemotron-H 4096 x 4 row, with and without rank balance: the first
+# dispatch of each run and the grows its log shows (balance 6912 -> 11520 at step 59, control 10752 -> 16640 at step
+# 91), as the capacity needed.
 BALANCE_NEEDS = (4608, 5632, 7680)
 CONTROL_NEEDS = (7168, 9216, 11008)
 
