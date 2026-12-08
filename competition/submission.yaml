@@ -111,7 +111,7 @@ partner:
 # 7. Which submission is judged, and the rest
 final_review: false # true only in the final commit, with both files complete and the writeup public
 trajectories: []
-builds_on: [] # nothing of anyone else's published work is reused
+builds_on: ["Liger-Kernel (LinkedIn, BSD-2-Clause): halo/kernels/bf16_cross_entropy.py is forked from its cross-entropy kernel, and the RMSNorm backward and the fused add and RMSNorm kernels follow its arithmetic"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""
 artifacts:
   - "competition/results/final-5-repeats-498db41b/result.json"
