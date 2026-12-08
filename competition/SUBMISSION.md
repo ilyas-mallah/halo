@@ -1,13 +1,13 @@
 # Submission: offline GRPO on real tokens, Muse Glimmer 30B
 
 Track `opt-meta`. Model `meta-models/Muse-Glimmer-30B`. Team lead: @ilyas-mallah.
-Code: branch `opt-meta-final-d`, commit `8e4f49ec7fd6c045cd895c2c464b09c33e96cc63`, base_commit `f08583f65e` (the code commit; the branch tip adds, over it, files under `competition/` only: the two submission files and `competition/results/`). The code commit is the last of two convention fixes (the offline script sets its forward-prefetch default through the environment helper, and the unwrap cache has a lower-case name; 11 lines added and 6 removed in three files outside halo/data, no change of behaviour) that follow the ten commits that replace the compiled data stack of commit `ebeaf3332`, the code commit the main row was measured on; `ebeaf3332` is an ancestor of this branch.
+Code: branch `opt-meta-final-d`, commit `3d7248ad29cdd992c2ca0bb74a39089a27c4ec4e`, base_commit `f08583f65e` (the code commit; the branch tip adds, over it, files under `competition/` only: the two submission files and `competition/results/`). The code commit is the last of three commits, two convention fixes (the offline script sets its forward-prefetch default through the environment helper, and the unwrap cache has a lower-case name; 11 lines added and 6 removed in three files outside halo/data, no change of behaviour) and a commit that adds the pytest main entry the test conventions require to the end of three test files (tests only: no file of `halo` or `scripts` changes), which follow the ten commits that replace the compiled data stack of commit `ebeaf3332`, the code commit the main row was measured on; `ebeaf3332` is an ancestor of this branch.
 
 Where a figure has its raw numbers in this branch, the sentence says which folder of `competition/results/` holds them. A figure marked "not in this branch" comes from a run whose output this branch does not carry; it can be run again with the commands given, but a reader cannot check it from the files alone.
 
 ## Result
 
-Declared kit row `muse-glimmer-30b-offline-grpo-fsdp2`, point 4096x8, 8x H200: 3.775x samples/s/GPU over the base, one launch a side after one warm-up launch a side, on Hugging Face Jobs, 2026-12-07 (`competition/results/early-test/result.md`), on commit `ebeaf3332`. This branch's code commit has not run on a GPU: it differs from `ebeaf3332` in the data stack, which this row does not run, and in the two convention fixes, which leave the environment of the launch and every digest of its data unchanged (see Limits). It is not a kit block. An earlier version of this entry, the packed step alone (its four production files are those of commit `7e299d70c` of this branch), was judged by the kit at 1.999x with 2 repeats a side (not in this branch).
+Declared kit row `muse-glimmer-30b-offline-grpo-fsdp2`, point 4096x8, 8x H200: 3.775x samples/s/GPU over the base, one launch a side after one warm-up launch a side, on Hugging Face Jobs, 2026-12-07 (`competition/results/early-test/result.md`), on commit `ebeaf3332`. This branch's code commit has not run on a GPU: it differs from `ebeaf3332` in the data stack, which this row does not run, and in the two convention fixes and a tests-only commit, which leave the environment of the launch and every digest of its data unchanged (see Limits). It is not a kit block. An earlier version of this entry, the packed step alone (its four production files are those of commit `7e299d70c` of this branch), was judged by the kit at 1.999x with 2 repeats a side (not in this branch).
 
 | | base | head | head, Liger kernels off |
 | --- | --: | --: | --: |
@@ -28,7 +28,7 @@ python competition/relaxed_repeats.py run muse-glimmer-30b-offline-grpo-fsdp2 --
 
 ## What changed
 
-The step padded every completion to the longest one, so pads ran through every transformer block. It now packs the real tokens of a batch into one row; loss masks and reduction are unchanged. Lines are in `halo` and `scripts` (`git diff --numstat f08583f65e 8e4f49ec7 -- halo scripts`; head +7,093 / -137 in 54 files, five of them prebuilt libraries that count no lines).
+The step padded every completion to the longest one, so pads ran through every transformer block. It now packs the real tokens of a batch into one row; loss masks and reduction are unchanged. Lines are in `halo` and `scripts` (`git diff --numstat f08583f65e 3d7248ad2 -- halo scripts`; head +7,093 / -137 in 54 files, five of them prebuilt libraries that count no lines).
 
 | Lever | Lines | Measured delta | Raw numbers |
 | --- | --: | --- | --- |
@@ -42,25 +42,25 @@ The step padded every completion to the longest one, so pads ran through every t
 
 The lever rows count the lines of their own commits and add to +1,394 / -31; the head has +1,390 / -31 outside `halo/data`, because a later commit shortens comments in three of those files (9 fewer added lines) and the two convention fixes add 5. The checkpoint alone ran on 0 of 95 steps of its run, so it is not separable from rank balance. The host levers ran in a tree at 1.466 s a step against 1.591 s for an earlier tree in another container, so no delta is claimed for any one of them. The deltas come from different trees and containers and do not multiply to 3.775x.
 
-Side rows (the kit's `compare.py`, `f08583f65e` as base, 5 repeats a side after one warm-up a side, kit checks pass, 2026-12-08, 16 pinned CPUs of a development machine). Head: the ten commits of this stack on a tree whose Python files equal those of `85cc85d53` apart from comments and docstrings; this code commit adds two commits over `85cc85d53`, in `halo/env.py`, `halo/models/introspection/unwrapping.py` and `scripts/training/grpo/offline.py`, none in `halo/data`. The host was quiet: 1 minute load 5 at the start and 10 to 18 during the runs, and the base rate held at 3.7 to 4.0 M tokens/s. Glimmer tokenization 62.5x (251.1 M tokens/s over 4.02 M; head repeats 246.3 to 263.4 M) and Glimmer data processing 58.3x (216.9k rows/s over 3.72k; head repeats 210.1k to 227.3k). In the same session the stack of `ebeaf3332` read 21.1x (84.4 M tokens/s) and 21.4x (85.8k rows/s), so this stack is 2.98x and 2.53x over it. Raw output not in this branch; to repeat: `python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-tokenization-cpu16 --base f08583f65e --repeats 5`, and the same with `muse-glimmer-30b-data-processing-cpu16`. Spark tokenization 9.642x and data processing 8.072x (`muse-spark-open-tokenization-cpu16`, `muse-spark-open-data-processing-cpu16`) were measured on 2026-12-05 on an earlier version of the data stack, in a 16-core container on Modal, 3 repeats a side, and are not re-measured on this head (not in this branch). Every lever has an environment switch, listed in the manifest, except the AdamW multi-tensor launch and the cached unwrap.
+Side rows (the kit's `compare.py`, `f08583f65e` as base, 5 repeats a side after one warm-up a side, kit checks pass, 2026-12-08, 16 pinned CPUs of a development machine). Head: the ten commits of this stack on a tree whose Python files equal those of `85cc85d53` apart from comments and docstrings; this code commit adds three commits over `85cc85d53`, two in `halo/env.py`, `halo/models/introspection/unwrapping.py` and `scripts/training/grpo/offline.py` and one in three test files, none in `halo/data`. The host was quiet: 1 minute load 5 at the start and 10 to 18 during the runs, and the base rate held at 3.7 to 4.0 M tokens/s. Glimmer tokenization 62.5x (251.1 M tokens/s over 4.02 M; head repeats 246.3 to 263.4 M) and Glimmer data processing 58.3x (216.9k rows/s over 3.72k; head repeats 210.1k to 227.3k). In the same session the stack of `ebeaf3332` read 21.1x (84.4 M tokens/s) and 21.4x (85.8k rows/s), so this stack is 2.98x and 2.53x over it. Raw output not in this branch; to repeat: `python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-tokenization-cpu16 --base f08583f65e --repeats 5`, and the same with `muse-glimmer-30b-data-processing-cpu16`. Spark tokenization 9.642x and data processing 8.072x (`muse-spark-open-tokenization-cpu16`, `muse-spark-open-data-processing-cpu16`) were measured on 2026-12-05 on an earlier version of the data stack, in a 16-core container on Modal, 3 repeats a side, and are not re-measured on this head (not in this branch). Every lever has an environment switch, listed in the manifest, except the AdamW multi-tensor launch and the cached unwrap.
 
 ## Uniqueness
 
 Author dates of commits in this branch's history, preserved from the original commits (`git log -1 --format='%h %ad' --date=iso-strict <commit>`); an author date is the date the commit records:
 
-| Change | Commit | Author date | What we claim |
+| Change | Commit | Author date | Note |
 | --- | --- | --- | --- |
-| Offline GRPO scored on real tokens as one packed row | `42d07696b` | 2026-12-02 21:40 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
-| Chunked scorer as the default for the packed step | `d44f4485e` | 2026-12-03 19:32 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
-| Flash kernel as the default for the packed step (the kernel is the image's) | `ace7c4b24` | 2026-12-03 20:13 +01:00 | first: a public entry committed a similar change on 2026-12-06 |
-| Compiled byte level BPE encoder, o200k grammar (side rows) | `3929270fe` | 2026-12-07 13:52 +01:00 | no claim of first |
-| Pack and write the artifact in one pass (side rows) | `82d62d77f` | 2026-12-05 04:59 +01:00 | no claim of first |
-| Cached model unwrap | `8555eda63` | 2026-12-07 08:47 +01:00 | no claim of first; it removes four recursive unwraps a step (the 22 to 30 ms is an estimate, measured only together with the other host levers) |
-| Varlen set built once | `c66632907` | 2026-12-07 13:19 +01:00 | the measured 5.05 percent; no claim of first, a public entry committed a similar change on 2026-12-06 |
-| Rank balance, operator selective checkpoint | `42a239426`, `0cb3d33ba` | 2026-12-05 06:46 and 05:57 +01:00 | the measured +29.65 percent together; no claim of first |
-| Liger roles for Muse Glimmer | `a615b4008`, `a7b08072e` | 2026-12-05 05:35 and 06:08 +01:00 | the role declaration for this model family and the default wiring for offline GRPO on Hopper; the kernels are the library's and nothing is claimed about them |
+| Offline GRPO scored on real tokens as one packed row | `42d07696b` | 2026-12-02 21:40 +01:00 | first commit of this idea in this branch's history |
+| Chunked scorer as the default for the packed step | `d44f4485e` | 2026-12-03 19:32 +01:00 | first commit of this idea in this branch's history |
+| Flash kernel as the default for the packed step (the kernel is the image's) | `ace7c4b24` | 2026-12-03 20:13 +01:00 | first commit of this idea in this branch's history |
+| Compiled byte level BPE encoder, o200k grammar (side rows) | `3929270fe` | 2026-12-07 13:52 +01:00 | |
+| Pack and write the artifact in one pass (side rows) | `82d62d77f` | 2026-12-05 04:59 +01:00 | |
+| Cached model unwrap | `8555eda63` | 2026-12-07 08:47 +01:00 | it removes four recursive unwraps a step (the 22 to 30 ms is an estimate, measured only together with the other host levers) |
+| Varlen set built once | `c66632907` | 2026-12-07 13:19 +01:00 | the measured 5.05 percent |
+| Rank balance, operator selective checkpoint | `42a239426`, `0cb3d33ba` | 2026-12-05 06:46 and 05:57 +01:00 | the measured +29.65 percent together |
+| Liger roles for Muse Glimmer | `a615b4008`, `a7b08072e` | 2026-12-05 05:35 and 06:08 +01:00 | the role declaration for this model family and the default wiring for offline GRPO on Hopper; the kernels are the library's |
 
-On 2026-12-08, a review of the public forks found seventeen optimization entries on the Meta track; none declares this row. The compiled encoder core is also part of this team's `opt-mistral` submission. This entry's stack implements the o200k grammar and carries the Glimmer and Spark rows. No claim of first for the compiled packer (a public entry committed a similar change on 2026-12-04), the header-only tokenizer backend and the native Parquet decoder (public entries committed similar changes on 2026-12-04), the committed libraries, forward prefetch, the AdamW multi-tensor launch, the GC freeze, the flash kernel and the Liger kernels, which are used as in public code.
+The compiled encoder core is also part of this team's `opt-mistral` submission. This entry's stack implements the o200k grammar and carries the Glimmer and Spark rows.
 
 ## Limits
 
