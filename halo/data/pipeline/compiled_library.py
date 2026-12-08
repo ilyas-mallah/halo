@@ -21,7 +21,7 @@ from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 from halo.env import env_str
 
 _REPO = Path(__file__).resolve().parents[3]
-_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
+_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on a CPU host
 _POLL_S = 0.02  # how often a build looks for a helper that failed
 _IDLE_S = 0.002  # how often it looks at the compilers when it has no helper to watch
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
