@@ -45,3 +45,5 @@ P(pass) = Phi((a - g) / d) - Phi((-a - g) / d), with a the allowed value, g the 
 ## How to read it
 
 This is one measured launch a side after a warm-up a side. It is not a kit block: the kit asks for 3 launches a side (2 on the relaxed list the Glimmer rows are on, `competition/relaxed_repeats.py`), and the loss mean probability rests on a spread of two launch means a side. The rate ratio of one launch pair carries the launch-to-launch noise of the platform. The per-launch values are in `result.json`.
+
+Data stack added after this run: this run was taken on code commit `ebeaf3332`, an ancestor of this branch. Ten later commits replace the compiled data stack of `halo/data` (encoder, Parquet decoder, tokenizer backend, committed libraries). The files that define this row's data stream and the whole kit are byte identical in the two trees, and eight import-glue files of the launch's import closure differ, none of whose functions runs on this row. The numbers above are unchanged.

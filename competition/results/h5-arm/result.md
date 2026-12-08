@@ -25,3 +25,5 @@ Date: 2026-12-07. Platform: Hugging Face Jobs, one node of 8x NVIDIA H200.
 ## How to read it
 
 One launch with the change on and two with it off, in one container. It is a measured delta of one change, not a kit block and not a speedup of the entry. The result is in `result.json`.
+
+Data stack of the head, after this run: this run was taken on a tree without the compiled data stack, as said above. The code commit of this branch carries the compiled data stack of `halo/data` in the form of ten commits on top of `ebeaf3332`. The files that define this row's data stream and the whole kit are the same in `ebeaf3332` and in this branch's code commit, and eight import-glue files of the launch's import closure differ, none of whose functions runs on this row. The numbers above are unchanged.
