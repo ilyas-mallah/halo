@@ -1,0 +1,73 @@
+{
+  "what": "Crash and out-of-memory check of the head at two hidden-shape candidates, one launch each, 15 steps. Not a kit run and not a ratio.",
+  "date_utc": "2026-12-08",
+  "platform": "Hugging Face Jobs",
+  "gpu": "8x NVIDIA H200, one node",
+  "row": "muse-glimmer-30b-offline-grpo-fsdp2",
+  "steps": 15,
+  "window_steps": "6 to 15 (10 steps)",
+  "row_edit": "steps: 100 changed to steps: 15 in the checkout's scripts/benchmarks/reference/rows.yaml for this run only (a kit file edited, so not a judged run); nothing else changed",
+  "head_commit": "698dac4c4371d091f7117b39e2d2eb5c9bc8179e",
+  "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
+  "base_launches": 0,
+  "shapes": {
+    "4096x2": {
+      "status": "OK",
+      "rows_per_rank": 2,
+      "launch_order": 1,
+      "exit": 0,
+      "wall_s": 122.8,
+      "steps": 15,
+      "finite_losses": 15,
+      "median_step_s_steps_6_15": 1.2905,
+      "mean_step_s_steps_6_15": 1.2849,
+      "samples_per_s_per_gpu_steps_6_15": 1.5566,
+      "step1_loss": -0.066165,
+      "last_step_loss": -0.411972,
+      "grad_norm_0": 1.296875,
+      "batch_digest_sha256": "5a300fc5e9c8286b8e2db214c7c6ac0d18ab127ac21f2cac173e02f97d327b7c",
+      "peak_allocated_gib": 83.062,
+      "peak_reserved_gib": 98.695,
+      "time_to_first_step_s": 91.6,
+      "path_taken": "base path for the whole run: 2 rows per rank is below HALO_UNPADDED_MIN_ROWS=5 (the head's own warning in the run log)",
+      "note": "first launch of the container, no warm-up"
+    },
+    "4096x4": {
+      "status": "OK",
+      "rows_per_rank": 4,
+      "launch_order": 2,
+      "exit": 0,
+      "wall_s": 132.7,
+      "steps": 15,
+      "finite_losses": 15,
+      "median_step_s_steps_6_15": 2.3755,
+      "mean_step_s_steps_6_15": 2.3363,
+      "samples_per_s_per_gpu_steps_6_15": 1.7121,
+      "step1_loss": -0.109535,
+      "last_step_loss": -0.085911,
+      "grad_norm_0": 1.1953125,
+      "batch_digest_sha256": "cb7f8717237e287650d76262396676bd14fda8e7f3c7549d5b16e87bcc3a1e00",
+      "peak_allocated_gib": 86.98,
+      "peak_reserved_gib": 103.17,
+      "time_to_first_step_s": 85.4,
+      "path_taken": "base path for the whole run: 4 rows per rank is below HALO_UNPADDED_MIN_ROWS=5 (the head's own warning in the run log)"
+    }
+  },
+  "not_run": [
+    "4096x1 (a batch of one row has no pads; the gate runs the base path)",
+    "4096x3",
+    "4096x5 to 4096x7"
+  ],
+  "x8_reference": {
+    "point": "4096x8",
+    "peak_reserved_gib_head": 133.094,
+    "peak_allocated_gib_head": 117.111,
+    "source": "competition/results/early-test"
+  },
+  "checks": {
+    "every_launch_exit_0": true,
+    "finite_losses": true,
+    "all_abs_loss_below_1": true,
+    "peak_reserved_le_137_gib": true
+  }
+}

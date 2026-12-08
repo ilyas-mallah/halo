@@ -1,0 +1,201 @@
+{
+  "what": "One launch a side of the declared row on the head, after one warm-up launch a side. Not a kit block.",
+  "date_utc": "2026-12-07",
+  "platform": "Hugging Face Jobs",
+  "gpu": "8x NVIDIA H200 (143771 MiB each), one node",
+  "row": "muse-glimmer-30b-offline-grpo-fsdp2",
+  "point": "4096x8",
+  "steps": 100,
+  "window_steps": "6 to 100",
+  "model_revision": "meta-models/Muse-Glimmer-30B@1297fd7dfeac4598948a5d15886968435c81c2b7",
+  "head_commit": "698dac4c4371d091f7117b39e2d2eb5c9bc8179e",
+  "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
+  "kit_block": false,
+  "measured_launches_per_side": 1,
+  "launch_order": "L0 head warm-up, L1 base warm-up, L2 base, L3 head, L4 head with HALO_OFFLINE_GRPO_LIGER=0",
+  "launches": [
+    {
+      "launch": "L0",
+      "order": 1,
+      "side": "head",
+      "role": "warm-up (first launch, discarded for the rate)",
+      "env": {},
+      "commit": "698dac4c4371d091f7117b39e2d2eb5c9bc8179e",
+      "exit": 0,
+      "wall_s": 238.7,
+      "samples_per_s_per_gpu": 5.816,
+      "median_step_s_steps_6_100": 1.374,
+      "mean_step_s_steps_6_100": 1.3755,
+      "step1_loss": -0.127375,
+      "grad_norm_0": 1.4375,
+      "batch_digest_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d",
+      "finite_loss_all_steps": true,
+      "peak_allocated_gib": 117.111,
+      "peak_reserved_gib": 133.094,
+      "loss_mean_steps_2_100": -0.148028
+    },
+    {
+      "launch": "L1",
+      "order": 2,
+      "side": "base",
+      "role": "warm-up (discarded for the rate)",
+      "env": {},
+      "commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
+      "exit": 0,
+      "wall_s": 642.7,
+      "samples_per_s_per_gpu": 1.5427,
+      "median_step_s_steps_6_100": 5.1291,
+      "mean_step_s_steps_6_100": 5.1858,
+      "step1_loss": -0.127336,
+      "grad_norm_0": 1.3281,
+      "batch_digest_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d",
+      "finite_loss_all_steps": true,
+      "peak_allocated_gib": 94.826,
+      "peak_reserved_gib": 112.396,
+      "loss_mean_steps_2_100": -0.151427
+    },
+    {
+      "launch": "L2",
+      "order": 3,
+      "side": "base",
+      "role": "measured",
+      "env": {},
+      "commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
+      "exit": 0,
+      "wall_s": 635.3,
+      "samples_per_s_per_gpu": 1.5403,
+      "median_step_s_steps_6_100": 5.1703,
+      "mean_step_s_steps_6_100": 5.1937,
+      "step1_loss": -0.127336,
+      "grad_norm_0": 1.3281,
+      "batch_digest_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d",
+      "finite_loss_all_steps": true,
+      "peak_allocated_gib": 94.826,
+      "peak_reserved_gib": 112.396,
+      "loss_mean_steps_2_100": -0.152898
+    },
+    {
+      "launch": "L3",
+      "order": 4,
+      "side": "head",
+      "role": "measured",
+      "env": {},
+      "commit": "698dac4c4371d091f7117b39e2d2eb5c9bc8179e",
+      "exit": 0,
+      "wall_s": 237.8,
+      "samples_per_s_per_gpu": 5.8153,
+      "median_step_s_steps_6_100": 1.3722,
+      "mean_step_s_steps_6_100": 1.3757,
+      "step1_loss": -0.127375,
+      "grad_norm_0": 1.4375,
+      "batch_digest_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d",
+      "finite_loss_all_steps": true,
+      "peak_allocated_gib": 117.111,
+      "peak_reserved_gib": 133.094,
+      "loss_mean_steps_2_100": -0.150406
+    },
+    {
+      "launch": "L4",
+      "order": 5,
+      "side": "head",
+      "role": "measured, Liger kernels off",
+      "env": {
+        "HALO_OFFLINE_GRPO_LIGER": "0"
+      },
+      "commit": "698dac4c4371d091f7117b39e2d2eb5c9bc8179e",
+      "exit": 0,
+      "wall_s": 263.8,
+      "samples_per_s_per_gpu": 4.7459,
+      "median_step_s_steps_6_100": 1.6929,
+      "mean_step_s_steps_6_100": 1.6857,
+      "step1_loss": -0.127398,
+      "grad_norm_0": 1.3828,
+      "batch_digest_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d",
+      "finite_loss_all_steps": true,
+      "peak_allocated_gib": 117.111,
+      "peak_reserved_gib": 133.582,
+      "loss_mean_steps_2_100": -0.151421
+    }
+  ],
+  "headline": {
+    "base_launch": "L2",
+    "head_launch": "L3",
+    "samples_per_s_per_gpu": {
+      "base": 1.5403,
+      "head": 5.8153,
+      "head_liger_off": 4.7459
+    },
+    "rate_ratio": {
+      "head": 3.775,
+      "head_liger_off": 3.081
+    },
+    "median_step_ratio": {
+      "head": 3.768,
+      "head_liger_off": 3.054
+    }
+  },
+  "checks": {
+    "batch_digest_equal_on_all_five_launches": true,
+    "batch_digest_prefix": "33efa298a818",
+    "step1_loss_inside_kit_band": true,
+    "step1_band": [
+      -0.128609,
+      -0.126062
+    ],
+    "step1_band_rule": "1 percent of the base step 1 loss (judging.py STEP1_LOSS_FLOOR 0.01)",
+    "finite_loss_every_step_every_launch": true,
+    "peak_reserved_gib_head_vs_base": [
+      133.094,
+      112.396
+    ],
+    "card_gib": 139.81,
+    "grad_norm_0": {
+      "base": 1.3281,
+      "head": 1.4375,
+      "head_liger_off": 1.3828,
+      "note": "not a kit check; the head's differs from the base's by 8.2 percent, the Liger-off head's by 4.1 percent"
+    }
+  },
+  "loss_mean": {
+    "formula": "scripts/benchmarks/reference/judging.py check_loss_mean: each launch's mean loss over steps 2 to the last; sides compared by the mean of their launch means; allowed = max(0.005 * |base mean|, k * s * sqrt(2 / n)), s = sqrt((var(base launch means) + var(head launch means)) / 2), k = 4.55 for n = 3 launches a side",
+    "inputs": {
+      "base_launch_means_L1_L2": [
+        -0.1514274,
+        -0.15289823
+      ],
+      "head_launch_means_L0_L3": [
+        -0.14802783,
+        -0.15040613
+      ],
+      "n_used_for_k_and_allowed": 3,
+      "note": "this test has 2 launches a side, so s comes from 2 launch means a side; k and the allowed band are those of 3 launches a side, as if the kit had run 3"
+    },
+    "base_mean": -0.152163,
+    "head_mean": -0.149217,
+    "s": 0.001398,
+    "k": 4.55,
+    "floor_0.005_times_abs_base_mean": 0.000761,
+    "k_s_sqrt_2_over_n": 0.005194,
+    "allowed": 0.005194,
+    "gap": 0.002946,
+    "margin_gap_over_allowed": 0.567,
+    "p_pass_formula": "Phi((a - g) / d) - Phi((-a - g) / d), a = allowed, g = gap, Phi the standard normal distribution function",
+    "p_pass_plug_in": {
+      "d": "s * sqrt(2 / n), the gap taken as exact",
+      "d_value": 0.001142,
+      "value": 0.976
+    },
+    "p_pass_predictive": {
+      "d": "s * sqrt(1 + 2 / n), the uncertainty of the measured gap added",
+      "d_value": 0.001805,
+      "value": 0.894
+    },
+    "liger_kernels_off_L4": {
+      "head_mean_L4": -0.151421,
+      "gap": 0.000742,
+      "margin_gap_over_allowed": 0.143,
+      "p_pass_plug_in": 0.99995,
+      "p_pass_predictive": 0.993
+    }
+  }
+}
