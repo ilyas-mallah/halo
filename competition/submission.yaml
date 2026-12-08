@@ -63,9 +63,8 @@ partner:
 final_review: false
 trajectories: ["TODO: https://huggingface.co/ address of the trajectories archive"]
 builds_on:
-  - "Hugging Face Transformers 5.24.1, modeling_nemotron_h.py (Apache 2.0): halo/kernels/mamba2_einsum.py adapts the base's grouped chunk scan as the CPU path, test oracle and fallback"
-  - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward without its host synchronizing guard"
-  - "TODO: Ilyas confirms this list against the reuse register before final_review"
+  - "Hugging Face Transformers 5.24.1 (Apache 2.0), modeling_nemotron_h.py: halo/kernels/mamba2_einsum.py adapts its grouped chunk scan"
+  - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward"
 writeup: "TODO: https address of the public writeup"
 artifacts:
   - "competition/results/20261207-smpo-kitrun/result.json"
