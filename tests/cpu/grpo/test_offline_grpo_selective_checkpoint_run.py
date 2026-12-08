@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The selective checkpoint engages in the offline GRPO run it was built for. The first Modal run of the stack (Glimmer
+"""The selective checkpoint engages in the offline GRPO run it was built for. The first recorded run (Glimmer
 30B, 4096x8, 8 H200) ran it on 0 of 95 steps: its gate asked a 0.84 reserved-to-allocated ratio of the stock step, 105.21
 reserved over 88.77 allocated GiB, to scale a budget the retained set (31.6 GiB at the first step's 4,934 tokens) could not
 fit under at any of the row's step widths. This runs the real trainer constructor and the real train loop on tiny
@@ -32,7 +32,7 @@ from tests.common.gloo import run_gloo_ranks
 from tests.common.offline_grpo import OFFLINE_WORDS, make_offline_tokenizer, offline_grpo_config
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
-# The widest rank's real backbone tokens at each of the 100 steps of the stack run's rows (``rank_batches`` of the row's
+# The widest rank's real backbone tokens at each of the 100 steps of the recorded rows (``rank_batches`` of the row's
 # 8 rows a rank in the collator's order, prompt plus completion tokens): step 1 is the 4,934 its log line states.
 RECORDED_WIDEST_RANK = (
     4934, 5571, 5278, 5593, 4760, 5313, 4444, 4280, 4795, 5181,
@@ -110,7 +110,7 @@ def _planner_budget() -> SelectiveCheckpointBudget:
 
 
 def test_the_first_run_refused_every_recorded_step_and_the_gate_now_runs_most_of_them(monkeypatch):
-    """The 95 measured steps of the stack run, from the widest-rank token counts the rows give and that run's allocator
+    """The 95 measured steps of the run, from the widest-rank token counts the rows give and that run's allocator
     numbers. The old budget is below the stock peak plus the retained set of even the narrowest step; the gate holds the
     same readings to the allocated bytes alone."""
     monkeypatch.setattr(budget_module, "rank_max", lambda values: list(values))

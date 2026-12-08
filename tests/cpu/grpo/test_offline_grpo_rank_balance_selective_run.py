@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""The selective checkpoint's gate on the rows the rank balance deals, on the stack run's own numbers. Two parts.
+"""The selective checkpoint's gate on the rows the rank balance deals, on the numbers of a recorded run. Two parts.
 
-The recorded series: the widest rank's real tokens at each of the 100 steps of the Modal stack run (the sampler's, from
+The recorded series: the widest rank's real tokens at each of the 100 steps of the recorded run (the sampler's, from
 ``test_offline_grpo_selective_checkpoint_run``) and the same steps after the deal of each step's 64 rows (``deal_order``
 over the row's rows of ``rank_balance_census.py``, 4,645 tokens at the widest step against 6,543), through the real
-budget with the stack run's allocator numbers: the dealt widest rank fits more steps.
+budget with that run's allocator numbers: the dealt widest rank fits more steps.
 
 The real run: ``OfflineGRPOTrainer.train()`` on tiny Glimmer in two gloo ranks over the same recorded rows (the first 96
 groups, lengths cut to an eighth and the budget's bytes a token multiplied by ten), once with the rank balance on and
@@ -210,7 +210,7 @@ def test_the_dealt_widest_rank_of_the_recorded_run_fits_more_steps(monkeypatch, 
 
 
 def test_the_default_card_share_is_the_measured_runs_and_takes_94_of_95_steps_on_the_dealt_rows(monkeypatch):
-    """The shipped default is the share the Modal run ran at: with the deal it takes 94 of the 95 measured steps."""
+    """The shipped default is the share the recorded run ran at: with the deal it takes 94 of the 95 measured steps."""
     monkeypatch.setattr(budget_module, "rank_max", lambda values: list(values))
     assert BUDGET_FRACTION == 0.88
     dealt = _fits_series(RECORDED_DEALT_WIDEST_RANK, BUDGET_FRACTION)

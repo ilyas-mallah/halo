@@ -2,7 +2,7 @@
 """The operator-level selective checkpoint with Muse Glimmer's Liger roles on. The roles replace the norms, the SwiGLU
 product and the rotary with fused kernels: Triton launches, which torch's dispatch modes (the checkpoint policy's among
 them) do not see, and custom autograd functions, whose saved tensors the checkpoint's hooks drop and the replay rebuilds.
-A pure-torch stand-in with the kernels' launch shape (its output allocated through torch, the arithmetic done with the
+A pure-torch stub with the kernels' launch shape (its output allocated through torch, the arithmetic done with the
 dispatch modes off, the same tensors saved for the backward) shows what that does to the saved set: nothing. The policy
 still keeps the matmul and attention outputs and nothing else, the budget's per token count is the same with the roles
 on, and the replay runs the roles' kernels again."""
@@ -129,7 +129,7 @@ def _kernel_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
 
 @pytest.fixture
 def roles_on(monkeypatch):
-    """The three Liger roles swapped into Glimmer's modeling module with launch stand-ins for the kernels, the names the
+    """The three Liger roles swapped into Glimmer's modeling module with launch stubs for the kernels, the names the
     applier rebinds restored at teardown."""
     module = importlib.import_module(MODELING)
     for name in (NORM, MLP, ROPE):

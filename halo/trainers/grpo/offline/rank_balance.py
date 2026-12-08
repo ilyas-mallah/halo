@@ -288,8 +288,8 @@ class OfflineRankBalanceMixin:
     def _dealt_backbone_tokens(self, inputs: dict) -> int | None:
         """COLLECTIVE when balancing runs. The real tokens this rank's backbone gets from ``inputs`` once
         :meth:`_rank_balanced` has dealt them, which is what the step's checkpoint choice must count (the sampler's rows
-        carry the heaviest rank's extra tokens, 6,543 against 4,645 at the row's worst step). ``None`` when the micro-batch keeps the sampler's rows
-        and its own count stands. The plan is a function of the row lengths, so it is the one ``compute_loss`` makes."""
+        carry the heaviest rank's extra tokens). ``None`` when the micro-batch keeps the sampler's rows and its own
+        count stands. The plan is a function of the row lengths, so it is the one ``compute_loss`` makes."""
         share = self._rank_balance_share(inputs, train_loop=True)
         if share is None or unbalanceable_keys(inputs):
             return None

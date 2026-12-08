@@ -18,7 +18,7 @@ from subprocess import DEVNULL, PIPE, Popen
 from halo.env import env_str
 
 _REPO = Path(__file__).resolve().parents[3]
-_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on dev
+_BUILD_S = 120  # a cold build takes 0.3 to 2.5 s on a CPU host
 _MANIFEST = "manifest.sha256"  # the published files and their digests, one "<sha256>  <name>" line each
 _groups: list[int] = []  # the compiler process groups a build in this process runs, so a stop ends them
 

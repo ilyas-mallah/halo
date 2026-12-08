@@ -21,15 +21,9 @@ UNPADDED_ENV = "HALO_UNPADDED_GRPO"
 MIN_SHARE_ENV = "HALO_UNPADDED_MIN_SHARE"
 DEFAULT_MIN_SHARE = 0.10
 # The fewest rows a rank steps on for the unpadded step to run. Below it the run takes the base's own path: padded rows,
-# the full-logits scorer, the padded default attention (what ``HALO_UNPADDED_GRPO=0`` gives). Measured on Qwen3-4B, one
-# H200, one launch a side (noise unknown): the unpadded step (the head) ran 0.84 to 0.89x of the base at batch 2 to 4 and
-# 1.97x at batch 8; against the padded arm (chunked scorer, FA3) the head lost at batch 2, 3 and 4 and won at batch 5
-# (1.062, a cold launch so a lower bound), 6 (1.23) and 7 (1.36); the plain path (padded, full logits, sdpa) beat both the
-# head and the arm at 128x2 and 512x4. So 5 is the first batch where the head is measured at least equal to the arm. The
-# plain path against the head at batch 5 to 7 is not measured, so 5 may still be low; raise it with that data. A bare
-# row count, not a cost model: the loss at batch 3 and 4 held at 512 and 2048 tokens alike, so a fixed cost per step,
-# not the token count, sets the break-even, and how a larger model's per token cost moves it is not measured (no model
-# term is built).
+# the full-logits scorer, the padded default attention (what ``HALO_UNPADDED_GRPO=0`` gives). On Qwen3-4B the unpadded
+# step is slower than the padded path at batch 2 to 4 and ahead from batch 5; a fixed cost per step, not the token
+# count, sets the break-even. A bare row count, not a cost model.
 MIN_ROWS_ENV = "HALO_UNPADDED_MIN_ROWS"
 DEFAULT_MIN_ROWS = 5
 

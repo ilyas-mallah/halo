@@ -37,14 +37,11 @@ MAX_TOKENS_ENV = "HALO_GRPO_SELECTIVE_CHECKPOINT_MAX_TOKENS"
 # more careful or up to 0.99 to run more steps selectively (on the 4096x8 row's recorded widths, with rank balance, 0.93
 # and 0.90 run all 95 measured steps selectively and 0.88 runs 94).
 CARD_SHARE_ENV = "HALO_GRPO_SELECTIVE_CHECKPOINT_CARD_SHARE"
-# The device share the predicted allocated peak may fill, less the bytes outside the allocator. The stride run that ran
-# out of memory held 136.76 GiB allocated of the card's 139.81 and asked for 1.80 more, so allocated bytes fill the
-# card to within the context's own share: this leaves 7 percent (9.8 GiB) for the step to step spread of a peak the
+# The device share the predicted allocated peak may fill, less the bytes outside the allocator. Allocated bytes fill the
+# card to within the context's own share, so the rest of the share covers the step to step spread of a peak the
 # prediction only scales by tokens. It is not scaled by the reserved-to-allocated ratio of the stock step: that ratio
-# (0.84 on the 4096x8 row, 88.77 allocated of 105.21 reserved) is the allocator's cache from the widest step, which
-# it frees before it fails an allocation, and scaling by it took 15 percent off a budget the retained set did not
-# need to fit under. The default is 0.88, the share the measured Modal run (arm D, 4.5886 samples/s/GPU, 117.11 GiB
-# peak allocated, selective on 94 of 95 steps, no step over its estimate) ran at: the shipped head is the measured one.
+# (0.84 on the 4096x8 row) is the allocator's cache from the widest step, which it frees before it fails an allocation,
+# and scaling by it would take 15 percent off a budget the retained set does not need to fit under.
 BUDGET_FRACTION = 0.88
 # The most the feedback margin may take off the budget: a step whose measured peak went over its prediction raises the
 # margin by the excess (the largest excess seen, any rank's), up to this.

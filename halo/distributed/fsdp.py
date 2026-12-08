@@ -290,7 +290,7 @@ def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]
     unit's compute rather than after the next unit enters its hook. One target per unit, the next unit's
     representative: the root, a split child group and the MTP head keep their implicit schedule, the head running past
     the trunk. ``calls`` above one (a looped model) runs the units in an order this schedule cannot follow, and a layer
-    the wrap never took, which a test harness's stand-in for ``fully_shard`` leaves plain, names no target at all."""
+    the wrap never took, which a test harness's stub for ``fully_shard`` leaves plain, names no target at all."""
     if not _forward_prefetch_enabled() or any(count != 1 for count in calls):
         return
     for unit, following in zip(units, units[1:], strict=False):

@@ -70,7 +70,7 @@ def _reference_rotary(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
 @pytest.fixture
 def glimmer_modeling(monkeypatch):
     """The modeling module with the three names the applier rebinds restored at teardown, since a class swap is
-    process-wide, and the kernel stand-ins in place."""
+    process-wide, and the kernel stubs in place."""
     module = importlib.import_module(MODELING)
     _reference_rotary.eager = getattr(module, ROPE)
     for name in (NORM, MLP, ROPE):

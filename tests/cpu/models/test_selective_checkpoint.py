@@ -187,7 +187,7 @@ def test_the_bytes_kept_are_the_bytes_per_token_the_budget_predicts():
 
 
 def test_an_attention_kernel_outside_aten_is_saved_by_its_op_name():
-    """The flash kernels are custom ops, matched by schema name: a stand-in with that calling shape is saved once a layer
+    """The flash kernels are custom ops, matched by schema name: a stub with that calling shape is saved once a layer
     through a name list, and replayed once a layer when the list does not hold it."""
     ids = _ids()
     layers = len(plan_layers(_model()))
