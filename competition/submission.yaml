@@ -236,12 +236,12 @@ notes: >-     # free form: anything else the judges should know
   head's files had CRLF line ends against the base export's LF in 71 of 74 kit entries), because this head has no pair
   yet and never ran on a GPU. Its nearest read is one launch each on one Nebius 8x B300 node (2026-12-07, kit
   compare.py measure at 6144x8, Linux worktrees with identical kit files, same data sha and batch digests) of the earlier
-  head r11, base 12fac07e1: 1.8391 against 14.6368 samples/s/GPU, 7.96x, step 0.547 s, step 1 loss -0.115095 against
+  head, base 12fac07e1: 1.8391 against 14.6368 samples/s/GPU, 7.96x, step 0.547 s, step 1 loss -0.115095 against
   -0.115518, peak allocated 206.20 against 240.77 GiB. With HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131
   (7.35x), so the native norm is worth 1.083x there. loss_mean (mean of steps 2 to 100) sits -0.000493 from the base's
   -0.152480, 65 percent of the floor of 0.000762, one launch each; the kit needs 3 launches a side, so that check has no
-  kit verdict, and P(pass) at 3 launches a side is estimated at 0.88 to 0.98 (central 0.97 to 0.98) by the kit's formula. r11's step path is this
-  head's except for three pieces this head cut as inert (estimated at 7 ms or less of r11's 547 ms step) and the start-up
+  kit verdict, and P(pass) at 3 launches a side is estimated at 0.88 to 0.98 (central 0.97 to 0.98) by the kit's formula. The earlier head's step path is this
+  head's except for three pieces this head cut as inert (estimated at 7 ms or less of the earlier head's 547 ms step) and the start-up
   cuts act before step 1, so this head's own pair has not been run and no 3 repeat kit block exists for it: the result block is the entry commit's pair.
   The Nebius node was plain AI Cloud GPU compute, not Token Factory: 61 minutes, $12.27, FP8 download and bf16
   conversion included.
@@ -254,7 +254,7 @@ notes: >-     # free form: anything else the judges should know
   own CPU row reads have not been taken.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   Measured on B300 only, at the row's single point. This head never ran on a GPU: its nearest read is one launch each of
-  the earlier head r11 on one Nebius node (7.96x, notes), not a 3 repeat kit block, and the section 3 numbers are the
+  the earlier head on one Nebius node (7.96x, notes), not a 3 repeat kit block, and the section 3 numbers are the
   entry commit's. The native RMSNorm (on by default on the offline GRPO path, HALO_MISTRAL_NATIVE_RMSNORM=0 restores
   Liger) is not bit equal to the stock forward and its loss_mean has no kit verdict: one point, one launch, B300 only.
   The packed path needs FlashAttention 4 on a Mistral4 text tower with batch size above one, dropout off and a

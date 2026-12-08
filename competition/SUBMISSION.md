@@ -49,11 +49,11 @@ tokens, batch 8, 100 steps), seed 42, 3 interleaved repeats a side after one dis
 memory drops from 240.81 to 233.20 GiB. These numbers are the paired run `20261204-070836-ab-b300` of the entry commit
 `d44716cd` (`kit_modified` true in its record), not of the head this branch submits.
 
-The read of the earlier head r11, whose step path is this head's except three cut pieces, is one launch each on one
+The read of the earlier head, whose step path is this head's except three cut pieces, is one launch each on one
 Nebius 8x B300 node (2026-12-07, kit `compare.py measure` at 6144x8, Linux worktrees, same data and batch digests): 1.8391 against 14.6368 samples/s/GPU,
 7.96x, step 0.547 s, peak allocated 206.20 against 240.77 GiB, step 1 loss -0.115095 against -0.115518. With
 `HALO_MISTRAL_NATIVE_RMSNORM=0` the same head reads 13.5131 (7.35x). `loss_mean` sits -0.000493 from the base's, 65
-percent of its 0.000762 floor; P(pass) is estimated at 0.88 to 0.98 at 3 launches a side, central 0.97 to 0.98 (E). r11 carries three step-path
+percent of its 0.000762 floor; P(pass) is estimated at 0.88 to 0.98 at 3 launches a side, central 0.97 to 0.98 (E). The earlier head carries three step-path
 pieces this head cut as inert (an estimated 7 ms or less of its 547 ms step) and none of the three start-up cuts, which
 act before step 1, so this head's own pair has not been run and no 3 repeat kit block exists for it; the result block above is the entry commit's pair.
 
@@ -77,7 +77,7 @@ of another participant (`builds_on` is empty).
 ## Limits
 
 - Measured on B300 only, at the row's single point.
-- This head never ran on a GPU: the 7.96x is one launch each of r11, not a 3 repeat kit block,
+- This head never ran on a GPU: the 7.96x is one launch each of the earlier head, not a 3 repeat kit block,
   and the section 3 numbers are the entry commit's.
 - The native RMSNorm is not bit equal to the stock forward. Its `loss_mean` has no kit verdict: one point, one launch
   (-0.000493 here, 65 percent of its 0.000762 floor; +0.00091 on an earlier Modal launch of another head, 118 percent of
@@ -91,12 +91,12 @@ of another participant (`builds_on` is empty).
 ## Platforms used
 
 - Modal: 8x B300 for the entry pair (one app, run `20261204-070836-ab-b300`, $97.52 metered) and six later apps ($133.48 in
-  all, one of them lost, $231.0 with the pair); the r11 pair ran on Nebius (compute note below).
+  all, one of them lost, $231.0 with the pair); the earlier head's pair ran on Nebius (compute note below).
 - Lovable: hosts the writeup with the measured results and the end to end command (URL: TODO).
 - Baseten: one build. A coding agent on Baseten Model APIs finished the fused AdamW work of this entry on 2026-12-04, by
   11:28 CET. No GPU, sandbox, rollout or data generation ran there.
 
-Compute note: the head's one pair of launches (2026-12-07, r11) ran on a rented Nebius AI Cloud preemptible 8x B300 node, 61
+Compute note: the head's one pair of launches (2026-12-07, the earlier head) ran on a rented Nebius AI Cloud preemptible 8x B300 node, 61
 minutes, $12.27, FP8 download and bf16 conversion included; plain GPU compute, not Token Factory.
 
 ## Acknowledgment
