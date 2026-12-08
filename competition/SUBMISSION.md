@@ -80,7 +80,7 @@ of another participant (`builds_on` is empty).
 - This head never ran on a GPU: the 7.96x is one launch each of r11, not a 3 repeat kit block,
   and the section 3 numbers are the entry commit's.
 - The native RMSNorm is not bit equal to the stock forward. Its `loss_mean` has no kit verdict: one point, one launch
-  (-0.000493 here, +0.00091 on an earlier Modal launch of another head), P(pass) about 0.95 estimated.
+  (-0.000493 here, +0.00091 on an earlier Modal launch of another head), P(pass) estimated at 0.93 to 0.98.
 - The packed path needs FlashAttention 4 on a Mistral4 text tower with batch size above one, dropout off and a
   supported RoPE; the step stays stock on other families, at batch 1, under context parallelism, pipeline parallelism
   or an RDMA path. The gain is large at this batch layout and small when a batch holds few rows.
