@@ -29,6 +29,8 @@ from halo.data.pipeline import compiled_library, native_bpe, native_bpe_json, na
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from tests.common.models import GPT_OSS_20B_OPENAI, MISTRAL3_119B_MOE, QWEN3_0_6B
+from tests.common.tokenizers import load_cached_tokenizer
 
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs a C compiler")
 
@@ -36,9 +38,9 @@ _CORPUS = [
     "The quick brown fox jumps over the lazy dog. It's 2024, we'll see 12345 items!",
     "HelloWORLD McDonald's DON'T they're I've naïve café ǅungla İstanbul ΣΊΣΥΦΟΣ кириллица",
     "中文字符 日本語のテキスト 한국어 ไทย हिन्दी العربية 😀👍🏽 \t\n\r\n  spaces   and\ttabs",
-    "é ä ½ Ⅻ ٣٤٥ x² H₂O http://example.com/a?b=c <html></div> ===== ----- ____",
+    "é ä ½ Ⅻ ٣٤٥ x² H₂O http://example.com/a?b=c <html></div> ===== ----- ____",
 ] * 20
-_ADDED = ["<|start|>", "<|end|>", "[INST]", "<s>", "</s>", "<|im|>", "<", "<|endoftext|>", "<|im_start|>"]
+_ADDED = ["<|start|>", "<|end|>", "[INST]", "<s>", "</s>", "<|im|>", "<", ">", "<|im_start|>"]
 _TEXTS = [
     "",
     " ",
@@ -48,21 +50,21 @@ _TEXTS = [
     "HelloWORLD camelCaseWord ALLCAPS123 ǅungla ʰello ﬁne",
     "1234567 3.14 ٣٤٥ Ⅻ ½ ²³ १२३ 99 bottles",
     "  leading and trailing  ",
-    "a\n\nb \n c\t\n\r\nd   e　f g\u0085h\x0bi\x0c",
-    "é ́abc  ́ ä́ naïve",
+    "a\n\nb \n c\t\n\r\nd   e　f g\u0085h\x0bi\x0c",
+    "é ́abc  ́ ä́ naïve",
     "😀👍🏽👨‍👩‍👧🇳🇱 中文字符 日本語 한국어 ไทย हिन्दी العربية עברית",
     "?!\n/ ...// \r\n/ <html></div> A.B.C. e.g.",
     "<|start|>user<|end|> [INST] hi [/INST] <s>x</s> <|start <|im|><<",
     "<|start|>\u0301x <s>e\u0301 \u212b \u1100\u1161 'tis 'S 'Re don'T",
     "<|start|> \t <|end|><s>\n\n\n<|end|>a\r\n<s>  </s>",
-    "<|endoftext <|ENDOFTEXT|> <|im_start|>> <|endoftext|>< <|im_start|",
+    "<|endoftext <|ENDOFTEXT|> <|im_start|>>  < <|im_start|",
     "don't<|end|>'s<s>12345<|end|>678 we'll<s>9<s>",
     "a@@xb @@x@@x é@@x\u0301 @@",
     "x" * 1000,
     "q" * 64 + " " + "q" * 65 + " " + "ab" * 32 + " " + "ab" * 32 + "a",
     "ab" * 500 + " " * 300 + "=" * 600,
     "日" * 300 + "\n" * 60,
-    "\U0010ffff￿\U000e0001͸\x00\x7f",
+    "\U0010ffff￿\U000e0001͸\x00\x7f",
 ]
 MARKER = "\u2581"
 
@@ -89,22 +91,6 @@ def _tokenizer(corpus=_CORPUS) -> Tokenizer:
     return Tokenizer.from_str(json.dumps(spec))
 
 
-@pytest.fixture(scope="module")
-def library(tmp_path_factory):
-    return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
-
-
-def test_native_ids_match_the_stock_tokenizer(library):
-    """The native path keeps stock ids, byte fallback and literal markers included."""
-    backend = _tokenizer()
-    native = native_bpe.build_native_bpe(backend, str(library))
-    assert native is not None
-    lengths, ids = native.encode(_TEXTS, cap=None, eos=None, rejection=None)
-    stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
-    assert lengths.tolist() == [len(row) for row in stock]
-    assert ids.tolist() == [token for row in stock for token in row]
-
-
 def _sentencepiece_backend(tokens, merges) -> Tokenizer:
     vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
     vocab.update({token: i for i, token in enumerate(("<unk>", *tokens), 256)})
@@ -120,6 +106,30 @@ def _assert_ids_equal_stock(backend, native, texts) -> None:
     assert encoded is not None
     lengths, ids = encoded
     stock = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    assert lengths.tolist() == [len(row) for row in stock]
+    assert ids.tolist() == [token for row in stock for token in row]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def built_in_the_run():
+    """The tests of the build build in the run; the committed library has its own tests."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(native_bpe.SHIPPED_ENV, "0")
+        yield
+
+
+@pytest.fixture(scope="module")
+def library(tmp_path_factory):
+    return native_bpe.build_native_bpe_library(tmp_path_factory.mktemp("native_bpe"))
+
+
+def test_native_ids_match_the_stock_tokenizer(library):
+    """The native path keeps stock ids, byte fallback and literal markers included."""
+    backend = _tokenizer()
+    native = native_bpe.build_native_bpe(backend, str(library))
+    assert native is not None
+    lengths, ids = native.encode(_TEXTS, cap=None, eos=None, rejection=None)
+    stock = [encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
     assert lengths.tolist() == [len(row) for row in stock]
     assert ids.tolist() == [token for row in stock for token in row]
 
@@ -141,6 +151,53 @@ def test_sentencepiece_literal_space_markers_match_stock(library):
 def test_sentencepiece_without_a_proven_split_takes_the_stock_path(library, tokens, merges):
     backend = _sentencepiece_backend(tokens, merges)
     assert native_bpe.build_native_bpe(backend, str(library)) is None
+
+
+def test_the_committed_library_is_the_one_these_sources_build():
+    name = compiled_library.library_name(native_bpe._UNITS, native_bpe._FLAGS, native_bpe._HEADERS)
+    committed = sorted(path.name for path in native_bpe.SHIPPED.glob("native_bpe-*.so"))
+    assert committed == [f"{name}.so"], (
+        "rebuild it: python -m halo.data.pipeline.native_bpe_ship, and commit prebuilt/"
+    )
+
+
+def test_a_committed_library_is_loaded_instead_of_built_and_encodes_as_stock(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV, raising=False)
+    handed = []
+    library = native_bpe.build_native_bpe_library(tmp_path, on_reader=handed.append)
+    assert library is not None and library.parent == native_bpe.SHIPPED and handed == [library]
+    assert '"reason": "committed"' in capfd.readouterr().err and not list(tmp_path.iterdir()), "nothing was built"
+    backend = _tokenizer()
+    native = native_bpe.build_native_bpe(backend, str(library))
+    stock = [e.ids for e in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)]
+    assert native.encode(_TEXTS, None, None, None)[1].tolist() == [t for row in stock for t in row]
+    before = sorted(native_bpe.SHIPPED.iterdir())
+    monkeypatch.setattr(native_bpe.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert native_bpe.build_native_bpe(backend, str(library), text=backend.to_str()) is not None
+    assert sorted(native_bpe.SHIPPED.iterdir()) == before, "a launch writes nothing in the tree"
+    assert list(tmp_path.glob("tables-*.npz")), "its tables are cached in the temp directory"
+
+
+def test_a_committed_library_that_does_not_load_is_built_in_the_run_and_says_so(monkeypatch, tmp_path, capfd):
+    monkeypatch.delenv(native_bpe.SHIPPED_ENV)
+    real = compiled_library.load_library
+
+    def refuse(path):
+        if native_bpe.SHIPPED in path.parents:
+            raise OSError("wrong ELF class")
+        return real(path)
+
+    monkeypatch.setattr(compiled_library, "load_library", refuse)
+    library = native_bpe.build_native_bpe_library(tmp_path)
+    err = capfd.readouterr().err
+    assert library is not None and library.parent.parent == tmp_path, "built here"
+    assert "WARNING native_bpe does not use the committed" in err and "wrong ELF class" in err
+    assert '"reason": "built"' in err
+
+
+def test_the_committed_library_is_not_used_when_turned_off(monkeypatch, tmp_path):
+    built = native_bpe.build_native_bpe_library(tmp_path / "off")  # turned off by the module's fixture
+    assert built is not None and built.parent.parent == tmp_path / "off"
 
 
 def test_other_configurations_stay_on_the_stock_path(library, monkeypatch, capsys):
@@ -178,9 +235,11 @@ def test_builds_started_ahead_leave_their_files_to_the_encoder(monkeypatch, tmp_
     native = native_bpe.build_native_bpe(backend, source=str(folder))
     stock = [t for row in backend.encode_batch(_TEXTS, add_special_tokens=False) for t in row.ids]
     assert native.encode(_TEXTS, None, None, None)[1].tolist() == stock
-    lines = capfd.readouterr().err
-    assert lines.count('"reason": "built"') == 1, "the library is built once, by the build ahead"
-    assert lines.count('"reason": "reused"') == 1, "the encoder reuses it"
+    lines = [
+        line for line in capfd.readouterr().err.splitlines() if '"key": "native_bpe"' in line
+    ]  # the packer builds beside it
+    assert sum('"reason": "built"' in line for line in lines) == 1, "the library is built once, by the build ahead"
+    assert sum('"reason": "reused"' in line for line in lines) == 1, "the encoder reuses it"
     assert len(list((tmp_path / "halo-compiled").glob("native_bpe-*/tables-*.npz"))) == 1, "the check saves its own"
 
 
@@ -229,14 +288,14 @@ def test_the_end_of_the_launch_leaves_no_compiler_of_the_build_ahead_running(tmp
     fake = tmp_path / "cc"  # a compiler that never finishes, like a cold one on a busy machine
     fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/cc.$$.pid\nsleep 30\n")
     fake.chmod(0o755)
-    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake)}
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake), native_bpe.SHIPPED_ENV: "0"}
     env.pop(native_bpe.LIBRARY_ENV, None)
-    wait = f"for _ in range(250):\n    if len(list(Path({str(tmp_path)!r}).glob('cc.*.pid'))) >= 1: break\n    time.sleep(0.02)\n"
+    wait = f"for _ in range(250):\n    if len(list(Path({str(tmp_path)!r}).glob('cc.*.pid'))) >= 3: break\n    time.sleep(0.02)\n"
     launch = f"import time\nfrom pathlib import Path\nfrom halo.data.pipeline import native_bpe\nnative_bpe.build_ahead()\n{wait}"
     subprocess.run([sys.executable, "-c", launch], env=env, cwd=compiled_library._REPO, timeout=60, check=True)
     started = [int(path.name.split(".")[1]) for path in tmp_path.glob("cc.*.pid")]
     try:
-        assert len(started) == 1, "the build ahead started its compiler"
+        assert len(started) == 3, "the build ahead started its three compilers"
         time.sleep(3)  # the kit gives a launch's leftovers ten seconds; nothing the build runs may need them
         assert not any(_running(pid) for pid in started), "a launch that ended left its compilers running"
     finally:
@@ -246,10 +305,14 @@ def test_the_end_of_the_launch_leaves_no_compiler_of_the_build_ahead_running(tmp
 
 
 def test_the_end_of_the_launch_leaves_no_linker_and_no_scratch_folder_of_the_build_ahead(tmp_path):
-    fake = tmp_path / "cc"  # a compiler that never finishes, like a cold one on a busy machine
-    fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/link.$$.pid\nsleep 30\n")
+    fake = tmp_path / "cc"  # compiles at once, then a linker that never finishes
+    fake.write_text(
+        '#!/bin/sh\nfor a in "$@"; do [ "$a" = -c ] && c=1; done\n'
+        'if [ -n "$c" ]; then while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2" && break; shift; done; exit 0; fi\n'
+        f"echo $$ > {tmp_path}/link.$$.pid\nsleep 30\n"
+    )
     fake.chmod(0o755)
-    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake)}
+    env = {**os.environ, "HALO_SCRATCH": str(tmp_path), "CC": str(fake), native_bpe.SHIPPED_ENV: "0"}
     env.pop(native_bpe.LIBRARY_ENV, None)
     wait = (
         f"for _ in range(250):\n    if list(Path({str(tmp_path)!r}).glob('link.*.pid')): break\n    time.sleep(0.02)\n"
@@ -355,6 +418,7 @@ def test_a_batch_arrow_answers_in_chunks_gives_the_stock_rows(library, monkeypat
 
 def test_a_partial_build_is_built_again(tmp_path):
     first = native_bpe.build_native_bpe_library(tmp_path)
+    assert native_bpe.build_native_bpe_library(tmp_path) == first
     (first.parent / "manifest.sha256").write_text("truncated")
     assert native_bpe.build_native_bpe_library(tmp_path) == first
     built = first.read_bytes()
@@ -412,11 +476,78 @@ def test_a_build_past_its_time_stops_the_compiler_and_its_children(monkeypatch, 
     assert not _running(child)
 
 
+def test_the_reader_is_handed_on_while_the_other_units_still_build(monkeypatch, tmp_path):
+    marker = tmp_path / "handed-on"
+    slow = tmp_path / "cc"  # the model unit waits until the reader has been handed on
+    slow.write_text(
+        f'#!/bin/sh\nfor a; do case "$a" in *native_bpe_model.c) while [ ! -f {marker} ]; do sleep 0.05; done;; esac; done\n'
+        'exec cc "$@"\n'
+    )
+    slow.chmod(0o755)
+    monkeypatch.setenv("CC", str(slow))
+
+    def hand_on(reader):
+        assert reader.name == "native_bpe_json-alone.so" and reader.parent.name.endswith(f".work-{os.getpid()}")
+        lib = native_bpe._load_reader(str(reader))
+        assert lib.native_bpe_parse and not hasattr(lib, "native_bpe_open"), "the reader and nothing else"
+        marker.write_text("1")
+
+    built = native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on)
+    assert built is not None and marker.exists()
+    assert native_bpe._load(str(built)).native_bpe_open and native_bpe._load_reader(str(built)).native_bpe_parse
+    marker.unlink()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s", on_reader=hand_on) == built
+    assert not marker.exists(), "a library that is reused is not handed on"
+
+
+def test_the_units_compile_at_once_and_a_failing_one_fails_the_build(monkeypatch, tmp_path, capsys):
+    fake = tmp_path / "cc"  # the unit of the reader fails; the others would finish after it
+    fake.write_text(
+        '#!/bin/sh\nfor a; do case "$a" in *native_bpe_json.c) echo broken >&2; exit 3;; esac; done\nsleep 20\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    start = time.monotonic()
+    assert native_bpe.build_native_bpe_library(tmp_path / "s") is None
+    assert time.monotonic() - start < 10, "the other units were stopped, not waited for"
+    assert "exited 3" in capsys.readouterr().err
+
+
+def test_a_build_with_no_helper_does_not_spin_while_the_compiler_runs(monkeypatch, tmp_path):
+    fake = tmp_path / "cc"
+    fake.write_text('#!/bin/sh\nsleep 0.5\nwhile [ "$1" != -o ]; do shift; done\necho junk > "$2"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("CC", str(fake))
+    source = tmp_path / "unit.c"
+    source.write_text("int x;\n")
+    polls, real = [0], subprocess.Popen.poll
+
+    def counting(self, *args, **kwargs):
+        polls[0] += 1
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "poll", counting)
+    compiled_library.build_library((source,), (("-c",), ("-shared",)), tmp_path / "s")
+    assert polls[0] < 1000, "it looked at the compiler a few hundred times in half a second, not tens of thousands"
+
+
 def _running(pid: int) -> bool:
     try:
         return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
     except OSError:  # gone, possibly while being read
         return False
+
+
+def test_a_library_on_a_noexec_mount_loads_through_memfd(library, monkeypatch):
+    real = ctypes.CDLL
+
+    def noexec(name, *args, **kw):
+        if name == str(library):
+            raise OSError("failed to map segment from shared object")
+        return real(name, *args, **kw)
+
+    monkeypatch.setattr(compiled_library.ctypes, "CDLL", noexec)
+    assert native_bpe.load_library(library).native_bpe_open
 
 
 def test_a_relative_scratch_builds_in_the_temp_dir(monkeypatch, tmp_path):
@@ -540,13 +671,16 @@ def test_saved_tables_give_the_same_ids(library):
     ]
 
 
-@pytest.mark.parametrize("single", ["$A $A", "<|endoftext|> $A <|endoftext|>", "$A"])
+@pytest.mark.parametrize("single", ["$A $A", "<s> $A </s>", "$A"])
 def test_a_post_processor_template_gives_the_stock_ids(library, single):
     """With special tokens off a template still repeats its sequence, so only one emitting it once is native."""
     backend = _tokenizer()
-    backend.post_processor = processors.TemplateProcessing(
-        single=single, special_tokens=[("<|endoftext|>", backend.token_to_id("<|endoftext|>"))]
-    )
+    specials = [
+        ("", backend.token_to_id("a")),
+        ("<s>", backend.token_to_id("<s>")),
+        ("</s>", backend.token_to_id("</s>")),
+    ]
+    backend.post_processor = processors.TemplateProcessing(single=single, special_tokens=specials)
     native = native_bpe.build_native_bpe(backend, str(library))
     stock = sum((encoding.ids for encoding in backend.encode_batch_fast(_TEXTS, add_special_tokens=False)), [])
     assert (native is None) == (single == "$A $A")
@@ -556,16 +690,16 @@ def test_a_post_processor_template_gives_the_stock_ids(library, single):
 def test_special_tokens_a_template_adds_come_from_the_stock_way(library, capsys):
     """The encoder adds no special tokens, so a call that wants the ones its template adds takes the stock way."""
     backend = _tokenizer()
-    eot = backend.token_to_id("<|endoftext|>")
+    bos, eos = backend.token_to_id("<s>"), backend.token_to_id("</s>")
     backend.post_processor = processors.TemplateProcessing(
-        single="<|endoftext|> $A <|endoftext|>", special_tokens=[("<|endoftext|>", eot)]
+        single="<s> $A </s>", special_tokens=[("<s>", bos), ("</s>", eos)]
     )
     native = native_bpe.build_native_bpe(backend, str(library))
     stock = [encoding.ids for encoding in backend.encode_batch_fast(["a"], add_special_tokens=False)]
     assert native.encode(["a"], None, None, None)[1].tolist() == stock[0]
     assert native.encode(["a"], None, None, None, special=True) is None
     assert "post-processor adds" in capsys.readouterr().err
-    assert backend.encode("a").ids == [eot, *stock[0], eot]
+    assert backend.encode("a").ids == [bos, *stock[0], eos]
 
 
 def test_a_merge_pair_listed_twice_keeps_its_last_rank(library):
@@ -645,8 +779,23 @@ def test_threaded_arrow_tokenization_matches_stock(library, monkeypatch, tmp_pat
     config.num_proc = 4
     direct = tokenization.tokenize_dataset(dataset, tokenizer, config)
 
+    # The tokenize stage on its own keeps every id, packed config or not: the rows are the stock rows.
     assert direct.features == stock.features
     assert direct[:] == stock[:]
+
+    if pack_sequences:
+        # A bake that packs with bfd asks the encoder to stop at max_length ids (its EOS follows the cut): its rows hold
+        # the stock rows' first max_length ids, which the pack cuts to anyway.
+        baked = tokenization.tokenize_dataset(dataset, tokenizer, config, stop_at_max_length=True)
+        assert [row[:max_length] for row in baked[:]["input_ids"]] == [
+            row[:max_length] for row in stock[:]["input_ids"]
+        ]
+        assert max(len(row) for row in baked[:]["input_ids"]) <= max_length + 1
+        assert sum(len(row) for row in baked[:]["input_ids"]) < sum(len(row) for row in stock[:]["input_ids"])
+    else:
+        # nothing is cut for the padded rows beyond the stock truncation, flag or not
+        flagged = tokenization.tokenize_dataset(dataset, tokenizer, config, stop_at_max_length=True)
+        assert flagged[:] == stock[:]
 
 
 def _same(left, right) -> bool:
@@ -754,7 +903,7 @@ def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(librar
     native = native_bpe.NativeBpe(ahead.library, backend, ahead.tables, None)
     column = pa.chunked_array([pa.array(["quick<|new|>fox"])])
     entered, release = threading.Event(), threading.Event()
-    encode = native.lib.native_bpe_encode_arrow
+    encode = native.lib.native_bpe_encode_column
 
     def pause_first(model, *args):
         if not entered.is_set():
@@ -768,7 +917,7 @@ def test_concurrent_first_encodes_keep_the_model_until_its_workers_finish(librar
     def encode_rows():
         return native.encode_arrow(column, None, None, 2, with_mask=False)
 
-    monkeypatch.setattr(native.lib, "native_bpe_encode_arrow", pause_first)
+    monkeypatch.setattr(native.lib, "native_bpe_encode_column", pause_first)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(encode_rows)
         try:
@@ -800,6 +949,19 @@ def test_a_backend_the_encoder_does_not_cover_after_its_file_was_read_goes_the_s
     backend.normalizer = normalizers.NFKC()
     native = native_bpe.build_native_bpe(backend, source=str(folder))
     assert native.encode_arrow(pa.chunked_array([pa.array(_TEXTS)]), None, None, 2, with_mask=False) is None
+    assert "does not cover this tokenizer configuration" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [MISTRAL3_119B_MOE, QWEN3_0_6B, GPT_OSS_20B_OPENAI],
+    ids=["mistral-tekken", "qwen3", "gpt-oss"],
+)
+def test_the_other_models_tokenizers_are_refused_to_the_stock_path(library, reference, capsys):
+    """The SentencePiece encoder covers no Mistral, Qwen3 or gpt-oss tokenizer, whatever their model asks for."""
+    compiled_library.report_unavailable.cache_clear()
+    tokenizer = load_cached_tokenizer(reference)
+    assert native_bpe.build_native_bpe(tokenizer.backend_tokenizer, str(library)) is None
     assert "does not cover this tokenizer configuration" in capsys.readouterr().err
 
 
@@ -842,12 +1004,31 @@ def test_arrow_workspace_windows_preserve_order_and_masks(library, monkeypatch, 
     backend = _tokenizer()
     native = native_bpe.build_native_bpe(backend, str(library))
     rows = ["a" * 400 if i == 127 else f"sample row {i}" for i in range(1300)]
-    column = pa.chunked_array([pa.array(rows)])
+    first = pa.array(["ignored first", *rows[:900], "ignored last"]).slice(1, 900)
+    empty = pa.array([], type=pa.string())
+    column = pa.chunked_array([empty, first, empty, pa.array(rows[900:])])
     table = native.encode_arrow(column, 21, 17, 4, with_mask=True)
     expected = [e.ids[:21] + [17] for e in backend.encode_batch_fast(rows, add_special_tokens=False)]
     assert table["input_ids"].to_pylist() == expected
     assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
     assert "stock fallback" not in caplog.text
+
+
+def test_arrow_validates_each_live_row_even_after_the_token_cap(library, capsys):
+    backend = _tokenizer()
+    native = native_bpe.build_native_bpe(backend, str(library))
+    compiled_library.report_unavailable.cache_clear()
+    offsets = pa.py_buffer(np.array([0, 3, 5, 6], dtype=np.int32))
+    # The null row holds invalid bytes, and the next code point straddles the two live rows.
+    raw = pa.py_buffer(b"\xed\xa0\x80a\xc3\xa9")
+    chunk = pa.Array.from_buffers(pa.string(), 3, [pa.py_buffer(b"\x06"), offsets, raw])
+    assert native.encode_arrow(pa.chunked_array([chunk]), 1, None, 2, with_mask=False) is None
+    assert capsys.readouterr().err.count("fell back to the STOCK path") == 1
+
+    valid_offsets = pa.py_buffer(np.array([0, 3, 6, 6], dtype=np.int32))
+    valid = pa.Array.from_buffers(pa.string(), 3, [pa.py_buffer(b"\x06"), valid_offsets, raw])
+    table = native.encode_arrow(pa.chunked_array([valid]), 1, None, 2, with_mask=False)
+    assert table["input_ids"].to_pylist() == [backend.encode("aé", add_special_tokens=False).ids[:1]]
 
 
 if __name__ == "__main__":

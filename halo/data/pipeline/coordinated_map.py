@@ -38,6 +38,7 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
+from halo.data.pipeline.native_pack import pack_dataset
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -45,7 +46,12 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_local_world_size,
+    is_local_main_process,
+    launcher_global_world_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -510,14 +516,15 @@ def scratch_dataset_maps(staging_dir: str):
 
 
 def coordinated_dataset_transform(
-    dataset: Dataset,
-    transform: Callable[[], Dataset],
+    dataset: Dataset | DatasetDict,
+    transform: Callable[[], Dataset | DatasetDict],
     operation_name: str,
     cache_key_extras: dict,
-) -> Dataset:
+) -> Dataset | DatasetDict:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
-    fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
-    load rank alone, so it issues no collective."""
+    fingerprints; a row pipeline's whole prep) once per filesystem scope, publishing it for other ranks and later
+    runs, which then read the prepared copy back instead of remapping. ``transform`` runs on the load rank alone, so
+    it issues no collective: map plainly inside it, which stages into the publication's own scratch directory."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
         ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
@@ -528,7 +535,7 @@ def coordinated_dataset_transform(
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
             transform().save_to_disk(tmp_path)
 
-    def publish_and_load() -> Dataset:
+    def publish_and_load() -> Dataset | DatasetDict:
         publish_cached_download(
             target,
             f"{target}.lock",
@@ -540,7 +547,11 @@ def coordinated_dataset_transform(
         return load_from_disk(target)
 
     result = run_load_rank_first(publish_and_load, operation_name)
-    stamp_cache_key(result, os.path.basename(target))
+    if isinstance(result, DatasetDict):
+        for split, split_ds in result.items():
+            stamp_cache_key(split_ds, f"{os.path.basename(target)}|{split}")
+    else:
+        stamp_cache_key(result, os.path.basename(target))
     return result
 
 
@@ -602,6 +613,15 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    # One process packs its rows in memory: no ranks to hand a cache file to, and no pool to fork.
+    in_process = (
+        pack_dataset(documents, seq_length, strategy, _PACK_BATCH_ROWS, num_proc)
+        if launcher_global_world_size() == 1
+        else None
+    )
+    if in_process is not None:
+        stamp_cache_key(in_process, cache_file_name)
+        return _restore_source_format(in_process, documents)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
@@ -632,7 +652,11 @@ def coordinated_pack(
             num_proc=num_proc,
             cache_file_name=cache_file_name,
         )
-    # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
+    return _restore_source_format(packed, documents)
+
+
+def _restore_source_format(packed: Dataset, documents: Dataset) -> Dataset:
+    """TRL's own restore: the input's format, its format columns joined by the ones the packer added."""
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
     return packed.with_format(

@@ -13,7 +13,7 @@ from transformers import PreTrainedTokenizerFast
 from halo.data.pipeline.text_rows import _build_token_columns, build_text_batch_processor, build_text_encoder
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
-from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.preprocessed.tokenization import _tokenize_arrow_dataset, tokenize_dataset
 
 _WORDS = ["alpha", "beta", "gamma", "delta", "<unk>"]
 
@@ -140,3 +140,10 @@ def test_a_text_bake_keeps_no_source_column_and_no_mask_a_pack_drops(monkeypatch
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_chat_mode_bake_says_it_does_not_take_the_compiled_stack(caplog):
+    config = PreprocessingConfig(model_name_or_path="local", mode="chat", max_length=8, num_proc=1)
+    with caplog.at_level("INFO", logger="halo.data.preprocessed.tokenization"):
+        assert _tokenize_arrow_dataset(Dataset.from_dict({"text": ["alpha"]}), _fast_tokenizer(), config, 1) is None
+    assert "chat mode bake tokenizes the stock way" in caplog.text
