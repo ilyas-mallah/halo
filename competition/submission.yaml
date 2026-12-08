@@ -137,11 +137,10 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: >-
-    Modal: 8x H200 and 8x B300 apps for the SFT lab pairs, the offline GRPO lab pairs and one offline GRPO smoke, and 16 core containers for
-    the CPU row reads (hours and cost not tallied).
+    Modal: 8x H200 and 8x B300 apps for the SFT paired runs, the offline GRPO paired runs and one offline GRPO smoke, and 16 core containers for
+    the CPU row reads.
     Lovable: the entry page.
-    Baseten: Open models on Baseten Model APIs, keys 1 and 3 (`bt-` aliases), drove coding agents on 2026-12-03
-    and 12-04; key 1 had used $48.93 of its credit at the 12-03 21:16 reading; no GPU,
+    Baseten: Baseten Model APIs drove coding agents on two days; no GPU,
     sandbox, rollout or data generation ran on Baseten.
   url: ""
   video: ""
@@ -185,7 +184,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-          # free form: anything else the judges should know
-  Compute: the runs on 8x B300 were on Nebius preemptible VMs (uk-south1), GPU compute only (the kit run of the earlier head: 35.2 min, $4.72; the SFT step pair on 8x H200, eu-west1, 44.0 min, $4.65; the B300 step arms retry 35.9 min, $7.10); the full spend of the entry is not tallied.
+  Compute: the runs on 8x B300 were on preemptible nodes of a cloud provider, GPU compute only; the full spend of the entry is not tallied.
   Main row, offline GRPO. The kit's own run of an earlier head carrying the same lever (3 repeats a side, run on
   8x B300 on 2026-12-06) reads 16.9 against 33.5 samples/s/GPU (1.978x), peak allocated
   66.7 against 39.8 GiB, finite_loss, batch_digests, step1_loss and loss_mean ok on every repeat. That head carries the same SFT step set
@@ -212,7 +211,7 @@ notes: >-          # free form: anything else the judges should know
 
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
   step1_loss: the pack moves the step 1 loss by 0.895 percent of the base's (0.033165 against 0.033465, 1 percent band), the cause is the restarted rope positions of the packed rows (bf16 tables differ from the padded forward's); a default-off switch HALO_OFFLINE_GRPO_PACK_COLUMN_POSITIONS=1 cut the packed vs padded step 1 shift 5x to 16x in a one rank read of the real 20B on 1x B200 (batches 2 to 8, 2026-12-08), and is not enabled in this submission: its effect on the 6144x8 point has no read.
-  sm120 (RTX PRO 6000, capability 12.0), measured 2026-12-08: the row's pinned FA4 (b37) refuses learnable sinks there ("Learnable sink is not supported in this kernel"), so the row's first attention call fails on the base and on this head alike; no sm120 run of the row can exist, and the head changes nothing about it (HF job ).
+  sm120 (RTX PRO 6000, capability 12.0), measured 2026-12-08: the row's pinned FA4 (b37) refuses learnable sinks there ("Learnable sink is not supported in this kernel"), so the row's first attention call fails on the base and on this head alike; no sm120 run of the row can exist, and the head changes nothing about it.
   Declared row. The lever shortens the steps and the compile at start-up, not the data build (20 s) or the exit (14.9 s base, 15.4 s head). It packs only on FA4 with batch above 1, no dropout, no CP, PP or cross
   domain EP; elsewhere the padded forward stays. step1_loss sits 0.104 percent of the base inside the kit's 1 percent floor
   on this hardware (deterministic, but another kit version could move it). loss_mean passes with probability 0.97 to 0.99 at 3 repeats on the earlier head (0.965 with the sample's parameter
@@ -233,7 +232,7 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   costs one extra GLU pass a layer, 0.62 percent of a step at 8192x2 on one launch each (13,300.01 against 13,383.18 tokens/s/GPU), inside the spread of two launches of one arm. Placement is calibrated on one row and one model: a line in the tokens a rank
   trains, so it admits a point it prices under 95 percent of the card, about 21,300 tokens a rank on the H200 with the LPT credit and 23,600 with the recompute too, and a second model or a different card needs its own numbers. The four warm-up
   steps it counts cost launch time outside the measured window. The quack GEMMs hold an interleaved copy of the gate and up weights for backward (132.7 MB a layer, 2.97 GiB over 24) and read +2.17 GiB (8192x2) and +3.25 GiB (4096x5)
-  of peak allocated over their twin in one launch a side on HF h200x8; they were measured on H200 only, with quack 0.6.4 only, and elsewhere the stock grouped GEMMs run. A quack launch that raises in a backward pass is not caught. The SFT
+  of peak allocated over their twin in one launch a side on 8x H200; they were measured on H200 only, with quack 0.6.4 only, and elsewhere the stock grouped GEMMs run. A quack launch that raises in a backward pass is not caught. The SFT
   numbers are on the earlier head and are not re-measured on the shipped head. CPU rows: 64.5x (tokenization) and 60.1x (data processing) are the kit's own `run` of the shipped head, 3 repeats a side, verdict pass, on one die of one CPU, not the judges' CPU.
   On the reference run clock the stack is worth 1.035x end to end (E, 2.025x over 1.956x), and the declared row's kit window does not change.
 extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-offline-grpo-ep8", side_rows: "gpt-oss-20b-sft-ep8 (8x H200), gpt-oss-20b-tokenization-cpu16, gpt-oss-20b-data-processing-cpu16"}

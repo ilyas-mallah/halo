@@ -27,7 +27,7 @@ from halo.optimizers import adamw_bf16
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 
 GIB = 1024**3
-# The Modal H200 of the lab pair: the logged limit is 142,617,336,217 bytes, 95 percent of this total (139.81 GiB).
+# The H200 of the paired runs: the logged limit is 142,617,336,217 bytes, 95 percent of this total (139.81 GiB).
 TOTAL = 150_123_511_808
 # External plus exchange terms, 3.78 GiB: the logged 129,334,881,812 bytes at 8192x2 less the head line there.
 OUTSIDE = 4_061_265_920
@@ -83,7 +83,7 @@ def test_each_default_has_its_control_one_env_away(monkeypatch):
 
 
 def test_the_credits_are_80_percent_of_the_measured_peaks():
-    """93.6, 83.4 and 75.3 GiB peak allocated at 16,384 tokens a rank, Modal pair 20261205-062834 (summary table)."""
+    """93.6, 83.4 and 75.3 GiB peak allocated at 16,384 tokens a rank, an 8x H200 pair (summary table)."""
     assert pytest.approx(0.8 * 10.2 / 16) == placement_module._LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
     assert pytest.approx(0.8 * 8.1 / 16) == placement_module._RECOMPUTE_SAVED_GIB_PER_1K_TOKENS
 
@@ -138,7 +138,7 @@ def test_the_gate_table_at_every_kit_point(width, rows, predicted, admitted, aut
 
 
 def test_8192x2_on_the_head_line_reproduces_the_logged_prediction():
-    """The lab pair's logs read predicted device peak=129334881812 bytes at 8192x2 under the greedy table."""
+    """The paired run's logs read predicted device peak=129334881812 bytes at 8192x2 under the greedy table."""
     assert _plan(8192, 2, lpt=False, recompute=False)[1] == 129_334_881_812
 
 
@@ -149,7 +149,7 @@ def test_4096x5_is_where_the_gate_would_otherwise_refuse_and_32768x1_stays_refus
 
 
 def test_a_measured_peak_stays_under_the_credited_prediction_at_4096x5():
-    """Modal launch 14: LPT with recompute at 4096x5 held 87.8 GiB allocated and 107.5 reserved, and the gate with its
+    """One launch: LPT with recompute at 4096x5 held 87.8 GiB allocated and 107.5 reserved, and the gate with its
     credits predicts 121.2 GiB of device pressure there, so the credits are not above what was measured."""
     credited = _plan(4096, 5, lpt=True, recompute=True)[1] / GIB
     assert credited > 107.5 + 3.78 and credited > 87.8

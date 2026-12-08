@@ -26,7 +26,7 @@ The fit is longest-processing-time first per layer: it cuts the 32 experts into 
 busiest group, then gives the heaviest group to the rank that carries the least load from the layers before it, so
 every rank holds about the same saved activations over the 24 layers. A per layer greedy fit would hand the hottest expert of every layer to rank 0. The gate subtracts a credit from its line for
 the LPT table (0.51 GiB per 1,024 tokens a rank) and for the expert activation recompute (0.405), each 80 percent of the
-peak the Modal 8x H200 pair measured at 8192x2, and `HALO_EP_RECOMPUTE_EXPERT_ACT=auto` turns the recompute on at the
+peak the 8x H200 pair measured at 8192x2, and `HALO_EP_RECOMPUTE_EXPERT_ACT=auto` turns the recompute on at the
 placement step only where the gate would refuse or hold under `HALO_EP_RECOMPUTE_AUTO_MARGIN_GIB` without it.
 
 ## Packing needs a flash backend

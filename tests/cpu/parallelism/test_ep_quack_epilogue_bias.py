@@ -110,7 +110,7 @@ def _run(sizes, recompute):
 
 
 def test_the_stand_in_refuses_the_bias_of_a_call_with_as_many_rows_as_experts_and_the_layer_does_not_send_it(frontend):
-    """The failure of Modal run 20261205-085257-gptoss-lab-pair-2: the warm-up's one row a group is E rows."""
+    """The failure of an 8x H200 paired run: the warm-up's one row a group is E rows."""
     x, w = (
         torch.zeros(EXPERTS, HIDDEN, dtype=torch.bfloat16),
         torch.zeros(EXPERTS, HIDDEN, 2 * WIDTH, dtype=torch.bfloat16),

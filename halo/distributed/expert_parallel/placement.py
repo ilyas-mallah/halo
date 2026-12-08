@@ -29,7 +29,7 @@ _HEAD_FIXED_GIB = 18.3
 _HEAD_GIB_PER_1K_TOKENS = 5.75
 _FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS = 1.0
 _RESERVE_SHARE_PERCENT = 16
-# The gate takes 80 percent of the LPT and recompute savings (Modal 8x H200 pair at 8192x2: 93.6, 83.4, 75.3 GiB).
+# The gate takes 80 percent of the LPT and recompute savings (an 8x H200 pair at 8192x2: 93.6, 83.4, 75.3 GiB).
 _CREDIT_SAFETY = 0.8
 _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (93.6 - 83.4) / 16
 _RECOMPUTE_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (83.4 - 75.3) / 16

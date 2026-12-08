@@ -28,7 +28,6 @@ The same branch also carries the work we did on two other kit rows, switched and
 | Same clock with the stack's data slice of 0.51 s on the head | 1,447 s | 715 s | 2.025x | E (the stack's data slice, not yet re-measured on this head) | arithmetic on the run above |
 | Side evidence, not the declared clock: data + launch wall | 157.6 s | 112.1 s | 1.406x | D (kit launch medians 137.6 and 92.1 s plus 20 s data, assumed) | pair runs of 2026-12-06 |
 | Side evidence: cold first launch, base first / head first | 274.6 s | 135.3 s | 2.030x / 0.742x | M | pair runs of 2026-12-06 |
-| Nebius cost of the kit run | | | | 35.2 min, $4.72 | the VM's billed time |
 
 Ceiling: 2.90x at the step roofline of 0.159 s (E: 0.242 s x (1 - 0.344), the sibling SFT trace's idle share; D: (1,421 + 25.84) / (473 + 25.84) = 2.90x, 473 s = 2,985 steps x 0.1586 s). The measured step is 336 TFLOPS, 14.9 percent of the bf16 peak. No B300 trace of the offline row exists, so every step share of the ceiling is scaled from the SFT row's H200 trace.
 
@@ -40,11 +39,11 @@ Each is a separate kit row on the same branch. None is in the declared row's gai
 | --- | --- | --- | --- |
 | SFT `gpt-oss-20b-sft-ep8`, 8x H200, kit window tokens/s/GPU | 8192x2: 11,259 to 14,683, **1.304x**. 16384x1: 10,622 to 13,596, **1.280x**. 1024x1: 4,899 to 4,992, **1.019x**. Geomean of the three points with a base 1.194x. At 4096x5 the base ran out of memory and the head ran 15,317 at 101.4 GiB | M rates, D ratios | the SFT step pair on 8x H200 of 2026-12-06 |
 | SFT on the reference run clock (the stack's data slice on the head) | 8192x2 **1.337x**, 16384x1 **1.310x**, 1024x1 **1.030x**, geomean 1.218x of the three points with a base. These are the same rates as the row above on a different clock, which is why they are higher | D, E basis | arithmetic on the pair above |
-| Expert placement on measured load behind a memory gate (LPT fit carrying the rank load across layers) | 8192x2 1.114x (3 repeats a side, job , greedy fit); LPT lab pair 1.1870x over base (13,383.18 against 11,274.84, one launch each); peak 98.55 to 83.41 GiB | M | placement lab pairs of 2026-12-05 |
-| Expert activation recompute | 0.9938x of the LPT arm at 8192x2, 83.41 to 75.27 GiB peak allocated, which admits 4096x5 where the base runs out of memory | M, one launch | lab pair of 2026-12-05 |
-| QuACK varlen expert GEMMs | +8.79 percent at 8192x2 and +9.29 percent at 4096x5, one launch a side on HF h200x8 (job ), not bitwise equal; +2.17 and +3.25 GiB | M | lab pair of 2026-12-05 |
-| Fused linear cross entropy as the default, supervised rows gather before the head | FLCE 1.0157x at 8192x1, one launch a side; the gather reads 69.98 against 83.83 ms at head level on 1 H200, step level not measured | M | lab reads of 2026-12-05 |
-| Hopper AdamW multi tensor launch | 1.160x at 1024x1 on its own branch, 3 launches a side (the earlier head's pair reads 1.019x at that point, cause not investigated) | M | lab pair of 2026-12-05 |
+| Expert placement on measured load behind a memory gate (LPT fit carrying the rank load across layers) | 8192x2 1.114x (3 repeats a side, greedy fit); LPT paired run 1.1870x over base (13,383.18 against 11,274.84, one launch each); peak 98.55 to 83.41 GiB | M | placement paired runs of 2026-12-05 |
+| Expert activation recompute | 0.9938x of the LPT arm at 8192x2, 83.41 to 75.27 GiB peak allocated, which admits 4096x5 where the base runs out of memory | M, one launch | paired run of 2026-12-05 |
+| QuACK varlen expert GEMMs | +8.79 percent at 8192x2 and +9.29 percent at 4096x5, one launch a side on 8x H200, not bitwise equal; +2.17 and +3.25 GiB | M | paired run of 2026-12-05 |
+| Fused linear cross entropy as the default, supervised rows gather before the head | FLCE 1.0157x at 8192x1, one launch a side; the gather reads 69.98 against 83.83 ms at head level on 1 H200, step level not measured | M | reads of 2026-12-05 |
+| Hopper AdamW multi tensor launch | 1.160x at 1024x1 on its own branch, 3 launches a side (the earlier head's pair reads 1.019x at that point, cause not investigated) | M | paired run of 2026-12-05 |
 | `gpt-oss-20b-tokenization-cpu16`, `gpt-oss-20b-data-processing-cpu16` (compiled o200k encoder, native Parquet read, packed stream, direct artifact write) | tokenization **64.5x** (4.46M against 287.9M text-tokens/s), data processing **60.1x** (4,253 against 255,754 rows/s), the kit's own `run` on the shipped head against the base, 3 repeats a side, kit verdict pass; an earlier run on a commit with the same data code read 66.5x and 56.7x, so the two rows vary by a few percent between runs. On the reference run clock this is worth 1.035x end to end (E, 2.025x over 1.956x) | M, kit verdict, one die of one CPU not the judges' | kit `run` on the shipped head in the judges' image, 2026-12-08 |
 
 Switches, all off for the declared command: placement runs only with `HALO_EP_PLACEMENT_WARMUP` set, recompute is `auto` (on where the memory gate needs it), quack is `auto` and off on non-Hopper GPUs, the Hopper AdamW change adds only sm_90 to the base's own gate, the stack's compiled path covers text-mode bakes and the offline row's bake never reaches it.
@@ -52,7 +51,7 @@ Switches, all off for the declared command: placement runs only with `HALO_EP_PL
 ## 5. Limits
 
 - step 1 loss: the pack moves it by 0.895 percent of the base's (1 percent band); the cause is the packed rows' restarted rope positions. A default-off switch (`HALO_OFFLINE_GRPO_PACK_COLUMN_POSITIONS=1`) cut the shift 5x to 16x in a one rank read of the real 20B on 1x B200 (2026-12-08); it is not enabled here and has no read at 6144x8.
-- sm120 (RTX PRO 6000): measured 2026-12-08, the row's pinned FA4 (b37) refuses learnable sinks there, so the row fails at its first attention call on the base and on this head alike; no sm120 run of the row can exist (HF job ).
+- sm120 (RTX PRO 6000): measured 2026-12-08, the row's pinned FA4 (b37) refuses learnable sinks there, so the row fails at its first attention call on the base and on this head alike; no sm120 run of the row can exist.
 
 - The measured block is 1.978x on the earlier head; the shipped head has no B300 read yet and its gates were CPU only (ruff, `tests/cpu/grpo` 2,554 passed, the stack and lever test sets; not run: the whole `tests/cpu`, GPU tests, the kit rows on this head). The dead code cut changed two Triton kernels' signatures: identical TTIR and PTX opcodes without a GPU, a GPU parity read has not been run.
 - Kit checks, from the kit run: step1_loss sits 0.104 percent of the base inside the 1 percent floor (deterministic). loss_mean passes with probability 0.97 to 0.99 at 3 repeats (0.965 with the sample's parameter uncertainty, 10 to 90 percent 0.92 to 0.99, bar 0.9); with one repeat and the floor alone it is 0.24 to 0.49.
@@ -80,10 +79,10 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 
 ## 7. Platforms used
 
-- Compute, not a partner track: Nebius preemptible VMs, 8x B300 (uk-south1) for the offline GRPO pair runs, the step arms retry (35.9 min, $7.10) and the kit run of the earlier head (35.2 min, $4.72); 8x H200 (eu-west1) for the SFT step pair (44.0 min, $4.65, 8 GPUs at $0.79 per GPU hour). The full spend of the entry is not tallied.
-- Modal: 8x H200 and 8x B300 apps for the SFT and offline GRPO lab pairs and one offline GRPO smoke, 16 core containers for the CPU row reads (hours and cost not tallied).
-- Hugging Face Jobs: 8x H200 for the SFT lever pairs (placement, quack, FLCE, AdamW; hours and cost not tallied).
-- Baseten: Open models on Baseten Model APIs drove coding agents on 2026-12-03 and 12-04; no GPU work ran there.
+- Compute, not a partner track: preemptible 8x B300 nodes of a cloud provider for the offline GRPO pair runs and the kit run of the earlier head; preemptible 8x H200 nodes for the SFT step pair. The full spend of the entry is not tallied.
+- Modal: 8x H200 and 8x B300 apps for the SFT and offline GRPO paired runs and one offline GRPO smoke, 16 core containers for the CPU row reads.
+- Hugging Face Jobs: 8x H200 for the SFT lever pairs (placement, quack, FLCE, AdamW).
+- Baseten: Baseten Model APIs drove coding agents on two days; no GPU work ran there.
 - Lovable: the entry page.
 
 ## 8. Third-party materials

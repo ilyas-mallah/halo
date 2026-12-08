@@ -1,8 +1,7 @@
 #!/usr/bin/env python
 """``HALO_EP_QUACK_GEMM``: the gpt-oss expert FFN on quack varlen GEMMs, run with the quack launches replaced by torch
 references. It pins the dispatch, the loud fallback every rank agrees on, the staged warm-up, empty groups and group
-sizes off the tile, and the interleaved weight layout. The kernels themselves were checked on the device by a microbenchmark kept on the private branch
-``gptoss-quack-bench-evidence`` (not in this tree)."""
+sizes off the tile, and the interleaved weight layout. The kernels themselves were checked on the device by a microbenchmark that is not in this tree."""
 
 import logging
 from types import SimpleNamespace

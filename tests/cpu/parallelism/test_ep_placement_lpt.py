@@ -189,7 +189,7 @@ def test_two_ranks_that_hold_the_same_counts_build_the_same_tables(stub_all_redu
 
 
 def test_the_lpt_credit_is_80_percent_of_the_measured_saving_and_admits_4096x5_with_a_thin_margin():
-    """93.6 GiB (greedy) minus 83.4 (LPT) over 16 units of 1,024 tokens, times 0.8 (Modal pair 20261205-062834)."""
+    """93.6 GiB (greedy) minus 83.4 (LPT) over 16 units of 1,024 tokens, times 0.8 (an 8x H200 pair)."""
     assert pytest.approx(0.8 * (93.6 - 83.4) / 16) == placement_module._LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
 
     def plan(width, rows):

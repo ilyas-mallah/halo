@@ -52,7 +52,7 @@ JUDGED_POINTS = (
 )
 TOP_K = 4
 GIB = 1024**3
-# The HF h200x8 card of the judged node and the gate's outside term (``test_ep_quack_recompute_gate.py``).
+# The H200 card of the judged node and the gate's outside term (``test_ep_quack_recompute_gate.py``).
 TOTAL = 143771 * 1024 * 1024
 OUTSIDE = 4_061_265_920
 QUACK_BYTES = 24 * EXPERTS * WIDTH * INTERLEAVED * 2
