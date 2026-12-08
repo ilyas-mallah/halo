@@ -94,6 +94,22 @@ def test_the_vocabulary_size_counts_an_added_token_the_vocabulary_holds_once(sto
     assert not lazy.loaded
 
 
+def test_many_added_tokens_the_vocabulary_lacks_beside_a_few_it_holds_number_as_the_full_tokenizer_does(
+    stock, tmp_path
+):
+    many = Tokenizer.from_str(stock.to_str())
+    kept = sorted(many.get_vocab(with_added_tokens=False), key=len)[300:303]
+    many.add_tokens(kept)
+    many.add_special_tokens([f"<|reserved_{i}|>" for i in range(300)])
+    many.save(str(tmp_path / "tokenizer.json"), pretty=True)
+    lazy = lazy_backend(tmp_path / "tokenizer.json")
+    assert lazy is not None and not lazy.loaded
+    assert (
+        lazy.get_vocab_size() == many.get_vocab_size()
+        and lazy.get_added_tokens_decoder() == many.get_added_tokens_decoder()
+    )
+
+
 def test_added_tokens_a_full_tokenizer_would_number_otherwise_are_not_read_lazily(file):
     text = file.read_text()
     number = re.search(r'"added_tokens": \[\s*\{\s*"id": (\d+)', text)

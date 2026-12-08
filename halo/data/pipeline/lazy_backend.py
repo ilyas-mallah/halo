@@ -39,7 +39,6 @@ _HEADER = frozenset(
     }
 )
 _OWN = ("_header", "_split", "_full", "_base", "_ids", "_spelled", "_held")
-_DIGITS = re.compile(rb"\d+")
 _SETTERS = frozenset({"decoder", "encode_special_tokens", "normalizer", "post_processor", "pre_tokenizer"})
 
 
@@ -209,17 +208,22 @@ def _held_tokens(split: Split, added: list[dict]) -> int | None:
     does. It numbers one the vocabulary holds by its entry and every other one after the last entry, in the file's
     order, so a file that numbers them otherwise (or whose spelling is escaped, which the search cannot match) is not
     read lazily."""
-    data, (start, end) = split.data, split.vocab
+    contents = [token["content"] for token in added]
+    if any('"' in c or "\\" in c or any(ord(ch) < 32 for ch in c) for c in contents):
+        return None
+    # One scan for the vocabulary's lines that begin as every added token does; a search per token reads the whole
+    # vocabulary for each one it does not hold, which is seconds for two thousand tokens.
+    start, end = split.vocab
+    prefix = re.escape(os.path.commonprefix(contents).encode())
+    lines = re.compile(rb'\n      "(' + prefix + rb'[^\n]*?)": (\d*)').findall(split.data, start, end) if added else ()
+    entries: dict[bytes, bytes] = {}
+    for spelled, number in lines:
+        entries.setdefault(spelled, number)
     held, next_id = 0, split.entries
-    for token in added:
-        content = token["content"]
-        if '"' in content or "\\" in content or any(ord(c) < 32 for c in content):
-            return None
-        needle = b'\n      "' + content.encode() + b'": '
-        at = data.find(needle, start, end)
-        if at >= 0:
-            number = _DIGITS.match(data, at + len(needle))
-            if number is None or int(number.group()) != token["id"]:
+    for token, content in zip(added, contents, strict=True):
+        number = entries.get(content.encode())
+        if number is not None:
+            if not number or int(number) != token["id"]:
                 return None
             held += 1
         elif token["id"] == next_id:
