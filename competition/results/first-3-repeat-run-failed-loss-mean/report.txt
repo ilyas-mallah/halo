@@ -1,0 +1,9 @@
+qwen3-4b-offline-grpo-1gpu: base 12fac07e1422, head 8244cb46b193
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       4.69                9.60    2.048      31.5      31.5  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       11.4                35.2    3.076      31.6      45.9  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean FAIL
+gain (geometric mean over 2 of 2 points): 2.510 (+151.0%, 2 points outside noise)
+FAIL seq 6k, batch 8: loss_mean
+
+No result block:
+- a check failed: seq 6k, batch 8: loss_mean

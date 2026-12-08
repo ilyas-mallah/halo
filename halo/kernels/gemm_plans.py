@@ -373,8 +373,8 @@ QWEN3_4B_HEAD = Projection("lm_head", 151936, 2560, per_layer=False)
 QWEN3_4B_LAYERS = 36
 # The first and the last block stay in bf16 under the FP8 linears.
 QWEN3_4B_FP8_LAYERS = QWEN3_4B_LAYERS - 2
-# The scored points as the kit's batch search fits them, by tokens per step: the sweep's own row points, see
-# /ideas-sft/batch-fit.md for the fit behind each max batch.
+# The scored points as the kit's batch search fits them, by tokens per step: the sweep's own row points, with the
+# max batch at each point taken from that fit.
 QWEN3_4B_TOKENS_PER_STEP: tuple[int, ...] = (1024, 2048, 4096, 8192, 16384, 24576)
 
 

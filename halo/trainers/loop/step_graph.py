@@ -46,8 +46,7 @@ def _captures_step_graph(optimizer) -> bool:
 # Torch lines on which dropout under a CUDA graph capture was measured: a checkpointed recompute draws the forward's
 # masks (bitwise), each replay draws fresh ones, and twenty captured steps stay in the kit's loss band. Proof: HF job
 #  on one H200 (torch 2.11.0+cu130, one tiny PEFT Qwen3 with 28 lora_dropout modules, checkpoint
-# non reentrant and reentrant, the checkpoint's default RNG preservation), notes in
-# optimization/hf/sft-step-time/lever-notes/sft-lora-dropout-capture-result.md. torch's checkpoint has no capture branch:
+# non reentrant and reentrant, the checkpoint's default RNG preservation). torch's checkpoint has no capture branch:
 # it works through the CUDA generator's own state calls, so another torch line may differ and is declined.
 VERIFIED_DROPOUT_TORCH: tuple[str, ...] = ("2.11.",)
 # The checkpoint arguments the proof covered; any other (a generator, a context function) is declined.

@@ -1,0 +1,7 @@
+qwen3-4b-offline-grpo-1gpu: base 12fac07e1422, head 53479b8299d7
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       4.55                18.0    3.967      31.5      61.5  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 1 of 1 points): 3.967 (+296.7%, 1 points outside noise)
+
+No result block:
+- --points left out 6144x8; the result block reports every point of the row

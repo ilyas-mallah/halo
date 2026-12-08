@@ -1,166 +1,208 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
+# Manifest of branch opt-hf-final. Keys are exactly the template's. Own names only inside `extra`.
+# Main row: the kit row qwen3-4b-offline-grpo-1gpu (step time, method grpo-offline, category other, one H200,
+# samples/s/GPU, points 6144x1 and 6144x8). The kit's 5 repeat run of the whole row on commit
+# 498db41b54801c64fed257857960e8544cb963ee printed the result block below with `pass: true`
+# (competition/results/final-5-repeats-498db41b/result.json and report.txt). The SFT row qwen3-4b-sft-1gpu is an extra row.
+# The kit block was measured on commit 498db41b. The later commit of this branch changes only comments, docs, this manifest
+# and result files; no code (the syntax tree of every changed .py file is equal ignoring comments and docstrings).
 #
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
+# Open items for the team lead, to settle before the final commit (delete this block then):
+#   - Team lead handle, the writeup address, the trajectories archive address, the rules acknowledgment (handle, date).
+#   - Which row the organizers' reference run uses (question to the admins).
+#   - Spend: Baseten, the Modal attention-kernel study, the Hugging Face Jobs total, the model ids of the two other agents.
+#   - final_review: set true only in the final commit, with both files complete and the writeup public.
 
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
+# 1. What this is
+track: "opt-hf"
+partner_tracks: ["modal", "lovable", "baseten"]
+title: "Unpadded offline GRPO step, checkpoint relief and a length-bucketed step graph on the Qwen3-4B offline GRPO row, plus an FP8 whole-step-graph SFT stack"
+description: >-
+  Main row: the kit row qwen3-4b-offline-grpo-1gpu (method grpo-offline, step time, 100 steps, points 6144x1 and 6144x8),
+  one H200, samples/s/GPU. Five changes. The unpadded step (GR1) scores the batch's own tokens through the packed scorer,
+  one row per document, instead of the padded window (it refuses batch 1, sdpa, FA4, pipeline and context parallel).
+  Checkpoint relief (G2) re-reads free memory before every forward and recomputes only the layers whose activations the
+  free memory minus a 20 GiB margin cannot hold. The GRPO step graph, for batch-1 rows, captures the whole step (forward,
+  backward, clip) once per length bucket (256, 512, 768, 1024, 1536 tokens), pads each row to its bucket with loss and
+  gradients unchanged, and passes the scheduled min_log_prob floor as a device scalar; it is on by default at batch 1 only
+  and HALO_GRPO_STEP_GRAPH=0 switches it off. Varlen-once builds the flash varlen set once per forward, from the host's
+  document spans through the packed-row markers, on the unpadded path (6144x8), and refuses a non-flash backend with one
+  logged line; HALO_GRPO_VARLEN_ONCE=0 switches it off. The sm12x pick makes an unpinned offline run on a compute
+  capability 12 card use sdpa, where the image's FlashAttention kernels carry no binary. All are code defaults inside
+  Halo (HALO_UNPADDED_GRPO on, HALO_UNPADDED_MIN_SHARE 0.10, HALO_CKPT_RELIEF on, and an unpinned offline GRPO run on
+  Hopper loads the loader's attention kernel instead of the padded default sdpa). The row config and the kit are unchanged.
+  Kit result of commit 498db41b54801c64fed257857960e8544cb963ee of branch opt-hf-final over base
+  12fac07e14228bdd873c2dd06283f4f0325bb36f: `compare.py run --repeats 5`, whole row, one H200, 2026-12-08, verdict pass
+  true, every check passes at both points: 3.980x at 6144x1 (4.56 to 18.2 samples/s/GPU), 3.356x at 6144x8 (11.5 to
+  38.5), geometric mean 3.655x, baseline 7.23, value 26.4 (competition/results/final-5-repeats-498db41b/). The loss_mean check
+  uses 34.4 percent of its allowance at 6144x1 and 5.8 percent at 6144x8. All 6 head launches at 6144x1 log `5 bucket
+  graphs captured`; none of the 6 at 6144x8 refuses varlen-once (graph-check.log in the same folder).
+  Also shipped in the same branch: the SFT step time row qwen3-4b-sft-1gpu (whole step as one CUDA graph, grouped clip and
+  AdamW launches, FP8 decoder projections, step 1 in bf16; kit run at three points of the row (1024x1, 16384x1, 4096x4), 3
+  repeats a side, every check passes, 1.512x: competition/results/sft-3-repeats-three-points/), tokenization
+  (qwen3-4b-tokenization-cpu16, a compiled byte pair encoder, 14.27x on a Modal 16 core container), data processing
+  (qwen3-4b-data-processing-cpu16, page parallel Parquet reading and packing, 14.14x on the same container) and lazy
+  imports at start-up.
+base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f" # the organizer commit of the kit run above (`base_commit` of its result.json)
 
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-gpt-oss"
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
-base_commit: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
+# 2. How we run it
 run:
-  command: >-       # ONE command that reproduces your result
-    sh -c 'set -e; exec python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16'
-  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
-  gpus: 0           # a CPU row: the map runs on pinned CPUs and needs no GPU
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  # One `compare.py measure` of the main row at one point. The same line runs on the base tree and on the head: no export,
+  # no second command. `measure` builds the row's data when missing. 6144x8 carries the gain of the unpadded step, the relief
+  # and varlen-once; 6144x1 carries the relief and the step graph.
+  command: >-
+    python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x8
+  config: "scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml" # the row's own config, byte identical to the base copy
+  gpus: 1
+  hardware: "H200"
+  minutes: 10 # upper bound, not timed from an empty scratch root: the data build (about 45 s) plus one launch (about 83 s for the head and 126 s for the base at 6144x8); the kit run of the frozen head took 1,649.8 s for 24 launches (wall_seconds in result.json)
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+# 3. What we measured: the kit's result block of the 5 repeat run of the whole row on commit 498db41b54801c64fed257857960e8544cb963ee
+# (competition/results/final-5-repeats-498db41b/report.txt and result.json; H200, 2026-12-08, verdict pass). Copied from the kit's printed block.
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  baseline: 7.23
+  value: 26.4
+  repeats: 5
+  seed: 42
+  conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 5 interleaved repeats per side, base 12fac07e14228bdd873c2dd06283f4f0325bb36f, gain
+    3.6546 (+265.46%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 1 31.5/61.5; seq 6k, batch 8 31.6/45.9. Median seconds from launch to the end
+    of step 1, base/head: seq 6k, batch 1 40.3/24.9; seq 6k, batch 8 41.7/27.2. Median seconds from launch to the start of
+    the measured window, base/head: seq 6k, batch 1 41.2/27.4; seq 6k, batch 8 44.4/28.1. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.3; seq 6k, batch 8
+    1.4 (1.4 to 1.4)/1.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
+    batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
+  points:
+    - {label: "seq 6k, batch 1", baseline: 4.56, value: 18.2}
+    - {label: "seq 6k, batch 8", baseline: 11.5, value: 38.5}
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 4. Optimization tracks
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "tokenization"
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "sample-10BT"
-  dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  category: "other" # a step-time row of method grpo-offline on a model the kit README maps to async-rl only for four other models; any other step-time row is `other`
+  dataset: "openbmb/UltraFeedback"
+  subset: "train, file ultrachat.jsonl at revision 40b436560ca83a8dba36114c22ab3c66e43f6d5e, the first 2,048 groups with four distinct ratings (rows.yaml ultrafeedback_rollouts, sha256 41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5)"
+  dataset_reason: "The reference row qwen3-4b-offline-grpo-1gpu fixes the UltraFeedback rollout set, and the row config stays byte identical to the base copy. FineWeb-Edu sample-10BT is the dataset of the CPU rows, tokenization and data processing; the SFT row uses HuggingFaceH4/ultrachat_200k train_sft at revision 8049631c405ae6576f93f445c6b8166f76f5505a."
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 5. Post-training tracks (not used)
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: ""
+  recipe: ""
+  command: ""
+  dataset: ""
+  dataset_code: ""
+  generated_with: []
+  eval_command: ""
+  eval_data: ""
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
+# 6. Best-use tracks (modal, lovable, baseten)
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380) and a study of the FlashAttention backward, 3 runs. Lovable: hosts the writeup page (results, limits, reproduce command). Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation."
+  url: ""
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
+# 7. Which submission is judged, and the rest
+final_review: false # true only in the final commit, with both files complete and the writeup public
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+builds_on: [] # nothing of anyone else's published work is reused
+writeup: ""
+artifacts:
+  - "competition/results/final-5-repeats-498db41b/"
+  - "competition/results/ogrpo-5-repeats-8244cb46b/"
+  - "competition/results/graph-6144x1-3-repeats/"
+  - "competition/results/first-3-repeat-run-failed-loss-mean/"
+  - "competition/results/gr1-only-3-repeats/"
+  - "competition/results/sft-3-repeats-three-points/"
+  - "competition/results/varlen-once-determinism/compare-stdout.log"
+  - "competition/results/graph-determinism/compare-stdout.log"
+agents:
+  - {name: "Claude Code", model: "claude-sonnet-5-5, claude-opus-5-5"}
+  - {name: "Mistral Vibe", model: ""}
+  - {name: "Codex", model: ""}
+notes: >-
+  Main row: qwen3-4b-offline-grpo-1gpu, the kit's step-time row for offline GRPO (category other). The gain is the kit speedup
+  of that row: 3.655x, the kit's result block of the 5 repeat run of commit 498db41b54801c64fed257857960e8544cb963ee, pass
+  true, 2026-12-08, one H200 (competition/results/final-5-repeats-498db41b/). That block was measured on commit 498db41b; the
+  later commit of this branch changes only comments, docs, this manifest and result files, no code (the syntax tree of every
+  changed .py file is equal ignoring comments and docstrings).
+  Earlier kit runs of the main row, each on its own head, 2026-12-07: head 8244cb46b (no step graph), whole row, 5 repeats,
+  pass true, 2.487x, result block (competition/results/ogrpo-5-repeats-8244cb46b/); graph head 53479b829, point 6144x1 only,
+  3 repeats, pass true, 3.967x, no result block for a subset of points (competition/results/graph-6144x1-3-repeats/); head
+  8244cb46b, 3 repeats, first machine, loss_mean FAILED at 6144x8, no result block (competition/results/first-3-repeat-run-failed-loss-mean/,
+  see limitations).
+  Extra rows: qwen3-4b-sft-1gpu (1.512x over three points at 3 repeats a side with every check passing,
+  competition/results/sft-3-repeats-three-points/; 1.345x to 1.377x over nine points at one repeat on two ancestor heads, steps
+  only, files not in this branch), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, files not in this branch),
+  qwen3-4b-data-processing-cpu16 (14.14x, same container, files not in this branch), lazy imports at start-up (launch 2.3 to
+  4.1 s shorter, no kit clock sees it), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, 1 launch a side, no kit result block).
+  The unpadded offline GRPO step (GR1, commit 1ff4ac0f0 here) is also part of another entry of the same team. The compiled
+  byte pair encoder and the Parquet reader are our own earlier work.
+  Every difference from the base is listed in competition/SUBMISSION.md under "Differences from the base": the offline GRPO
+  code defaults (HALO_UNPADDED_GRPO on, HALO_UNPADDED_MIN_SHARE 0.10, HALO_CKPT_RELIEF on, HALO_GRPO_STEP_GRAPH on at batch 1
+  only, HALO_GRPO_VARLEN_ONCE on at the unpadded path, the sdpa pick on compute capability 12 cards, the loader's attention
+  kernel instead of sdpa for an unpinned offline run on Hopper), the FP8 matmuls by name (238 projections) and their config
+  defaults, the FP8 warm-up step (step 1 in bf16, FP8 from step 2, sft_fp8_warmup_steps 1), the cuBLASLt plan table
+  (HALO_SFT_GEMM_PLANS on, the FP8 table off), the FP8 emit of norm and SwiGLU outputs (HALO_S12_EMIT8 on), the fused add and
+  RMSNorm pair and the RMSNorm backward (on), checkpoint readahead (on), the supervised-position head, the data pipeline
+  switches (HALO_PARQUET_PAGES, HALO_DIRECT_ARTIFACT, HALO_NATIVE_BPE_LIBRARY, HALO_TOK_GC_FREEZE), the bf16 loss fork, the
+  removed entropy metric, gc.freeze, the single rank gradient clip (fp32) on the sensitive paths, and edited organizer tests.
+limitations: >-
+  Main row, commit 498db41b, 5 repeats, 2026-12-08: the kit judged loss_mean at both points and passed it. Gap +0.000294
+  against 0.000853 allowed at 6144x1 (34.4 percent), -0.000195 against 0.003343 allowed at 6144x8 (5.8 percent). One kit
+  block is one draw: the allowance follows the scatter of the base launches in the run, so the judges' own draw can give
+  another verdict (scripts/benchmarks/reference/judging.py:181-182). At 6144x8 the head rates are 38.48, 38.44, 38.50, 38.56 and
+  35.40; 3.356x is the median over repeats.
+  First 3 repeat run FAILED loss_mean at 6144x8, on head 8244cb46b, one machine, 2026-12-07: base mean -0.116852, head mean
+  -0.119507, gap -0.002655 against 0.001882 allowed, no result block; the head's three launches all sat below the base's three
+  (competition/results/first-3-repeat-run-failed-loss-mean/). The same head passed on two other machines: GR1 only (relief
+  off), 6144x8 only, 3 repeats, gap -0.001626 against 0.005931 allowed, 2.191x, because that machine's base launches scattered
+  4 times wider (competition/results/gr1-only-3-repeats/); whole row, 5 repeats, gap -0.000333 against 0.004864 allowed, 2.487x
+  (competition/results/ogrpo-5-repeats-8244cb46b/). So the verdict depends on the scatter of the launches drawn: of
+  four kit judgements of the 6144x8 loss check, one failed and three passed.
+  Pass probability, estimated for the earlier heads at 3 repeats and not recomputed for the frozen head (development
+  estimates, files not in this branch): at 6144x8, pooled over three machines as one population (11 base and 8 head launches),
+  0.967 parametric and 0.926 bootstrap, optimistic because the machines differ in launch scatter; at 6144x1 for the graph head
+  0.929 and 0.864 from one job's own launches (3 repeats, competition/results/graph-6144x1-3-repeats/); both points together
+  0.898 and 0.800, independence of the two points assumed. At 5 repeats the 6144x1 figures fall to 0.830 and 0.852, because the
+  allowance shrinks with the scatter. The judges pass or fail on their own draw.
+  Cause of the shift: the unpadded step changes step 1 loss (0.114841 against 0.114651 for the base). The checkpoint relief
+  is bitwise neutral over 10 steps with deterministic settings, and with the unpadded step off step 1 equals the base's
+  (development read, files not in this branch). That supports the flash varlen attention of the unpadded step as the source
+  of the 100 step shift. It is not isolated over 100 steps: no kit run with the unpadded step off exists.
+  The 6144x1 point gets no gain from the unpadded step (batch 1 has no padding), only the relief and the step graph. The head's
+  peak at 6144x8 is 45.9 GiB against the base's 31.6, at 6144x1 61.5 GiB against 31.5, inside 140 GiB. The unpadded step
+  refuses batch 1, sdpa, FA4, pipeline and context parallel; the relief refuses MoE configs and more than one rank.
+  Step graph: runs only at batch 1 with sdpa, the full-logits scorer and no live reference; any other case logs Step graph off and
+  runs eager, and it turns itself off above 105.3 GiB peak memory. Eager launches are not bitwise repeatable at this row (two
+  eager launches differ from step 3, up to 5.5e-4 in loss in one read and 0.0050 in another), so no per step check of the
+  graph against eager exists; on 12 steps the graph differs from eager by up to 0.0131 in one step, and the judged read is the
+  kit's loss_mean over repeats (competition/results/graph-determinism/compare-stdout.log; steady step 152.8 ms eager, 49.7 ms
+  with the graph). The graph check of the frozen run found `5 bucket graphs captured` in all 6 head launches at 6144x1 and no
+  `Step graph off` (graph-check.log). A first build of the graph declined at capture on the real trainer; bf16 head tiles closed
+  41 percent of the step 1 loss gap and not the loss_mean shift (development reads, files not in this branch).
+  Varlen-once: read on one machine at 6144x8, 12 steps with determinism settings: all 12 losses and grad norms equal with the
+  flag on and off, steady step 243.7 ms to 215.6 ms (competition/results/varlen-once-determinism/compare-stdout.log). Its
+  refusal line did not appear in any of the 6 head launches at 6144x8 of the frozen block.
+  sm12x pick: smoke of 12 steps per point on one RTX PRO 6000 (compute capability 12.0): the head runs both points with sdpa,
+  the base fails there with `no kernel image is available`; no kit pair and no speed number on that card (development read,
+  files not in this branch).
+  SFT row (extra): the kit's 3 repeat run at 1024x1, 16384x1 and 4096x4 passes every check (1.512x, loss_mean uses 47.6 to 52.4
+  percent of its allowance, competition/results/sft-3-repeats-three-points/). The other six points have one repeat screens of
+  ancestor heads only. The FP8 forward puts the head's loss about 0.24 percent above the base from step 2 on. The FP8 linears
+  need a Hopper or newer card and decline per projection when the row count is too small. Points 32768x1 and 32768xmax fit on
+  neither side.
+  The CPU rows run on 16 pinned CPUs and no GPU, so their ratio is a CPU to CPU number measured on a Modal 16 core container
+  of an earlier head (the data code is unchanged to the final head). The compiled encoder refuses any tokenizer configuration
+  other than the Qwen3 letter run grammar and needs a C compiler in the image; those launches go to the stock tokenizer with the
+  same ids, 294 of 100,000 rows a launch. The LoRA row has no kit result block.
+extra:
+  model: "Qwen/Qwen3-4B-Instruct-2507"
+  reference_row: "qwen3-4b-offline-grpo-1gpu"
+  rows_also_shipped: "qwen3-4b-sft-1gpu (SFT step time, 1.512x over 3 points at 3 repeats a side with all checks passing, 1.345x to 1.377x over nine points at one repeat on two ancestor heads), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container), qwen3-4b-data-processing-cpu16 (14.14x, same container), lazy imports at start-up (no official row), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, one launch a side, no kit result block)"

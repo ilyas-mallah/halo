@@ -1,0 +1,32 @@
+qwen3-4b-offline-grpo-1gpu: base 12fac07e1422, head 8244cb46b193
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       4.71                9.50    2.018      31.5      31.5  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       11.4                35.0    3.066      31.6      45.9  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 2 of 2 points): 2.487 (+148.7%, 2 points outside noise)
+
+result:
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 5
+  seed: 42
+  baseline: 7.33
+  value: 18.2
+  conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 5 interleaved repeats per side, base 12fac07e14228bdd873c2dd06283f4f0325bb36f, gain
+    2.4873 (+148.73%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 1 31.5/31.5; seq 6k, batch 8 31.6/45.9. Median seconds from launch to the end
+    of step 1, base/head: seq 6k, batch 1 39.0/24.1; seq 6k, batch 8 39.1/24.8. Median seconds from launch to the start of
+    the measured window, base/head: seq 6k, batch 1 39.9/24.6; seq 6k, batch 8 41.8/25.7. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.3; seq 6k, batch 8
+    1.4 (1.4 to 1.4)/1.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
+    batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 1
+    baseline: 4.71
+    value: 9.5
+  - label: seq 6k, batch 8
+    baseline: 11.4
+    value: 35.0
+

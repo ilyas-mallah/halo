@@ -1,0 +1,10 @@
+qwen3-4b-sft-1gpu: base 12fac07e1422, head 8244cb46b193
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    7,187.5            16,035.6    2.231      31.5      31.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 16k, batch 1                  13,895.4            16,617.7    1.196      97.0      91.2  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 4                   19,307.2            25,005.1    1.295      97.0      91.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+gain (geometric mean over 3 of 3 points): 1.512 (+51.2%, 3 points outside noise)
+
+No result block:
+- --points left out 1024xmax, 2048x1, 2048xmax, 4096x1, 4096xmax, 8192x1, 8192xmax, 16384xmax, 32768x1, 32768xmax; the result block reports every point of the row
+- --points added 4096x4, which the row does not have
