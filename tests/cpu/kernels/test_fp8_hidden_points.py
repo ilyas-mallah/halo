@@ -1,4 +1,4 @@
-"""The FP8 projections at the token counts a hidden point may take, through the real dispatch on a stand-in card (the
+"""The FP8 projections at the token counts a hidden point may take, through the real dispatch on an emulated card (the
 shape matrix's ``card``: ``torch._scaled_mm`` replaced by the repo's CPU emulation, casts through torch): every row
 count from 1 to 4097 ends with finite output and gradients inside the FP8 error of the BF16 linear, with the plain
 call and the outlier split; a projection too narrow for the scaled matmul, a batch too small for the
@@ -44,7 +44,7 @@ def _projection(contraction, cols, *, fp8_backward=True, share=0.0):
 
 
 def _step(linear, rows, seed):
-    """One forward and backward on a stand-in card tensor and on a plain copy; both outputs and both gradient pairs."""
+    """One forward and backward on an emulated card tensor and on a plain copy: both outputs and gradient pairs."""
     contraction = linear.weight.shape[1]
     x = torch.randn(rows, contraction, generator=torch.Generator().manual_seed(seed)).bfloat16()
     upstream = torch.randn(rows, linear.weight.shape[0], generator=torch.Generator().manual_seed(seed + 1)).bfloat16()

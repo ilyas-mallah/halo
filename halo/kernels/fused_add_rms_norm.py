@@ -30,7 +30,7 @@ _FUSED_ADD_NORM_ENABLED = env_flag("HALO_FUSED_ADD_NORM", True)
 _E4M3 = tl.constexpr(E4M3_MAX)
 _AMAX_FLOOR = tl.constexpr(448.0 * 1.1754944e-38)
 
-# Liger's ``calculate_settings`` launch table (``liger_kernel/ops/utils.py``), replicated so the block size and
+# Liger's ``calculate_settings`` launch table (the ``liger_kernel.ops.utils`` module), replicated so the block size and
 # the warp count match the kernel this one replaces: the ``tl.sum`` reduction tree, and with it the bits of the
 # row moment, follow both.
 _MAX_FUSED_SIZE = 65536

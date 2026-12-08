@@ -1,7 +1,8 @@
 """The cross-entropy the plain head path runs on the head's own bf16 logits: no fp32 copy of the plane, the batch's
-scale folded into the gradient store, and no device read in either direction. Forked from ``liger_kernel``
-``ops/cross_entropy.py`` at :data:`LIGER_FORKED_FROM`, which ``tests/cpu/kernels/test_bf16_cross_entropy.py``
-checks, so a Liger bump forces a re-read. The kernel's docstring says what differs from the fork.
+scale folded into the gradient store, and no device read in either direction. Forked from the
+``liger_kernel.ops.cross_entropy`` module at :data:`LIGER_FORKED_FROM`, which
+``tests/cpu/kernels/test_bf16_cross_entropy.py`` checks, so a Liger bump forces a re-read. The kernel's docstring says
+what differs from the fork.
 """
 
 from __future__ import annotations
@@ -12,10 +13,10 @@ import triton.language as tl
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# The liger_kernel releases whose ``ops/cross_entropy.py`` this file's kernel is forked from: 0.8.5 is the dev venv the
-# fork was read in, 0.8.4 the release the kit's training image installs, and the two are the same file (sha256
-# 961f41ca7c06dab49be8182de1fed53165eb28ed87efaeed24afad1ecb0b78e8, 27,364 bytes), so the fork matches the release the
-# row trains on as well as the one it was read from.
+# The liger_kernel releases whose ``liger_kernel.ops.cross_entropy`` module this file's kernel is forked from: 0.8.5
+# is the dev venv the fork was read in, 0.8.4 the release the kit's training image installs, and the two are the same
+# file (sha256 961f41ca7c06dab49be8182de1fed53165eb28ed87efaeed24afad1ecb0b78e8, 27,364 bytes), so the fork matches the
+# release the row trains on as well as the one it was read from.
 LIGER_FORKED_FROM = ("0.8.4", "0.8.5")
 
 # log2(e): the hardware ex2 instruction via e^x = 2^(x * LOG2_E), as the fork's source does.
@@ -53,7 +54,7 @@ def bf16_cross_entropy_kernel(
     the kernel, a third time for the scale and a fourth time for the downcast. The upcast adds no information: this
     kernel loads the bf16 plane and casts each block in registers, which is the same fp32 value the upcast holds.
 
-    The kernel is forked from ``liger_kernel`` ``ops/cross_entropy.py`` at :data:`LIGER_FORKED_FROM`:
+    The kernel is forked from the ``liger_kernel.ops.cross_entropy`` module at :data:`LIGER_FORKED_FROM`:
     ``liger_cross_entropy_kernel`` with the branches the plain path never takes removed (class weights, label smoothing,
     softcap, z-loss, predicted tokens, mean reduction, and the 3-D soft target). What differs from the fork's source, by
     construction:

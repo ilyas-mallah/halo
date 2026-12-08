@@ -80,7 +80,7 @@ def test_the_mirrored_launch_rules_are_ligers():
 
 
 def _args(**overrides):
-    """What ``LigerRMSNormFunction.backward`` passes, as stand-ins: ``_supports_call`` reads attributes only."""
+    """What ``LigerRMSNormFunction.backward`` passes, as plain namespaces: ``_supports_call`` reads attributes only."""
     stand_in = lambda dtype=torch.bfloat16, cuda=True, shape=(8, 64), stride=1: SimpleNamespace(  # noqa: E731
         is_cuda=cuda, dtype=dtype, shape=shape, stride=lambda dim: stride
     )

@@ -66,7 +66,7 @@ class _Layer(nn.Module):
 
 
 class _Model(nn.Module):
-    """Qwen3's projection names on a two-layer module, small enough to run on the CPU. ``config`` is the stand-in a
+    """Qwen3's projection names on a two-layer module, small enough to run on the CPU. ``config`` is the substitute a
     test may swap by name, which is why the installer takes the model as ``Any`` here."""
 
     config: Any

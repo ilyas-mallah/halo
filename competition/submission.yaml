@@ -37,7 +37,7 @@ description: >-
   true, every check passes at both points: 3.980x at 6144x1 (4.56 to 18.2 samples/s/GPU), 3.356x at 6144x8 (11.5 to
   38.5), geometric mean 3.655x, baseline 7.23, value 26.4 (competition/results/final-5-repeats-498db41b/). The loss_mean check
   uses 34.4 percent of its allowance at 6144x1 and 5.8 percent at 6144x8. All 6 head launches at 6144x1 log `5 bucket
-  graphs captured`; none of the 6 at 6144x8 refuses varlen-once (graph-check.log in the same folder).
+  graphs captured`; none of the 6 at 6144x8 refuses varlen-once (graph-check.txt in the same folder).
   Also shipped in the same branch: the SFT step time row qwen3-4b-sft-1gpu (whole step as one CUDA graph, grouped clip and
   AdamW launches, FP8 decoder projections, step 1 in bf16; kit run at three points of the row (1024x1, 16384x1, 4096x4), 3
   repeats a side, every check passes, 1.512x: competition/results/sft-3-repeats-three-points/), tokenization
@@ -114,14 +114,21 @@ trajectories: []
 builds_on: [] # nothing of anyone else's published work is reused
 writeup: ""
 artifacts:
-  - "competition/results/final-5-repeats-498db41b/"
-  - "competition/results/ogrpo-5-repeats-8244cb46b/"
-  - "competition/results/graph-6144x1-3-repeats/"
-  - "competition/results/first-3-repeat-run-failed-loss-mean/"
-  - "competition/results/gr1-only-3-repeats/"
-  - "competition/results/sft-3-repeats-three-points/"
-  - "competition/results/varlen-once-determinism/compare-stdout.log"
-  - "competition/results/graph-determinism/compare-stdout.log"
+  - "competition/results/final-5-repeats-498db41b/result.json"
+  - "competition/results/final-5-repeats-498db41b/report.txt"
+  - "competition/results/ogrpo-5-repeats-8244cb46b/result.json"
+  - "competition/results/ogrpo-5-repeats-8244cb46b/report.txt"
+  - "competition/results/graph-6144x1-3-repeats/result.json"
+  - "competition/results/graph-6144x1-3-repeats/report.txt"
+  - "competition/results/first-3-repeat-run-failed-loss-mean/result.json"
+  - "competition/results/first-3-repeat-run-failed-loss-mean/report.txt"
+  - "competition/results/gr1-only-3-repeats/result.json"
+  - "competition/results/gr1-only-3-repeats/report.txt"
+  - "competition/results/sft-3-repeats-three-points/result.json"
+  - "competition/results/sft-3-repeats-three-points/report.txt"
+  - "competition/results/final-5-repeats-498db41b/graph-check.txt"
+  - "competition/results/varlen-once-determinism/compare-stdout.txt"
+  - "competition/results/graph-determinism/compare-stdout.txt"
 agents:
   - {name: "Claude Code", model: "claude-sonnet-5-5, claude-opus-5-5"}
   - {name: "Mistral Vibe", model: ""}
@@ -183,12 +190,12 @@ limitations: >-
   runs eager, and it turns itself off above 105.3 GiB peak memory. Eager launches are not bitwise repeatable at this row (two
   eager launches differ from step 3, up to 5.5e-4 in loss in one read and 0.0050 in another), so no per step check of the
   graph against eager exists; on 12 steps the graph differs from eager by up to 0.0131 in one step, and the judged read is the
-  kit's loss_mean over repeats (competition/results/graph-determinism/compare-stdout.log; steady step 152.8 ms eager, 49.7 ms
+  kit's loss_mean over repeats (competition/results/graph-determinism/compare-stdout.txt; steady step 152.8 ms eager, 49.7 ms
   with the graph). The graph check of the frozen run found `5 bucket graphs captured` in all 6 head launches at 6144x1 and no
-  `Step graph off` (graph-check.log). A first build of the graph declined at capture on the real trainer; bf16 head tiles closed
+  `Step graph off` (graph-check.txt). A first build of the graph declined at capture on the real trainer; bf16 head tiles closed
   41 percent of the step 1 loss gap and not the loss_mean shift (development reads, files not in this branch).
   Varlen-once: read on one machine at 6144x8, 12 steps with determinism settings: all 12 losses and grad norms equal with the
-  flag on and off, steady step 243.7 ms to 215.6 ms (competition/results/varlen-once-determinism/compare-stdout.log). Its
+  flag on and off, steady step 243.7 ms to 215.6 ms (competition/results/varlen-once-determinism/compare-stdout.txt). Its
   refusal line did not appear in any of the 6 head launches at 6144x8 of the frozen block.
   sm12x pick: smoke of 12 steps per point on one RTX PRO 6000 (compute capability 12.0): the head runs both points with sdpa,
   the base fails there with `no kernel image is available`; no kit pair and no speed number on that card (development read,

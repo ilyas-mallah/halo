@@ -12,8 +12,8 @@ logger = logging.getLogger(__name__)
 
 ALGO_WORDS = 8
 _CUBLAS_STATUS_SUCCESS = 0
-# Every number below is read off the CUDA 13 headers the image ships (nvidia/cu13/include/library_types.h,
-# cublas_api.h and cublasLt.h), and tests/cpu/kernels/test_cublaslt_gemm.py pins each one against that header text.
+# Every number below is read off the CUDA 13 headers the image ships (``library_types.h``, ``cublas_api.h`` and
+# ``cublasLt.h``), and tests/cpu/kernels/test_cublaslt_gemm.py pins each one against that header text.
 # cudaDataType_t: the layout types an operand may carry.
 _DATATYPE = {"bfloat16": 14, "float16": 2, "float32": 0, "float8_e4m3fn": 28}
 # The operand types that carry a tensor scale on each side and accumulate in the fast FP8 mode.

@@ -752,7 +752,7 @@ def test_a_rejected_split_call_declines_to_the_bf16_linear_and_its_gradients(mon
 
 @pytest.fixture
 def warm_up(monkeypatch):
-    """A stand-in card with the warm up flag on for one test, the flag off however the test ends: it is process wide,
+    """An emulated card with the warm up flag on for one test, the flag off however the test ends: it is process wide,
     so the next test in this worker would run its projections in bf16."""
     monkeypatch.setattr(torch, "_scaled_mm", _scaled_mm)
     monkeypatch.setattr(fp8_linear, "fused_casts", lambda like: True)
