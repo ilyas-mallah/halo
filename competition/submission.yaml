@@ -34,7 +34,7 @@ partner_tracks: ["modal", "lovable", "baseten"]
 title: "Padding-free SMPO for Gemma 4 26B-A4B, with FFPA and windowed flash for the SFT row and a tokenization carve"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "What changed: the SMPO preference trainer runs padding free on Gemma 4 26B-A4B: the model's attention backend (a document-isolating flex sliding path) is accepted as a backend that isolates the packed documents, so the pairs are concatenated without padding. On top: the DeepEP arena is built once for the run's padded bound (no regrow inside the timed window), the step's pairs are dealt over the data-parallel ranks by their padding-free tokens below the batch digests (each pair keeps its sampling rank's weight, so the objective is the sampler's; HALO_SMPO_RANK_BALANCE=0 turns it off), and the head scores only the scored positions (prompt skip). On the attention path of the same model: a windowed sliding flash for the sliding layers (it serves the SMPO row too) and, on the SFT row, an FFPA dispatch for the five 512-wide global layers with a first-launch install fallback (its command installs the kernel, the SMPO command does not), a shape gate, a chunked exact global backward and a stock zero-count guard; and a tokenization and data-processing stack in halo/data. Why it is better: the SMPO row (gemma4-26b-a4b-smpo-ep8, 4096x4, 100 steps, 8x H200) reads 2.832x in one job (4,272.3 against two base launches of 1,506.7 and 1,510.1 tokens/s/GPU, 1 repeat own check; kit signals and batch digests ok; peak allocated memory 87.5 to 40.0 GiB); the SFT row reads a 1.1394x geomean over its seven judged points (derived, no final block has run); the kit's CPU rows read 18.0x on tokenization and 17.95x on data processing with the compiled data stack (the kit's own run, 3 repeats, a  die with 16 workers on 8 cores plus 8 SMT siblings, every kit check ok)."
+description: "What changed: the SMPO preference trainer runs padding free on Gemma 4 26B-A4B: the model's attention backend (a document-isolating flex sliding path) is accepted as a backend that isolates the packed documents, so the pairs are concatenated without padding. On top: the DeepEP arena is built once for the run's padded bound (no regrow inside the timed window), the step's pairs are dealt over the data-parallel ranks by their padding-free tokens below the batch digests (each pair keeps its sampling rank's weight, so the objective is the sampler's; HALO_SMPO_RANK_BALANCE=0 turns it off), and the head scores only the scored positions (prompt skip). On the attention path of the same model: a windowed sliding flash for the sliding layers (it serves the SMPO row too) and, on the SFT row, an FFPA dispatch for the five 512-wide global layers with a first-launch install fallback (its command installs the kernel, the SMPO command does not), a shape gate, a chunked exact global backward and a stock zero-count guard; and a tokenization and data-processing stack in halo/data. Why it is better: the SMPO row (gemma4-26b-a4b-smpo-ep8, 4096x4, 100 steps, 8x H200) reads 2.832x in one job (4,272.3 against two base launches of 1,506.7 and 1,510.1 tokens/s/GPU, 1 repeat own check; signals within the kit's 1.25 percent floor of the base means and one batch digest on every launch, our own recomputation of the kit's checks; peak allocated memory 87.5 to 40.0 GiB); the SFT row reads a 1.1394x geomean over its seven judged points (derived, no final block has run); the kit's CPU rows read 18.0x on tokenization and 17.95x on data processing with the compiled data stack (the kit's own run, 3 repeats, a  die with 16 workers on 8 cores plus 8 SMT siblings, every kit check ok)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -75,7 +75,7 @@ result:
   metric: "tokens per second per GPU"  # kit step rate of the reference row: the SMPO row's own tokens/s/GPU
   unit: "tokens/s/GPU"
   baseline: 1508.4   # SMPO 4096x4, base b33183caa, mean of two launches of one job (1506.7 and 1510.1; a Hugging Face Jobs run)
-  value: 4272.3      # SMPO 4096x4, the head before the shared data stack and the manifest were added (the SMPO path code is the same), the same job (2.832x)
+  value: 4272.3      # SMPO 4096x4, commit 6c1ce1140 of this history, before the shared data stack and the manifest were added (the SMPO path code is the same), the same job (2.832x)
   repeats: 1         # own check: 1 head launch against 2 base launches below the kit minimum of 3 (not a kit result block); the frozen head's own 1 repeat preview replaces it
   seed: null         # not recorded; the kit's own run sets it
   conditions: "Gemma 4 26B-A4B-it, EP8 on 8x H200, one node (Hugging Face Jobs h200x8); tulu3 preference pairs rendered with Gemma 4's template, 4096 tokens, batch 4, 100 steps; one job: base, head, base interleaved, every launch with the same batch digest (7faa29f29bc5); signals (logps/chosen, logps/rejected, mean over 100 steps) head -1.07915 / -0.86722 against base -1.08775, -1.087 / -0.87058, -0.87063: 0.76 and 0.39 percent from the base means, the kit's 3 repeat band is at least 1.25 percent; step 1 loss 24.8389 base, 24.7209 head (the head's step-1 shift comes from the forward kernel path, not the objective: a 2 rank CPU test with unequal token counts gives equal loss, gradients and signals to 1e-6); peak allocated memory 87.5 to 40.0 GiB"
@@ -121,7 +121,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: 'Modal: the judged SFT, tokenization and data-processing readings ran as Modal apps on 8x H200 and a 16 core container. Lovable: the writeup site. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) read two Gemma 4 CPU rows on an earlier form of the encoder (data processing 2.175x, tokenization 2.183x, core only; the head''s rows are reported in the result block) as a coding agent fleet and priced the H200 route as a no go; no sandboxes, no rollouts, no data generation.'
+  used: 'Modal: the SFT readings (the head''s pairs on 8x H200) and the shared stack''s tokenization and data-processing container read (16 cores) ran as Modal apps; the CPU rows of the result block were read on a  die. Lovable: the writeup site. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) read two Gemma 4 CPU rows on an earlier form of the encoder (data processing 2.175x, tokenization 2.183x, core only; the head''s rows are reported in the result block) as a coding agent fleet and priced the H200 route as a no go; no sandboxes, no rollouts, no data generation.'
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -161,7 +161,7 @@ agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-          # free form: anything else the judges should know
   Frozen 2026-12-09: the head is the last commit of branch opt-gemma-final; the SMPO
   numbers are the 1 repeat own check of the head as it was before the shared data stack and the manifest were added (the SMPO path code is the same; two Hugging Face Jobs runs on 8x H200), not a kit result block
-  (the kit takes 3 repeats a side; the frozen head's own 1 repeat preview replaces them). Measured on: the SMPO numbers on that earlier head, the CPU rows on the head with the data stack before the final_review commit, no row on the frozen sha itself.
+  (the kit takes 3 repeats a side; the frozen head's own 1 repeat preview replaces them). Measured on, by commit of this history (or one with an identical tree): the SMPO same-job read 6c1ce1140, the two further head launches 52742684b, the earlier preview 78d034b9d, the SFT points 3c61b4ffe, the CPU rows e2048fc08 (identical halo, scripts and tests trees; this branch's later commits change halo/data/pipeline/map_cache_key.py and the offline GRPO import, and the CPU rows were not read again after them), no row on the frozen sha itself; this branch carries no result files for these reads.
 
   Main row: gemma4-26b-a4b-smpo-ep8 (the organizers allow any row as the main row: the gain is the speedup of the row the
   manifest names as main). The step: padding free on the SMPO trainer (the attention backend's document-isolating flex path is accepted
@@ -171,11 +171,14 @@ notes: >-          # free form: anything else the judges should know
   measured head with the optimizer step put back; the final block has not run), and the CPU rows below.
 
   What the head holds over the competition tip b33183caa, counted halo/ and scripts/ lines (manifest, writeup and tests not
-  counted; D, git diff --numstat b33183caa HEAD -- halo scripts): +6,915 / -173, net 6,742, of which the shared
-  data stack in halo/data 5,236 (kit rows 18.0x and 17.95x below), the attention levers 619 (windowed sliding flash,
+  counted; D, git diff --numstat b33183caa HEAD -- <paths>): +6,915 / -173, net 6,742, of which halo/data 5,233
+  (the shared data stack, kit rows 18.0x and 17.95x below), halo/models/attention 619 (windowed sliding flash,
   FFPA dispatch and install fallback, shape gate, chunked exact global backward), expert placement with its MoE
-  plumbing 581 (built and CPU-tested, off), the SMPO trainer levers and glue 223, other 83. Levers cut from the head
-  for no gain shown: 1,678 counted lines after the line census and 760 before it.
+  plumbing 621 (built and CPU-tested, off: halo/distributed/expert_parallel/placement.py,
+  halo/trainers/parallelism/expert_placement.py, halo/distributed/expert_parallel/moe_layer, .../config.py,
+  halo/checkpoint/parallel/ep.py, halo/trainers/distributed_trainer.py, halo/trainers/loop/checkpointing.py), the SMPO
+  trainer paths 223 (halo/trainers/preference, halo/distributed/expert_parallel/deepep, halo/env.py,
+  halo/distributed/rank_uniform_env.py, halo/configs), the rest 46.
 
   Extra rows on the compiled data stack, the kit's own `compare.py run` of each CPU row against b33183caa, 3 repeats a side (judge simulation of the
   final head, a  die: 16 map workers on CPUs 8 to 15 plus their SMT siblings of one die; a judged-class container read of the head with the stack was not run):
