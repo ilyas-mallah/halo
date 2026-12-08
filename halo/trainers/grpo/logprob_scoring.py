@@ -21,6 +21,7 @@ from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
+from halo.kernels.head_logprobs import logits_rounded_to_bf16
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
@@ -184,6 +185,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     _packs_microbatches = False
     # Set by a trainer whose packed rows keep the column positions of their padded batch, not positions from 0.
     _packs_column_positions = False
+    # Set by a trainer whose packed rows score the head's logits rounded to bf16, as the padded forward's lm_head returns them.
+    _packs_bf16_logits = False
     _full_logits_bytes_per_logit = FULL_LOGITS_BYTES_PER_LOGIT
     # Armed by :meth:`_scoring_with_completion_term` around one loss forward.
     _armed_completion_term: CompletionTerm | None = None
@@ -432,7 +435,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        with logits_rounded_to_bf16(self._packs_bf16_logits):
+            logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,

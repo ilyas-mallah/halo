@@ -44,6 +44,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -68,6 +69,7 @@ from halo.trainers.grpo.objective.offline_loss import (
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
+    PACK_BF16_LOGITS_ENV,
     PACK_ROWS_ENV,
     fa4_pack_refusal,
     forwards_rows_alone,
@@ -243,12 +245,14 @@ class OfflineGRPOTrainer(
             f"{PACK_ROWS_ENV} and the model's attention must resolve alike on every rank.",
         )
         self._packs_column_positions = packs and packs_column_positions(model)
+        self._packs_bf16_logits = packs and env_flag(PACK_BF16_LOGITS_ENV)
         if is_global_main_process():
             if packs:
                 logger.info(
                     f"Offline GRPO packs each micro-batch's rows into one FA4 varlen call of their real tokens "
                     f"(per_device_train_batch_size={args.per_device_train_batch_size}, {PACK_ROWS_ENV}=auto or 1"
-                    f"{', rows keep their padded column positions' if self._packs_column_positions else ''})."
+                    f"{', rows keep their padded column positions' if self._packs_column_positions else ''}"
+                    f"{', logits rounded to bf16' if self._packs_bf16_logits else ''})."
                 )
             else:
                 reason = fa4_pack_refusal(args, self.parallelism_config, model)

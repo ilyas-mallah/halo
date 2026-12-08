@@ -6,9 +6,15 @@ import pytest
 import torch
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
+from halo.kernels import head_logprobs
+from halo.kernels.head_logprobs import chunked_head_logprobs, logits_rounded_to_bf16
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.segment_markers import SegmentMarkers
-from halo.trainers.grpo.offline.offline_rules import PACK_COLUMN_POSITIONS_ENV, packs_column_positions
+from halo.trainers.grpo.offline.offline_rules import (
+    PACK_BF16_LOGITS_ENV,
+    PACK_COLUMN_POSITIONS_ENV,
+    packs_column_positions,
+)
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from tests.common.offline_grpo import ROW_POSITION_FAMILIES
 from tests.common.tiny_models import tiny_family_model
@@ -132,6 +138,55 @@ def test_column_positions_cut_the_bf16_step_one_loss_shift(tmp_path, fa4_calls, 
     rms = {name: (sum(s * s for s in values) / len(values)) ** 0.5 for name, values in shifts.items()}
     assert rms["restarted"] > 1e-4, rms
     assert rms["columns"] < rms["restarted"] / 3, rms
+
+
+def test_the_bf16_logits_switch_is_off_unless_set_and_rounds_the_head_logits(tmp_path, monkeypatch):
+    monkeypatch.delenv(PACK_BF16_LOGITS_ENV, raising=False)
+    trainer, _, _ = _trainer(tmp_path, SinksPolicy.NEUTRALIZED)
+    assert not trainer._packs_bf16_logits
+    monkeypatch.setenv(PACK_BF16_LOGITS_ENV, "1")
+    trainer, _, _ = _trainer(tmp_path, SinksPolicy.NEUTRALIZED)
+    assert trainer._packs_bf16_logits
+    hidden, weight, targets = torch.randn(5, 16), torch.randn(40, 16), torch.randint(0, 40, (5,))
+    plain, _ = chunked_head_logprobs(hidden, weight, targets, None, 1.0)
+    with logits_rounded_to_bf16(True):
+        rounded, _ = chunked_head_logprobs(hidden, weight, targets, None, 1.0)
+    expected = torch.log_softmax((hidden @ weight.t()).to(torch.bfloat16).float(), -1).gather(1, targets[:, None])[
+        :, 0
+    ]
+    torch.testing.assert_close(rounded, expected, rtol=0, atol=1e-6)
+    assert (plain - rounded).abs().max() > 1e-4
+    assert not head_logprobs._round_logits_to_bf16
+
+
+def test_packed_column_positions_and_bf16_logits_score_what_the_padded_forward_scores(tmp_path, fa4_calls):  # noqa: F811
+    """On the bf16 tiny model the padded base (bf16 logits read in fp32, as TRL's kernel does) and the packed head agree
+    to the bf16 tolerance of the logits once positions and logit rounding match; each switch alone leaves them apart."""
+    trainer, model, tokenizer = _trainer(tmp_path, SinksPolicy.NEUTRALIZED)
+    rotary = [(module, module.inv_freq.clone()) for module in model.modules() if hasattr(module, "inv_freq")]
+    model.to(torch.bfloat16)
+    for module, inv_freq in rotary:
+        module.inv_freq = inv_freq.float()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(12)
+    model.train()
+    batch = _scored_batch(model, tokenizer, 3)
+    ids, mask, keep = trainer._joined_rows(batch)
+    scored = batch["completion_attention_mask"].bool()
+    hook = model.lm_head.register_forward_hook(lambda _module, _inputs, output: output.float())
+    try:
+        with torch.no_grad():
+            padded = trainer._get_per_token_logps(model, ids, mask, keep).float()
+    finally:
+        hook.remove()
+    gaps = {}
+    for name, (columns, rounded) in {"none": (False, False), "positions": (True, False), "both": (True, True)}.items():
+        trainer._packs_column_positions, trainer._packs_bf16_logits = columns, rounded
+        with torch.no_grad():
+            packed, _ = trainer._chunked_completion_logps(model, ids, mask, keep, pack_fa4_rows=True)
+        gaps[name] = float((packed.float() - padded)[scored].abs().max())
+    assert gaps["both"] < 1e-4, gaps
+    assert gaps["positions"] > 10 * gaps["both"] and gaps["none"] > 10 * gaps["both"], gaps
 
 
 if __name__ == "__main__":

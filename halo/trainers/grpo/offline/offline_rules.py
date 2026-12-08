@@ -84,6 +84,11 @@ def packs_fa4_rows(args, parallelism_config, model) -> bool:
     return refusal is None
 
 
+# Off by default. On, the packed head rounds its logits to bf16 before the fp32 logsumexp, as the padded forward's bf16
+# lm_head does, so the two forwards score the same logit values.
+PACK_BF16_LOGITS_ENV = "HALO_OFFLINE_GRPO_PACK_BF16_LOGITS"
+
+
 def packs_column_positions(model) -> bool:
     """Whether packed rows keep their padded columns as positions (:data:`PACK_COLUMN_POSITIONS_ENV`). A family whose
     attention reads the row index scores through restarted positions alone, so it refuses the switch."""

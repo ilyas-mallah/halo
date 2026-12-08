@@ -2,7 +2,8 @@
 (sequence × vocab) matmul with online softmax and a recompute backward. A row may carry several targets that share its
 one ``log Z`` (a sampled token and its candidates). A LoRA adapter's delta joins each tile as its low-rank pair."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -21,6 +22,23 @@ _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
 # the same kernels. One thread builds a graph's few small kernels in-process, sparing a pool of up to 32 workers per
 # rank.
 _TILE_COMPILE_OPTIONS = {"deterministic": True, "compile_threads": 1}
+
+
+# Whether each tile's logits are rounded to bf16 before the fp32 sweep, as a bf16 model's own lm_head returns them. Set
+# around a call by :func:`logits_rounded_to_bf16`; a call keeps the value it ran under for its backward recompute.
+_round_logits_to_bf16 = False
+
+
+@contextmanager
+def logits_rounded_to_bf16(enabled: bool) -> Iterator[None]:
+    """The head's logits are rounded to bf16 for the calls in the block, so their log-probs match a scorer that reads a
+    bf16 model's logits (TRL's ``selective_log_softmax`` on the padded forward)."""
+    global _round_logits_to_bf16
+    previous, _round_logits_to_bf16 = _round_logits_to_bf16, enabled
+    try:
+        yield
+    finally:
+        _round_logits_to_bf16 = previous
 
 
 @dataclass(frozen=True, eq=False)
@@ -57,7 +75,7 @@ def _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_
     raw = mm_fp32(hidden_chunk, weight_chunk.t())
     for delta, factor in zip(low_rank, factors, strict=True):
         raw.addmm_(factor, delta.up[vocab_start:vocab_end].t().float())
-    return raw
+    return raw.to(torch.bfloat16).float() if _round_logits_to_bf16 else raw
 
 
 def _head_logits(raw, bias, vocab_start, logit_scale, softcap) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -334,6 +352,7 @@ class _HeadLogprobFunction(torch.autograd.Function):
         *low_rank_tensors,
     ):
         low_rank = _low_rank_deltas(scalings, low_rank_tensors)
+        ctx.round_logits = _round_logits_to_bf16
         with _autocast_off(hidden.device):
             logprobs, log_z, entropy = _logprobs_forward(
                 hidden, weight, targets, bias, temperature, logit_scale, softcap, compute_entropy, low_rank
@@ -355,7 +374,7 @@ class _HeadLogprobFunction(torch.autograd.Function):
         bias = bias if ctx.has_bias else None
         needs_hidden, needs_weight, _, needs_bias = ctx.needs_input_grad[:4]
         needs_low_rank = ctx.needs_input_grad[9:]
-        with _autocast_off(hidden.device):
+        with _autocast_off(hidden.device), logits_rounded_to_bf16(ctx.round_logits):
             grad_hidden, grad_weight, grad_bias, grad_low_rank = _logprobs_backward(
                 hidden,
                 weight,
