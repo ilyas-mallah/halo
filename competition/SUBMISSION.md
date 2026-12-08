@@ -7,67 +7,70 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-gemma
 - Model: google/gemma-4-26B-A4B-it
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep8
-- Best-use tracks: modal and lovable (see Platforms used)
+- Category (optimization tracks): sft-step-time (the kit's own speedup of the main row; TODO: the label for a preference row, to confirm with the admins)
+- Reference row (optimization tracks): gemma4-26b-a4b-smpo-ep8 (main row, admin statement S0128); the SFT row gemma4-26b-a4b-sft-ep8 and the CPU rows are extra rows
+- Best-use tracks: modal, lovable, baseten
 - Team lead: @ilyas-mallah <!-- TODO: confirm before the freeze -->
-- Branch of the public fork that holds the final code: opt-gemma-final, tip TODO_FINAL_SHA <!-- TODO: the freeze names it -->
+- Branch of the public fork that holds the final code: opt-gemma-final (its last commit at the cutoff is the frozen head)
 
 ## What changed and why
 
-Three levers, one submission, 4,052 changed halo/ lines over the base (manifest, writeup and tests not counted). First, a tokenization and data-processing carve in halo/data (2,640 lines): a native BPE and SentencePiece encoder with page-parallel Parquet reading, which carries the largest end-to-end gain. Second, the measured Gemma 4 step core (616 lines): an FFPA attention dispatch for the five 512-wide global layers with a first-launch install fallback, a windowed sliding flash in place of compiled FlexAttention, a shape gate that keeps short rows on the stock path, a chunked exact global backward, a stock zero-count guard and a multi-tensor Hopper AdamW launch (256 tensors a launch on sm_90). Third, expert placement by measured routing load (653 lines) is built and CPU-tested but stays off the judged command until its A/B read passes. Every lever that measured slow or showed no gain was cut from the head: 1,678 counted lines after the line census (the fused norm chain, the deferred weight gradient, the exact rotary kernel, the dense MLP overlap, the connection-count hook) and 760 before it (the fused head, a dead placement fitter, the embedding gather hoist, the route sort, the allocator guard, the plane metrics skip). What ships is what was measured or insured, nothing else.
+The main row is the SMPO preference row of Gemma 4 26B-A4B (4096 tokens, batch 4, 100 steps). The step: the SMPO trainer runs padding free. Gemma's attention resolves to a document-isolating flex sliding path that the padding free gate refused as a dense backend; accepting it lets the pairs be concatenated without padding, so the step stops computing on pad tokens (the padded batch carries about 2.4 times the real tokens). Three more changes on that path, each switched: the DeepEP arena is built once for the run's padded bound, so no step grows it inside the timed window (HALO_SMPO_ARENA_FLOOR=0 turns it off); the step's pairs are dealt over the ranks by their padding-free tokens, below the batch digests, each pair keeping the weight of the rank that sampled it so the objective is the sampler's (HALO_SMPO_RANK_BALANCE=0 is the one-line fallback); and the head scores only the scored positions (HALO_SMPO_PROMPT_SKIP=0 turns it off). The row reads 2.832x in one job: 4,272.3 against two base launches of 1,506.7 and 1,510.1 tokens/s/GPU, peak allocated memory 87.5 to 40.0 GiB, kit signals and batch digests ok.
 
-## Platforms used
-
-- Modal (a best-use track, `partner_tracks: ["modal"]`): Gemma's lever probes, sweeps and head-point measurements ran as 8x H200 Modal apps, Halo as the trainer in every app, each launch passing the benchwarden guard (`--total-cap`, a reserving ledger, retries pinned to none, a once-only marker per job) before Modal saw it (`tooling/halo-modal/`). Settled by Modal's meter (ledger `/modal-final/`, run folders beside it): the M-G0 `fit` probe closed the dense MLP overlap lever (dense MLP share 3.52% at 2048x1, 2.96% at 8192x1); the base sweep app `ap-hvCm5cpvpmEBmkKcBS2uU5` measured the base at 2,712.4 tokens/s/GPU at 1024x1 before its runner was stopped; the S1 sweep of round 3 ran detached as app `ap-55Qwk0WzS5NydGrJiKfnLj` (run `20261205-023752-gemma-sweep`, 3,152.6 s, $38.08 at the list rate, $41.93 metered, cap $54); the G1 gate-arms app `ap-msA1C0QAZvCNdDhGQKo900` (run `20261205-050241-g1-gate-arms`, 1,143.1 s, $13.81 at the list rate, $16.13 metered, cap $18.40); the G2 lever-arms app `ap-2AgMNrupNvxjuDm40D6Q3C` (run `20261205-081759-g2-lever-arms-probes`, 1,947 s, $23.52 at the list rate, $26.40 metered, cap $27.90); and the G3 head-points app `ap-XX97D5CV59EBbJIQqa5WYk` (run `20261205-101718-g3-head-points`, 1,710.4 s, $20.66 at the list rate, $23.04 metered, cap $24.10; the same run's first start refused at launch and spent $0.93 with nothing run). The four settled apps total $96.07 at the list rate and $107.50 metered. TODO: the M-G0 probe and the base sweep settled inside the pre-dev meter, not in the dev ledger (the base sweep is bounded by about $9.40, the M-G0 estimate is about $9.55 against its $10.50 cap). Gemma's judged-class tokenization and data-processing read ran on a Modal CPU container of the judges' class (`cpu 16`, 32 vCPUs, 64 GiB, image hopper-1.3.0; job `20261205-173557-gemma-judged`, 2,036 s, $0.718 of a $1.50 cap), where the kit pins its 16 workers to CPUs 0-15 to match the judges' 16 CPUs; it is the container read behind the 8.13x tokenization and 5.63x data-processing numbers in the Result section, 3 repeats a side.
-- Lovable (a best-use track, `partner_tracks` lists it): hosts the writeup of this entry on the competition's Lovable site at the `/gemma` route (one route per entry, `best-use/lovable/site-plan.md`); the page carries the writeup with the results tables, the ablation charts and the end to end command. The writeup source is plain markdown at `optimization/gemma/entry/writeup.md`. TODO: the site address, which Ilyas gives when the Lovable project exists (it goes in the manifest `writeup` field).
+Extra rows, reported for modularity (R3.38): the SFT row of the same model (an FFPA attention dispatch for the five 512-wide global layers with a first-launch install fallback, a windowed sliding flash, a shape gate, a chunked exact global backward and a stock zero-count guard: 606 + 31 counted lines, 1.1394x kit step geomean, derived), and a tokenization and data-processing carve in halo/data (the shared compiled stack, kit rows 18.00x and 17.95x). Counted halo/ lines over the competition tip b33183caa: 4,092 on the head 36a0af0a9 (D, `git diff --numstat b33183caa 36a0af0a9 -- halo`), plus about 49 for the SMPO change.
 
 ## Result
 
-SFT step time, the judged row: tokens/s/GPU, the rate over steps 6 to 25 of a warm measured launch, one launch a side, seed not recorded. Every step point ran on 8x H200, one node (the row's EP8 layout, one GPU per rank). The numbers are the measured head 6549e825 (the Hopper AdamW export on, every other lever off); the block on the final head TODO_FINAL_SHA has not run.
+SMPO step time, the main row: tokens/s/GPU of the kit's `compare.py measure` for `gemma4-26b-a4b-smpo-ep8`, one point (4096x4), 100 steps, 8x H200, one node (Hugging Face Jobs h200x8). OWN CHECK, not a kit result block: one head launch between two base launches of one job, below the kit minimum of 3 repeats (`compare.py` `MIN_REPEATS`); the earlier 1 repeat preview of the first head (39f617fe6, 2.412x) used the kit's own `relaxed_repeats` preview.
 
 | point | hardware | base tokens/s/GPU | head tokens/s/GPU | speedup |
 | --- | --- | --- | --- | --- |
-| 1024x1 | 8x H200, one node | 2801.7 | 3109.9 | 1.1100x |
-| 1024xmax (search answer: batch 8) | 8x H200, one node | 7893.55 | 8375.38 | 1.0610x |
-| 2048x1 | 8x H200, one node | 4719.76 | 5740.74 | 1.2163x |
-| 2048xmax (batch 5) | 8x H200, one node | 8433.66 | 9963.60 | 1.1814x |
-| 4096x1 | 8x H200, one node | 6342.24 | 7943.92 | 1.2525x |
-| 4096xmax (batch 2) | 8x H200, one node | 6964.76 | 9281.14 | 1.3326x |
-| 8192x1 | 8x H200, one node | 6078.46 | 8872.10 | 1.4596x |
-| 8192xmax (batch 1, the same shape as 8192x1, counted once; its capped guess 8192x6 skipped at plan as does-not-fit) | 8x H200, one node | - | - | - |
-| 16384x1 | 8x H200, one node | does not fit | does not fit | - |
-| 16384xmax (capped guess batch 3, skipped at plan as does-not-fit) | 8x H200, one node | - | - | - |
-| 32768x1 | 8x H200, one node | does not fit | does not fit | - |
-| 32768xmax (the cap is batch 1, the same shape as 32768x1, counted once) | 8x H200, one node | - | - | - |
-| 1024x32 (capped max-batch guess) | 8x H200, one node | does not fit | does not fit | - |
-| 2048x24 (capped max-batch guess) | 8x H200, one node | does not fit | does not fit | - |
-| 4096x12 (capped max-batch guess) | 8x H200, one node | does not fit | does not fit | - |
+| 4096x4 | 8x H200, one node | 1508.4 (1506.7, 1510.1) | 4272.3 | 2.832x |
 
-Headline: 6078.46 to 8872.10 tokens/s/GPU at 8192x1, 1.4596x, one container; geomean 1.2243x over the seven judged points, with 1024x8, 2048x5 and 4096x2 indicative (their base probes ran in another container than the head launches). Repeats: the final block is planned at 1 repeat a side (28 launches) and falls back to the kit's own repeats, the 3-repeat form (56 launches), if the kit update is not reported by the manifest date.
+Same-job signals (mean over 100 steps): logps/chosen head -1.07915 against base -1.08775 and -1.087 (0.76 percent from the base means), logps/rejected -0.86722 against -0.87058 and -0.87063 (0.39 percent); the kit's 3 repeat band is at least 1.25 percent (P(pass) estimated 0.95, `reports/2026-12-07-smpo-signals-result.md`). Batch digest 7faa29f29bc5 on every launch. Step 1 loss 24.8389 base, 24.7209 head: the shift is the forward kernel path (a different token count per rank moves a global attention call between FFPA and matmul attention), not the objective (a 2 rank CPU test with unequal token counts gives equal loss, gradients and signals to 1e-6). The head's arena never regrows (the base's grows once during the run: at step 3 in the same-job read, at step 56 in the first preview job); two further head launches of the same code read 4,275.6 and 4,293.1 tokens/s/GPU. The frozen head's own 1 repeat run replaces this block.
 
-CPU rows, the carve's own category rows, judged-class container read as the headline (16 workers the kit pins to CPUs 0-15, 3 repeats a side) and a die pair as the secondary read (16 workers on 8 cores plus 8 SMT siblings, 5 repeats a side): tokenization 8.13x, 41.546 s to 5.109 s (die pair 14.687x, 26.539 s to 1.807 s); data processing 5.63x, 39.682 s to 7.048 s (die pair 9.690x, 27.345 s to 2.822 s). Rerun with python scripts/benchmarks/reference/compare.py run &lt;row&gt; --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824.
+SFT extra row (gemma4-26b-a4b-sft-ep8): tokens/s/GPU, derived (D) from the measured head 6549e825 with the optimizer step put back (43.6 ms), because the judged SFT command no longer exports the Hopper AdamW switch (it moved the 1024x8 loss mean 1.26 percent off the base); the final SFT block has not run.
 
-End to end per category, 1/(1-p+p/s) with p the phase share of a full reference run on the base: tokenization 1.1383x (p from the die base times) to 1.1996x (p rebuilt from the container base clocks); data processing 1.1330x to 1.1751x; sft step time 1.0215x. The judge's own p decides where in each band it lands.
+| point | hardware | base tokens/s/GPU | head tokens/s/GPU (D) | speedup (D) |
+| --- | --- | --- | --- | --- |
+| 1024x1 | 8x H200, one node | 2801.7 | 2743.70 | 0.9793x |
+| 1024xmax (batch 8) | 8x H200, one node | 7893.55 | 8016.69 | 1.0156x |
+| 2048x1 | 8x H200, one node | 4719.76 | 5111.50 | 1.0830x |
+| 2048xmax (batch 5) | 8x H200, one node | 8433.66 | 9554.49 | 1.1329x |
+| 4096x1 | 8x H200, one node | 6342.24 | 7324.02 | 1.1548x |
+| 4096xmax (batch 2) | 8x H200, one node | 6964.76 | 8840.37 | 1.2693x |
+| 8192x1 | 8x H200, one node | 6078.46 | 8472.16 | 1.3938x |
+
+Geomean 1.1394x over the seven judged SFT points (D). The larger shapes (16384x1, 32768x1 and the capped max-batch guesses) fit neither side on H200.
+
+CPU rows, extra rows on the compiled data stack (the kit's own `compare.py run`, 3 repeats a side, every kit check ok, a judge simulation of the head on a  die with 16 workers): tokenization 18.00x (4.58M to 82.5M text-tokens/s, launch 31.1 s to 8.7 s), data processing 17.95x (4,289 to 76,982 rows/s, launch 31.5 s to 8.5 s) (`optimization/gemma/reports/2026-12-08-cpu-rows-judge-sim.md`); a judged-class container read of the head with the stack is TODO (the shared stack's own container read was 12.96x and 11.84x).
+
+## Platforms used
+
+- Modal: the judged SFT, tokenization and data-processing readings ran as Modal apps on 8x H200 and a 16 core container (`optimization/shared/reports/2026-12-05-modal-gemma-judged.md`); the Halo kit's own `compare.py` is what ran there.
+- Lovable: the writeup site (address in the manifest's `writeup`, TODO until Ilyas creates the project).
+- Platforms used: Baseten. A Vibe agent on key 1 read this entry's two Gemma 4 CPU rows through Baseten Model APIs: data processing 2.175x and tokenization 2.183x, core only, above the ) and below the ) (`optimization/gemma/tokenization/reports/halo-tok-bt/tok-bt-t2.md`, 2026-12-03 23:46). An earlier study on key 3 priced a Gemma H200 entry and advised against it: B300 memory, the same work already in place (`archive/old-status/main-status.md` 20:55 and 21:10). On 2026-12-04 between 11:15 and 11:28 CET two Baseten runs worked the Gemma backward pass (`bwd4`) and the softcap head design, the last hour of Baseten use before the aliases moved to Mistral (`archive/old-status/main-status.md` 11:15, 11:28). No GPU work ran on Baseten (R8.20). Credit used: the H200 study and these builds drew on key 3, the CPU row read on key 1 (`TODO:` per track dollars). No sandbox, no rollout, no data generation.
+- Other compute (plain facts, not best-use platforms): Hugging Face Jobs ran the SMPO 1 repeat read (job , one 8x H200 node, about 22 minutes, $15.33 estimated); Nebius AI Cloud. One preemptible 8x H200 node in eu-west1 ran this entry's OOM probe ladder at $0.79 a GPU hour, $6.74 settled, about 8.5 GPU hours (D, $6.74 / $0.79; settle row `gemma-oom-probes-nebius-20261206-055720`, `reports/2026-12-06-nebius-probe-read.md`). Head `gemma-final-cand-fix4` 36a0af0a9 against base `f08583f65e`, one launch a side: peak reserved memory 130.3 of 139.8 GiB on the base at 1024x10 against 125.6 on the head, 124.6 against 120.5 at 1024x9, 114.0 against 110.3 at 1024x8, 109.5 against 106.6 at 8192x1, 123.3 against 124.0 on the grpo 6144x8 row and 135.57 against 135.53 GiB on the self-distill 16384x1 row, and the base's 1024x11 OOM which is the answer that band was asked for. The same node read the expert placement A/B **1.073x** on median step at 8192x1 and the head's time to first step **6.0 s (8192x1) and 7.5 s (1024x8) above the base**, traced to the `sdpa_flex_sliding` warm-up line, and the paired steady steps 1.467x at 8192x1 and 1.062x at 1024x8 (`optimization/gemma/reports/2026-12-06-nebius-probe-read.md`). Driver status `INCOMPLETE` on 34 of 37 steps: the OOM is a result and the two self-distill failures were the check script, not the launches. GPU compute only, the kit image as it ships: no Token Factory, no inference API, no data generation.
 
 ## How to reproduce
 
 ```bash
-sh -c 'w=$(mktemp -d); ( set -e; test -d "$w"; git init -q "$w/ffpa-attn"; for d in 3 6 0; do GIT_TERMINAL_PROMPT=0 timeout -k 10 45 git -C "$w/ffpa-attn" fetch -q --depth 1 --no-recurse-submodules https://github.com/vipshop/ffpa-attn.git 8439aeb3479aad4999789391617f3688f0411406 && break; sleep $d; done; git -C "$w/ffpa-attn" checkout -q --detach FETCH_HEAD; FFPA_SKIP_CUDA_EXT=1 timeout -k 15 60 python -m pip install -q --disable-pip-version-check --no-deps --no-build-isolation --target "$w/site" "$w/ffpa-attn"; PYTHONPATH="$w/site" timeout -k 10 30 python -c "from ffpa_attn import ffpa_attn_varlen_func; from ffpa_attn.cute import _fwd_d512_sm90, _dq_d512_sm90, _dkdv_d512_sm90" ); if [ $? -eq 0 ]; then export HALO_FFPA_TARGET="$w/site"; echo "HALO FFPA: installed at $w/site"; else unset HALO_FFPA_TARGET; echo "HALO FFPA FALLBACK: the FFPA fetch, build or import check failed, so the 512-wide global layers run the stock attention path and this result has no FFPA gain"; fi >&2; export HALO_GEMMA_ADAMW_HOPPER=1; exec python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep8 --point 8192x1'
+python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 --point 4096x4
 ```
 
-8x H200, one node; about 10 minutes cold, downloads, data build and compiles included. The command installs FFPA on the first launch (a fetch and a build of about 30 s, once per container, before the training process) and falls back to the stock attention path with a loud log when the fetch, build or import check fails, so a failed install costs the FFPA gain, not the run.
+8x H200, one node; the kit's own measure line of the SMPO row at its one point (the head runs padding free by default). One 100 step launch is about 160 s on the head and 390 to 450 s on the base (time to first step 62.4 s and 135.5 s in the preview read); the first run on a fresh container adds the model and dataset download. The SFT extra row's reproduction command (the FFPA install preamble and `measure ... --point 8192x1`) is in the repository history of this draft and is not part of the judged command.
 
 ## What it builds on
 
-- vipshop/ffpa-attn: the FFPA attention kernel, pinned 8439aeb3479aad4999789391617f3688f0411406 and fetched and built by the command above; the dispatch, the GQA handling and the short-row floor are ours. The windowed sliding flash runs on the flash-attn the image itself carries.
+- vipshop/ffpa-attn (SFT extra row only): the FFPA attention kernel, pinned 8439aeb3479aad4999789391617f3688f0411406 and fetched and built by the SFT row's command; the dispatch, the GQA handling and the short-row floor are ours. The windowed sliding flash runs on the flash-attn the image itself carries.
 
 ## Limits
 
-- Expert placement (653 lines) is off the judged command until its A/B read passes; one GPU reading exists (at 8192x1) and its loss series was lost to a host restart, so no gain is claimed for it.
+- Expert placement (593 lines with its MoE plumbing) is off the judged command until its A/B read passes; one pair exists (8192x1, Nebius: 1.073x on the median step, loss +3.78 percent at step 4, kit band check TODO, `reports/2026-12-06-nebius-probe-read.md`), so no gain is claimed for it.
 - One launch a side on the step row; 1024x8, 2048x5 and 4096x2 are indicative (base probes in another container); the block on the final head has not run, so every number is the measured head 6549e825.
+- Kit checks on the G3 pairs: `loss_band` fails at 2048x1 (step 6) and 4096x1 (steps 3 and 5), `loss_mean` reads -0.35 and -1.91 percent there against one base launch that is the outlier (`sft-step-time/reports/2026-12-05-g3-head-points.md` item 5, `2026-12-05-adamw-loss-band.md`).
 - The carve is the Gemma SentencePiece path and refuses a foreign tokenizer; the FFPA path covers only the five 512-wide global layers and rows under 128 tokens keep the stock path.
-- On gemma4-26b-a4b-sft-ep2, step 2 of the loss band may fail after our numerics changes (bf16 rounding of Hopper AdamW and any kept kernel); per the organizers' FAQ a failure of the step-2 band alone is accepted if every other check passes. On the measured launches of the judged row the kit's checks passed except loss_band at 2048x1 step 6 and 4096x1 steps 3 and 5 and loss_mean at those points (-0.35 and -1.91 percent), none of them step 2.
+- On gemma4-26b-a4b-sft-ep2, step 2 of the loss band may fail after our numerics changes (any kept kernel; the Hopper AdamW, whose bf16 rounding moved the loss mean, is off); per the organizers' FAQ a failure of the step-2 band alone is accepted if every other check passes. On the measured launches of the judged row the kit's checks passed except loss_band at 2048x1 step 6 and 4096x1 steps 3 and 5 and loss_mean at those points (-0.35 and -1.91 percent), none of them step 2.
 - Not tested: the FFPA fallback was never exercised on a real failed install (the fallback code is covered by 47 tests); the head was not measured on the other Gemma rows (sft-ep2, smpo-ep8, dpo-lora-ep8, reward-ep8, embedding-ep8, self-distill-ep8, offline-grpo-ep8).
 
 ## Acknowledgment
