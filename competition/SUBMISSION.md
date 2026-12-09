@@ -1,7 +1,7 @@
 # Submission: offline GRPO on real tokens, Muse Glimmer 30B
 
 Track `opt-meta`. Model `meta-models/Muse-Glimmer-30B`. Team lead: @ilyas-mallah.
-Code: branch `opt-meta-final-d`, commit `3d7248ad29cdd992c2ca0bb74a39089a27c4ec4e`, base_commit `f08583f65e` (the code commit; the branch tip adds, over it, files under `competition/` only: the two submission files and `competition/results/`). The code commit is the last of three commits, two convention fixes (the offline script sets its forward-prefetch default through the environment helper, and the unwrap cache has a lower-case name; 11 lines added and 6 removed in three files outside halo/data, no change of behaviour) and a commit that adds the pytest main entry the test conventions require to the end of three test files (tests only: no file of `halo` or `scripts` changes), which follow the ten commits that replace the compiled data stack of commit `ebeaf3332`, the code commit the main row was measured on; `ebeaf3332` is an ancestor of this branch.
+Code: branch `opt-meta-final`, commit `3d7248ad29cdd992c2ca0bb74a39089a27c4ec4e`, base_commit `f08583f65e` (the code commit; the branch tip adds, over it, files under `competition/` only: the two submission files and `competition/results/`). The code commit is the last of three commits, two convention fixes (the offline script sets its forward-prefetch default through the environment helper, and the unwrap cache has a lower-case name; 11 lines added and 6 removed in three files outside halo/data, no change of behaviour) and a commit that adds the pytest main entry the test conventions require to the end of three test files (tests only: no file of `halo` or `scripts` changes), which follow the ten commits that replace the compiled data stack of commit `ebeaf3332`, the code commit the main row was measured on; `ebeaf3332` is an ancestor of this branch.
 
 Where a figure has its raw numbers in this branch, the sentence says which folder of `competition/results/` holds them. A figure marked "not in this branch" comes from a run whose output this branch does not carry; it can be run again with the commands given, but a reader cannot check it from the files alone.
 
@@ -79,3 +79,7 @@ The compiled encoder core is also part of this team's `opt-mistral` submission. 
 | Modal | four 8x H200 apps (Liger kernels, checkpoint, balance and prefetch, a profile), two stopped apps, a CPU container pass | 8x H200: $53.78 metered, about $11.60 estimated; CPU pass $2.985 for all of the team's heads |
 | Lovable | hosts the page for this entry | |
 | Baseten | coding agents on open models, shared by all of the team's entries, none specific to this one; no GPU work | 351 sessions, 130.2 session hours, all entries together |
+
+## Coding agents used
+
+Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral) and Codex (gpt-6.2-sol).
