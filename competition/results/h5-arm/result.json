@@ -9,7 +9,7 @@
   "window_steps": "6 to 100",
   "steps_compared": 95,
   "tree": "the head's code without the compiled data stack (halo/data); outside halo/data its halo and scripts files equal the head's",
-  "tree_note": "This commit is not in the branch's history: the same varlen change was committed on a branch that was rebuilt into the history as c66632907.",
+  "tree_note": "This commit is not in the branch's history: the same varlen change was committed on a branch that was rebuilt into the history as 65fd546f6.",
   "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
   "launches": [
     {
