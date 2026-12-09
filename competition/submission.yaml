@@ -81,6 +81,7 @@ agents:
   - {name: "Claude Code", model: "claude-sonnet-5-5"}
   - {name: "Claude Code", model: "claude-opus-5-5"}
   - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
+  - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-
   Main row: nemotron-3.5-lightning-smpo-ep8 as a kit step row, the kit's own block (4.955x, 1 of 1 points, 3 repeats, seed 42, judged
   head 416166b4f). run.minutes is written from the launch walls of the pair run, not from a separate timed run: the first (cold) launch of an 8

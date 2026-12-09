@@ -7,8 +7,8 @@ Terms. Base: the Halo kit at the commit named. Head: our branch. Kit: Halo's `sc
 - Track: opt-nemotron. Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16, revision a9904d24bcc1d289a1950fa9d2b978c47cf903b9
 - Main row: nemotron-3.5-lightning-smpo-ep8 (the e2e gain is the main row's speedup, organizers' answer of 2026-12-07); the rows below are declared for modularity.
 - Category: sft-step-time, the manifest's step label; the kit labels this row `step-time` (`rows.yaml:1205`), and we label it as the kit does. Best-use tracks: modal, lovable, baseten.
-- Team lead: @ilyas-mallah (TODO: confirm the handle; it was taken from the fork URL)
-- Branch of the public fork with the final code: TODO (the public name is Ilyas's)
+- Team lead: @ilyas-mallah
+- Branch of the public fork with the final code: `opt-nemotron-final`
 
 ## What we did and why
 The row trains a 30B mixture-of-experts model on 3,200 Tulu preference pairs, 4 pairs per GPU, 100 steps. In the base, each micro batch of 4 pairs is padded to its longest sequence, and in the pair run below the padding-free forward reaches 2.79x the rate of the padded forward of the same head. The base reserves 130 GiB of the card's 140.4.
@@ -116,7 +116,7 @@ The first two commands are the kit's run (base and head, interleaved, 3 repeats 
 - Model nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16, revision a9904d24bcc1d289a1950fa9d2b978c47cf903b9. Data: allenai/llama-3.1-tulu-3-8b-preference-mixture, revision 78a6f00785946cd24276c5dd075f83a143a3b1e6, `data/train-00000-of-00004.parquet`, the row's pairs (the first in file order with prompt within 2,048 tokens and each reply within the rest of 4,096); HuggingFaceFW/fineweb-edu, sample-10BT, revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9, `sample/10BT/000_00000.parquet`, first 100,000 rows (the two CPU side rows); HuggingFaceH4/ultrachat_200k, train_sft, revision 8049631c405ae6576f93f445c6b8166f76f5505a (the SFT side row).
 - builds_on: Hugging Face Transformers 5.24.1 (Apache 2.0), `modeling_nemotron_h.py`: `halo/kernels/mamba2_einsum.py` adapts its grouped chunk scan. Liger Kernel 0.8.4: the head loss adapts `fused_linear_cross_entropy_backward`.
 - Environment: torch 2.11.0+cu130, CUDA 13.0, NGC PyTorch 26.03 (kit image, `competition/results/20261207-smpo-kitrun/result.json`, `versions`). Halo kit commit `12fac07e1` (kit block run on `db5cca3f2`): trainer, benchmark kit, DeepEP and FlashAttention as shipped in the kit image.
-Pinned in the Hopper build of `Dockerfile` and in `uv.lock`: DeepEP V2 at upstream commit `af9a040`, FlashAttention 2 v2.8.3.post1, FlashAttention 3 at upstream commit `c46b8144f`, Triton 3.6.0 (`result.json` prints none of the four). Team lead: @ilyas-mallah (TODO: confirm).
+Pinned in the Hopper build of `Dockerfile` and in `uv.lock`: DeepEP V2 at upstream commit `af9a040`, FlashAttention 2 v2.8.3.post1, FlashAttention 3 at upstream commit `c46b8144f`, Triton 3.6.0 (`result.json` prints none of the four). Team lead: @ilyas-mallah.
 
 ## Platforms used
 Figures are from our records, and a result file here carries only those of the runs it names (the kit block, arms2, final1 and hidden-points); Hugging Face Hub downloads cost nothing. Nebius numbers are sums of the settled cost rows of stages named `nemotron-*` (GPU hours = minutes / 60 times the node's GPUs: 8 for H200, 1 for the B200 read; the 20.5 min of two arms2 attempts that never got a node are not counted as GPU time).
@@ -131,5 +131,5 @@ Figures are from our records, and a result file here carries only those of the r
 | Lovable | Hosts this writeup | TODO: URL of the route |
 
 ## Agents and acknowledgment
-Claude Code with claude-sonnet-5-5 and claude-opus-5-5; Mistral Vibe with DeepSeek V4.1 Flash and GLM 5.3 Flash hosted by Mistral. Trajectories: TODO: Hugging Face address of the archive.
-- Rules read and accepted by: TODO: @github-handle, YYYY-MM-DD (Ilyas)
+Claude Code with claude-sonnet-5-5 and claude-opus-5-5; Mistral Vibe with DeepSeek V4.1 Flash and GLM 5.3 Flash hosted by Mistral; Codex with gpt-6.2-sol. Trajectories: TODO: Hugging Face address of the archive.
+- Rules read and accepted by: @ilyas-mallah, TODO: date (Ilyas)
