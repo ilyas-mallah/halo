@@ -102,6 +102,11 @@ def _requested_attn(
             rows = Dataset.from_dict({"prompt": ["q"], "answer": ["a"]})
             splits = DatasetDict(train=rows, test=rows)
             stack.enter_context(mock.patch.object(module, "load_script_datasets", return_value=(splits, False)))
+        # SMPO reads the checkpoint's config to decide padding-free: answer it from here, not the hub.
+        if hasattr(module, "fetch_checkpoint_config"):
+            stack.enter_context(
+                mock.patch.object(module, "fetch_checkpoint_config", return_value=checkpoint_config or PretrainedConfig())
+            )
         if checkpoint_config is not None:
             stack.enter_context(_blackwell(checkpoint_config))
         # The log tee redirects the process's stdout/stderr fds, so keep it out of the test process.
@@ -114,8 +119,9 @@ def _requested_attn(
 
 @pytest.mark.parametrize("script", _GRPO_SCRIPTS)
 def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path):
-    """Padded GRPO batches would land on FA4's varlen path."""
-    assert _requested_attn(script, "", tmp_path) == "sdpa"
+    """Padded GRPO batches would land on FA4's varlen path. Offline GRPO's unpadded step (on unless its toggle is off)
+    takes the loader's own pick instead, because sdpa cannot keep a packed row's documents apart."""
+    assert _requested_attn(script, "", tmp_path) == (None if script == "grpo/offline.py" else "sdpa")
 
 
 # Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap.

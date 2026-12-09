@@ -181,6 +181,7 @@ _EXPECTED = {
         "eval_token_sources": "None",
     },
     "SMPOScriptArguments": {
+        "gradient_checkpointing_plan": "None",
         "freeze_vision_tower": "False",
         "max_pixels": "None",
         "min_pixels": "None",

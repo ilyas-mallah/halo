@@ -24,7 +24,12 @@ def _warns(requested: str, resolved: str, *, teacher_is_student: bool, caplog) -
         model_source="model",
         trainer_cls=DistributedTeacherDistillationTrainer,
     )
-    args = SimpleNamespace(moe_balancing=requested, gradient_checkpointing_plan="off")
+    args = SimpleNamespace(
+        moe_balancing=requested,
+        gradient_checkpointing_plan="off",
+        fused_loss_head_chunk_floor=True,
+        step_walk_memo=True,
+    )
     caplog.clear()
     with (
         mock.patch.object(script_entry, "configure_moe_balancing", return_value=resolved),

@@ -68,6 +68,9 @@ def _run(tmp_path, method: str, checkpoint_config) -> None:
         mock.patch("halo.entrypoints.script.install_log_tee"),
         mock.patch.object(sys, "argv", ["prog", str(config)]),
     ]
+    if hasattr(module, "fetch_checkpoint_config"):
+        # SMPO reads the checkpoint's config to decide padding-free: answer it here, not from the hub.
+        patches.append(mock.patch.object(module, "fetch_checkpoint_config", return_value=checkpoint_config))
     with mock.patch.object(module, "with_distributed_teardown", lambda fn: fn):
         for patch in patches:
             patch.start()

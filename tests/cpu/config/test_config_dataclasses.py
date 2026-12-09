@@ -40,7 +40,8 @@ def test_smpo_defaults():
     assert cfg.resolve_length_budget() == (1024, 512, 512)
     assert cfg.truncation_mode == "keep_end"
     assert cfg.disable_dropout is True
-    assert cfg.padding_free is False
+    # Unset: the trainer decides at setup (padding-free on a flash backend that reads seq_idx, padded otherwise).
+    assert cfg.padding_free is None
 
 
 def test_smpo_negative_target_margin():

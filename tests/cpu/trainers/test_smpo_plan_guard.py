@@ -5,6 +5,7 @@ and each rank's loss and gradients equal the run without a plan."""
 
 import logging
 
+import pytest
 import torch
 import torch.distributed as dist
 
@@ -88,3 +89,7 @@ def _guard_worker(rank: int) -> None:
 
 def test_one_rank_past_the_bound_leaves_every_rank_on_the_same_policy_and_the_numbers_equal_to_full_checkpointing():
     run_gloo_ranks(_guard_worker, WORLD)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

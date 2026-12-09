@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 from datasets import DatasetDict
+from transformers import PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.models.deepseek_v4 import DeepseekV4Config
 from transformers.models.glm5_next import Glm5NextConfig
@@ -365,7 +366,11 @@ _SMPO = ("preference/smpo.py", "load_policy_model")
 
 def _preference_run(script: str, model_load: str, config_body: str, tmp_path, *, is_vlm: bool) -> None:
     """Drive a preference script on the data path ``is_vlm`` picks, to ``model_load``, its step past the refusals."""
-    runtime = SimpleNamespace(parallelism_config=SimpleNamespace(is_cp_mode=False))
+    runtime = SimpleNamespace(parallelism_config=SimpleNamespace(is_cp_mode=False, cp_size=1, is_pp_mode=False))
+    stubs = {model_load: _stop}
+    if script == "preference/smpo.py":
+        # SMPO reads the checkpoint's config to decide padding-free: answer it here, not from the hub.
+        stubs["fetch_checkpoint_config"] = lambda *a, **k: PretrainedConfig()
     _run_main(
         script,
         config_body,
@@ -373,7 +378,7 @@ def _preference_run(script: str, model_load: str, config_body: str, tmp_path, *,
         init_training_script=lambda *a, **k: runtime,
         load_script_datasets=lambda *a, **k: (DatasetDict(), False),
         resolve_preference_vlm_run=lambda *a, **k: is_vlm,
-        **{model_load: _stop},
+        **stubs,
     )
 
 
