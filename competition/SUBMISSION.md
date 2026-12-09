@@ -11,6 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): gemma4-26b-a4b-smpo-ep8 (main row: the organizers allow any row as the main row); the SFT row gemma4-26b-a4b-sft-ep8 and the CPU rows are extra rows
 - Best-use tracks: modal, lovable, baseten
 - Team lead: @ilyas-mallah
+- Coding agents used: Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral), Codex (gpt-6.2-sol)
 - Branch of the public fork that holds the final code: opt-gemma-final (its last commit at the cutoff is the frozen head)
 
 ## What changed and why
@@ -75,4 +76,4 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 -
 
 ## Acknowledgment
 
-- Rules read and accepted by: @ilyas-mallah, (date to be filled by Ilyas when the final commit is pushed)
+- Rules read and accepted by: @ilyas-mallah, date: TODO
