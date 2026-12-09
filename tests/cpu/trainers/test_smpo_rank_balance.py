@@ -144,3 +144,7 @@ def _trainer_worker(rank: int) -> None:
 
 def test_the_trainer_logs_the_sampler_loss_gradients_and_signals_on_unequal_ranks():
     run_gloo_ranks(_trainer_worker, WORLD)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

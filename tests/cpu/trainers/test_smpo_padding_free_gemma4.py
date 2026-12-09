@@ -3,6 +3,7 @@
 refuses plain sdpa, and every document's mean log-prob from the one flattened `[1, total]` forward equals the same
 document run alone (a tiny Gemma 4, fp32, sliding window of 64)."""
 
+import pytest
 import torch
 
 from halo.data.collators.collator_rules import reject_dense_attention_rows
@@ -45,3 +46,7 @@ def test_padding_free_documents_match_their_lone_forward_on_gemma_4():
     logps = torch.cat([out["chosen_logps"], out["rejected_logps"]])
     drift = (logps - lone_document_logps(model)).abs().max().item()
     assert drift <= ISOLATION_TOL, f"a document's padding-free log-prob moved by {drift:.3e} from its lone forward"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

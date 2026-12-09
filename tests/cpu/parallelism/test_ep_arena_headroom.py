@@ -148,3 +148,7 @@ def test_a_floor_lifts_every_build_and_grow_to_the_run_bound_and_a_ceiling_still
     finally:
         capacity_mod.set_arena_floor(0)
     assert _capacity(6656) == low
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

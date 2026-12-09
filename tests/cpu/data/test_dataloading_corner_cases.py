@@ -83,10 +83,12 @@ def test_absence_contract_survives_a_read_only_cache_volume(cache_root, monkeypa
     def _read_only_unlink(path):
         raise PermissionError(30, "Read-only file system")
 
-    monkeypatch.setattr("halo.data.sources.s3_dataset_store.os.unlink", _read_only_unlink)
-    with patch("halo.data.sources.s3_dataset_store.read_json_from_s3", side_effect=FileNotFoundError("404")):
-        with pytest.raises(FileNotFoundError):
-            read_control_json_with_cache("b", "d/metadata.json")
+    # Undone before the tmp dir's own rmtree, which unlinks through os.unlink too.
+    with monkeypatch.context() as scoped:
+        scoped.setattr("halo.data.sources.s3_dataset_store.os.unlink", _read_only_unlink)
+        with patch("halo.data.sources.s3_dataset_store.read_json_from_s3", side_effect=FileNotFoundError("404")):
+            with pytest.raises(FileNotFoundError):
+                read_control_json_with_cache("b", "d/metadata.json")
 
 
 def test_distinct_control_files_never_share_a_mirror(cache_root):

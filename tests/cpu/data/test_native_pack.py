@@ -190,3 +190,7 @@ def test_a_committed_packer_that_does_not_load_is_built_in_the_run_and_says_so(m
     err = capfd.readouterr().err
     assert library is not None and library.parent != native_pack._PREBUILT
     assert "WARNING native_pack does not use the committed" in err and '"reason": "built"' in err
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -40,7 +40,7 @@ def test_smpo_defaults():
     assert cfg.resolve_length_budget() == (1024, 512, 512)
     assert cfg.truncation_mode == "keep_end"
     assert cfg.disable_dropout is True
-    assert cfg.padding_free is False
+    assert cfg.padding_free is None  # unset: on for a text run on a varlen flash backend (see the field help)
 
 
 def test_smpo_negative_target_margin():

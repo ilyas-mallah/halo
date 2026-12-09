@@ -147,3 +147,7 @@ def test_a_chat_mode_bake_says_it_does_not_take_the_compiled_stack(caplog):
     with caplog.at_level("INFO", logger="halo.data.preprocessed.tokenization"):
         assert _tokenize_arrow_dataset(Dataset.from_dict({"text": ["alpha"]}), _fast_tokenizer(), config, 1) is None
     assert "chat mode bake tokenizes the stock way" in caplog.text
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

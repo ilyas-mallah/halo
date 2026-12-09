@@ -1,12 +1,8 @@
 """``HALO_SMPO_RANK_BALANCE``: deal a step's preference pairs over the data-parallel ranks by their padding-free tokens,
-inside ``compute_loss``, below the recorder's batch digests. Every rank waits for the busiest one at each MoE exchange,
-so its token count sets the step.
-
-Pair ``p`` keeps the weight of the rank ``o(p)`` that sampled it. A sampled rank's loss is the mean margin loss of its
-``B`` pairs plus SFT token means over its own chosen and rejected tokens (``1 / T_o`` a token), with the rejected
-(chosen) log-probs clipped at a quantile of its own tokens. Scoring each pair with ``1 / T_o(p)`` and ``o(p)``'s clip
-bound, wherever it now sits, makes each term a function of the pair alone: the ranks' summed loss, its gradients and
-the world means of every signal equal the sampler's up to summation order."""
+inside ``compute_loss``, below the recorder's batch digests (every rank waits for the busiest one at each MoE exchange).
+Pair ``p`` keeps the weight and clip bound of the rank ``o(p)`` that sampled it (``1 / T_o(p)`` a token), so the ranks'
+summed loss, its gradients and the world means of every signal equal the sampler's up to summation order.
+"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
