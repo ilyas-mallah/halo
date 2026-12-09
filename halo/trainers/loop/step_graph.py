@@ -260,9 +260,8 @@ class StepGraphMixin:
     SUPPORTS_STEP_GRAPH: ClassVar[bool] = False
 
     _step_graph = None
-    # Why no step of this run replays; set once the optimizer exists, or at a capture that could not be taken. A trainer
-    # that never installed the graph takes the eager step.
-    _step_graph_off: str | None = "the step graph is not installed"
+    # Why no step of this run replays; set once the optimizer exists, or at a capture that could not be taken.
+    _step_graph_off: str | None = None
     _step_graph_clip = None
     _step_graph_layout: dict | None = None
     # The captured forward's tensors, each overwritten by the replayed batch's.

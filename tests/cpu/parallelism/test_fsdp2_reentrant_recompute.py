@@ -136,6 +136,9 @@ class _RowsBackward:
 
 
 class _Trainer(DistributedTrainerMixin, _RowsBackward):
+    # This stub never installs the step graph, so its steps stay eager on a host with no GPU.
+    _step_graph_off = "the stub trainer installs no step graph"
+
     def __init__(self, model: nn.Module, ep_config: EPConfig | None, window: dict):
         self.model = model
         self.parallelism_config = SimpleNamespace(is_tp_mode=False, **window)
