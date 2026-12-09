@@ -4,7 +4,9 @@
 # 498db41b54801c64fed257857960e8544cb963ee printed the result block below with `pass: true`
 # (competition/results/final-5-repeats-498db41b/result.json and report.txt). The SFT row qwen3-4b-sft-1gpu is an extra row.
 # The kit block was measured on commit 498db41b. The later commit of this branch changes only comments, docs, this manifest
-# and result files; no code (the syntax tree of every changed .py file is equal ignoring comments and docstrings).
+# and result files; no code (the syntax tree of every changed .py file is equal ignoring comments and docstrings), except one
+# default value in halo/trainers/loop/step_graph.py: a trainer that never installed the step graph takes the eager step; every
+# trainer installs it before its first step, so a run is unchanged.
 #
 # Open items for the team lead, to settle before the final commit (delete this block then):
 #   - The writeup address, the trajectories archive address, the date of the rules acknowledgment.
@@ -139,7 +141,9 @@ notes: >-
   of that row: 3.655x, the kit's result block of the 5 repeat run of commit 498db41b54801c64fed257857960e8544cb963ee, pass
   true, 2026-12-08, one H200 (competition/results/final-5-repeats-498db41b/). That block was measured on commit 498db41b; the
   later commit of this branch changes only comments, docs, this manifest and result files, no code (the syntax tree of every
-  changed .py file is equal ignoring comments and docstrings).
+  changed .py file is equal ignoring comments and docstrings), except one default value in halo/trainers/loop/step_graph.py: a
+  trainer that never installed the step graph takes the eager step; every trainer installs it before its first step, so a run is
+  unchanged.
   Earlier kit runs of the main row, each on its own head, 2026-12-07: head 8244cb46b (no step graph), whole row, 5 repeats,
   pass true, 2.487x, result block (competition/results/ogrpo-5-repeats-8244cb46b/); graph head 53479b829, point 6144x1 only,
   3 repeats, pass true, 3.967x, no result block for a subset of points (competition/results/graph-6144x1-3-repeats/); head
