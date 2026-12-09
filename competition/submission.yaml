@@ -209,7 +209,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # TODO: empty until the one repeat block exists: its result.json and raw recordings go under competition/results/<run>/, and each log is added with git add -f because .gitignore drops *.log
-agents: [{name: "Claude Code", model: "Claude Sonnet 5.5"}]  # TODO: confirm every other model that worked on this entry
+agents: [{name: "Claude Code", model: "claude-sonnet-5-5"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}, {name: "Codex", model: "gpt-6.2-sol"}]
 notes: >-
   Labels: M measured, D derived from measured values by arithmetic or a counting command, E estimate or code reading; an M or D figure that names no file under competition/results/ is a reading of job output this branch does not carry. Main row (the reference run clock: the e2e gain is one full run, the kit's 100k FineWeb-Edu sample of about 90M tokens
   prepared and trained once, launch out unless touched): the kit step row, so the gain is at most the step ratio,

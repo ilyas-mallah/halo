@@ -9,8 +9,9 @@ except the side rows. The long form is the writeup page (Lovable); sections poin
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: modal, lovable, baseten (see Platforms used)
-- Team lead: <!-- TODO: the team lead's GitHub handle -->
-- Branch of the public fork that holds the final code: <!-- TODO: name of the public fork branch that holds the final code -->
+- Team lead: @ilyas-mallah
+- Branch of the public fork that holds the final code: `opt-inkling-final`
+- Agents used: Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral), Codex (gpt-6.2-sol)
 
 ## What changed and why
 The judged row trains Inkling-2-Mini with LoRA r16 on the text tower's attention linears, on one H200, with reentrant
@@ -120,4 +121,4 @@ and data lines are declared side rows of this entry. Per point rates and kit che
 ## Acknowledgment
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- TODO: @github-handle and date of the participant -->
+- Rules read and accepted by: @ilyas-mallah, <!-- TODO: the date of the participant -->
