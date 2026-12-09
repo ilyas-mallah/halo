@@ -113,9 +113,23 @@ def _requested_attn(
 
 
 @pytest.mark.parametrize("script", _GRPO_SCRIPTS)
-def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path):
-    """Padded GRPO batches would land on FA4's varlen path."""
+def test_unpinned_config_requests_the_padded_workload_backend(script, tmp_path, monkeypatch):
+    """Padded GRPO batches would land on FA4's varlen path. The offline script takes the unpadded step by default, so
+    its padded workload is the run with that step off."""
+    monkeypatch.setenv("HALO_UNPADDED_GRPO", "0")
     assert _requested_attn(script, "", tmp_path) == "sdpa"
+
+
+def test_offline_grpo_unpinned_leaves_the_kernel_to_the_loader_for_the_unpadded_step(tmp_path, monkeypatch):
+    """sdpa cannot keep a packed row's documents apart, so that step asks the loader for the GPU's flash kernel."""
+    monkeypatch.delenv("HALO_UNPADDED_GRPO", raising=False)
+    assert _requested_attn("grpo/offline.py", "", tmp_path) is None
+
+
+def test_offline_grpo_keeps_the_padded_default_below_the_row_gate(tmp_path, monkeypatch):
+    """Under the row gate the run takes the base's own path, which is the padded workload."""
+    monkeypatch.delenv("HALO_UNPADDED_GRPO", raising=False)
+    assert _requested_attn("grpo/offline.py", "per_device_train_batch_size: 2\n", tmp_path) == "sdpa"
 
 
 # Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap.
