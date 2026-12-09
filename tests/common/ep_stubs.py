@@ -80,6 +80,7 @@ class StubEPLayerBase(EPMoELayerBase):
         nn.Module.__init__(self)  # EPMoELayerBase.__init__ needs live EP groups.
         self._expert_lora_attrs = frozenset()
         self._lowp = None  # As EPMoELayerBase.__init__ sets it: no lowp conversion.
+        self.ep_config = SimpleNamespace(warmup_placement_steps=0)  # the dispatch path reads it; no placement warm-up
 
     def forward(self, hidden_states, **kwargs):
         raise NotImplementedError(f"{type(self).__name__} is a state/export stub — its forward is never exercised")
