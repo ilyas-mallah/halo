@@ -100,8 +100,13 @@ Compute note: the earlier head's one pair of launches (2026-12-07) ran on a rent
 minutes, $12.27, FP8 download and bf16 conversion included; plain GPU compute, not Token Factory, and Nebius is not
 entered as a best-use track.
 
+## Coding agents used
+
+Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by
+Mistral) and Codex (gpt-6.2-sol); the same list is in `agents` of `competition/submission.yaml`.
+
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @ilyas-mallah, <!-- YYYY-MM-DD: the date is still to be filled -->

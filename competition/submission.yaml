@@ -211,7 +211,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: ["competition/results/20261204-070836-ab-b300/result.json"]       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:             # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Claude Code", model: "claude-sonnet-5-5"}
+  - {name: "Claude Code", model: "claude-opus-5-5"}
+  - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
+  - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-     # free form: anything else the judges should know
   The section 3 block is the paired run 20261204-070836-ab-b300: entry commit
   d44716cd69b9374cf0a6f7bf250cad3dfa262264 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6
