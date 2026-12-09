@@ -83,6 +83,7 @@ def _fence_outcomes(rank: int, tmp_dir: str) -> None:
     record("barrier_on_exit", failing_write)
     whole_model.warm_fa4_kernels = _fa4_compile_failing_on_one_rank
     whole_model.warm_flex_sliding_kernels = _no_flex_compile
+    whole_model.warm_liger_role_kernels = lambda model, *, dtype: None
     whole_model._warm_frozen_bank_kernels = lambda model: None
     whole_model.warm_inkling2_relative_flex_kernels = lambda model, *, dtype: None
     record("warm-up", lambda: whole_model.warm_attention_kernels(None, dtype=torch.bfloat16))

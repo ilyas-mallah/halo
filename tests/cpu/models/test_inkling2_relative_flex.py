@@ -378,6 +378,7 @@ def test_every_load_warms_the_kernel_behind_the_fence(monkeypatch):
         "warm_fa4_kernels",
         "warm_flex_sliding_kernels",
         "warm_masked_matmul_kernels",
+        "warm_liger_role_kernels",
         "_warm_frozen_bank_kernels",
     ):
         monkeypatch.setattr(whole_model, other, lambda *args, **kwargs: None)
