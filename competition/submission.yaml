@@ -7,9 +7,9 @@
 # and result files; no code (the syntax tree of every changed .py file is equal ignoring comments and docstrings).
 #
 # Open items for the team lead, to settle before the final commit (delete this block then):
-#   - Team lead handle, the writeup address, the trajectories archive address, the rules acknowledgment (handle, date).
+#   - The writeup address, the trajectories archive address, the date of the rules acknowledgment.
 #   - Which row the organizers' reference run uses (question to the admins).
-#   - Spend: Baseten, the Modal attention-kernel study, the Hugging Face Jobs total, the model ids of the two other agents.
+#   - Spend: Baseten, the Modal attention-kernel study, the Hugging Face Jobs total.
 #   - final_review: set true only in the final commit, with both files complete and the writeup public.
 
 schema: 1
@@ -130,9 +130,10 @@ artifacts:
   - "competition/results/varlen-once-determinism/compare-stdout.txt"
   - "competition/results/graph-determinism/compare-stdout.txt"
 agents:
-  - {name: "Claude Code", model: "claude-sonnet-5-5, claude-opus-5-5"}
-  - {name: "Mistral Vibe", model: ""}
-  - {name: "Codex", model: ""}
+  - {name: "Claude Code", model: "claude-sonnet-5-5"}
+  - {name: "Claude Code", model: "claude-opus-5-5"}
+  - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
+  - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-
   Main row: qwen3-4b-offline-grpo-1gpu, the kit's step-time row for offline GRPO (category other). The gain is the kit speedup
   of that row: 3.655x, the kit's result block of the 5 repeat run of commit 498db41b54801c64fed257857960e8544cb963ee, pass

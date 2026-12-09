@@ -7,7 +7,7 @@
 - Category (optimization tracks): other (a step-time row of method `grpo-offline`; the kit maps `async-rl` to four other models only)
 - Reference row (optimization tracks): `qwen3-4b-offline-grpo-1gpu`, one H200, samples/s/GPU, points 6144x1 and 6144x8
 - Best-use tracks: modal, lovable, baseten
-- Team lead: @<team-lead-handle>
+- Team lead: @ilyas-mallah
 - Branch of the public fork that holds the final code: `opt-hf-final`
 
 Extra rows in the same branch: `qwen3-4b-sft-1gpu` (step time), `qwen3-4b-tokenization-cpu16`, `qwen3-4b-data-processing-cpu16`, `qwen3-4b-sft-lora-1gpu`.
@@ -123,14 +123,14 @@ Every difference that could change a hidden test or a run condition. All switche
 
 ## AI tooling
 
-Coding agents ran under the participant's direction (the `agents` field of `submission.yaml`); open models on Baseten Model APIs served as review agents. Every commit is authored by the participant.
+Coding agents ran under the participant's direction: Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral) and Codex (gpt-6.2-sol), as in the `agents` field of `submission.yaml`; open models on Baseten Model APIs served as review agents. Every commit is authored by the participant.
 
 ## Acknowledgment
 
 Qwen, the UltraFeedback and UltraChat authors, the FineWeb-Edu team, the Liger-Kernel and FlashAttention authors, the Halo team for the kit and the base, and Modal, Lovable, Baseten and Nebius for the platforms.
 
-- Rules read and accepted by: @<handle>, <YYYY-MM-DD>
+- Rules read and accepted by: @ilyas-mallah, <YYYY-MM-DD>
 
 ## Open items
 
-For the team lead; delete this list in the final commit. Team lead handle (Track section), rules acknowledgment (handle, date), writeup page address and trajectories archive address in `submission.yaml`. Question to the admins: which row the organizers' reference run uses. Spend figures: Baseten, the Modal FlashAttention study, the Hugging Face Jobs total, the model ids behind the two other coding agents. `final_review: true` in the final commit only, with both files complete and the writeup public.
+For the team lead; delete this list in the final commit. Rules acknowledgment (date), writeup page address and trajectories archive address in `submission.yaml`. Question to the admins: which row the organizers' reference run uses. Spend figures: Baseten, the Modal FlashAttention study, the Hugging Face Jobs total. `final_review: true` in the final commit only, with both files complete and the writeup public.
