@@ -4,6 +4,7 @@ two of its calls."""
 import os
 from types import SimpleNamespace
 
+from torch import nn
 from transformers.trainer import TRAINER_STATE_NAME
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, rotate_checkpoints
 
@@ -15,6 +16,8 @@ class BaseTrainerSave:
 
     # HF's Trainer builds one in __init__; the checkpoint sidecars look through its callbacks.
     callback_handler = SimpleNamespace(callbacks=())
+    # The save path asks the model for placed experts (``_ep_layers``): a stand-in has none.
+    model = nn.Module()
 
     def _get_output_dir(self, trial=None):
         return self.run_dir

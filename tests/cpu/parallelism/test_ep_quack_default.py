@@ -236,13 +236,14 @@ def test_auto_on_hopper_with_quack_missing_falls_back_with_an_error(monkeypatch,
 
 def test_auto_on_hopper_with_another_quack_version_falls_back_with_an_error(monkeypatch, fake, caplog):
     monkeypatch.setattr(gpt_oss_layer, "hopper_reason", lambda device: None)
-    monkeypatch.setattr(qe, "quack_version", lambda: "0.7.0")
+    other = "0.7.0"
+    monkeypatch.setattr(qe, "quack_version", lambda: other)
     layer = _layer(monkeypatch, None)
     with caplog.at_level(logging.WARNING):
         _warm(layer)
     assert not layer._quack_active and fake.calls == []
     assert any(
-        "FELL BACK" in m and "quack 0.7.0 is not the validated 0.6.4" in m for m in _messages(caplog, logging.ERROR)
+        "FELL BACK" in m and f"quack {other} is not the validated 0.6.4" in m for m in _messages(caplog, logging.ERROR)
     )
 
 

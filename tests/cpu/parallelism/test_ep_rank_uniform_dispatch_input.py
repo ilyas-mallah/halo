@@ -3,6 +3,7 @@
 a grad-requiring input, so its backward takes fewer collectives than its peers'."""
 
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -66,6 +67,7 @@ class _Layer(StubEPLayerBase):
         super().__init__()
         self.dispatcher = transport
         self.ep_size = ep_size
+        self.ep_config = SimpleNamespace(warmup_placement_steps=0)  # the empty bank path reads it
         self.expert_tp_size = 1
         self.experts_per_rank = LOCAL_EXPERTS
         self.fp32_experts = False

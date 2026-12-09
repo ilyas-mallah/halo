@@ -43,6 +43,9 @@ class _Trainer(DistributedTrainerMixin, BaseTrainerSave):
             raise OSError(28, "No space left on device")
         self._model_save_collectives_done = True
 
+    def _optimizer_store(self):
+        return None  # the save reads the store before the fences: this stand-in has no optimizer
+
     def _save_optimizer_and_scheduler(self, output_dir):
         if self.tail_write_fails:
             raise OSError(28, "No space left on device")
