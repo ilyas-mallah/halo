@@ -93,4 +93,9 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - quack-kernels 0.6.4 (Dao-AILab, Apache-2.0): the varlen expert GEMMs of the SFT row, in the judged image.
 - Model `unsloth/gpt-oss-20b-BF16` (revision cc89b3e7fd423253264883a80a4fa5abc619649f, the kit's own pin of `openai/gpt-oss-20b`); data `openbmb/UltraFeedback` (the row's pinned 2,048 groups, revision 40b43656).
 
-Team lead: not yet named in this file.
+## 9. Team and acknowledgment
+
+- Team lead: @ilyas-mallah
+- Branch of the public fork that holds the final code: `opt-gpt-oss-final`
+- Coding agents used: Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral), Codex (gpt-6.2-sol).
+- Rules read and accepted by: @ilyas-mallah, TODO date
