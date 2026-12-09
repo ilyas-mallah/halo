@@ -41,10 +41,10 @@ description: >-
   the real completion positions); this branch packs the rows of a micro batch into one FA4 varlen call of their real tokens
   (HALO_OFFLINE_GRPO_PACK_ROWS, default auto: packs when attention resolved to FA4, batch above 1, no dropout, no CP, PP or
   cross domain EP, a position only rope; otherwise the padded forward stays and one line says why). The loss, the batch digests
-  and the data order are untouched. The lever is +143/-8 lines (commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 of this history; +183/-12 in four files with the two
+  and the data order are untouched. The lever is +143/-8 lines (commit c35bde567bcd404d04fb9eed386456d79f11f128 of this history; +183/-12 in four files with the two
   default-off switches of the shipped head) and is the whole gain of the row. The kit's own run of the tree of that commit
   (compare.py run, 3 repeats a side, 8x B300, figures in competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU, 1.978x, peak
-  allocated 39.8 against 66.7 GiB, all four checks passing on every repeat; the shipped head is 23 commits later and is not yet measured on B300.
+  allocated 39.8 against 66.7 GiB, all four checks passing on every repeat; the shipped head is 26 commits later and is not yet measured on B300.
   Side rows on the same branch, each switched and off for the declared command: the SFT step set for gpt-oss-20b-sft-ep8 on 8x H200
   (expert placement on measured load behind a memory gate, expert activation recompute, QuACK varlen expert GEMMs, fused linear
   cross entropy as the default with a supervised rows gather, Hopper AdamW multi tensor launch), and the compiled o200k tokenization
@@ -83,20 +83,20 @@ result:
   metric: "samples per second per GPU of the kit's compare.py measure at point 6144x8 (kit window, steps 6 to 100); the gain is the kit's speedup, head over base"
   unit: "samples/s/GPU"
   baseline: 16.914   # M, base median of 3 repeats (16.883, 16.919, 16.914), the kit's run on 8x B300 on 2026-12-06 (competition/results/offline-grpo-ep8-6144x8/result.md)
-  value: 33.456      # M, tree of commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 (the lever), median of 3 repeats (33.456, 33.694, 33.249), competition/results/offline-grpo-ep8-6144x8/result.md; verdict.gain 1.97797 (1.978x), all four checks pass on every repeat
+  value: 33.456      # M, tree of commit c35bde567bcd404d04fb9eed386456d79f11f128 (the lever), median of 3 repeats (33.456, 33.694, 33.249), competition/results/offline-grpo-ep8-6144x8/result.md; verdict.gain 1.97797 (1.978x), all four checks pass on every repeat
   repeats: 3         # the kit's own run: 3 interleaved repeats a side after one discarded warm-up a side (warm_up "point")
   seed: 42           # the row's own seed and data_seed, fixed by scripts/benchmarks/reference/configs/gpt-oss-20b-offline-grpo-ep8.yaml
   conditions: >-
     The kit's own measure of the stock reference row gpt-oss-20b-offline-grpo-ep8 on one node of 8 B300, EP8 DP8, 100 steps at
     6144x8, seed and data_seed 42, 2,048 UltraFeedback groups of 4 completions (8,192 rows, sha256 41fa6a12). The kit's run of
-    the tree of commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 (compare.py run, 3 repeats a side, one discarded warm-up a side, competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU, gain 1.978,
-    peak allocated 66.7 against 39.8 GiB, all four checks passed on every repeat; the shipped head, 23 commits later, is not yet measured on B300. Run clock
+    the tree of commit c35bde567bcd404d04fb9eed386456d79f11f128 (compare.py run, 3 repeats a side, one discarded warm-up a side, competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU, gain 1.978,
+    peak allocated 66.7 against 39.8 GiB, all four checks passed on every repeat; the shipped head, 26 commits later, is not yet measured on B300. Run clock
     (launch out) 1,438 against 740 s, 1.943x (E: an assumed 2,985 steps at the measured kit window step rates, 0.4729 and 0.2392 s, plus an assumed 25.84 s data step on both sides; 1.935x at the steps 2 to 100 rates); with an
     assumed data slice of 0.51 s on the head the same arithmetic reads 2.012x (E, the slice is not measured on this head).
     Side evidence only, derived and not the declared clock:
     data build plus launch wall 157.6 against 112.1 s (1.406x, D), cold first launch 2.030x with the base first and 0.742x with the head first.
   points:
-    - {label: "seq 6144, batch 8 (6144x8)", baseline: 16.914, value: 33.456}   # M, same run and medians as above (tree of commit 3e7f8ee3b)
+    - {label: "seq 6144, batch 8 (6144x8)", baseline: 16.914, value: 33.456}   # M, same run and medians as above (tree of commit c35bde567)
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -185,9 +185,9 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-          # free form: anything else the judges should know
   Compute: the runs on 8x B300 were on preemptible nodes of a cloud provider, GPU compute only; the full spend of the entry is not tallied.
-  Main row, offline GRPO. The kit's own run of the tree of commit 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23 (3 repeats a side, run on
+  Main row, offline GRPO. The kit's own run of the tree of commit c35bde567bcd404d04fb9eed386456d79f11f128 (3 repeats a side, run on
   8x B300 on 2026-12-06, competition/results/offline-grpo-ep8-6144x8/result.md) reads 16.9 against 33.5 samples/s/GPU (1.978x), peak allocated
-  66.7 against 39.8 GiB, finite_loss, batch_digests, step1_loss and loss_mean ok on every repeat. The shipped head is that commit plus 23
+  66.7 against 39.8 GiB, finite_loss, batch_digests, step1_loss and loss_mean ok on every repeat. The shipped head is that commit plus 26
   commits: the two default-off pack switches in halo/trainers/grpo (+43/-7), the tokenization and data stack in halo/data, cuts of dead
   code in halo/distributed, halo/kernels and halo/trainers, docs and tests; halo/models and halo/optimizers are unchanged. The shipped head is not yet measured on B300. Loss checks on the kit's own formulas: step1_loss head 0.033165 against base
   0.033465 (0.895 percent under, a bf16 difference between the padded and the packed forward, the

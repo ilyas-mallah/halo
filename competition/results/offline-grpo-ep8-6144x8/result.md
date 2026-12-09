@@ -2,7 +2,7 @@
 
 The figures of the kit's own `compare.py run` (3 repeats a side after one discarded warm-up a side, base `f08583f65e4bb927f0f3d61d6d16daaa01ef7824`), copied here as the run printed them. This tree does not carry the run's raw `result.json` or logs, so nothing below can be re-derived from the tree alone; the kit's rules it was judged by are in `scripts/benchmarks/reference/judging.py`.
 
-Head measured: the tree of commit `3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23` ("Pack gpt-oss offline GRPO rows into one FA4 varlen call"), tree id `70343e74e0d9e020c2a94b37f095a562a9221e31`. The shipped head is that commit plus the later commits listed by `git log 3e7f8ee3bc2da7ea73170e6ff952cd08860cdd23..HEAD`; it has no B300 run.
+Head measured: the tree of commit `c35bde567bcd404d04fb9eed386456d79f11f128` ("Pack gpt-oss offline GRPO rows into one FA4 varlen call"), tree id `70343e74e0d9e020c2a94b37f095a562a9221e31` as measured; the commit of this history has tree id `fb15f8fe35da`, which differs from the measured tree by one comment line in `halo/distributed/expert_parallel/placement.py` (a path inside a comment removed), one doc line and notes files, and by no executable line. The shipped head is that commit plus the later commits listed by `git log c35bde567bcd404d04fb9eed386456d79f11f128..HEAD`; it has no B300 run.
 
 | Reading | Base | Head |
 | --- | --- | --- |
