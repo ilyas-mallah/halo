@@ -135,12 +135,20 @@ def test_enable_keywords_are_lifted_out_of_the_checkpoint_kwargs():
     )
     trainer._install_ep_gradient_checkpointing()
     model = trainer.model
-    assert (model.gc_kwargs, model.every_n_layers, model.offload) == ({"use_reentrant": True}, 2, True)
+    assert (model.gc_kwargs, model.every_n_layers, model.offload) == (
+        {"use_reentrant": True, "preserve_rng_state": True},
+        2,
+        True,
+    )
     assert trainer.args.gradient_checkpointing_kwargs == {"every_n_layers": 2, "offload": True, "use_reentrant": True}
 
     model.every_n_layers, model.offload = None, None
     model.gradient_checkpointing_enable(trainer.args.gradient_checkpointing_kwargs)  # TRL's raw re-enable.
-    assert (model.gc_kwargs, model.every_n_layers, model.offload) == ({"use_reentrant": True}, 2, True)
+    assert (model.gc_kwargs, model.every_n_layers, model.offload) == (
+        {"use_reentrant": True, "preserve_rng_state": True},
+        2,
+        True,
+    )
 
 
 def test_gc_enable_requires_a_real_checkpoint_function():
@@ -188,7 +196,7 @@ def test_a_reenable_under_either_spelling_keeps_the_scopes_and_splits_the_layer_
         assert getattr(installed, "_ep_scoped", False)
         while hasattr(installed, "__wrapped__"):
             installed = installed.__wrapped__
-        assert installed.keywords == {"use_reentrant": False}
+        assert installed.keywords == {"use_reentrant": False, "preserve_rng_state": True}
 
 
 def test_a_second_full_enable_is_idempotent_not_a_raise():
