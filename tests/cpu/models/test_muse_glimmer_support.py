@@ -9,6 +9,7 @@ import inspect
 import json
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -70,6 +71,9 @@ from halo.models.introspection.unwrapping import strip_cp_attention_level
 from halo.models.peft_targets import lora_target_paths
 from halo.models.segment_markers import packing_isolation_is_measured
 from halo.models.upstream.seq_cls_heads import MuseGlimmerForSequenceClassification
+from halo.trainers.grpo.offline import liger_default
+from halo.trainers.grpo.offline.liger_default import LIGER_DEFAULT_ENV, ROLE_ENVS, apply_offline_grpo_liger_default
+from halo.trainers.grpo.offline.unpadded_rows import UNPADDED_ENV
 from halo.trainers.parallelism.pipeline_rules import reject_pp_vlm
 from tests.common.equivalence.cp_equivalence import reference_flash_attn
 from tests.common.gloo import run_gloo_ranks
@@ -154,13 +158,42 @@ def test_the_head_transform_is_the_multiplier_then_the_cap():
     )
 
 
-def test_liger_keeps_the_forward_eager_and_fuses_the_loss_alone():
-    """Upstream's applier would swap the centered norms, the rotary, the SwiGLU and the tower's LayerNorm, which no GPU
-    row has compared with the eager forward: the family's own spec claims both spellings and declares none of them."""
+def test_liger_declares_the_three_roles_and_leaves_the_tower_and_the_head_to_stock():
+    """The family's spec names the centered norms, the SwiGLU and the split-half rotary and fuses the loss. Upstream's
+    applier is not used: it would also swap the tower's LayerNorm, which no GPU row has compared with the eager
+    forward."""
     applier = liger_applier("muse_glimmer")
     assert isinstance(applier, LigerApplier) and applier.upstream is None
     assert liger_applier("muse_glimmer_text") is applier
-    assert applier.defaults == {"rope": False, "cross_entropy": True, "model": None}
+    assert applier.defaults == {"rope": True, "cross_entropy": True, "rms_norm": True, "swiglu": True, "model": None}
+
+
+def _offline_run(monkeypatch, *, hopper: bool = True):
+    """A run of eight rows a batch whose YAML leaves Liger off, on a Glimmer checkpoint, on or off Hopper."""
+    monkeypatch.setattr(liger_default, "fetch_checkpoint_config", lambda model_config, *, tag: MuseGlimmerConfig())
+    monkeypatch.setattr(liger_default, "is_hopper_gpu", lambda: hopper)
+    for env in (UNPADDED_ENV, LIGER_DEFAULT_ENV, *ROLE_ENVS.values()):
+        monkeypatch.delenv(env, raising=False)
+    return SimpleNamespace(use_liger_kernel=False, liger_kernel_config=None, per_device_train_batch_size=8)
+
+
+def test_offline_grpo_on_hopper_takes_the_three_roles_and_keeps_the_loss_eager(monkeypatch):
+    config = _offline_run(monkeypatch)
+    apply_offline_grpo_liger_default(config, SimpleNamespace(), SimpleNamespace(is_pp_mode=False, is_cp_mode=False))
+    assert config.use_liger_kernel is True
+    assert config.liger_kernel_config == {"cross_entropy": False, "rms_norm": True, "swiglu": True, "rope": True}
+
+
+@pytest.mark.parametrize("off_by", ["the master switch", "the unpadded step", "a host that is not Hopper"])
+def test_offline_grpo_with_the_roles_off_runs_every_module_eager(monkeypatch, off_by):
+    config = _offline_run(monkeypatch, hopper=off_by != "a host that is not Hopper")
+    if off_by == "the master switch":
+        monkeypatch.setenv(LIGER_DEFAULT_ENV, "0")
+    if off_by == "the unpadded step":
+        monkeypatch.setenv(UNPADDED_ENV, "0")
+    apply_offline_grpo_liger_default(config, SimpleNamespace(), SimpleNamespace(is_pp_mode=False, is_cp_mode=False))
+    assert config.use_liger_kernel is False
+    assert config.liger_kernel_config is None
 
 
 # --- Context parallelism ---------------------------------------------------------------------------------------------
