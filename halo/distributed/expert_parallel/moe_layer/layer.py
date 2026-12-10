@@ -23,7 +23,9 @@ from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.expert_parallel.placement import (
     ExpertPlacement,
+    place_greedily,
     place_lpt,
+    placement_fit,
     rank_loads,
 )
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
@@ -401,7 +403,8 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
 def finalize_expert_placement(layers: list[EPMoELayerBase], optimizer) -> None:
     """Fit once at an optimizer boundary. Expert replicas use the same stage-wide histogram. The layers are fit in model
     order and each ``place_lpt`` sees the rank load the earlier layers already put on every rank, so the saved
-    activations of all layers end up level across the ranks."""
+    activations of all layers end up level across the ranks; ``HALO_EP_PLACEMENT_FIT=greedy`` fits each layer alone."""
+    lpt = placement_fit() == "lpt"
     carried: dict[int, list[float]] = {}
     busiest = 0.0
     fitted = 0
@@ -415,7 +418,7 @@ def finalize_expert_placement(layers: list[EPMoELayerBase], optimizer) -> None:
         counts = loads.cpu().tolist()
         if any(counts):
             total = carried.setdefault(layer.ep_size, [0.0] * layer.ep_size)
-            row = place_lpt(counts, layer.ep_size, total)
+            row = place_lpt(counts, layer.ep_size, total) if lpt else place_greedily(counts, layer.ep_size)
             per_rank = rank_loads(row, counts, layer.ep_size)
             carried[layer.ep_size] = [a + b for a, b in zip(total, per_rank, strict=True)]
             busiest += max(per_rank) / (sum(per_rank) / layer.ep_size)
@@ -424,7 +427,8 @@ def finalize_expert_placement(layers: list[EPMoELayerBase], optimizer) -> None:
     if fitted and is_global_main_process():
         flat = next(iter(carried.values()))
         logger.info(
-            "expert placement fit=lpt: %d layers, busiest over mean per layer %.3f, rank totals over mean %s",
+            "expert placement fit=%s: %d layers, busiest over mean per layer %.3f, rank totals over mean %s",
+            "lpt" if lpt else "greedy",
             fitted,
             busiest / fitted,
             " ".join(f"{x * len(flat) / sum(flat):.3f}" for x in flat),

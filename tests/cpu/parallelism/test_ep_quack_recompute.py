@@ -151,7 +151,7 @@ def test_the_saved_table_at_gpt_oss_widths_per_row_and_per_1024_tokens():
     assert (plain, recomputed, plain - recomputed) == (28_826, 23_066, 5_760)
     per_1k_tokens = 4096 * (plain - recomputed) * 24 / GIB  # 4 rows a token, 24 layers
     assert round(per_1k_tokens, 3) == 0.527
-    # the gate credits 80 percent of the paired run's measured 8.1 GiB at 16,384 tokens, never more than what is held
+    # the gate credits 80 percent of the lab pair's measured 8.1 GiB at 16,384 tokens, never more than what is held
     credit = placement_module._RECOMPUTE_SAVED_GIB_PER_1K_TOKENS
     assert credit == pytest.approx(0.405, abs=0.001)
     assert credit < per_1k_tokens

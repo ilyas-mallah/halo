@@ -23,7 +23,7 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin, _quack_sa
 from tests.cpu.parallelism.test_ep_quack_gemm import ENV, _layer, _step, _warm, quack  # noqa: F401
 
 GIB = 1024**3
-# The H200 of the paired runs and the outside terms of the gate table (``test_gptoss_final_defaults.py``).
+# The Modal H200 of the lab pair and the outside terms of the gate table (``test_gptoss_final_defaults.py``).
 TOTAL = 150_123_511_808
 OUTSIDE = 4_061_265_920
 # 4 experts a rank, hidden 2880, width 2880, interleaved gate and up, bf16, 24 layers (``2026-12-05-quack-hybrid.md``).

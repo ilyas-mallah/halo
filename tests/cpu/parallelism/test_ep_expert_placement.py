@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import finalize_expert_placement
 from halo.distributed.expert_parallel.placement import (
     ExpertPlacement,
+    place_greedily,
     placement_memory_plan,
 )
 from tests.common.parallelism import single_process_ep_config
@@ -101,6 +102,22 @@ def _compare_gradients(contiguous, placed, rows, tolerance):
         assert torch.allclose(got, reference, rtol=0, atol=tolerance(reference)), (
             f"{name}: gradient differs by {(got - reference).abs().max().item():.3e}"
         )
+
+
+def test_place_greedily_is_a_permutation_and_balances_the_heavy_cluster():
+    """The round-robin fit from ``rank_loads.deal``: busiest expert to the lightest rank, which turns the contiguous
+    split's [8,7,1,1 | 1,1,1,1] (17 vs 4) into [8,1,1,1 | 7,1,1,1] (11 vs 10) for 8 experts on 2 ranks."""
+    loads = [8, 7, 1, 1, 1, 1, 1, 1]
+    row = place_greedily(loads, 2)
+    assert sorted(row) == list(range(8)), "the fit must be a permutation of every expert"
+    assert row == (0, 3, 5, 7, 1, 2, 4, 6), "the fit does not match the round-robin reference"
+    contiguous = [sum(loads[:4]), sum(loads[4:])]
+    assert max(contiguous) / (sum(contiguous) / 2) > 11 / 10.5, "the fixture no longer shows the imbalance"
+
+
+def test_place_greedily_refuses_an_expert_count_the_width_does_not_divide():
+    with pytest.raises(ValueError, match="must divide"):
+        place_greedily([1, 1, 1], 2)
 
 
 def test_expert_placement_maps_slots_to_ids_and_back():

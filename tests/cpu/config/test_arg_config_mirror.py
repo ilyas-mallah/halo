@@ -34,7 +34,7 @@ _SWEPT_FIELDS = _SAME_NAME_FIELDS - {"frozen_quantized_experts"}
 _LOWP_ARG_FIELDS = {f"lowp_{f.name}": f.name for f in fields(LowpSpec)}
 
 # Resolved from the live process group in ``__post_init__``, not from a YAML/CLI knob.
-_CONFIG_FIELDS_NOT_FROM_ARGS = {"world_size", "gpus_per_node"}
+_CONFIG_FIELDS_NOT_FROM_ARGS = {"world_size", "gpus_per_node", "ep1_lazy_load"}  # ep1_lazy_load: set by the layout selector
 
 
 class _LowpTrainer(DistributedTrainerMixin):

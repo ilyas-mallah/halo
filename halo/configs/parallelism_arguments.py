@@ -5,12 +5,20 @@ from dataclasses import dataclass, field, fields
 
 from halo.config_validation import ValidatedConfig, present, require_int
 from halo.distributed.expert_parallel.config import EPBufferBackend
+from halo.distributed.expert_parallel.layout_select import (
+    LayoutDecision,
+    log_decision,
+    requested_layout,
+    select_layout,
+)
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
 from halo.env import env_str
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
+from halo.runtime.consensus import rank_consensus
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 
 @dataclass
@@ -362,6 +370,83 @@ def _declared_forward_budget(trainer_cls, training_config, row_sources: tuple) -
     return rows, trainer_cls.declared_row_length(training_config, *row_sources) or 0
 
 
+def _layout_profile(dist_args, training_config, model_config, trainer_cls, expert_lora) -> dict:
+    """What :func:`select_layout` needs to know of the run, read off the parsed arguments."""
+    axes = (
+        dist_args.context_parallel_size,
+        dist_args.tensor_parallel_size,
+        dist_args.expert_tensor_parallel_size,
+        dist_args.pipeline_parallel_size,
+    )
+    return {
+        "model": getattr(model_config, "model_name_or_path", None),
+        "world_size": get_global_world_size(),
+        "ep_size": dist_args.expert_parallel_size,
+        "other_axes": any(size > 1 for size in axes),
+        "use_peft": bool(getattr(model_config, "use_peft", False)),
+        "checkpointing": bool(getattr(training_config, "gradient_checkpointing", False)),
+        "rows_per_example": trainer_cls.FORWARD_ROWS_PER_EXAMPLE,
+        "fp32": dist_args.fp32_router or dist_args.fp32_experts or dist_args.fp32_non_ep_params,
+        "frozen_or_lora": dist_args.frozen_quantized_experts or expert_lora is not None,
+        "shard_ep1_experts": dist_args.fsdp_shard_ep1_experts,
+        "fsdp_flags": dist_args.fsdp_reshard_after_forward or dist_args.fsdp_defer_grad_sync,
+        "grouped_and_lazy": dist_args.use_grouped_gemm and dist_args.ep_lazy_loading,
+        "lowp": dist_args.lowp_precision != "bf16",
+        "fused_head": bool(
+            getattr(training_config, "use_liger_kernel", getattr(model_config, "use_liger_kernel", True))
+        ),
+    }
+
+
+def _device_total_bytes() -> int:
+    """The bound device's memory, 0 without CUDA."""
+    import torch  # noqa: PLC0415 - torch loads only when the layout is asked for
+
+    if not torch.cuda.is_available():
+        return 0
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+
+
+def _resolve_expert_layout(
+    dist_args, training_config, model_config, trainer_cls, rows_per_forward, row_length, expert_lora
+) -> LayoutDecision:
+    """COLLECTIVE when ``HALO_EP_LAYOUT`` is set: every rank takes the layout all of them chose, so an unlike card
+    falls back to the config's layout on every rank instead of splitting the groups, and a refused forced layout raises
+    on every rank. Unset, it reads one variable and returns."""
+    mode = requested_layout()
+    if mode == "ep8" or model_config is None:
+        return LayoutDecision("config", "HALO_EP_LAYOUT is off" if mode == "ep8" else "no model config given")
+    # The padded product bounds a rank's tokens: no row is longer than max_length.
+    pad = getattr(training_config, "pad_to_multiple_of", None) or 1
+    tokens = rows_per_forward * (((row_length + pad - 1) // pad) * pad)
+    error = None
+    try:
+        decision = select_layout(
+            mode,
+            _layout_profile(dist_args, training_config, model_config, trainer_cls, expert_lora),
+            tokens=tokens,
+            total=_device_total_bytes(),
+        )
+    except ValueError as exc:
+        decision, error = LayoutDecision("config", "refused", tokens), exc
+    if not rank_consensus(error is None).all_ok:
+        raise error or ValueError(f"HALO_EP_LAYOUT={mode} was refused on another rank.")
+    # One call each on every rank whatever it chose, so the collectives pair.
+    changed, zero3 = rank_consensus(decision.changed), rank_consensus(decision.zero3)
+    if not ((changed.all_ok or not changed.any_ok) and (zero3.all_ok or not zero3.any_ok)):
+        decision = LayoutDecision("config", "the ranks chose different layouts", tokens)
+    if is_global_main_process():
+        log_decision(decision, mode)
+    return decision
+
+
+def _build_ep1_config(kwargs: dict, layout: LayoutDecision) -> ParallelismConfig:
+    """The config with ``expert_parallel_size`` 1: the experts FSDP-sharded, ZeRO-3 where ``layout`` says so, and the
+    lazy MXFP4 loader kept (a whole-model load decodes the release on every rank, 855 s against 5 s)."""
+    changes = {"ep_size": 1, "fsdp_reshard_after_forward": layout.zero3, "ep1_lazy_load": True}
+    return ParallelismConfig(**{**kwargs, **changes})
+
+
 def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None:
     """``frozen_quantized_experts`` trains a PEFT adapter, with or without expert adapters beside it: no save exports
     the frozen banks, so a full fine-tune over them would fail at its first checkpoint, and expert adapters alone are
@@ -412,6 +497,7 @@ def parallelism_config_from_args(
     supports_init_from_scratch: bool = False,
     expert_lora: ExpertLoraSpec | None = None,
     row_sources: tuple = (),
+    model_config=None,
 ) -> ParallelismConfig:
     """The ``ParallelismConfig`` the parsed arguments describe. Refuses here, before any model loads, a CP/PP size
     ``trainer_cls`` rejects, a set ``HALO_DEEPGEMM_NATIVE``, ``lowp_*`` without ``SUPPORTS_LOWP_PRECISION``, the native
@@ -419,7 +505,9 @@ def parallelism_config_from_args(
     ``full_determinism`` on an EP group spanning NVLink domains. ``training_config`` also declares the token budget
     the DeepEP dispatch-ceiling gate judges, with ``row_sources`` the script's other objects that carry a row-length
     bound (the script arguments, the rollout config). ``expert_lora`` is passed here, not assigned onto the result:
-    only construction runs its PP and expert-TP refusals, and ``ep_config()`` caches the ``EPConfig``."""
+    only construction runs its PP and expert-TP refusals, and ``ep_config()`` caches the ``EPConfig``. With
+    ``HALO_EP_LAYOUT`` set and ``model_config`` given, the expert layout may change from the config's to ep1 where the
+    run's tokens a rank fit the card (:func:`halo.distributed.expert_parallel.layout_select.select_layout`)."""
     if (env_str("HALO_DEEPGEMM_NATIVE") or "").strip():
         raise ValueError(
             "HALO_DEEPGEMM_NATIVE is set and nothing reads it: a run that relied on it would train on the simulated "
@@ -463,7 +551,10 @@ def parallelism_config_from_args(
         ep_rows_per_device=rows_per_forward,
         ep_declared_max_length=row_length,
     )
-    config = ParallelismConfig(**kwargs)
+    layout = _resolve_expert_layout(
+        dist_args, training_config, model_config, trainer_cls, rows_per_forward, row_length, expert_lora
+    )
+    config = _build_ep1_config(kwargs, layout) if layout.changed else ParallelismConfig(**kwargs)
     # An open-ended generation-shaped row has only the context window to be judged by, which every node-local run
     # exceeds; the Gin ceiling it can hit on a cross-domain group is the one worth refusing at load.
     if trainer_cls.GENERATION_SHAPED_ROWS and not row_length and not config.requires_rdma:

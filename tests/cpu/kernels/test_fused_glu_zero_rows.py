@@ -11,6 +11,7 @@ from halo.kernels.fused_glu import GluCombine
 from tests.common.repo import probe_findings
 
 WIDTHS = (64, 2880)
+EXPERTS = 4
 _MARKER = "ZERO_ROW_FINDINGS:"
 _PROBE = """
 import os
@@ -43,12 +44,17 @@ def _halves(rows: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @pytest.mark.parametrize("width", WIDTHS)
-def test_the_glu_launches_no_kernel_at_zero_rows(launches, width):
+@pytest.mark.parametrize("with_bias", (False, True))
+def test_the_glu_launches_no_kernel_at_zero_rows(launches, width, with_bias):
     gate, up = _halves(0, width)
-    out = fused_glu._FusedGLU.apply(gate, up, GluCombine.gptoss(1.702, 7.0))
+    biases = [torch.randn(EXPERTS, width).to(torch.bfloat16).requires_grad_() for _ in range(2)]
+    extra = (*biases, torch.empty(0, dtype=torch.long)) if with_bias else ()
+    out = fused_glu._FusedGLU.apply(gate, up, GluCombine.gptoss(1.702, 7.0), *extra)
     assert (out.shape, out.dtype) == ((0, width), torch.bfloat16)
     out.backward(torch.empty_like(out))
     assert gate.grad.shape == up.grad.shape == (0, width)
+    if with_bias:
+        assert all(torch.count_nonzero(bias.grad) == 0 and bias.grad.shape == (EXPERTS, width) for bias in biases)
     assert launches.grids == []
 
 
@@ -70,7 +76,7 @@ def test_the_glu_still_launches_at_one_row(launches):
     assert len(launches.grids) == 2
 
 
-def test_the_kernels_at_zero_rows_run_under_the_interpreter():
+def test_the_kernels_and_the_expert_biases_at_zero_rows_run_under_the_interpreter():
     """The real kernels, not stubs, at 0, 1 and 3 rows against the eager combine, empty comparisons included (the GPU
     probe's own empty-tensor ``max()`` is what first read as a GLU raise)."""
     assert probe_findings(_PROBE.format(marker=_MARKER), _MARKER) == []

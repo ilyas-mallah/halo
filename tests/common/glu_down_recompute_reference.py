@@ -15,17 +15,16 @@ import torch.nn.functional as F
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.grouped_mm import grouped_mm
+from tests.common.expert_bias_fold_reference import nearest_bf16_casts
 from tests.common.grouped_gemm_layers import gemm_layer, routed_receive
-from tests.common.triton_launch_keys import nearest_bf16_casts
 
 ROWS, WIDTH, HIDDEN, EXPERTS = 37, 40, 24, 3
 # gptoss is the row's combine, silu the plain one; tanh-GELU calls libdevice, which the interpreter lacks.
 COMBINES = {"gptoss": GluCombine.gptoss(1.702, 7.0), "silu": GluCombine.silu(), "gelu_tanh": GluCombine.gelu_tanh()}
 KERNEL_COMBINES = ("gptoss", "silu")
 DTYPES = {"fp64": torch.float64, "fp32": torch.float32, "bf16": torch.bfloat16}
-# Which operands take a gradient (halves, weight): all, a frozen down projection, frozen halves (a frozen router and
-# tokens).
-TRAINABLE = {"all": (True, True), "frozen_weight": (True, False), "frozen_halves": (False, True)}
+# Which operands take a gradient: all, a frozen down projection, frozen halves (a frozen router and tokens).
+TRAINABLE = {"all": (True, True, True), "frozen_weight": (True, True, False), "frozen_halves": (False, False, True)}
 
 
 def loop_grouped_mm(mat_a, mat_b, offs=None, bias=None, out_dtype=None):
@@ -54,29 +53,44 @@ def operands(dtype: torch.dtype, seed: int, rows: int = ROWS) -> dict[str, torch
     return {
         "gate": draw(rows, WIDTH),
         "up": draw(rows, WIDTH),
+        "gate_bias": draw(EXPERTS, WIDTH),
+        "up_bias": draw(EXPERTS, WIDTH),
         "weight": draw(EXPERTS, WIDTH, HIDDEN, scale=0.5),
         "offs": ends,
+        "expert_ids": torch.repeat_interleave(
+            torch.arange(EXPERTS), torch.diff(ends, prepend=torch.zeros(1, dtype=torch.int32)).long()
+        ),
         "grad": draw(rows, HIDDEN, scale=1.0),
     }
 
 
-def _leaves(ops: dict[str, torch.Tensor], trainable: tuple[bool, bool]):
-    halves_grad, weight_grad = trainable
-    return {
+def _leaves(ops: dict[str, torch.Tensor], trainable: tuple[bool, bool, bool], biased: bool):
+    halves_grad, bias_grad, weight_grad = trainable[0], trainable[1], trainable[2]
+    leaves = {
         "gate": ops["gate"].clone().requires_grad_(halves_grad),
         "up": ops["up"].clone().requires_grad_(halves_grad),
         "weight": ops["weight"].clone().requires_grad_(weight_grad),
     }
+    if biased:
+        leaves["gate_bias"] = ops["gate_bias"].clone().requires_grad_(bias_grad)
+        leaves["up_bias"] = ops["up_bias"].clone().requires_grad_(bias_grad)
+    return leaves
 
 
-def run(combine: GluCombine, ops: dict[str, torch.Tensor], trainable, *, recompute: bool):
+def run(combine: GluCombine, ops: dict[str, torch.Tensor], trainable, biased: bool, *, recompute: bool):
     """Output and gradients of the stock pair (the combine, its cast, the grouped GEMM) or the recomputing Function."""
-    leaves = _leaves(ops, trainable)
+    leaves = _leaves(ops, trainable, biased)
+    folded = (leaves["gate_bias"], leaves["up_bias"], ops["expert_ids"]) if biased else ()
     weight, offs = leaves["weight"], ops["offs"]
     if recompute:
-        out = combine.then_grouped_mm(leaves["gate"], leaves["up"], weight, offs)
+        out = combine.then_grouped_mm(leaves["gate"], leaves["up"], weight, offs, *folded)
     else:
-        out = grouped_mm(combine(leaves["gate"], leaves["up"]).to(weight.dtype), weight, offs=offs)
+        act = (
+            combine.with_expert_bias(leaves["gate"], leaves["up"], *folded)
+            if biased
+            else combine(leaves["gate"], leaves["up"])
+        )
+        out = grouped_mm(act.to(weight.dtype), weight, offs=offs)
     if out.requires_grad:
         out.backward(ops["grad"].to(out.dtype))
     return {"out": out.detach(), **{name: leaf.grad for name, leaf in leaves.items()}}
@@ -92,31 +106,35 @@ def _same(label: str, stock: dict, recomputed: dict) -> list[str]:
 
 
 def eager_mismatches() -> list[str]:
-    """The eager combine over every dtype, combine and trainable set: bit for bit."""
+    """The eager combine over every dtype, combine, trainable set and bias form: bit for bit."""
     found = []
     with mock.patch.object(F, "grouped_mm", loop_grouped_mm):
-        for (dtype_name, dtype), (combine_name, combine), (set_name, trainable) in product(
-            DTYPES.items(), COMBINES.items(), TRAINABLE.items()
+        for (dtype_name, dtype), (combine_name, combine), (set_name, trainable), biased in product(
+            DTYPES.items(), COMBINES.items(), TRAINABLE.items(), (False, True)
         ):
             ops = operands(dtype, 7)
-            label = f"eager {dtype_name} {combine_name} {set_name}"
+            label = f"eager {dtype_name} {combine_name} {set_name} bias={biased}"
             found += _same(
-                label, run(combine, ops, trainable, recompute=False), run(combine, ops, trainable, recompute=True)
+                label,
+                run(combine, ops, trainable, biased, recompute=False),
+                run(combine, ops, trainable, biased, recompute=True),
             )
     return found
 
 
 def kernel_mismatches() -> list[str]:
-    """The Triton kernels (interpreted) over the row's dtypes, combines and trainable sets: bit for bit."""
+    """The Triton kernels (interpreted) over the row's dtypes, combines, trainable sets and bias forms: bit for bit."""
     found = []
     with kernels_on():
-        for (dtype_name, dtype), combine_name, (set_name, trainable) in product(
-            [(n, d) for n, d in DTYPES.items() if n != "fp64"], KERNEL_COMBINES, TRAINABLE.items()
+        for (dtype_name, dtype), combine_name, (set_name, trainable), biased in product(
+            [(n, d) for n, d in DTYPES.items() if n != "fp64"], KERNEL_COMBINES, TRAINABLE.items(), (False, True)
         ):
             combine, ops = COMBINES[combine_name], operands(dtype, 11)
-            label = f"kernel {dtype_name} {combine_name} {set_name}"
+            label = f"kernel {dtype_name} {combine_name} {set_name} bias={biased}"
             found += _same(
-                label, run(combine, ops, trainable, recompute=False), run(combine, ops, trainable, recompute=True)
+                label,
+                run(combine, ops, trainable, biased, recompute=False),
+                run(combine, ops, trainable, biased, recompute=True),
             )
     return found
 
@@ -138,26 +156,36 @@ def _saved_bytes(fn) -> tuple[int, list[tuple[tuple[int, ...], torch.dtype, int]
 
 
 def saved_bytes_findings() -> list[str]:
-    """The recompute keeps exactly one ``[rows, width]`` activation less than the stock pair."""
+    """The recompute keeps exactly one ``[rows, width]`` activation less than the stock pair, bias folded or not."""
     found = []
     with kernels_on():
-        for dtype_name in ("bf16", "fp32"):
+        for dtype_name, biased in product(("bf16", "fp32"), (False, True)):
             dtype = DTYPES[dtype_name]
             ops = operands(dtype, 3)
             combine = COMBINES["gptoss"]
             measured = []
             for recompute in (False, True):
-                leaves = _leaves(ops, TRAINABLE["all"])
+                leaves = _leaves(ops, TRAINABLE["all"], biased)
+                folded = (leaves["gate_bias"], leaves["up_bias"], ops["expert_ids"]) if biased else ()
 
-                def build(leaves=leaves, recompute=recompute):
+                def build(leaves=leaves, folded=folded, recompute=recompute):
                     if recompute:
-                        return combine.then_grouped_mm(leaves["gate"], leaves["up"], leaves["weight"], ops["offs"])
-                    return grouped_mm(combine(leaves["gate"], leaves["up"]), leaves["weight"], offs=ops["offs"])
+                        return combine.then_grouped_mm(
+                            leaves["gate"], leaves["up"], leaves["weight"], ops["offs"], *folded
+                        )
+                    act = (
+                        combine.with_expert_bias(leaves["gate"], leaves["up"], *folded)
+                        if biased
+                        else combine(leaves["gate"], leaves["up"])
+                    )
+                    return grouped_mm(act, leaves["weight"], offs=ops["offs"])
 
                 measured.append(_saved_bytes(build)[0])
             expected = ROWS * WIDTH * dtype.itemsize
             if measured[0] - measured[1] != expected:
-                found.append(f"saved {dtype_name}: stock {measured[0]} recompute {measured[1]} want diff {expected}")
+                found.append(
+                    f"saved {dtype_name} bias={biased}: stock {measured[0]} recompute {measured[1]} want diff {expected}"
+                )
     return found
 
 

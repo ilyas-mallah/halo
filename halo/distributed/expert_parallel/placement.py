@@ -11,6 +11,9 @@ import torch.distributed as dist
 
 # Number of warm-up steps whose routing loads are gathered to fit a per layer table; 0 keeps the contiguous layout.
 ENV_WARMUP = "HALO_EP_PLACEMENT_WARMUP"
+# Which fit lays the table: "lpt" (default, ``place_lpt`` with the rank load carried through the layers) or "greedy" (the
+# per layer ``place_greedily`` the earlier head shipped), so one tree runs both arms of an A/B.
+ENV_FIT = "HALO_EP_PLACEMENT_FIT"
 # ``HALO_EP_RECOMPUTE_EXPERT_ACT``: "auto" (default) turns the expert activation recompute on at the placement step only
 # where the gate would otherwise refuse or hold a thin margin, "1" always, "0" never.
 ENV_RECOMPUTE_EXPERT_ACT = "HALO_EP_RECOMPUTE_EXPERT_ACT"
@@ -22,14 +25,29 @@ logger = logging.getLogger(__name__)
 _warned_modes: set[str] = set()
 
 
-# The gate prices a point as a line in the tokens a rank trains: a fixed peak plus a growth per 1,024 tokens, read on the
-# gpt-oss-20b-sft-ep8 row (8x H200, no gradient checkpointing, so ``predict_peak`` adds nothing), less the fused head's and
-# the LPT table's and the recompute's savings, plus the allocator's share of the card. The readings are the entry's notes.
+# The head's peak allocated on the gpt-oss-20b-sft-ep8 row, as a constant and a growth with the tokens one rank
+# trains. Both are the row's own measurements, read as one line rather than per shape: the batch-1 readings of the
+# placement run, 23.98 GiB at 1,024 tokens a rank, 29.27 at 2,048, 41.25 at 4,096, 63.88 at 8,192 and 109.86 at
+# 16,384, and the batch-many readings beside them, 109.22 at 1,024x16, 110.25 at 2,048x8 and 109.82 at 8,192x2, all
+# land within 1.1 GiB of 18.3 GiB fixed plus 5.75 GiB for every 1,024 tokens. The row has
+# gradient_checkpointing false, so ``predict_peak`` of halo.models.gradient_checkpointing_plan hands this peak back
+# unchanged for every policy and adds nothing the line does not already carry.
 _HEAD_FIXED_GIB = 18.3
 _HEAD_GIB_PER_1K_TOKENS = 5.75
+# What the fused head takes off that line. The line was fit on the scoped cross entropy, which holds the bf16 logits
+# plane and its fp32 upcast (6 bytes a logit over 201,088 of them, 1.15 GiB a 1,024 tokens). The fused head holds one
+# chunk of it instead: the same row's contiguous layout peaked 16.4 GiB lower at 16,384 tokens a rank (82.18 against
+# 98.59) and 20.6 lower at 20,480 (98.1 against 118.7, one job), 1.0 GiB a 1,024 tokens at both.
 _FUSED_HEAD_GIB_SAVED_PER_1K_TOKENS = 1.0
+# The share of the card the allocator reserves above the head's allocated peak: the widest gap a reserved reading
+# showed beside its own allocated peak is 22.3 GiB at 2,048x8 (132.6 reserved over 110.25 allocated), 16 percent of
+# the 140.4 GiB H200. A share of the card, not of the point, so nothing here is keyed on a shape.
 _RESERVE_SHARE_PERCENT = 16
-# The gate takes 80 percent of the LPT and recompute savings (an 8x H200 pair at 8192x2: 93.6, 83.4, 75.3 GiB).
+# What the line above gives back per 1,024 tokens, read off the Modal 8x H200 pair at 8192x2 (16,384 tokens a rank, 16
+# units of 1,024), peak allocated GiB: the greedy table 93.6, the LPT table 83.4, LPT with the expert activation
+# recompute 75.3 (``/modal-final/20261205-062834-gptoss-lab-pair/summary.json``, launches 04, 08, 10).
+# The line was fit on greedy tables, so LPT gives back (93.6 - 83.4) / 16 and the recompute a further (83.4 - 75.3) / 16.
+# The gate takes 80 percent of each, so a point has to clear the line with the other fifth in hand.
 _CREDIT_SAFETY = 0.8
 _LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (93.6 - 83.4) / 16
 _RECOMPUTE_SAVED_GIB_PER_1K_TOKENS = _CREDIT_SAFETY * (83.4 - 75.3) / 16
@@ -113,11 +131,39 @@ def recompute_expert_act_mode() -> str:
     return "auto"
 
 
+def placement_fit() -> str:
+    """The fit ``HALO_EP_PLACEMENT_FIT`` names: ``lpt`` unless it says ``greedy``."""
+    fit = os.environ.get(ENV_FIT, "lpt").strip().lower()
+    if fit not in ("lpt", "greedy"):
+        raise ValueError(f"{ENV_FIT} must be 'lpt' or 'greedy', got {fit!r}")
+    return fit
+
+
 def rank_loads(row: Sequence[int], loads: Sequence[float], ep_size: int) -> list[float]:
     """Each rank's summed load under ``row`` (``slot -> expert``): the pairs it computes in a layer, and what its
     saved activations of that layer scale with."""
     per = len(row) // ep_size
     return [sum(loads[expert] for expert in row[rank * per : (rank + 1) * per]) for rank in range(ep_size)]
+
+
+def place_greedily(loads: Sequence[float], ep_size: int) -> tuple[int, ...]:
+    """``slot -> original expert id``: the busiest expert goes to the lightest rank, one expert a rank each round so
+    every rank stays within one of the others, and a rank's experts keep their original id order inside its block of
+    slots. The contiguous layout is the same loads split into blocks of id, so both busiest-over-mean figures come off
+    one measurement. ``loads`` is one nonnegative per expert."""
+    num_experts = len(loads)
+    if num_experts % ep_size != 0:
+        raise ValueError(f"expert count ({num_experts}) must divide by ep_size ({ep_size})")
+    per = num_experts // ep_size
+    held, carried = [[] for _ in range(ep_size)], [0.0] * ep_size
+    todo = sorted(range(num_experts), key=loads.__getitem__, reverse=True)
+    while todo:
+        for rank in sorted(range(ep_size), key=carried.__getitem__):
+            if len(held[rank]) < per and todo:
+                expert = todo.pop(0)
+                held[rank].append(expert)
+                carried[rank] += loads[expert]
+    return tuple(expert for rank in held for expert in sorted(rank))
 
 
 def place_lpt(loads: Sequence[float], ep_size: int, carried: Sequence[float] | None = None) -> tuple[int, ...]:

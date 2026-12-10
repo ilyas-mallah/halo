@@ -18,7 +18,7 @@ print({marker!r} + "|".join({check}()))
 
 @pytest.mark.parametrize("check", ("eager_mismatches", "kernel_mismatches", "saved_bytes_findings"))
 def test_the_recomputed_activation_changes_no_bit_and_saves_one_activation_less(check):
-    """``saved_bytes_findings`` holds the saving to exactly the activation's bytes."""
+    """``saved_bytes_findings`` holds the saving to exactly the activation's bytes, bias folded or not."""
     assert probe_findings(_PROBE.format(check=check, marker=_MARKER), _MARKER) == []
 
 

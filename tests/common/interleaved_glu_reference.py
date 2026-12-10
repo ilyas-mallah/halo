@@ -6,7 +6,7 @@ import torch
 
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import GluCombine
-from tests.common.triton_launch_keys import nearest_bf16_casts
+from tests.common.expert_bias_fold_reference import nearest_bf16_casts
 
 ROWS, WIDTH = 37, 1100
 COMBINES = {"gptoss": GluCombine.gptoss(1.702, 7.0), "clamped_silu": GluCombine.clamped_silu(7.0)}

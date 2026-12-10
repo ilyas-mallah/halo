@@ -9,6 +9,7 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.placement import placement_warmup_steps
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
+from halo.env import env_str
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.runtime.collectives import build_groups
@@ -62,6 +63,8 @@ class EPConfig:
         self.expert_lora = expert_lora
         self.experts_fsdp_managed = experts_fsdp_managed
         self.ep_buffer_backend = ep_buffer_backend
+        if (env_str("HALO_EP_EXPERT_PLACEMENT") or "").strip():
+            raise ValueError("HALO_EP_EXPERT_PLACEMENT is unsupported. Use HALO_EP_PLACEMENT_WARMUP.")
         # Warm-up-derived per layer placement, off unless HALO_EP_PLACEMENT_WARMUP names a step window.
         self.warmup_placement_steps = placement_warmup_steps()
         if stage_base_rank % stage_world_size != 0:

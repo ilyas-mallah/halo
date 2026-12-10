@@ -1,5 +1,5 @@
 """The Triton specialization of each launch under ``TRITON_INTERPRET=1``, so a CPU test compares the binaries two
-launches would run on a GPU, and :func:`nearest_bf16_casts`, which gives the interpreter the GPU's bf16 rounding."""
+launches would run on a GPU."""
 
 from __future__ import annotations
 
@@ -7,32 +7,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from unittest import mock
 
-import numpy as np
-import torch
-import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import make_backend
-from triton.runtime import interpreter
 from triton.runtime.interpreter import InterpretedFunction
 from triton.runtime.jit import JITFunction, create_function_from_signature
 
 # Specialization is the backend's rule, the same on every CUDA arch.
 _KEY_TARGET = GPUTarget("cuda", 100, 32)
-
-
-@contextmanager
-def nearest_bf16_casts() -> Iterator[None]:
-    """The interpreter's bf16 cast truncates; this gives it the GPU's round-to-nearest-even."""
-    convert = interpreter._convert_float
-
-    def nearest(data, input_dtype, output_dtype, rounding_mode):
-        if input_dtype == tl.float32 and output_dtype == tl.bfloat16:
-            rounded = torch.from_numpy(np.ascontiguousarray(data).view(np.float32)).to(torch.bfloat16)
-            return rounded.view(torch.int16).numpy().view(np.uint16)
-        return convert(data, input_dtype, output_dtype, rounding_mode)
-
-    with mock.patch.object(interpreter, "_convert_float", nearest):
-        yield
 
 
 @contextmanager

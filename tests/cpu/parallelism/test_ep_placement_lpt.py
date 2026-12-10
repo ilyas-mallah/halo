@@ -13,11 +13,13 @@ import torch
 from halo.distributed.expert_parallel import placement as placement_module
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from halo.distributed.expert_parallel.placement import (
+    ENV_FIT,
+    place_greedily,
     place_lpt,
+    placement_fit,
     placement_memory_plan,
     rank_loads,
 )
-from tests.common.greedy_placement_reference import place_greedily
 
 E, EP, LAYERS = 32, 8, 24
 GIB = 1024**3
@@ -142,6 +144,20 @@ def test_lpt_stays_close_to_the_best_split_of_a_small_layer():
     assert max(gaps) < 1.05 and statistics.mean(gaps) < 1.01
 
 
+@pytest.mark.parametrize("fit,expected", [("lpt", "lpt"), ("greedy", "greedy"), (" LPT ", "lpt")])
+def test_placement_fit_env(monkeypatch, fit, expected):
+    monkeypatch.setenv(ENV_FIT, fit)
+    assert placement_fit() == expected
+
+
+def test_placement_fit_defaults_to_lpt_and_refuses_an_unknown_name(monkeypatch):
+    monkeypatch.delenv(ENV_FIT, raising=False)
+    assert placement_fit() == "lpt"
+    monkeypatch.setenv(ENV_FIT, "copies")
+    with pytest.raises(ValueError, match=ENV_FIT):
+        placement_fit()
+
+
 class _FakeLayer:
     """Just what ``finalize_expert_placement`` reads from a multi rank layer, with the all-reduce stubbed out."""
 
@@ -165,9 +181,10 @@ def stub_all_reduce(monkeypatch):
     monkeypatch.setattr(layer_module.dist, "all_reduce", lambda tensor, group=None: tensor)
 
 
-def test_finalize_carries_the_rank_load_through_the_layers_in_model_order(stub_all_reduce):
+def test_finalize_carries_the_rank_load_through_the_layers_in_model_order(stub_all_reduce, monkeypatch):
     rng = random.Random(2)
     counts = [[float(round(1000 * x)) for x in _skew(rng, 0.8)] for _ in range(LAYERS)]
+    monkeypatch.setenv(ENV_FIT, "lpt")
     layers = [_FakeLayer(c) for c in counts]
     layer_module.finalize_expert_placement(layers, None)
     carried, expected = [0.0] * EP, []
@@ -179,7 +196,17 @@ def test_finalize_carries_the_rank_load_through_the_layers_in_model_order(stub_a
     assert layers[0].rows != place_greedily(counts[0], EP) or layers[1].rows != place_greedily(counts[1], EP)
 
 
-def test_two_ranks_that_hold_the_same_counts_build_the_same_tables(stub_all_reduce):
+def test_finalize_with_the_greedy_fit_places_each_layer_alone(stub_all_reduce, monkeypatch):
+    monkeypatch.setenv(ENV_FIT, "greedy")
+    rng = random.Random(4)
+    counts = [[float(round(1000 * x)) for x in _skew(rng, 0.8)] for _ in range(4)]
+    layers = [_FakeLayer(c) for c in counts]
+    layer_module.finalize_expert_placement(layers, None)
+    assert [layer.rows for layer in layers] == [place_greedily(c, EP) for c in counts]
+
+
+def test_two_ranks_that_hold_the_same_counts_build_the_same_tables(stub_all_reduce, monkeypatch):
+    monkeypatch.setenv(ENV_FIT, "lpt")
     rng = random.Random(8)
     counts = [[float(round(1000 * x)) for x in _skew(rng, 0.9)] for _ in range(LAYERS)]
     first, second = [_FakeLayer(c) for c in counts], [_FakeLayer(list(c)) for c in counts]
@@ -189,7 +216,7 @@ def test_two_ranks_that_hold_the_same_counts_build_the_same_tables(stub_all_redu
 
 
 def test_the_lpt_credit_is_80_percent_of_the_measured_saving_and_admits_4096x5_with_a_thin_margin():
-    """93.6 GiB (greedy) minus 83.4 (LPT) over 16 units of 1,024 tokens, times 0.8 (an 8x H200 pair)."""
+    """93.6 GiB (greedy) minus 83.4 (LPT) over 16 units of 1,024 tokens, times 0.8 (Modal pair 20261205-062834)."""
     assert pytest.approx(0.8 * (93.6 - 83.4) / 16) == placement_module._LPT_PLACEMENT_SAVED_GIB_PER_1K_TOKENS
 
     def plan(width, rows):

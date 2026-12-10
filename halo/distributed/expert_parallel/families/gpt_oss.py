@@ -215,7 +215,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         if self._recompute_expert_act and self._recompute_expert_act_applies():
             return self._grouped_expert_ffn_recompute_act(
-                sorted_tokens, offs, sorted_expert_ids, output_dtype, gate_attr, up_attr
+                sorted_tokens, offs, sorted_expert_ids, output_dtype, gate_attr, up_attr, None, None
             )
         gated = self._gptoss_glu(
             self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids),
@@ -287,12 +287,22 @@ class EPGptOssMoELayer(EPMoELayerBase):
         output_dtype: torch.dtype,
         gate_attr: str,
         up_attr: str,
+        gate_bias: torch.Tensor | None,
+        up_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """:meth:`_grouped_expert_ffn` with the GLU and the down projection one Function that saves the GLU's halves,
         the biases added where the stock path adds them."""
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        down = self._gptoss_glu.then_grouped_mm(gate, up, self.down_proj.to(output_dtype), offs)
+        gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+        up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+        folded = ()
+        if gate_bias is not None and up_bias is not None:
+            folded = (gate_bias, up_bias, sorted_expert_ids)
+        else:
+            gate = self._add_expert_bias(gate, gate_attr, sorted_expert_ids)
+            up = self._add_expert_bias(up, up_attr, sorted_expert_ids)
+        down = self._gptoss_glu.then_grouped_mm(gate, up, self.down_proj.to(output_dtype), offs, *folded)
+        if self._unpermute_bias(output_dtype) is not None:
+            return down
         return self._add_expert_bias(down, "down_proj", sorted_expert_ids)
 
     def _quack_grouped_expert_ffn(
@@ -305,8 +315,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         recompute: bool = False,
     ) -> torch.Tensor:
         """The grouped FFN on quack: gate and up with their biases and the GLU in one GEMM, a plain GEMM for down. The
-        down bias is added as on the default path. ``recompute`` drops the GLU output after the down GEMM and
-        recomputes it in backward."""
+        down bias is added as on the default path, or left to the weighted unpermute when folded. ``recompute`` drops
+        the GLU output after the down GEMM and recomputes it in backward."""
         out = quack_expert_ffn(
             sorted_tokens,
             self.gate_proj_gmm.to(dtype),
@@ -319,7 +329,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
             self._gptoss_glu,
             recompute=recompute,
         )
-        return self._add_expert_bias(out, "down_proj", sorted_expert_ids)
+        bias = getattr(self, "down_proj_bias", None)
+        if bias is None or self._unpermute_bias(dtype) is not None:
+            return out
+        return out + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
 
     def _quack_unsupported(self, device: torch.device, dtype: torch.dtype, hidden: int) -> tuple[str | None, bool]:
         """``(why, fault)``: why this layer cannot take the quack path (a fact of its configuration, alike on every
