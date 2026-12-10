@@ -95,7 +95,8 @@ Halo's own packed scorer and FlashAttention 4 variable-length kernel are reused 
 
 ## Limits
 
-- B300 only, at the row's single point. This head has no GPU run of its own.
+- B300 only, at the row's single point. This head has no GPU run of its own; its CPU tests pass
+  (`competition/results/cpu-tests-frozen11.md`).
 - The native RMSNorm default is not bit equal to the stock forward and its `loss_mean` check has no kit verdict: the one
   launch each of the earlier head gave -0.000493 (65 percent of the 0.000762 floor); the kit judges the check only over
   at least 3 launches a side, so one failed check would drop the row. `HALO_MISTRAL_NATIVE_RMSNORM=0` restores Liger.
