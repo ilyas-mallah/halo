@@ -3,21 +3,13 @@ track: "opt-nemotron"
 partner_tracks: ["modal", "lovable", "baseten"]
 title: "Nemotron 3.5 Lightning SMPO step: Mamba-2 and MoE kernels, padding-free forward, checkpoint plan and rank balance"
 description: >-
-  The main row is the kit's SMPO row of Nemotron 3.5 Lightning (nemotron-3.5-lightning-smpo-ep8, EP8 on one node, 100 steps at
-  4096x4). The base pads every chosen and rejected sequence of a micro batch to the widest; the head flattens the concat into one
-  varlen row with document-restarting position ids and the family's segment markers on a flash attention backend, switched on by
-  default for a text run without CP or PP whose family reads seq_idx (halo/trainers/preference/preference_rules.py, smpo.py,
-  scripts/training/preference/smpo.py takes the loader's flash pick instead of sdpa; 49 net added lines in the commit 416166b4f,
-  fa36c861 in this history), and runs the model on Triton kernels for the Mamba-2 scan, mixer, conv and epilogue
-  (halo/kernels/mamba2_*.py) and fused MoE route, gate weights, expert activation and permute kernels (gateless_expert_ffn.py,
-  relu_squared.py, moe_permute.py, moe_route_sort.py, nemotron_gate_weights.py). Kit result of the judged head 416166b4f: 4.955x
-  (7,257.8 against 1,464.6 tokens/s/GPU, peak allocated 45.5 against 75.7 GiB). The final head (the tip of this
-  branch; b70f5cb7 is the head the levers were last built on) adds, for a padding-free SMPO run only, a prompt skip (loss head on the reply positions), W26 (one flat
-  all-reduce of the router and shared-expert gradients after backward), a checkpoint plan priced on the real largest micro batch
-  (plan3) and a regrouping of the 32 pairs of a step so each rank gets near-equal tokens (rank balance), and sizes the DeepEP buffer
-  for the whole run at step 1. These were measured in separate launches, one per arm, and are not in the kit block: prompt skip +
-  W26 +1.57%, plan3 +4.74% on top (one 8x H200 job), median step 23.8% lower on the rank balance arm (a second 8x H200
-  job). The final head has no kit block yet.
+  The main row is the kit's SMPO row of Nemotron 3.5 Lightning (nemotron-3.5-lightning-smpo-ep8, EP8 on one node, 100 steps at 4096x4).
+  The base pads every chosen and rejected sequence of a micro batch to the widest; the head flattens the batch into one varlen row
+  with the family's segment markers on a flash backend (a 49 net line change, on by default for a text run without CP or PP) and
+  runs the model on Triton kernels for the Mamba-2 scan, mixer, conv and epilogue and fused MoE route, gate, activation and permute
+  kernels. The kit's block of the judged head is 4.955x (7,257.8 against 1,464.6 tokens/s/GPU, peak allocated 45.5 against 75.7 GiB).
+  The tip of this branch adds five default-on levers (prompt skip, W26, a checkpoint plan priced on the real micro batch, rank
+  balance, DeepEP buffer headroom 3.0) that were read in single-launch arms and have no kit block: the 4.955x is the judged head's, not the tip's.
 base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f"
 run:
   command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4"
@@ -44,8 +36,8 @@ result:
     1.3900 to 1.3909 base, 1.38703 to 1.38730 head; step-1 grad norm 29.1 / 29.4 (competition/results/20261207-smpo-kitrun/result.md,
     raw result.json and report.txt in the same directory). Not measured in this block: the hidden points 4096x1 to 4096x3 (read
     separately on the final head, competition/results/20261208-hidden-points/result.md). This block is the judged head 416166b4f only, without
-    a checkpoint plan, a prompt skip, W26, rank balance or the buffer sizing (the final head, the tip of this branch with
-    b70f5cb7 as the head the levers were last built on: not kit-judged; the hidden points 4096x1 to x3 ran once each on the parent of
+    a checkpoint plan, a prompt skip, W26, rank balance or the buffer sizing (the tip of this branch, with
+    b70f5cb7 as the head the levers were last built on: not kit-judged, and a kit run of the tip is the number that counts for the tip; the hidden points 4096x1 to x3 ran once each on the parent of
     b70f5cb7, which differs from it by +25/-3 lines in two files, competition/results/20261208-hidden-points/result.md).
   points:
     - {label: "seq 4k, batch 4", baseline: 1464.6, value: 7257.8}
@@ -96,9 +88,7 @@ notes: >-
   peak reserved 49.4 against 130.8 GiB (competition/results/20261206-smpo-pf-pair/result.md). The custom end to end variant of this row (data
   build plus launch, 2.53x on one launch a side) is not claimed here.
 limitations: >-
-  One workload on H200 only; the kit's fit note for the SMPO row is a B300 measurement, and the row was not run there. The base fits the H200 by about 0.2 GiB
-  under a 131 GiB limit (a limit we applied to the launches; 130.2 to 130.3 GiB reserved of 140.4 in the kit run): a node with less free memory would not fit the
-  base at 4096x4, and the row then gives no result block for any entry. The padding-free flag is on by default only for a text run
+  One workload on H200 only; the kit's fit note for the SMPO row is a B300 measurement, and the row was not run there. The base reserves 130.2 to 130.3 GiB in the kit run (130.82 in the pair control launch) of the card's 140.4, which leaves 9.6 to 10.2 GiB; our launch gate for the row is 131 GiB, which the base sits 0.2 GiB under. A node with less free memory would not fit the base at 4096x4, and the row then gives no result block for any entry. The padding-free flag is on by default only for a text run
   without CP or PP on a flash backend whose family reads seq_idx; every other run keeps the padded forward (HALO_SMPO_PADDING_FREE=0
   restores it). The kit's checks do not see the optimizer update: it was read in the diff (378 of 378 parameters stepped). Not measured:
   digests of the hidden points 4096x1 to 4096x3 against the base (the final head ran them once each without crash,
@@ -106,7 +96,14 @@ limitations: >-
   reads of single launches (one per arm, another host and base commit than the kit block). The block ran on base db5cca3f2, the
   manifest pins 12fac07e1 (the rules ask to measure again after a base move): the judging files, the kit's rows.yaml, the row config (sha 4751f7119140) and the kit's batch
   digest dd304bc9... are identical on both bases (competition/results/20261207-base-repin-check/result.md), so
-  the block stands; it was not re-run on 12fac07e1. W26 agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
+  we expect the block to carry over; it was not re-run on 12fac07e1. W26 agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
   The DeepEP buffer headroom 3.0 was chosen from two runs' token needs; the step-60 spike it removes (a buffer regrow, 22.58 s in one
   arm) has no GPU read of the fix. The row is labelled as the kit labels it (step-time).
+  Rank balance keeps the 32 pairs of a step but moves which rank trains which pair away from the sampler's assignment; the kit's batch digests record the
+  sampler's assignment and cannot see the move, the loss weights make the objective equal up to summation order, and HALO_SMPO_RANK_BALANCE=0 is the
+  unbalanced arm. The first launch on a node reads 6,033.7 tokens/s/GPU against 7,257.0 warm (Triton kernels compile inside its steps); the kit's
+  discarded warm-up launch absorbs that. run.minutes is the wall of one measure launch (cold 138.3 s, warm 107.5 s) with the checkpoint on the node; a
+  download from an empty cache is not in it, and the kit's run of base and head took 1,778.2 s for 8 launches. Default-on changes of the judged head
+  that are not levers of this work (expandable segments at import, AdamWBF16's Hopper multi-tensor launch and deferred expert gradient divide, step_walk_memo)
+  are listed with their switches in competition/SUBMISSION.md.
 extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-smpo-ep8"}
