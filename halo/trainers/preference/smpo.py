@@ -41,7 +41,7 @@ from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
 from halo.distributed.expert_parallel.deepep.capacity import set_arena_floor
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import env_flag, smpo_rank_balance
+from halo.env import env_flag, smpo_rank_balance, smpo_rank_balance_requested
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, selective_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -236,7 +236,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         self._configure_distributed_modes()
         self._rank_balance = smpo_rank_balance() and get_global_world_size() > 1
         if self._rank_balance and (not args.padding_free or self.parallelism_config.non_dp_replication_factor > 1):
-            raise ValueError("HALO_SMPO_RANK_BALANCE needs padding_free and one batch a rank (no TP, CP or PP)")
+            if smpo_rank_balance_requested():
+                raise ValueError("HALO_SMPO_RANK_BALANCE needs padding_free and one batch a rank (no TP, CP or PP)")
+            logger.info("SMPO rank balance skipped: it needs padding_free and one batch a rank (no TP, CP or PP)")
+            self._rank_balance = False
 
     def compute_loss(
         self,

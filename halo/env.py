@@ -118,6 +118,13 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
+def smpo_rank_balance_requested() -> bool:
+    """Whether ``HALO_SMPO_RANK_BALANCE`` is set to a true spelling: a run that asked for the deal and cannot have it
+    fails, where the default only skips."""
+    raw = os.environ.get("HALO_SMPO_RANK_BALANCE")
+    return _is_set(raw) and parse_flag(raw) is True
+
+
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)

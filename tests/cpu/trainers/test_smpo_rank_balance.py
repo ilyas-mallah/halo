@@ -9,11 +9,16 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from halo.configs.preference import SMPOConfig
 from halo.data.collators.smpo import DataCollatorForSMPO
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import smpo_rank_balance
+from halo.models import segment_markers
 from halo.models.segment_markers import segment_markers_for
+from halo.trainers.preference import smpo
 from halo.trainers.preference.smpo_rank_balance import deal_pairs, regroup_pairs
 from tests.common.gloo import run_gloo_ranks
+from tests.common.segment_isolation import PAD_ID, tiny_model
 from tests.common.smpo_trainer import smpo_trainer
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
@@ -144,6 +149,41 @@ def _trainer_worker(rank: int) -> None:
 
 def test_the_trainer_logs_the_sampler_loss_gradients_and_signals_on_unequal_ranks():
     run_gloo_ranks(_trainer_worker, WORLD)
+
+
+@pytest.mark.parametrize(
+    ("padding_free", "env", "balanced", "raises"),
+    [(True, None, True, False), (False, None, False, False), (False, "1", False, True), (True, "0", False, False)],
+)
+def test_the_trainer_skips_a_deal_it_cannot_run_and_raises_only_when_asked_for_it(
+    monkeypatch, tmp_path, caplog, padding_free, env, balanced, raises
+):
+    """On 2 ranks a padded row (or a TP, CP or PP one) trains as the base does: the default deal is skipped with one INFO
+    line. Only an explicit HALO_SMPO_RANK_BALANCE=1 refuses it; the padding free, one batch a rank run keeps the deal."""
+    monkeypatch.setattr(segment_markers, "GDN_SEGMENT_AWARE_BACKENDS", (("fla", lambda: True),))
+    monkeypatch.setattr(smpo, "get_global_world_size", lambda: 2)
+    monkeypatch.delenv("HALO_SMPO_RANK_BALANCE", raising=False)
+    if env is not None:
+        monkeypatch.setenv("HALO_SMPO_RANK_BALANCE", env)
+
+    def build():
+        return smpo.SMPOTrainer(
+            model=tiny_model("qwen3_next", "flash_attention_2"),
+            args=SMPOConfig(output_dir=str(tmp_path), padding_free=padding_free, bf16=False, report_to="none"),
+            processing_class=SimpleNamespace(pad_token_id=PAD_ID, eos_token_id=1),
+            parallelism_config=ParallelismConfig(),
+            is_vlm=False,
+        )
+
+    if raises:
+        with pytest.raises(ValueError, match="HALO_SMPO_RANK_BALANCE needs padding_free"):
+            build()
+        return
+    with caplog.at_level("INFO", logger=smpo.logger.name):
+        trainer = build()
+    assert trainer._rank_balance is balanced
+    skipped = [r for r in caplog.records if "SMPO rank balance skipped" in r.getMessage()]
+    assert len(skipped) == (1 if env is None and not padding_free else 0)
 
 
 if __name__ == "__main__":
