@@ -80,16 +80,7 @@ With rank balance the median step is 23.8% lower (0.3412 s against 0.4475 s). Wi
 Step-time spike. In the rank-balance arm step 60 took 22.58 s; the control has one 3.78 s step at step 92. Cause: the DeepEP buffer grew from 6,912 to 11,520 tokens per rank at step 59/60 (control: 10,752 to 16,640 at step 91/92) and is rebuilt on each growth; the kit's warm-up launch is a separate process, so the rebuild lands in the timed window. Excluding step 60, rank balance alone reads 33.1 s against 42.9 s for the control (+30%). The final head's buffer sizing removes the regrow; a GPU read at 4096x4 that the series has no spike and dispatch and combine time is unchanged has not run. The hidden-point launches (4096x1 to x3, below) show no step above 0.9 s.
 
 ### Evidence
-| What | Id | File on this branch |
-|---|---|---|
-| Kit block, 4.955x | run `nemotron-smpo-kitrun-20261207-080924`, Nebius | `competition/results/20261207-smpo-kitrun/` |
-| Split: padded head 1.774x, unpadded 4.950x | run `nemotron-smpo-pf-pair-20261206-130131` | `competition/results/20261206-smpo-pf-pair/result.md` |
-| plan3 +4.74%, skip + W26 +1.57% | 8x H200 job, 5 launches | `competition/results/20261207-smpo-arms2/result.md` |
-| Median step 23.8% lower with rank balance; bf16 and width inert | 8x H200 job, 7 launches | `competition/results/20261207-smpo-final1-arms/result.md` |
-| Hidden points 4096x1 to x3, final head | 8x H200 job, 4 launches | `competition/results/20261208-hidden-points/result.md` |
-| Base re-pin: judging files, rows, configs equal at `db5cca3f2` and `12fac07e1` | | `competition/results/20261207-base-repin-check/result.md` |
-| Tokenization 51.81x, data processing 48.51x | run `nemotron-b200-cpu-20261206-032239` | `competition/results/20261206-b200-cpu/result.md` |
-| SFT 1.945x | 8x H200 job, 3 repeats a side | `competition/results/20261203-sft-f0/result.md` |
+Files on this branch under `competition/results/`: the kit block `20261207-smpo-kitrun/`; the split `20261206-smpo-pf-pair/`; plan3 and skip + W26 `20261207-smpo-arms2/`; rank balance `20261207-smpo-final1-arms/`; hidden points `20261208-hidden-points/`; base re-pin `20261207-base-repin-check/`; tokenization and data `20261206-b200-cpu/`; SFT `20261203-sft-f0/` (each `result.md`; the kit block also `result.json`, `report.txt`).
 
 ## Other rows declared (modularity)
 Not part of the 4.955x; they run on the same branch and the final head has no run of them. The Tekken encoder, packer and Parquet reader behind the CPU rows (5,675 added lines: `git diff --numstat 12fac07e1 HEAD -- halo/data/pipeline halo/data/sources halo/data/preprocessed`) are on the final head, count in the line totals, and do nothing in the SMPO row's timed window; they were measured on a Nebius VM, not on the judges' machine.
@@ -106,8 +97,6 @@ Counted as the judges count them, `git diff --numstat` of `halo/` and `scripts/`
 - bf16 dense reduce-scatter (`HALO_BF16_GRAD_REDUCE`): +0.0% (7,353.7 against 7,352.4 tokens/s/GPU), already hidden behind compute. Removed from the final head.
 - FSDP unit width 4 (`HALO_FSDP_LAYERS_PER_UNIT`): +0.6%, inside the 0.44% spread of the control launches. Removed.
 - Plan at the worst-case bound of 32,768 tokens per micro batch: kept 0 of 52 layers, so it changes nothing against a plan-free run (`competition/results/20261207-smpo-arms2/result.md`). Replaced by plan3.
-- SFT row, two ideas not built: a closed-loop second keep pass and a cost-balanced rank deal. No figure for either is claimed.
-- Prebake of start-up work: a fixed cost, small against a long run, and not in this branch. No result file is carried for it.
 
 ## Limits
 - The final head is not kit-judged; the claimed 4.955x is the judged head. The later levers have one launch per arm on another host, and the final1 read was taken on `bc9c2ee2`, which predates the final head's default switches, the SMPO-only W26 default and the buffer sizing. The 1-repeat preview of the final head has not run, so the final head has no kit block. No GPU run covers the final head's switches together; the arms2 read recorded no digests or signals.
