@@ -25,7 +25,7 @@ Geometric mean of the three points with a base: 1.194.
 
 Placement was admitted (predicted 123.0 GB against a 273.1 GB limit) and read 30.75 samples/s/GPU, against a cold-launch control of 28.56, a warm control of 33.978 and the kit head of 33.456. The quack GEMMs exit at step 0 with an illegal memory access on sm103.
 
-## CPU rows, the kit's `run` on the shipped head in the judges' image, 2026-12-08, 3 repeats a side, verdict pass, one die of one CPU
+## CPU rows, the kit's `run` on earlier heads of this history (pre-scrub commits `6a8cbfe15cbc` and `6c2f430456d4`; code differs from this head by one comment line, the `names_content` fix these rows do not call, tests and docs), in the judges' image, 2026-12-08, 3 repeats a side, verdict pass, one die of one CPU; the raw kit results are `cpu-rows/*.result.json` in this folder
 
 - gpt-oss-20b-tokenization-cpu16: 4.46M base against 287.9M head text-tokens/s (64.5x); an earlier run on a commit with the same data code read 66.5x.
 - gpt-oss-20b-data-processing-cpu16: 4,253 base against 255,754 head rows/s (60.1x); the earlier run read 56.7x.
