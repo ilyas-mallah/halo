@@ -95,7 +95,7 @@ Counted as the judges count them, `git diff --numstat` of `halo/` and `scripts/`
 
 ## What did not work
 - bf16 dense reduce-scatter (`HALO_BF16_GRAD_REDUCE`): +0.0% (7,353.7 against 7,352.4 tokens/s/GPU), already hidden behind compute. Removed from the final head.
-- FSDP unit width 4 (`HALO_FSDP_LAYERS_PER_UNIT`): +0.6%, inside the 0.44% spread of the control launches. Removed.
+- FSDP unit width 4 (`HALO_FSDP_LAYERS_PER_UNIT`): +0.6% against the first control and +0.2% against the second; the two controls differ by 0.44%, so the 0.6% is not clearly outside run-to-run variation, and we claim no gain. Removed. (The carried arms file `competition/results/20261207-smpo-final1-arms/result.md` words this as "inside the control spread"; this sentence supersedes it.)
 - Plan at the worst-case bound of 32,768 tokens per micro batch: kept 0 of 52 layers, so it changes nothing against a plan-free run (`competition/results/20261207-smpo-arms2/result.md`). Replaced by plan3.
 
 ## Limits
