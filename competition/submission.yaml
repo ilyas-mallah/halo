@@ -41,8 +41,8 @@ description: >-
   uses 34.4 percent of its allowance at 6144x1 and 5.8 percent at 6144x8. All 6 head launches at 6144x1 log `5 bucket
   graphs captured`; none of the 6 at 6144x8 refuses varlen-once (graph-check.txt in the same folder).
   Also shipped in the same branch: the SFT step time row qwen3-4b-sft-1gpu (whole step as one CUDA graph, grouped clip and
-  AdamW launches, FP8 decoder projections, step 1 in bf16; kit run at three points of the row (1024x1, 16384x1, 4096x4), 3
-  repeats a side, every check passes, 1.512x: competition/results/sft-3-repeats-three-points/), tokenization
+  AdamW launches, FP8 decoder projections, step 1 in bf16; kit run `--points 1024x1,16384x1,4096x4` (4096x4 is not a row point), 3
+  repeats a side, every check passes, 1.512x over those three points, no result block: competition/results/sft-3-repeats-three-points/), tokenization
   (qwen3-4b-tokenization-cpu16, a compiled byte pair encoder), data processing (qwen3-4b-data-processing-cpu16, page parallel
   Parquet reading and packing) and lazy imports at start-up; the CPU row ratios (14.27x and 14.14x on a Modal 16 core
   container) are development measurements of an earlier head, not kit blocks, with no result file in this branch (see notes).
@@ -153,7 +153,7 @@ notes: >-
   3 repeats, pass true, 3.967x, no result block for a subset of points (competition/results/graph-6144x1-3-repeats/); head
   8244cb46b, 3 repeats, first machine, loss_mean FAILED at 6144x8, no result block (competition/results/first-3-repeat-run-failed-loss-mean/,
   see limitations).
-  Extra rows: qwen3-4b-sft-1gpu (1.512x over three points at 3 repeats a side with every check passing,
+  Extra rows: qwen3-4b-sft-1gpu (1.512x over three chosen points, 4096x4 not a row point, at 3 repeats a side with every check passing, no result block,
   competition/results/sft-3-repeats-three-points/; 1.345x to 1.377x over nine points at one repeat on two ancestor heads, steps
   only, files not in this branch), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, development measurement of an
   earlier head over base f08583f65, not a kit block, files not in this branch), qwen3-4b-data-processing-cpu16 (14.14x, same
@@ -222,9 +222,10 @@ limitations: >-
   sm12x pick: smoke of 12 steps per point on one RTX PRO 6000 (compute capability 12.0): the head runs both points with sdpa,
   the base fails there with `no kernel image is available`; no kit pair and no speed number on that card (development read,
   files not in this branch).
-  SFT row (extra): the kit's 3 repeat run at 1024x1, 16384x1 and 4096x4 passes every check (1.512x, loss_mean uses 47.6 to 52.4
-  percent of its allowance, competition/results/sft-3-repeats-three-points/). The other six points have one repeat screens of
-  ancestor heads only. The FP8 forward puts the head's loss about 0.24 percent above the base from step 2 on. The FP8 linears
+  SFT row (extra): the kit's 3 repeat run at 1024x1, 16384x1 and 4096x4 passes every check (1.512x over these three chosen points,
+  not a kit row gain, no result block; loss_mean uses 47.6 to 52.4 percent of its allowance,
+  competition/results/sft-3-repeats-three-points/). 4096x4 is not a point of the row. Of the row's 12 points only 2 (1024x1 and
+  16384x1) have a 3 repeat run; the others have one repeat screens of ancestor heads only. The FP8 forward puts the head's loss about 0.24 percent above the base from step 2 on. The FP8 linears
   need a Hopper or newer card and decline per projection when the row count is too small. Points 32768x1 and 32768xmax fit on
   neither side.
   The CPU rows run on 16 pinned CPUs and no GPU, so their ratio is a CPU to CPU number measured on a Modal 16 core container
@@ -234,4 +235,4 @@ limitations: >-
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
   reference_row: "qwen3-4b-offline-grpo-1gpu"
-  rows_also_shipped: "qwen3-4b-sft-1gpu (SFT step time, 1.512x over 3 points at 3 repeats a side with all checks passing, 1.345x to 1.377x over nine points at one repeat on two ancestor heads), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, development measurement of an earlier head, not a kit block), qwen3-4b-data-processing-cpu16 (14.14x, same container, same status), lazy imports at start-up (no official row), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, one launch a side, development measurement, no kit result block)"
+  rows_also_shipped: "qwen3-4b-sft-1gpu (SFT step time, 1.512x over 3 chosen points (4096x4 is not a row point) at 3 repeats a side with all checks passing, no result block, 1.345x to 1.377x over nine points at one repeat on two ancestor heads), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, development measurement of an earlier head, not a kit block), qwen3-4b-data-processing-cpu16 (14.14x, same container, same status), lazy imports at start-up (no official row), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, one launch a side, development measurement, no kit result block)"
