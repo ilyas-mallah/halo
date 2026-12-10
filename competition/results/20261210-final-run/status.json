@@ -1,0 +1,69 @@
+{
+ "status": "DONE",
+ "job": "nemotron-smpo-final-run-nebius-20261210-195126",
+ "stage": "nemotron-smpo-final-run-nebius",
+ "trees": {
+  "head": "6c7c825178ec0e432cc2989566e1d689d8694abe"
+ },
+ "launches": [
+  {
+   "launch": "00-kit-run-smpo",
+   "outcome": "ok",
+   "exit": 1,
+   "attempts": 1,
+   "wall_s": 911.7,
+   "restored": 0,
+   "read_back": 1,
+   "report_exit": 1,
+   "block_problems": [
+    "a check failed: PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats"
+   ],
+   "run": {
+    "points": [
+     {
+      "point": "seq 4k, batch 4",
+      "base_fits": true,
+      "head_fits": true,
+      "base_rate": 1468.5903857925505,
+      "head_rate": 10331.902714299222,
+      "speedup": 7.035251499841074,
+      "within_noise": null,
+      "base_gib": 75.86719560623169,
+      "head_gib": 62.471983909606934,
+      "checks": {
+       "finite_loss": true,
+       "batch_digests": true,
+       "order": true,
+       "data": true,
+       "signals": true
+      },
+      "loss_mean": {
+       "base_mean": null,
+       "head_mean": null,
+       "allowed": null
+      },
+      "loss_band_outside": 0,
+      "step1_band": null,
+      "step1_head": null,
+      "fit_problems": []
+     }
+    ],
+    "gain": null,
+    "failed": [
+     "PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats"
+    ],
+    "pass": false,
+    "preview_raw_gain": 7.035251499841073,
+    "launches": 4,
+    "points_missing": [],
+    "kit_modified": false
+   }
+  }
+ ],
+ "checks": {
+  "run 00-kit-run-smpo": true,
+  "block 00-kit-run-smpo": true
+ },
+ "seconds": 1560,
+ "inbox": []
+}

@@ -1,0 +1,25 @@
+{
+ "gpus": [
+  "0, NVIDIA H200, 143771 MiB, 00000000:8D:00.0",
+  "1, NVIDIA H200, 143771 MiB, 00000000:91:00.0",
+  "2, NVIDIA H200, 143771 MiB, 00000000:95:00.0",
+  "3, NVIDIA H200, 143771 MiB, 00000000:99:00.0",
+  "4, NVIDIA H200, 143771 MiB, 00000000:AB:00.0",
+  "5, NVIDIA H200, 143771 MiB, 00000000:AF:00.0",
+  "6, NVIDIA H200, 143771 MiB, 00000000:B3:00.0",
+  "7, NVIDIA H200, 143771 MiB, 00000000:B7:00.0"
+ ],
+ "driver": "570.211.01",
+ "topology": "\u001b[4mGPU0\tGPU1\tGPU2\tGPU3\tGPU4\tGPU5\tGPU6\tGPU7\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\u001b[0m\nGPU0\t X \tNV18\tNV18\tNV18\tNV18\tNV18\tNV18\tNV18\t0-63\t0\t\tN/A\nGPU1\tNV18\t X \tNV18\tNV18\tNV18\tNV18\tNV18\tNV18\t0-63\t0\t\tN/A\nGPU2\tNV18\tNV18\t X \tNV18\tNV18\tNV18\tNV18\tNV18\t0-63\t0\t\tN/A\nGPU3\tNV18\tNV18\tNV18\t X \tNV18\tNV18\tNV18\tNV18\t0-63\t0\t\tN/A\nGPU4\tNV18\tNV18\tNV18\tNV18\t X \tNV18\tNV18\tNV18\t64-127\t1\t\tN/A\nGPU5\tNV18\tNV18\tNV18\tNV18\tNV18\t X \tNV18\tNV18\t64-127\t1\t\tN/A\nGPU6\tNV18\tNV18\tNV18\tNV18\tNV18\tNV18\t X \tNV18\t64-127\t1\t\tN/A\nGPU7\tNV18\tNV18\tNV18\tNV18\tNV18\tNV18\tNV18\t X \t64-127\t1\t\tN/A\n\nLegend:\n\n  X    = Self\n  SYS  = Connection traversing PCIe as well as the SMP interconnect between NUMA nodes (e.g., QPI/UPI)\n  NODE = Connection traversing PCIe as well as the interconnect between PCIe Host Bridges within a NUMA node\n  PHB  = Connection traversing PCIe as well as a PCIe Host Bridge (typically the CPU)\n  PXB  = Connection traversing multiple PCIe bridges (without traversing the PCIe Host Bridge)\n  PIX  = Connection traversing at most a single PCIe bridge\n  NV#  = Connection traversing a bonded set of # NVLinks",
+ "cpus": 128,
+ "mem": "total        used        free      shared  buff/cache   available\nMem:            1574          11        1538           0          33        1563\nSwap:              0           0           0",
+ "scratch_disk": "Filesystem        1B-blocks        Used    Available Use% Mounted on\noverlay        206900281344 55177797632 151705706496  27% /",
+ "shm": "Filesystem        1B-blocks  Used    Available Use% Mounted on\ntmpfs          845487316992     0 845487316992   0% /dev/shm",
+ "memlock": "unlimited",
+ "ports": "32768\t60999",
+ "uid": 0,
+ "results_mounted": true,
+ "hf_job_timeout": null,
+ "deadline_s": 1769,
+ "python": "3.12.3"
+}
