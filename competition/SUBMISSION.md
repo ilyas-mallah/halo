@@ -22,14 +22,14 @@ The same branch also carries the work we did on two other kit rows, off, hardwar
 | --- | --- | --- | --- | --- | --- |
 | Kit window, steps 6 to 100, samples/s/GPU | 16.9 | 33.5 | **1.978x** | M, kit block, 3 repeats, all checks pass | `competition/results/offline-grpo-ep8-6144x8/result.md`, verdict.gain 1.97797 |
 | Peak allocated memory, GiB | 66.7 | 39.8 | 0.60x | M | same run |
-| Step time, steps 2 to 100 | 0.476 s | 0.242 s | 1.97x | D (47.16 / 99, 23.96 / 99) | same run, step times |
-| Step time, kit window steps 6 to 100 | 0.473 s | 0.239 s | 1.98x | D (44.93 / 95, 22.72 / 95) | same run, step times |
+| Step time, steps 2 to 100 | 0.476 s | 0.242 s | 1.97x | D (47.10 / 99 for base repeat 3, 23.96 / 99 for head repeat 1: the median repeat of each side) | same run, step times |
+| Step time, kit window steps 6 to 100 | 0.473 s | 0.239 s | 1.98x | D (44.93 / 95 for base repeat 3, 22.72 / 95 for head repeat 1: the same two median repeats) | same run, step times |
 | Run clock, launch out, an assumed 2,985 steps and an assumed data step of 25.84 s on both sides | 1,438 s | 740 s | 1.943x | E (2,985 x 0.4729 s = 1,412 s and 2,985 x 0.2392 s = 714 s, each plus 25.84 s; at the steps 2 to 100 rates 1.935x) | arithmetic on the run above |
 | Same clock with an assumed data slice of 0.51 s on the head | 1,438 s | 714 s | 2.012x | E (714 + 0.51 s; the slice is not measured on this head) | arithmetic on the run above |
 | Side evidence, not the declared clock: data + launch wall | 157.6 s | 112.1 s | 1.406x | D (kit launch medians 137.6 and 92.1 s plus 20 s data, assumed) | same result file |
 | Side evidence: cold first launch, base first / head first | 274.6 s | 135.3 s | 2.030x / 0.742x | M | same result file |
 
-Ceiling: 2.90x at the step roofline of 0.159 s (E: 0.242 s x (1 - 0.344), an idle share of an SFT H200 trace that this tree does not carry; E: (1,422 + 25.84) / (473 + 25.84) = 2.90x, 1,422 s = 2,985 x 0.4764 s and 473 s = 2,985 x 0.1586 s, the steps 2 to 100 rates). The step is 336 TFLOPS, 14.9 percent of the bf16 peak (E, not derivable from this tree). No B300 trace of the offline row exists, so every step share of the ceiling is scaled from that SFT trace.
+Ceiling: 2.90x at the step roofline of 0.159 s (E: 0.242 s x (1 - 0.344), an idle share of an SFT H200 trace that this tree does not carry; E: (1,420 + 25.84) / (473 + 25.84) = 2.90x, 1,420 s = 2,985 x 0.4758 s (47.10 s / 99, base repeat 3) and 473 s = 2,985 x 0.1586 s, the steps 2 to 100 rates). The step is 336 TFLOPS, 14.9 percent of the bf16 peak (E, not derivable from this tree). No B300 trace of the offline row exists, so every step share of the ceiling is scaled from that SFT trace.
 
 ## 4. Side rows
 

@@ -11,12 +11,12 @@ Head measured: the tree of commit `c35bde567bcd404d04fb9eed386456d79f11f128` ("P
 | gain (verdict.gain) | | 1.97797 |
 | peak allocated GiB | 66.7 | 39.8 |
 | step 1 loss | 0.033465 | 0.033165 |
-| seconds over steps 2 to 100 (99 steps) | 47.16 | 23.96 |
-| seconds over steps 6 to 100 (95 steps) | 44.93 | 22.72 |
+| seconds over steps 2 to 100 (99 steps), median repeat of each side (base repeat 3, head repeat 1) | 47.10 | 23.96 |
+| seconds over steps 6 to 100 (95 steps), the same two repeats | 44.93 | 22.72 |
 | kit launch median, seconds | 137.6 | 92.1 |
 | cold first launch, seconds (base first) | 274.6 | 135.3 |
 
 Checks finite_loss, batch_digests, step1_loss and loss_mean: pass on every repeat. A first launch with the head first read 0.742x.
 Base launch wall 254.6 s, plus the 20 s data build the measure runs when the data is missing, gives the 274.6 s of `run.minutes`.
 
-Arithmetic on the rows above (recomputed 2026-12-08): 33.456 / 16.914 = 1.978; 66.7 to 39.8 GiB = 0.60x; 47.16 / 99 = 0.4764 s and 23.96 / 99 = 0.2420 s a step; 44.93 / 95 = 0.4729 s and 22.72 / 95 = 0.2392 s a step.
+Arithmetic on the rows above (recomputed 2026-12-08): 33.456 / 16.914 = 1.978; 66.7 to 39.8 GiB = 0.60x; 47.10 / 99 = 0.4758 s and 23.96 / 99 = 0.2420 s a step; 44.93 / 95 = 0.4729 s and 22.72 / 95 = 0.2392 s a step.
