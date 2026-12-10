@@ -75,8 +75,8 @@ description: >-
   changed encoder, see the notes)
   over base db5cca3f2 (the notes below name the job and give the per point figures; a pair of the previous head read
   2.2051x in another job, and the host bound points 1024x1 and 2048x1 moved by up to 9.5% between the two). For history,
-  an older head read 1.9666x over the same nine points. The result block of section 3 is the number that counts: one repeat
-  a side in one `compare.py run --points all --repeats 1`, and it is empty until that run exists.
+  an older head read 1.9666x over the same nine points. The result block of section 3 is that same pair, measured on an earlier head of this stack and not re-run on the submitted
+  tip: one launch a side per point, not a kit result block.
 
   The branch also carries the data rows: a compiled byte level encoder on the o200k grammar, a compiled packer and a
   direct artifact write (halo/data/pipeline/), with a native Parquet decode (halo/data/sources/) and the three
@@ -86,7 +86,9 @@ description: >-
   read of the tokenizer file's own tables start inside the timed call path, before the Hugging Face tokenizer parse
   returns, and the tables read ahead are checked against the backend's own on a thread while the encoder workers run,
   before any id leaves the encoder. The encode itself starts after the parse returns: what overlaps the parse is the
-  build and the table read. Nothing survives a launch except the compiled library cache, and the ids equal the stock
+  build, the table read and, for a local Parquet input, the decode of the sample in a forked child; the tokenizer load
+  also holds the cyclic collector off and freezes the heap after it (HALO_TOK_GC_FREEZE=0 pauses without freezing) and
+  skips the legacy added token read of tokenizer.json when the saved config carries no map (no switch). Nothing survives a launch except the compiled library cache, and the ids equal the stock
   path's on every row the kit digests.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
@@ -123,16 +125,24 @@ run:
 result:
   metric: "tokens per second per GPU, geometric mean over the reference row's points"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "tokens/s/GPU"
-  baseline: null    # TODO: paste the baseline (tokens/s/GPU) of the one repeat block's result block
-  value: null       # TODO: paste the value (tokens/s/GPU) of the one repeat block's result block
-  repeats: 1        # One repeat a side, the final block form chosen by the team on 2026-12-05: one compare.py run --points all --repeats 1, no resume, a fresh --out. The kit at the organizers' tip refuses fewer than three repeats in four places, two of them after every launch, so no result.json is written; the block runs on a kit commit that accepts one repeat and has passed a cheap one repeat smoke test. TODO: confirm this count from that result block. If no such kit lands by the block date, the block runs at three repeats a side and this field reads 3.
+  baseline: 2496.53   # geometric mean over the nine points of the base's first launch rates (competition/results/step-pair-nine-points.md); one launch a side, not a kit result block
+  value: 5573.33      # the same for the head measured (an earlier head of this stack, not re-run on the submitted tip): 2.2324x
+  repeats: 1          # one launch a side per point; the kit's compare.py needs three repeats, so this is not its result block
   seed: 42          # the row's own seed and data_seed, fixed by scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml
-  conditions: "TODO: paste the result block of the one repeat block. Reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), one H200, LoRA r16 on the text tower attention linears, EP1 on one GPU, reentrant gradient checkpointing, the row dataset HuggingFaceH4/ultrachat_200k split train_sft, seed 42, base commit db5cca3f2f529557a50dc9c76d116469dfbbdb32, one compare.py run --points all --repeats 1 from a worktree nobody edits, a fresh --out and no resume. The figures in the notes are not this block: they are one launch a side (the first, cold) on the measured head (an earlier head of the submitted stack; no pair was re-run on the submitted head) over that base in a nine point pair on one H200, and the one repeat block is pending."
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # TODO: paste the points of the one repeat block's result block, which runs --points all. The row counts twelve labels (each sequence length at batch 1 and at the largest batch that fits), and they resolve to nine shapes: 1024x1, 2048x1, 4096x1, 8192x1, 16384x1, 1024x16, 2048x8, 4096x5 and 8192x2, the nine measured here (competition/results/step-pair-nine-points.md). The two 32768 labels are not jointly fit: the base runs out of memory there.
+  conditions: "Measured on an earlier head of this stack (before the sm120 exception path commit and the shared encoder and data carve), not re-run on the submitted tip, and not a compare.py result block. Reference row inkling2-mini-sft-lora-1gpu, one H200, LoRA r16 on the text tower attention linears, EP1 on one GPU, reentrant gradient checkpointing, the row dataset HuggingFaceH4/ultrachat_200k split train_sft, seed 42, base commit db5cca3f2f529557a50dc9c76d116469dfbbdb32. One job ran the nine points on both sides, one launch a side per point (the first, cold, 25 steps), judged with the kit's own judge_point: every check the pair can feed passes, loss_mean is not computable at one launch. Rates are tokens/s/GPU."
+  # Every point you measured, slowdowns included, and every point your category requires. The row counts twelve labels
+  # that resolve to nine shapes (the two 32768 labels are not jointly fit: the base runs out of memory there); the nine
+  # are measured here.
+  points:
+    - {label: "1024x1", baseline: 1303.60, value: 2404.58}
+    - {label: "2048x1", baseline: 2357.41, value: 4852.41}
+    - {label: "4096x1", baseline: 2688.65, value: 6737.06}
+    - {label: "8192x1", baseline: 2750.48, value: 6670.59}
+    - {label: "16384x1", baseline: 2611.18, value: 6080.41}
+    - {label: "1024x16", baseline: 2709.22, value: 6112.61}
+    - {label: "2048x8", baseline: 2864.55, value: 5811.63}
+    - {label: "4096x5", baseline: 2901.99, value: 6945.13}
+    - {label: "8192x2", baseline: 2818.90, value: 6595.74}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -208,7 +218,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # TODO: empty until the one repeat block exists: its result.json and raw recordings go under competition/results/<run>/, and each log is added with git add -f because .gitignore drops *.log
+artifacts: []       # no kit result.json exists for this entry: the nine point pair is carried as competition/results/step-pair-nine-points.md
 agents: [{name: "Claude Code", model: "claude-sonnet-5-5"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}, {name: "Codex", model: "gpt-6.2-sol"}]
 notes: >-
   Labels: M measured, D derived from measured values by arithmetic or a counting command, E estimate or code reading; an M or D figure that names no file under competition/results/ is a reading of job output this branch does not carry. Main row (the reference run clock: the e2e gain is one full run, the kit's 100k FineWeb-Edu sample of about 90M tokens
@@ -218,14 +228,9 @@ notes: >-
   launch, one job on one H200, n=1): printed e2e_wall_s base 737.919 s, head 399.430 s = 1.847x,
   cold without the discard 755.138 s and 436.935 s = 1.728x, whole process 1.609x;
   not re-run on the final head.
-  Section 3 is empty until the one repeat block of the submitted head exists, and it is filled from that run alone: one
-  `compare.py run --points all --repeats 1`, no resume, a fresh `--out`, from a worktree
-  nobody edits. The kit at the organizers' tip refuses one repeat a side in four places, two of them
-  after every launch, so it writes no result.json. The block lands on a kit commit that accepts one repeat and has passed a
-  cheap one repeat smoke test. TODO: confirm the count from
-  that result block; if no such kit is published by the block date, the block runs at three repeats a side and
-  result.repeats reads 3.
-  What exists today is one launch a side per point (the first launch, cold, not discarded) on the measured head over base db5cca3f2f529557a50dc9c76d116469dfbbdb32, made with the kit's own
+  Section 3 carries the nine point pair of an earlier head of this stack (one launch a side per point, the geometric mean of
+  the first launch rates, not re-run on the submitted tip); it is not a compare.py result block, which needs three repeats a side.
+  The nine point pair is one launch a side per point (the first launch, cold, not discarded) on the measured head over base db5cca3f2f529557a50dc9c76d116469dfbbdb32, made with the kit's own
   judge_point on one H200 in a nine point pair, 34 of 34 steps ok, 25 steps a launch
   (competition/results/step-pair-nine-points.md).
 
@@ -339,14 +344,13 @@ notes: >-
   `build_ahead`, and :335/:342, the check thread of `_encode_arrow_ranges`, line numbers of the submitted head). The encode itself starts after the parse
   returns: what overlaps the parse is the build and the table read. Nothing survives a launch except the compiled
   library cache in the scratch root: no id cache, no zygote. The ids equal the stock path's on every row (digests 845dd38663fc
-  on the tokenization row and c7415b4f7c9a on the data processing row). The Parquet decode does not overlap the parse.
+  on the tokenization row and c7415b4f7c9a on the data processing row). For a local Parquet input the decode of the sample runs in a forked child beside the parse (halo/data/preprocessed/input_overlap.py, started in `load_tokenizer`), into a shared arena by the native decoder or, for a file it does not read, the page group way; HALO_NATIVE_PARQUET=0 turns the native decoder off. Two more defaults of that tokenizer load: the cyclic collector is held off during the load and the heap frozen after it (`_collector_paused`; HALO_TOK_GC_FREEZE=0 pauses without freezing), and a saved tokenizer_config.json without an added_tokens_decoder gets an empty map, which skips the legacy re-read of tokenizer.json (ids, vocabulary and special tokens unchanged; no switch).
 
   SUBMISSION.md carries the table of extra measured rows, evidence the judges may rerun a sample of:
-  the nine step points, the whole-run walls, the two CPU rows, the data core cut-order variants and the two memory rows,
-  each with its job or its file under competition/results/.
+  the nine step points, the whole-run walls, the two CPU rows and the two memory rows,
+  each with the file under competition/results/ that carries it or a note that the job output is not carried in this branch.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  The submitted head has no result block yet (one repeat a side, pending a kit that accepts it), so the headline of
-  section 3 is empty and every figure in the notes comes from one launch a side on the measured head (an earlier head of the submitted stack) or from a pair on an
+  Section 3 is the nine point pair of an earlier head of this stack, not re-run on the submitted tip and not a compare.py result block, and every figure in the notes comes from one launch a side on the measured head (an earlier head of the submitted stack) or from a pair on an
   earlier head. The final pair has n=1 per side, cold first launches, 25 steps and no repeat for the nine points; a single
   launch carries 2 to 3 percent noise at the GPU bound points (an identical 48 of 48 plan read +2.92 and +1.77 percent in
   two arms at 4096x5) and more at the host bound points: 1024x1 read 2.0193x in the pair of the previous head and
@@ -355,8 +359,7 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   point geomean is 2.2348x (D). loss_mean is
   judged by the kit at three launches a side and cannot be judged at one; P(pass) at n=3 is at least 0.99 on the observed
   scatter (D, a Gaussian model, nine points independent). The step is not bit identical to the base: the rewritten far
-  attention file, the aligned loss head and its chunks, the slot tile and FlashAttention 3's backward atomics (unless
-  deterministic algorithms are on) are ulp class (E, none has a GPU bit comparison of its own), so a run can differ from
+  attention file, the aligned loss head and its chunks, the slot tile and FlashAttention 3's backward atomics are ulp class (E, none has a GPU bit comparison of its own), so a run can differ from
   the base in the last bits; the fused SwiGLU and gate kernels are bit identical to the base on the GPU kernels (28 of 28
   tensors) and so is the LoRA epilogue (0 differing elements in y, dx, dA, dB). The loss gaps measured are listed in the
   notes (step1_loss thinnest +0.581 percent at 1024x1 of a 1.0 percent half band, loss_band largest +3.610 percent at

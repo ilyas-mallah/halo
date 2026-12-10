@@ -51,8 +51,7 @@ feed passes at all nine points, no OOM. Head over base, one launch:
 Thinnest kit margins: `step1_loss` +0.581 percent at 1024x1 of ±1; `loss_band` +3.610 percent at 1024x1 step 4 of ±5;
 `loss_mean` (3 launches a side, not computable at one) reads −0.0487% to +0.0508% against the 0.5% floor, P(pass) at n=3
 at least 0.99 (D, a Gaussian model of the launch means). The submitted head is this head + one
-sm120 exception path commit + the shared carve; no pair was re-run on it (Limits). `result` is empty in the manifest: the
-one repeat block waits for a kit commit that accepts one repeat a side, which the organizer's kit refuses in its verdict.
+sm120 exception path commit + the shared carve; no pair was re-run on it (Limits). `result` in the manifest is this pair, measured on an earlier head of this stack and not re-run on the submitted tip: one launch a side per point, not a kit result block (the kit needs three repeats a side).
 
 ## How to reproduce
 ```bash
@@ -60,14 +59,15 @@ python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1g
 ```
 
 One H200. A launch took 80.7 s on the base and 57.9 s on the head at 4096x1 (cold first launch, n=1);
-over the nine points a whole run of 1.4724x (D, geomean of the launch wall times; the wall times are not carried in this branch). `run.minutes` carries that wall until the block: 1.5
+over the nine points a whole run of 1.4724x (D, geomean of the launch wall times; the wall times are not carried in this branch). `run.minutes` carries that wall: 1.5
 minutes for one launch, about 4.6 for two repeats a side (D), inside the 30 minute window. Submitted code: the tip of
 the entry's branch; the pair ran on the measured head, an earlier head of the same stack.
+This command measures one point, 4096x1 (2.5057x in the pair); the 2.2324x is the geometric mean over the nine points, each read with its own `--point`.
 
 ## Limits and open items
 - Labels: M measured, D derived from measured values by arithmetic or a counting command, E estimate or code reading. An M or D figure that names no file under `competition/results/` is a reading of job output that this branch does not carry.
 
-- n=1 per side, cold first launches, 25 steps, no result block. One launch carries 2 to 3 percent noise at GPU bound
+- n=1 per side, cold first launches, 25 steps, not a kit result block. One launch carries 2 to 3 percent noise at GPU bound
   points and up to 9.5 percent at the host bound
   points: 1024x1 read 2.0193x then 1.8446x, 2048x1 1.9234x then 2.0584x in the previous pair and this one; the
   geomeans (2.2051x, 2.2324x) are 1.2 percent apart; from second launches at those two points 2.2348x (D). Plan, keep
@@ -89,7 +89,12 @@ the entry's branch; the pair ran on the measured head, an earlier head of the sa
   libraries need glibc 2.34; the judge image has 2.39, else the CPU rows build in the launch (step row unaffected).
 - Load and encode overlap on the two CPU rows, disclosed:
   the encoder's library build and table read start inside the timed path, in `load_tokenizer`
-  (`halo/data/pipeline/native_bpe.py`, `build_ahead`), never at import; no id cache, no zygote (writeup 2.4).
+  (`halo/data/pipeline/native_bpe.py`, `build_ahead`), never at import; no id cache, no zygote (writeup 2.4). Also in
+  `load_tokenizer`, on by default: the decode of a local Parquet input runs in a forked child beside the tokenizer parse
+  (`halo/data/preprocessed/input_overlap.py`; HALO_NATIVE_PARQUET=0 turns the native decoder off), the cyclic collector is
+  held off during the load and the heap frozen after it (HALO_TOK_GC_FREEZE=0 pauses without freezing), and a saved
+  tokenizer config without an `added_tokens_decoder` gets an empty map, which skips the legacy re-read of `tokenizer.json`
+  (ids unchanged, no switch).
 - Open: no per lever split of the final pair; no container pass of the CPU rows on the submitted head; the Lovable URL. The manifest's result block is the step row's and carries no CPU row figure.
 
 ## Extra measured rows

@@ -23,3 +23,19 @@ launch of each side (cold). One launch a side per point; the job also ran repeat
   2048x1 carries that much scatter (n=1 a side, cold first launches).
 - loss_mean needs three launches a side and is not computable at one. Its gaps over the points read -0.049% to +0.051% against the
   0.5% floor; with a launch mean scatter of about 0.04% of the mean, P(pass all nine) at n=3 is at least 0.99 (D, a Gaussian model).
+
+## Rates of the first launches (tokens/s/GPU)
+
+The `tokens_per_second_per_gpu` of each side's first launch at each point, from the job's per launch `recording.json` files (not carried in this branch). Their ratios are the rate ratio column above; the geometric mean of each side's nine rates is 2,496.53 for the base and 5,573.33 for the head (ratio 2.2324x).
+
+| Point | base | head |
+| --- | ---: | ---: |
+| 1024x1 | 1303.60 | 2404.58 |
+| 2048x1 | 2357.41 | 4852.41 |
+| 4096x1 | 2688.65 | 6737.06 |
+| 8192x1 | 2750.48 | 6670.59 |
+| 16384x1 | 2611.18 | 6080.41 |
+| 1024x16 | 2709.22 | 6112.61 |
+| 2048x8 | 2864.55 | 5811.63 |
+| 4096x5 | 2901.99 | 6945.13 |
+| 8192x2 | 2818.90 | 6595.74 |
