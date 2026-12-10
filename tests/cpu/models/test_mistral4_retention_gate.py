@@ -29,7 +29,7 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from tests.cpu.models.test_mistral4_packed_isolation import _ep_model, _packed_inputs
 
 # The entry's row at 6144x8 on EP8: 6144 tokens a rank, 128 experts over 8 ranks (16 each), top 4, hidden 4096,
-# 32 heads of qk 128 and v 128, gate_up [E, 4096, 4096], 36 layers, bf16 (reports/2026-12-05-fanout-1 and -2).
+# 32 heads of qk 128 and v 128, gate_up [E, 4096, 4096], 36 layers, bf16.
 TOKENS, TOP_K, EP, LOCAL, EXPERTS, HIDDEN, LAYERS, WIDTH = 6144, 4, 8, 16, 128, 4096, 36, 4096
 ATTENTION = TOKENS * (32 * (2 * 128 + 128) + 3 * HIDDEN) * 2
 TOTAL = int(268.6 * GIB)
