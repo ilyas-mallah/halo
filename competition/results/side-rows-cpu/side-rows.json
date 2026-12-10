@@ -1,0 +1,405 @@
+{
+ "what": "The kit's compare.py run on the two Glimmer CPU rows, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, 5 repeats a side after one warm-up launch a side, 16 pinned CPUs of one development machine, 2026-12-08. Two head trees ran in turn on the same host: the stack of commit 9e420fceb and this branch's data stack (a tree whose Python files equal those of the branch's c7214e2a3 apart from comments and docstrings). kit_modified false and head_changed_during_run false on all four runs.",
+ "rows": {
+  "muse-glimmer-30b-tokenization-cpu16": {
+   "unit": "text-tokens/s",
+   "stack of 9e420fceb": {
+    "gain": 21.145,
+    "kit_verdict_pass": true,
+    "checks": {
+     "inputs": {
+      "pass": true,
+      "base": {
+       "tokenizer_sha256": "7ca7bd18015536698dfdf8bc372502d1d9325071ecd18613b9dae533277d328e",
+       "sample_sha256": "bb390e0d56cb2fa3db0105866bc7136a7f794910927be9e5fc52fa2e453fbe18",
+       "workers": 16,
+       "cpus_pinned": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+       ],
+       "digest_columns": [
+        "input_ids"
+       ]
+      },
+      "repeats": {}
+     },
+     "batch_digests": {
+      "pass": true,
+      "problems": []
+     },
+     "cold_launches": {
+      "limit": 4.0,
+      "base": {
+       "warm_up_s": 24.555,
+       "measured_median_s": 25.299,
+       "ratio": 0.971,
+       "warm_up_launch_s": 30.4
+      },
+      "head": {
+       "warm_up_s": 1.35,
+       "measured_median_s": 1.196,
+       "ratio": 1.129,
+       "warm_up_launch_s": 6.0
+      },
+      "problems": [],
+      "pass": true
+     },
+     "whole_launch": {
+      "clock_saved_s": 24.1,
+      "launch_saved_s": 24.6,
+      "needed_s": 8.08,
+      "margin_s": 16.52,
+      "problems": [],
+      "pass": true
+     }
+    },
+    "base_rate": 3990426.1,
+    "base_repeats": [
+     4161384.3,
+     4436171.9,
+     3911644.3,
+     3990426.1,
+     3948678.7
+    ],
+    "head_rate": 84375855.2,
+    "head_repeats": [
+     88049797.7,
+     92049530.6,
+     33670167.2,
+     58021500.8,
+     84375855.2
+    ],
+    "repeats": 5,
+    "warm_up": "run",
+    "cpus_pinned": 16,
+    "kit_modified": false,
+    "head_changed_during_run": false,
+    "wall_seconds": 225.6,
+    "versions": {
+     "datasets": "5.2.0",
+     "pyarrow": "24.0.0",
+     "python": "3.12.16",
+     "tokenizers": "0.23.3",
+     "transformers": "5.24.1"
+    },
+    "model": {
+     "id": "meta-models/Muse-Glimmer-30B",
+     "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7"
+    }
+   },
+   "this stack": {
+    "gain": 62.527,
+    "kit_verdict_pass": true,
+    "checks": {
+     "inputs": {
+      "pass": true,
+      "base": {
+       "tokenizer_sha256": "7ca7bd18015536698dfdf8bc372502d1d9325071ecd18613b9dae533277d328e",
+       "sample_sha256": "bb390e0d56cb2fa3db0105866bc7136a7f794910927be9e5fc52fa2e453fbe18",
+       "workers": 16,
+       "cpus_pinned": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+       ],
+       "digest_columns": [
+        "input_ids"
+       ]
+      },
+      "repeats": {}
+     },
+     "batch_digests": {
+      "pass": true,
+      "problems": []
+     },
+     "cold_launches": {
+      "limit": 4.0,
+      "base": {
+       "warm_up_s": 23.628,
+       "measured_median_s": 25.139,
+       "ratio": 0.94,
+       "warm_up_launch_s": 29.2
+      },
+      "head": {
+       "warm_up_s": 0.389,
+       "measured_median_s": 0.402,
+       "ratio": 0.968,
+       "warm_up_launch_s": 5.3
+      },
+      "problems": [],
+      "pass": true
+     },
+     "whole_launch": {
+      "clock_saved_s": 24.74,
+      "launch_saved_s": 25.6,
+      "needed_s": 8.55,
+      "margin_s": 17.05,
+      "problems": [],
+      "pass": true
+     }
+    },
+    "base_rate": 4015919.5,
+    "base_repeats": [
+     4121332.1,
+     3963358.4,
+     4095792.4,
+     3468573.9,
+     4015919.5
+    ],
+    "head_rate": 251105247.9,
+    "head_repeats": [
+     249922298.4,
+     251105247.9,
+     263431937.8,
+     246265586.9,
+     252739674.0
+    ],
+    "repeats": 5,
+    "warm_up": "run",
+    "cpus_pinned": 16,
+    "kit_modified": false,
+    "head_changed_during_run": false,
+    "wall_seconds": 224.8,
+    "versions": {
+     "datasets": "5.2.0",
+     "pyarrow": "24.0.0",
+     "python": "3.12.16",
+     "tokenizers": "0.23.3",
+     "transformers": "5.24.1"
+    },
+    "model": {
+     "id": "meta-models/Muse-Glimmer-30B",
+     "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7"
+    }
+   }
+  },
+  "muse-glimmer-30b-data-processing-cpu16": {
+   "unit": "rows/s",
+   "stack of 9e420fceb": {
+    "gain": 21.42,
+    "kit_verdict_pass": true,
+    "checks": {
+     "inputs": {
+      "pass": true,
+      "base": {
+       "tokenizer_sha256": "7ca7bd18015536698dfdf8bc372502d1d9325071ecd18613b9dae533277d328e",
+       "sample_sha256": "bb390e0d56cb2fa3db0105866bc7136a7f794910927be9e5fc52fa2e453fbe18",
+       "workers": 16,
+       "cpus_pinned": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+       ],
+       "digest_columns": [
+        "input_ids",
+        "seq_lengths"
+       ]
+      },
+      "repeats": {}
+     },
+     "batch_digests": {
+      "pass": true,
+      "problems": []
+     },
+     "cold_launches": {
+      "limit": 4.0,
+      "base": {
+       "warm_up_s": 25.267,
+       "measured_median_s": 24.954,
+       "ratio": 1.013,
+       "warm_up_launch_s": 31.0
+      },
+      "head": {
+       "warm_up_s": 1.189,
+       "measured_median_s": 1.165,
+       "ratio": 1.021,
+       "warm_up_launch_s": 5.9
+      },
+      "problems": [],
+      "pass": true
+     },
+     "whole_launch": {
+      "clock_saved_s": 23.79,
+      "launch_saved_s": 24.7,
+      "needed_s": 7.84,
+      "margin_s": 16.86,
+      "problems": [],
+      "pass": true
+     }
+    },
+    "base_rate": 4007.4,
+    "base_repeats": [
+     3697.1,
+     3436.8,
+     4129.2,
+     4007.4,
+     4008.7
+    ],
+    "head_rate": 85836.9,
+    "head_repeats": [
+     85543.2,
+     86206.9,
+     86580.1,
+     85616.4,
+     85836.9
+    ],
+    "repeats": 5,
+    "warm_up": "run",
+    "cpus_pinned": 16,
+    "kit_modified": false,
+    "head_changed_during_run": false,
+    "wall_seconds": 227.2,
+    "versions": {
+     "datasets": "5.2.0",
+     "pyarrow": "24.0.0",
+     "python": "3.12.16",
+     "tokenizers": "0.23.3",
+     "transformers": "5.24.1"
+    },
+    "model": {
+     "id": "meta-models/Muse-Glimmer-30B",
+     "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7"
+    }
+   },
+   "this stack": {
+    "gain": 58.31,
+    "kit_verdict_pass": true,
+    "checks": {
+     "inputs": {
+      "pass": true,
+      "base": {
+       "tokenizer_sha256": "7ca7bd18015536698dfdf8bc372502d1d9325071ecd18613b9dae533277d328e",
+       "sample_sha256": "bb390e0d56cb2fa3db0105866bc7136a7f794910927be9e5fc52fa2e453fbe18",
+       "workers": 16,
+       "cpus_pinned": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+       ],
+       "digest_columns": [
+        "input_ids",
+        "seq_lengths"
+       ]
+      },
+      "repeats": {}
+     },
+     "batch_digests": {
+      "pass": true,
+      "problems": []
+     },
+     "cold_launches": {
+      "limit": 4.0,
+      "base": {
+       "warm_up_s": 26.406,
+       "measured_median_s": 26.881,
+       "ratio": 0.982,
+       "warm_up_launch_s": 31.7
+      },
+      "head": {
+       "warm_up_s": 0.434,
+       "measured_median_s": 0.461,
+       "ratio": 0.941,
+       "warm_up_launch_s": 5.0
+      },
+      "problems": [],
+      "pass": true
+     },
+     "whole_launch": {
+      "clock_saved_s": 26.42,
+      "launch_saved_s": 27.0,
+      "needed_s": 9.82,
+      "margin_s": 17.18,
+      "problems": [],
+      "pass": true
+     }
+    },
+    "base_rate": 3720.1,
+    "base_repeats": [
+     3776.1,
+     3891.4,
+     3720.1,
+     3537.8,
+     3452.7
+    ],
+    "head_rate": 216919.7,
+    "head_repeats": [
+     227272.7,
+     225225.2,
+     210084.0,
+     216919.7,
+     215517.2
+    ],
+    "repeats": 5,
+    "warm_up": "run",
+    "cpus_pinned": 16,
+    "kit_modified": false,
+    "head_changed_during_run": false,
+    "wall_seconds": 232.2,
+    "versions": {
+     "datasets": "5.2.0",
+     "pyarrow": "24.0.0",
+     "python": "3.12.16",
+     "tokenizers": "0.23.3",
+     "transformers": "5.24.1"
+    },
+    "model": {
+     "id": "meta-models/Muse-Glimmer-30B",
+     "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7"
+    }
+   }
+  }
+ }
+}

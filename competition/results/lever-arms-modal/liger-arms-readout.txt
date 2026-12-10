@@ -1,0 +1,58 @@
+# Three launches in one Modal container (8x H200, 2026-12-05), the offline GRPO row at 4096x8, 100 steps, one tree of the head's earlier lineage: arm A the stock step, arm B the selective checkpoint, arm C the selective checkpoint with the Liger roles. The selective checkpoint did not run in the measured window of any arm (0 of 95 steps). The per-step table of each arm is left out. The first launch (A) paid the cold container, so a ratio against it is biased high, as the readout says.
+== arm A: stock head (A-stock)   exit 0, step wall 465 s
+   rate 3.0475 samples/s/GPU   launch seconds (kit) 461.0   first step 191.2 s, window start 202.4 s
+   peak memory, kit maximum over steps and ranks: allocated 88.77 GiB, reserved 105.21 GiB of 139.81 GiB; nvidia-smi GPU 0 used (10 s samples) 106.0 GiB
+   step 1 loss -0.127398   last loss -0.141189 (step 100)
+   step seconds: step 1 14.12, step 2 3.30, median of steps 6..100 2.600, max 14.12
+   selective steps: 0 of 100 logged steps; in the measured window (steps 6 to 100): 0 of 95 = 0%
+   step | policy    | tokens (selective steps) | peak GiB (log dict) | selective line peak/pred | step s |   loss
+   (the peak in the log dict is the step's own peak allocated, logged from step 3 on; steps 1 and 2 carry no peak field)
+   attention flash_attention_3; unpadded path kept (no 'keeps the padded path' line)
+   Liger lines: Liger roles NOT applied to muse_glimmer: HALO_OFFLINE_GRPO_LIGER or the role switches turned every one off.
+   Triton/compile lines after step 1: none
+
+== arm B: selective only (B-selective)   exit 0, step wall 452 s
+   rate 3.0318 samples/s/GPU   launch seconds (kit) 448.1   first step 176.7 s, window start 188.0 s
+   peak memory, kit maximum over steps and ranks: allocated 88.77 GiB, reserved 105.21 GiB of 139.81 GiB; nvidia-smi GPU 0 used (10 s samples) 57.2 GiB
+   step 1 loss -0.127398   last loss -0.126903 (step 100)
+   step seconds: step 1 10.49, step 2 3.35, median of steps 6..100 2.582, max 10.49
+   selective steps: 0 of 100 logged steps; in the measured window (steps 6 to 100): 0 of 95 = 0%
+     policy from step 1: stock for up to 4934 tokens a rank, 31.6 GiB retained if selective; no stock step has been measured yet
+   step | policy    | tokens (selective steps) | peak GiB (log dict) | selective line peak/pred | step s |   loss
+   (the peak in the log dict is the step's own peak allocated, logged from step 3 on; steps 1 and 2 carry no peak field)
+   attention flash_attention_3; unpadded path kept (no 'keeps the padded path' line)
+   Liger lines: Liger roles NOT applied to muse_glimmer: HALO_OFFLINE_GRPO_LIGER or the role switches turned every one off.
+   Triton/compile lines after step 1: none
+
+== arm C: selective + Liger (C-stack)   exit 0, step wall 418 s
+   rate 3.5403 samples/s/GPU   launch seconds (kit) 414.7   first step 180.7 s, window start 190.5 s
+   peak memory, kit maximum over steps and ranks: allocated 88.77 GiB, reserved 104.26 GiB of 139.81 GiB; nvidia-smi GPU 0 used (10 s samples) 90.8 GiB
+   step 1 loss -0.127375   last loss -0.143282 (step 100)
+   step seconds: step 1 9.90, step 2 3.00, median of steps 6..100 2.213, max 9.90
+   selective steps: 0 of 100 logged steps; in the measured window (steps 6 to 100): 0 of 95 = 0%
+     policy from step 1: stock for up to 4934 tokens a rank, 31.6 GiB retained if selective; no stock step has been measured yet
+   step | policy    | tokens (selective steps) | peak GiB (log dict) | selective line peak/pred | step s |   loss
+   (the peak in the log dict is the step's own peak allocated, logged from step 3 on; steps 1 and 2 carry no peak field)
+   attention flash_attention_3; unpadded path kept (no 'keeps the padded path' line)
+   Liger lines: Liger roles ON by default for muse_glimmer offline GRPO: rms_norm, swiglu, rope; Applying Liger Kernel for muse_glimmer: {'rope': True, 'cross_entropy': False, 'rms_norm': True, 'swiglu': True}
+   Triton/compile lines after step 1: none
+
+== do the logs show the arms' switches
+  A: selective steps no (want no), Liger roles ON line no (want no): as the switches say; the Liger OFF warning is present
+  B: selective steps no (want yes), Liger roles ON line no (want no): !! DIFFERENT from the switches; the Liger OFF warning is present
+  C: selective steps no (want yes), Liger roles ON line yes (want yes): !! DIFFERENT from the switches
+
+== the arms against each other (one launch each: diagnostic ratios, not the kit's result block)
+  launch order A -> B -> C; the first launch (A) paid the cold container, so a ratio against it is biased HIGH (a gain overstated)
+  B/A rate 0.9948x  (-0.5%) inside the kit's 1% margin; B 3.0318, A 3.0475 samples/s/GPU
+  C/A rate 1.1617x  (+16.2%) outside the kit's 1% margin; C 3.5403, A 3.0475 samples/s/GPU
+  C/B rate 1.1677x  (+16.8%) outside the kit's 1% margin; C 3.5403, B 3.0318 samples/s/GPU
+  loss checks:
+   step 1 loss: A -0.127398, B -0.127398, C -0.127375   (earlier 1.999x launches -0.127336 / -0.127398)
+   step 1 B against A: absolute 0.000e+00, relative 0.00e+00  (expect: bit equal (the selective checkpoint is bit exact, fp64 test)); passes the kit's 1% floor; known head against db5cca3 gap 4.9e-04; BIT EQUAL
+   step 1 C against A: absolute 2.341e-05, relative 1.84e-04  (expect: may move by the bf16 level of the three roles); passes the kit's 1% floor; known head against db5cca3 gap 4.9e-04
+   mean loss from step 2 on, B against A: -0.15069 vs -0.15172, relative 6.81e-03  (FAILS the kit's 0.5%)
+   steps with the identical loss, B against A: 1 of 100
+   mean loss from step 2 on, C against A: -0.15078 vs -0.15172, relative 6.23e-03  (FAILS the kit's 0.5%)
+   steps with the identical loss, C against A: 0 of 100
+   batch digests EQUAL across arms: A 33efa298a818; B 33efa298a818; C 33efa298a818

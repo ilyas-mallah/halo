@@ -190,12 +190,20 @@
       "d_value": 0.001805,
       "value": 0.894
     },
+    "p_pass_s_uncertain": {
+      "d": "s taken as a 2 degree of freedom estimate (true variance 2 s^2 / chi-square(2)), the judge's own s a 4 degree of freedom estimate, the floor kept; 2,000,000 draws",
+      "value": 0.783,
+      "see": "competition/results/loss-mean.md and competition/results/loss_mean_check.py"
+    },
     "liger_kernels_off_L4": {
       "head_mean_L4": -0.151421,
       "gap": 0.000742,
       "margin_gap_over_allowed": 0.143,
       "p_pass_plug_in": 0.99995,
-      "p_pass_predictive": 0.993
+      "p_pass_predictive": 0.993,
+      "p_pass_predictive_note": "0.993 uses the spread of the Liger-on case (2 head launches); with the one head launch of L4 the figure is 0.983",
+      "p_pass_predictive_one_head_launch": 0.983,
+      "p_pass_s_uncertain_one_head_launch": 0.924
     }
   }
 }

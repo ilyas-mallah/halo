@@ -40,7 +40,7 @@ The kit's `check_loss_mean` (`scripts/benchmarks/reference/judging.py`) takes ea
 | P(pass), gap taken as exact: d = s sqrt(2/3) = 0.001142 | 0.976 |
 | P(pass), uncertainty of the gap added: d = s sqrt(1 + 2/3) = 0.001805 | 0.894 |
 
-P(pass) = Phi((a - g) / d) - Phi((-a - g) / d), with a the allowed value, g the gap and Phi the normal distribution function. With the Liger kernels off (L4 against the same base mean) the gap is 0.000742, the margin 0.143 and P(pass) 0.99995 (gap taken as exact) or 0.993 (uncertainty added).
+P(pass) = Phi((a - g) / d) - Phi((-a - g) / d), with a the allowed value, g the gap and Phi the normal distribution function. With the Liger kernels off (L4 against the same base mean) the gap is 0.000742, the margin 0.143 and P(pass) 0.99995 (gap taken as exact) or 0.993 (uncertainty added). The 0.993 uses the spread of the Liger-on case (2 head launches); with the one head launch of L4 it is 0.983. With the standard deviation also taken as uncertain (2 degrees of freedom) the figures are 0.783 with the Liger kernels on and 0.924 with them off; the arithmetic and the script are in `competition/results/loss-mean.md`.
 
 ## How to read it
 

@@ -1,0 +1,17 @@
+# Four launches in one Modal container (8x H200, 2026-12-05), one tree, the offline GRPO row at 4096x8, 100 steps: L1 rank balance on and prefetch off (the cold control), L2 rank balance off, L3 forward prefetch on, L4 the control again. Readout of the four launches as the run printed it. The tree is an earlier one than this branch's head (its levers are in the head).
+== the four launches (one tree, one container: L1 rank balance on and prefetch off, the cold control; L2 rank balance off; L3 prefetch on; L4 the control again)
+arm  exit wall s     rate            unit  kit s med step s  step1 loss peak alloc peak rsvd         digest
+L1      0    426   4.6014   samples/s/GPU  421.4     1.703   -0.127375     117.11    133.09   33efa298a818
+     peak 117.11 GiB allocated of 139.81 GiB; nvidia-smi GPU 0 used, 10 s samples: 133.3 GiB
+L2      0    428   3.5690   samples/s/GPU  423.3     2.209   -0.127375     115.73    131.43   33efa298a818
+     peak 115.73 GiB allocated of 139.81 GiB; nvidia-smi GPU 0 used, 10 s samples: 131.1 GiB
+L3      0    372   4.9049   samples/s/GPU  368.1     1.591   -0.127375     117.11    133.09   33efa298a818
+     peak 117.11 GiB allocated of 139.81 GiB; nvidia-smi GPU 0 used, 10 s samples: 133.3 GiB
+L4      0    378   4.5927   samples/s/GPU  374.2     1.704   -0.127375     117.11    133.09   33efa298a818
+     peak 117.11 GiB allocated of 139.81 GiB; nvidia-smi GPU 0 used, 10 s samples: 134.0 GiB
+
+== the two effects, on the median step seconds of steps 6 to 100 (seconds: smaller is faster)
+  controls (rank balance on, prefetch off): L1 1.703 s, L4 1.704 s, mean 1.704 s
+  rank balance effect (L2's over the mean of L1 and L4): 1.2965x (+29.65%), L2 2.209 s: above 1 L2 (rank balance off) keeps the LONGER step, so rank balance helps
+  prefetch effect (the mean of L1 and L4 over L3's): 1.0707x (+7.07%), L3 1.591 s: above 1 prefetch keeps the step shorter, so prefetch helps
+  drift L4 over L1: 1.0006x (+0.06%): a gain inside this drift is no gain

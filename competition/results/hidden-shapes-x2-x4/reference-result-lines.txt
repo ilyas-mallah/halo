@@ -1,0 +1,7 @@
+# The REFERENCE_RESULT line the kit's compare.py measure printed for each launch of competition/results/hidden-shapes-x2-x4/, in launch order (15 steps a launch, so `seconds` is the launch's length and `last_step` is 15). The kit's table of file hashes is left out: `kit_files_hashed` counts it.
+
+4096x2
+REFERENCE_RESULT {"row":"muse-glimmer-30b-offline-grpo-fsdp2","point":"4096x2","unit":"samples/s/GPU","rate":1.556565263675685,"seconds":119.6,"peak_mem_allocated_gib":83.06206035614014,"peak_mem_reserved_gib":98.6953125,"time_to_first_step_s":91.61713552474976,"time_to_window_s":97.12818932533264,"batch_digests_sha256":"5a300fc5e9c8286b8e2db214c7c6ac0d18ab127ac21f2cac173e02f97d327b7c","step1_loss":-0.066165491938591,"last_step":15,"last_loss":-0.41197216510772705,"world_size":8,"gpu_name":"NVIDIA H200","data_sha256":{"4096":"41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5"},"kit_files_hashed":74}
+
+4096x4
+REFERENCE_RESULT {"row":"muse-glimmer-30b-offline-grpo-fsdp2","point":"4096x4","unit":"samples/s/GPU","rate":1.7120940536868534,"seconds":129.6,"peak_mem_allocated_gib":86.97950458526611,"peak_mem_reserved_gib":103.169921875,"time_to_first_step_s":85.42810654640198,"time_to_window_s":95.84431600570679,"batch_digests_sha256":"cb7f8717237e287650d76262396676bd14fda8e7f3c7549d5b16e87bcc3a1e00","step1_loss":-0.10953493416309357,"last_step":15,"last_loss":-0.08591123670339584,"world_size":8,"gpu_name":"NVIDIA H200","data_sha256":{"4096":"41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5"},"kit_files_hashed":74}

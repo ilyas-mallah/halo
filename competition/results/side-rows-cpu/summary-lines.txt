@@ -1,0 +1,23 @@
+# The kit's printed summary of each run (compare.py run), in the order the four runs ran, with the host's 1, 5 and 15 minute load at the start and end of each run.
+
+job start 2026-12-08T13:45:23Z, 1 minute load 4.89
+Running muse-glimmer-30b-tokenization-cpu16 (stack of 9e420fceb) 2026-12-08T13:45:23Z load=4.89 15.08 27.86
+Completed muse-glimmer-30b-tokenization-cpu16 (stack of 9e420fceb) 2026-12-08T13:49:09Z rc=0 load=12.14 13.96 24.59
+muse-glimmer-30b-tokenization-cpu16: base f08583f65e4b
+whole sample                   3,990,426.1        84,375,855.2   21.145  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 21.145 (+2014.5%, 1 points outside noise)
+Running muse-glimmer-30b-tokenization-cpu16 (this stack) 2026-12-08T13:49:09Z load=12.14 13.96 24.59
+Completed muse-glimmer-30b-tokenization-cpu16 (this stack) 2026-12-08T13:52:55Z rc=0 load=13.08 13.23 21.95
+muse-glimmer-30b-tokenization-cpu16: base f08583f65e4b
+whole sample                   4,015,919.5       251,105,247.9   62.527  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 62.527 (+6152.7%, 1 points outside noise)
+Running muse-glimmer-30b-data-processing-cpu16 (stack of 9e420fceb) 2026-12-08T13:52:55Z load=13.08 13.23 21.95
+Completed muse-glimmer-30b-data-processing-cpu16 (stack of 9e420fceb) 2026-12-08T13:56:44Z rc=0 load=12.55 12.75 19.86
+muse-glimmer-30b-data-processing-cpu16: base f08583f65e4b
+whole sample                       4,007.4            85,836.9   21.420  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 21.420 (+2042.0%, 1 points outside noise)
+Running muse-glimmer-30b-data-processing-cpu16 (this stack) 2026-12-08T13:56:44Z load=12.55 12.75 19.86
+Completed muse-glimmer-30b-data-processing-cpu16 (this stack) 2026-12-08T14:00:37Z rc=0 load=13.60 12.93 18.30
+muse-glimmer-30b-data-processing-cpu16: base f08583f65e4b
+whole sample                       3,720.1           216,919.7   58.310  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 58.310 (+5731.0%, 1 points outside noise)

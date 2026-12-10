@@ -1,0 +1,28 @@
+# Digests of the data path of the launch, read on a CPU in the Halo image, as printed. Tree B is the tree whose halo and scripts files are those of commit 9e420fceb, the commit the main row ran on; tree E is this branch's tree with the two convention fixes. Equal on the five pass digests (the seconds of a pass differ), the micro-batch digest, and the four map cache names. The kit data step digest is printed once below, from tree E; the launches of competition/results/early-test/, which ran tree B, carry the same string.
+
+## Five pass digests, tree B (chat train and test, generation, tokenize train and test)
+RESULT {"pass": "chat", "seconds": 1.299, "num_proc": 24, "rows": {"train": 2048, "test": 100}, "digests": {"train": "22caa224528a4d14c8f6fd82f756da16041ef580e339347767d66c3f729027ad", "test": "8cfb92377fa840832c626799c0e46fe0f12ec9cd1e256eb5f28d2f55494b887a"}}
+RESULT {"pass": "generation", "seconds": 0.737, "num_proc": 24, "rows": {"single": 100}, "digests": {"single": "3013b327bf6bff1432f72f4fffaf56a0d78a14639c4186994e71a4c4842e1d7a"}}
+RESULT {"pass": "tokenize_train", "seconds": 1.218, "num_proc": 24, "rows": {"single": 8192}, "digests": {"single": "d3f05066b9ba9ed60eacbcad20203c706aaf46dc3ad2035f1bcb0ca3371c743a"}}
+RESULT {"pass": "tokenize_test", "seconds": 0.705, "num_proc": 24, "rows": {"single": 400}, "digests": {"single": "886482f51e7fd8aecbb9ffb656e733388a06db796e855d4c29330237264ac0de"}}
+
+## The same, tree E
+RESULT {"pass": "chat", "seconds": 1.256, "num_proc": 24, "rows": {"train": 2048, "test": 100}, "digests": {"train": "22caa224528a4d14c8f6fd82f756da16041ef580e339347767d66c3f729027ad", "test": "8cfb92377fa840832c626799c0e46fe0f12ec9cd1e256eb5f28d2f55494b887a"}}
+RESULT {"pass": "generation", "seconds": 0.71, "num_proc": 24, "rows": {"single": 100}, "digests": {"single": "3013b327bf6bff1432f72f4fffaf56a0d78a14639c4186994e71a4c4842e1d7a"}}
+RESULT {"pass": "tokenize_train", "seconds": 1.034, "num_proc": 24, "rows": {"single": 8192}, "digests": {"single": "d3f05066b9ba9ed60eacbcad20203c706aaf46dc3ad2035f1bcb0ca3371c743a"}}
+RESULT {"pass": "tokenize_test", "seconds": 0.717, "num_proc": 24, "rows": {"single": 400}, "digests": {"single": "886482f51e7fd8aecbb9ffb656e733388a06db796e855d4c29330237264ac0de"}}
+
+## Micro-batch digest of the first 100 steps of 8 ranks, tree B
+RESULT {"rows": 8192, "min_batches": 128, "steps": 100, "pad_token_id": 200018, "first_batch_rank0": "200f6c560e0c099a", "first_batch_rank7": "26328ba7780ef8bd", "batch_digests_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d"}
+
+## The same, tree E
+RESULT {"rows": 8192, "min_batches": 128, "steps": 100, "pad_token_id": 200018, "first_batch_rank0": "200f6c560e0c099a", "first_batch_rank7": "26328ba7780ef8bd", "batch_digests_sha256": "33efa298a8182585f2abd1533e35d69e4aa6dbb38b424cfa356c5643640b046d"}
+
+## The kit's data step digest (the same string is printed by every launch of competition/results/early-test/)
+[data] muse-glimmer-30b-offline-grpo-fsdp2 seq 4096: 8 data-parallel ranks, sha256 41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5
+
+## Map cache file names, trees B and E (equal)
+cache-1a97d3ff1eb76d55497005c3aded4c21
+cache-23243ed95e42ed189ec844be52018cad
+cache-47d3c206b6027219c1ac2b104044dd33
+cache-de47f77827d0ec6fd29b3ce2a19ce409

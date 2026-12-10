@@ -1,0 +1,12 @@
+# Syntax tree comparison of the two convention fixes (before against after).
+unwrapping.py AST equal after the rename: True
+  Name nodes _BASE_MODELS before: 3 | after _base_models: 3 | _BASE_MODELS after: 0
+main() first statement before: os.environ.setdefault('HALO_FSDP_FORWARD_PREFETCH', '1')
+main() first statement after:  env_default('HALO_FSDP_FORWARD_PREFETCH', '1')
+main() statements 1.. equal: True | argument lists equal: True | decorators equal: True
+module statements other than `import os`, `from halo.env import ...`, main(): equal: True | count 27
+imports from halo.env before: ['from halo.env import env_flag'] after: ['from halo.env import env_default, env_flag']
+uses of `os` in offline.py before: 1
+uses of `os` in offline.py after: 0
+env_default body: ['os.environ.setdefault(name, value)']
+old call: os.environ.setdefault('HALO_FSDP_FORWARD_PREFETCH', '1') | helper call dump equal to old call with (name, value) bound: True

@@ -1,0 +1,6 @@
+# HALO_FSDP_FORWARD_PREFETCH before and after the entry of the offline script's main(), one fresh process per case, on the code commit before the fix (set with os.environ.setdefault) and after it (set with the environment helper). The two outputs are identical.
+unset {"before": "<absent>", "after": "1", "fsdp_resolved": true, "halo_env_entries": ["HALO_FSDP_FORWARD_PREFETCH"]}
+preset0 {"before": "0", "after": "0", "fsdp_resolved": false, "halo_env_entries": ["HALO_FSDP_FORWARD_PREFETCH"]}
+preset1 {"before": "1", "after": "1", "fsdp_resolved": true, "halo_env_entries": ["HALO_FSDP_FORWARD_PREFETCH"]}
+empty {"before": "", "after": "", "fsdp_resolved": false, "halo_env_entries": ["HALO_FSDP_FORWARD_PREFETCH"]}
+false {"before": "false", "after": "false", "fsdp_resolved": false, "halo_env_entries": ["HALO_FSDP_FORWARD_PREFETCH"]}
