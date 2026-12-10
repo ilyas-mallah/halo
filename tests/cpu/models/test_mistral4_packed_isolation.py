@@ -3,11 +3,17 @@
 ``Mistral4Attention`` hands ``position_ids`` to the attention interface; flash kernels cannot run on CPU, so a spy
 checks the interface's inputs."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import transformers.models.mistral4.modeling_mistral4 as m4
 from transformers import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import ALL_ATTENTION_FUNCTIONS, Mistral4ForCausalLM
+
+from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 
 SEED = 1234
 
@@ -88,6 +94,62 @@ def test_dense_path_isolates_documents():
     # (~1e-7). A mask leak reads ~1e-1.
     drift = (base[0, lens[0] :] - swapped[0, lens[0] :]).abs().max().item()
     assert drift < 1e-6, f"doc B's logits moved {drift:.2e} when doc A changed — dense packed mask broken"
+
+
+def _ep_model(dtype, *, fp32_experts=False):
+    model = _tiny_model().train().to(dtype)
+    ep = EPConfig(
+        1,
+        stage_world_size=1,
+        nvlink_domain_size=1,
+        experts_fsdp_managed=False,
+        use_grouped_gemm=False,
+        fp32_experts=fp32_experts,
+    )
+    ep.finalize_expert_assignment(model.config.num_local_experts)
+    for layer in model.model.layers:
+        mlp = layer.mlp
+        assert isinstance(mlp, torch.nn.Module)
+        wrapped = EPMistral4MoELayer(mlp, ep)
+        layer.add_module("mlp", wrapped)
+        wrapped._use_grouped_mm = True
+        wrapped._expert_kernels_warmed = True
+    return model
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("budget", "attention_replays", "gate_replays"), [(1, True, True), (50_000, False, True), (2**17, False, False)]
+)
+def test_split_checkpoint_matches_full_layer(dtype, budget, attention_replays, gate_replays):
+    model = _ep_model(dtype)
+    layers = model.model.layers
+    attn = layers[0].self_attn
+    assert isinstance(attn, torch.nn.Module)
+
+    kwargs = {"use_reentrant": True}
+    input_ids, position_ids = _packed_inputs((5, 4, 3))
+
+    def run():
+        model.zero_grad(set_to_none=True)
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs=kwargs)
+        with (
+            patch.object(attn, "forward", wraps=attn.forward) as attention,
+            patch.object(torch.nn.functional, "grouped_mm", wraps=torch.nn.functional.grouped_mm) as gemm,
+        ):
+            logits = model(input_ids=input_ids, position_ids=position_ids, use_cache=False).logits
+            logits.float().square().mean().backward()
+        grads = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
+        return logits, grads, attention.call_count, gemm.call_count
+
+    base_logits, base_grads, base_attention_calls, base_gemm_calls = run()
+    install_mistral4_split_checkpoint(model, budget * dtype.itemsize // 4 or 1)
+    logits, grads, attention_calls, gemm_calls = run()
+
+    torch.testing.assert_close(logits, base_logits, rtol=0, atol=0)
+    torch.testing.assert_close(grads, base_grads, rtol=0, atol=0)
+    assert attention_calls == base_attention_calls - int(not attention_replays)
+    assert gemm_calls == base_gemm_calls - (0 if gate_replays else len(layers))
 
 
 if __name__ == "__main__":

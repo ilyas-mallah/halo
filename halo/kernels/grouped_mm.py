@@ -32,11 +32,11 @@ class _GroupedMMFunction(Function):
     inside the expert compute's ``autocast`` scope, and ``backward`` hands ``grad_output`` on uncast."""
 
     @staticmethod
-    def forward(ctx, mat_a, mat_b, offs):
+    def forward(ctx, mat_a, mat_b, offs, replay):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs)
+        return F.grouped_mm(mat_a, mat_b, offs=offs) if replay is None else replay
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -44,8 +44,9 @@ class _GroupedMMFunction(Function):
         grad_mat_a, grad_mat_b = grouped_mm_grads(
             mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         )
-        return grad_mat_a, grad_mat_b, None
+        return grad_mat_a, grad_mat_b, None, None
 
 
-def grouped_mm(mat_a, mat_b, *, offs=None):
-    return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+def grouped_mm(mat_a, mat_b, *, offs=None, replay=None):
+    """Reuse a detached checkpoint result while installing the ordinary grouped GEMM backward."""
+    return _GroupedMMFunction.apply(mat_a, mat_b, offs, replay)

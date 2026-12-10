@@ -38,7 +38,7 @@ from halo.data.sources.token_shards import TokenShards, fetch_s3_token_folder
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS, dataset_declares_images_across_ranks, is_vlm_run_across_ranks
 from halo.data.vlm_render import apply_image_pixel_bounds
-from halo.distributed.fsdp import fsdp2_param_groups
+from halo.distributed.fsdp import fsdp2_param_groups, mark_text_only_run
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import is_accelerate_fsdp_launch
 from halo.log import RUN_LOG_DIR_NAME
@@ -365,6 +365,9 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
     image run that still trains one, a batch holding no image is refused where the reduces could not pair. Under an
     adapter wrap the refusal waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist
     yet."""
+    if not is_vlm and model is not None:
+        # The verdict is agreed across ranks: no rank's batch will carry media, which HALO_SKIP_PRESENCE_AGREEMENT reads.
+        mark_text_only_run(model)
     if args.min_pixels is not None or args.max_pixels is not None:
         if not is_vlm:
             raise ValueError("min_pixels / max_pixels bound images, and this run takes the text data path.")

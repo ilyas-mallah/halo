@@ -32,6 +32,7 @@ from halo.models.introspection.module_tree import (
     backbone_with_layers,
     decoder_layers,
     input_embedding_backbone,
+    media_module_names,
 )
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -41,6 +42,11 @@ from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+SKIP_PRESENCE_AGREEMENT_ENV = "HALO_SKIP_PRESENCE_AGREEMENT"
+# Set on the model by a run whose data path no rank ever gives media (:func:`mark_text_only_run`).
+TEXT_ONLY_RUN_ATTR = "_halo_text_only_run"
+_presence_fallback_logged = False
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
@@ -317,10 +323,122 @@ def _install_forward_prefetch(layers: Sequence[nn.Module], units: list[list[int]
     )
 
 
-def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
+def _early_head_reduce_enabled() -> bool:
+    return env_flag("HALO_LM_HEAD_OWN_FSDP_UNIT", True)
+
+
+def _output_head(model: nn.Module) -> nn.Module | None:
+    getter = getattr(model, "get_output_embeddings", None)
+    head = getter() if callable(getter) else getattr(model, "lm_head", None)
+    return head if isinstance(head, nn.Module) else None
+
+
+def _install_early_head_reduce(model: nn.Module) -> bool:
+    """HALO_LM_HEAD_OWN_FSDP_UNIT=1: reduce-scatter the ``lm_head`` gradient when it is complete, early in the backward,
+    instead of in the root's final callback at the very end. The root's group holds nothing but the head here, so it is
+    already the head's own unit; what is missing is its trigger. FSDP2 starts a group's post-backward from the autograd
+    graph of the group's forward inputs, and the root's inputs are token ids, which carry no gradient, so the root group
+    waits for the final callback. This arms a post-accumulate hook on the head weight, whose accumulation is complete
+    only after its last use in the backward, that runs the group's own ``post_backward``: the same reduce on the same
+    gradient, started sooner. It is the callback's own call, which then skips the group as already done. It runs only
+    while the group is ``PRE_BACKWARD`` (the root's pre-backward hook ran and queued the final callback) and installs only
+    where the root group is exactly the head's one weight, so no other gradient can be missed, on no model with an
+    MTP head, and only on a run marked text-only (:func:`mark_text_only_run`), where every rank's backward is alike.
+    Anything else leaves the schedule as it was and says so. Returns whether the hook is armed."""
+    get_state = getattr(model, "_get_fsdp_state", None)
+    group = get_state()._fsdp_param_group if get_state is not None else None
+    head = _output_head(model)
+    if get_state is None:
+        reason = "the root is not an FSDP2 module"
+    elif group is None or head is None:
+        reason = "the root holds no parameter group" if group is None else "the model has no output head module"
+    elif not _marked_text_only(model):
+        reason = "the run is not marked text-only, so ranks may reach the head's reduce at different times"
+    elif find_mtp_head(model) is not None:
+        reason = "the model has an MTP head, which reads the output head again after the trunk's backward"
+    elif len(group.fsdp_params) != 1 or group.fsdp_params[0]._module_info.module is not head:
+        reason = f"the root group holds {len(group.fsdp_params)} parameter(s), not only the head's one weight"
+    elif not group.fsdp_params[0].sharded_param.requires_grad:
+        reason = "the head weight is frozen"
+    else:
+        reason = ""
+    if reason:
+        logger.warning(
+            f"HALO_LM_HEAD_OWN_FSDP_UNIT=1: not armed, {reason}; the head reduces at the end of the backward"
+        )
+        return False
+    fsdp_param = group.fsdp_params[0]
+    armed: list[tuple[nn.Parameter, torch.utils.hooks.RemovableHandle]] = []
+    skipped = False
+
+    def reduce_now(_param: nn.Parameter) -> None:
+        nonlocal skipped
+        if group._training_state is not TrainingState.PRE_BACKWARD:
+            if not skipped:
+                skipped = True
+                logger.warning(
+                    f"HALO_LM_HEAD_OWN_FSDP_UNIT=1: the head group is {group._training_state.name} when its gradient "
+                    f"completed, not PRE_BACKWARD; it reduces at the end of the backward, as without the switch"
+                )
+            return
+        group.post_backward()
+
+    def arm(_module: nn.Module, _args: tuple, _output) -> None:
+        # After the root's pre-forward unshard, the unsharded parameter object exists; it persists across steps.
+        if not hasattr(fsdp_param, "_unsharded_param"):
+            return
+        param = fsdp_param.unsharded_param
+        if armed and armed[0][0] is param:
+            return
+        if armed:
+            armed.pop()[1].remove()
+        armed.append((param, param.register_post_accumulate_grad_hook(reduce_now)))
+
+    model.register_forward_hook(arm)
+    logger.warning(
+        "HALO_LM_HEAD_OWN_FSDP_UNIT=1: the lm_head weight's gradient reduce-scatters as soon as it is complete in the "
+        "backward, not in the root's final callback"
+    )
+    return True
+
+
+def mark_text_only_run(model: nn.Module) -> None:
+    """Record that no rank of this run will ever hand the model media: the data path is text (its ``is_vlm`` verdict,
+    agreed across ranks) or refuses image columns. Called by the entrypoint once that is settled and before the trainer
+    wraps the model; :func:`apply_fsdp2_per_layer` reads it under ``HALO_SKIP_PRESENCE_AGREEMENT``. A missing model, or
+    one that takes no attribute, stays unmarked and keeps the agreement."""
+    if model is None:
+        return
+    try:
+        setattr(model, TEXT_ONLY_RUN_ATTR, True)
+    except AttributeError:
+        return
+
+
+def _text_only_presence_is_uniform(trainable: list, local: list[bool], media: frozenset[int]) -> bool:
+    """Host-only: whether this rank's gradient presence is the one a text-only run implies, no media parameter holding a
+    gradient and every other trainable parameter of the group holding one. Where that holds on every rank the MAX over
+    ranks equals the local flags, so :func:`_agree_unsharded_grad_presence`'s zero fill would touch nothing."""
+    return all(
+        here != (id(fsdp_param.sharded_param) in media) for fsdp_param, here in zip(trainable, local, strict=True)
+    )
+
+
+def _agree_unsharded_grad_presence(group: FSDPParamGroup, text_only_media: frozenset[int] | None = None) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
-    gradient; what no rank reached keeps ``grad is None``, so a text-only run never writes its tower."""
+    gradient; what no rank reached keeps ``grad is None``, so a text-only run never writes its tower.
+
+    ``text_only_media`` (``HALO_SKIP_PRESENCE_AGREEMENT``) is the ids of the group's media parameters on a run no rank
+    gives media. The agreement is then redundant: (a) no rank reaches a media parameter, so each one's flag is False
+    everywhere and the MAX leaves it False; (b) every other trainable parameter of these groups (the embedding, the final
+    norm and the head) is reached by every batch on every rank, so its flag is True everywhere and the MAX leaves it
+    True. The MAX over ranks is the local flags, the zero fill assigns nothing, and the all reduce and its blocking
+    ``.tolist()`` are dropped. (a) is the run's rank-agreed text verdict, (b) a property of what the groups hold. Both are
+    checked here on every backward from host attributes, with no sync: a media parameter holding a gradient, or another
+    trainable parameter without one, runs the agreement and says so once. A rank that deviated alone would enter a
+    collective its peers skip, which only a run that broke (a) or (b) on one rank can do."""
+    global _presence_fallback_logged
     trainable = [fsdp_param for fsdp_param in group.fsdp_params if fsdp_param.sharded_param.requires_grad]
     if not trainable:
         return
@@ -328,15 +446,25 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
-    # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
-    if isinstance(group.mesh_info, FSDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
-    if isinstance(group.mesh_info, DDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
-    for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
-        if anywhere and not here:
-            fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
+    if text_only_media is not None and not _text_only_presence_is_uniform(trainable, local, text_only_media):
+        if not _presence_fallback_logged:
+            _presence_fallback_logged = True
+            logger.warning(
+                f"{SKIP_PRESENCE_AGREEMENT_ENV}=1: this rank's gradient presence is not the text-only one (a media "
+                f"parameter holds a gradient or another trainable parameter holds none), so the FSDP2 presence "
+                f"agreement runs."
+            )
+        text_only_media = None
+    if text_only_media is None:
+        present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+        # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
+        if isinstance(group.mesh_info, FSDPMeshInfo):
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+        if isinstance(group.mesh_info, DDPMeshInfo):
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+        for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
+            if anywhere and not here:
+                fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
     # The reduce takes one dtype, and an earlier microstep moved its parameters' gradients to the reduce dtype.
     if any(fsdp_param.unsharded_accumulated_grad is not None for fsdp_param in trainable):
         for fsdp_param in trainable:
@@ -344,7 +472,7 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
             fsdp_param.to_accumulated_grad_if_needed()
 
 
-def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
+def _agree_grad_presence_before_reducing(module: nn.Module, text_only_media: frozenset[int] | None = None) -> None:
     """On a composite's embedding and root groups, the ones holding what only an image row reaches."""
     group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
     if group is None:
@@ -355,10 +483,45 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
         # Both flags are rank-uniform, so every rank enters together: a backward leaves a group resharded or, held
         # gathered, still gathered everywhere, and an accumulating one reduces nothing yet.
         if group.reduce_grads and group.is_unsharded:
-            _agree_unsharded_grad_presence(group)
+            _agree_unsharded_grad_presence(group, text_only_media)
         post_backward(*unused)
 
     group.post_backward = agreeing_post_backward
+
+
+def _media_parameter_ids(model: nn.Module) -> frozenset[int]:
+    """Ids of the parameters of every tower and projector of ``model``, as the wrapped model holds them: the sharded
+    Parameters FSDP2 registered, which each group's ``sharded_param`` is."""
+    return frozenset(
+        id(param) for tower in media_module_names(model) for param in model.get_submodule(tower).parameters()
+    )
+
+
+def _marked_text_only(model: nn.Module) -> bool:
+    return bool(getattr(model, TEXT_ONLY_RUN_ATTR, False)) or bool(
+        getattr(base_transformers_model(model), TEXT_ONLY_RUN_ATTR, False)
+    )
+
+
+def _presence_skip_media(model: nn.Module) -> frozenset[int] | None:
+    """The media parameters' ids when ``HALO_SKIP_PRESENCE_AGREEMENT`` is on and the run is marked text-only (see
+    :func:`_agree_unsharded_grad_presence`), else None, which keeps the agreement. Logs which it is, once, on rank 0."""
+    if not env_flag(SKIP_PRESENCE_AGREEMENT_ENV, True):
+        return None
+    marked = _marked_text_only(model)
+    if is_global_main_process():
+        if marked:
+            logger.warning(
+                f"{SKIP_PRESENCE_AGREEMENT_ENV}=1: the text-only run skips the FSDP2 gradient presence agreement (one "
+                f"all reduce and host sync per group per backward); each backward still checks that its gradient "
+                f"presence is the text-only one and runs the agreement if not."
+            )
+        else:
+            logger.warning(
+                f"{SKIP_PRESENCE_AGREEMENT_ENV}=1 ignored: this run is not marked text-only, so the FSDP2 gradient "
+                f"presence agreement stays."
+            )
+    return _media_parameter_ids(model) if marked else None
 
 
 def apply_fsdp2_per_layer(
@@ -444,10 +607,16 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+        if layers is not None and _early_head_reduce_enabled():
+            _install_early_head_reduce(model)
 
     if config_declares_multimodality(getattr(model, "config", None)):
+        media = _presence_skip_media(model)
         for module in {embed_backbone, model}:
-            _agree_grad_presence_before_reducing(module)
+            if media is None:
+                _agree_grad_presence_before_reducing(module)
+            else:
+                _agree_grad_presence_before_reducing(module, media)
     return sharded
 
 

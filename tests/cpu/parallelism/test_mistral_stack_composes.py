@@ -19,11 +19,12 @@ from transformers import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
+from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer, install_mistral4_split_checkpoint
 from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.fsdp import (
     IdentityParamSet,
     apply_fsdp2_per_layer,
+    mark_text_only_run,
     mixed_precision_policy,
 )
 from halo.distributed.grad_reduce import finish_async_grad_reduces
@@ -41,12 +42,17 @@ STACK_ON = {
     "HALO_BF16_REMAINDER_MASTER": "1",
     "HALO_ASYNC_HOOK_REDUCE": "1",
     "HALO_FSDP_FORWARD_PREFETCH": "1",
+    "HALO_LM_HEAD_OWN_FSDP_UNIT": "1",
     "HALO_EP_SHARED_OVERLAP": "1",
     "HALO_MEMO_GRAD_SWEEP": "1",
+    "HALO_SKIP_PRESENCE_AGREEMENT": "1",
 }
 # HALO_MISTRAL_NATIVE_RMSNORM is in neither dict: on by default since B300 run 20261205-135656, it is not bit
 # equal to Liger's, so it never rides a bit exact launch. Both runs here leave it alone and take the same kernel.
 STACK_OFF = {name: "0" for name in STACK_ON}
+# The retention gate is installed by the trainer under HALO_MISTRAL_SPLIT_CHECKPOINT_MIB; here it is installed as that
+# switch does (a budget in bytes), and it has no device reading on CPU, so every layer retains.
+RETENTION_BUDGET_BYTES = 2**30
 # The packed document lengths each rank trains a step on in the unequal run: the offline row packs every rank's micro-batch
 # into one varlen call, and the ranks' token counts and document counts differ at every step.
 UNEQUAL_DOCS = {
@@ -120,8 +126,11 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool, unequal: bool = Fa
     marked = mark_ep_expert_masters(model)
     if stack:
         assert marked == sum(p.numel() for p in experts) and all(is_remainder_master(p) for p in experts)
+        gate = install_mistral4_split_checkpoint(model, RETENTION_BUDGET_BYTES)
+        assert gate is not None
     else:
         assert marked == 0 and all(p.dtype == torch.float32 for p in experts)
+        gate = None
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     wrap_lines: list[str] = []
 
@@ -131,6 +140,7 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool, unequal: bool = Fa
 
     wrap_logger = logging.getLogger("halo.distributed.fsdp")
     wrap_logger.addHandler(_Lines(logging.WARNING))
+    mark_text_only_run(model)  # the entrypoint marks an offline GRPO run text-only before the wrap
     if fsdp:
         # The row's wrap: the EP layers (experts, router, shared expert) stay out, everything else is sharded.
         left_out = IdentityParamSet(p for layer in model.model.layers for p in layer.mlp.parameters())
@@ -181,6 +191,7 @@ def _worker(rank: int, out_dir: str, stack: bool, fsdp: bool, unequal: bool = Fa
         "tokens": tokens,
         "synced": synced,
         "async_reduces": len(reduces),
+        "retained_layers": gate.retained_layers if gate is not None else 0,
         "wrap_lines": wrap_lines,
     }
     torch.save(record, os.path.join(out_dir, f"{rank}.pt"))
@@ -207,10 +218,11 @@ def test_the_whole_stack_runs_and_matches_the_all_off_loss_at_step_one(tmp_path,
         assert all(torch.isfinite(torch.tensor(off[rank]["losses"])))
         # Each lever took its own path on the on run and none on the off run.
         assert on[rank]["async_reduces"] > 0 and off[rank]["async_reduces"] == 0
+        assert on[rank]["retained_layers"] == 2 and off[rank]["retained_layers"] == 0
         if fsdp:
-            # The FSDP switch said what it did at the wrap: scheduled, never silent.
+            # The two FSDP switches each said what they did at the wrap: scheduled or armed, never silent.
             said = " | ".join(on[rank]["wrap_lines"])
-            assert "HALO_FSDP_FORWARD_PREFETCH=1: " in said, said
+            assert "HALO_FSDP_FORWARD_PREFETCH=1: " in said and "HALO_LM_HEAD_OWN_FSDP_UNIT=1: " in said, said
             assert "not armed" not in said, said
             assert not off[rank]["wrap_lines"] or "HALO_" not in " ".join(off[rank]["wrap_lines"])
         # Bit equal at step 1: every switch on leaves the forward of the first step unchanged.
