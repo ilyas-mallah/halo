@@ -233,10 +233,11 @@ notes: >-     # free form: anything else the judges should know
   one launch of the test and not that conversion.
   Data stack. The compiled Tekken encoder with its prebuilt library, the native packer, the native Parquet decoder and
   the map cache key slice are an optional extra for the kit's tokenization and data-processing rows, each with a HALO_
-  off switch; the main row's launch does not call the encoder. The CPU numbers on record, 27.2x tokenization (27.362
-  to 1.005 s) and 21.1x data processing (29.280 to 1.386 s), are container reads of an earlier build of the stack, 5
-  repeats a side on one host, not kit pairs and not of this head
-  (competition/results/data-stack-cpu-earlier-build-20261205/).
+  off switch; the main row's launch does not call the encoder. The CPU rows were read on this head with the kit's run,
+  3 repeats a side, kit_modified false, verdict pass: 66.78x tokenization (29.326 to 0.439 s) and 50.87x data processing
+  (32.405 to 0.637 s), on one die of a local AMD Ryzen 9 9950X3D (16 map workers on CPUs 0-7 and 16-23), not on the
+  organizers' hardware (competition/results/cpu-rows-head-20261210/). An earlier build of the stack read 27.2x and 21.1x
+  in a container, 5 repeats a side (competition/results/data-stack-cpu-earlier-build-20261205/).
   Compute. The earlier head's launches ran on a rented Nebius AI Cloud 8x B300 node (plain GPU compute, not Token
   Factory): 61 minutes, $12.27, FP8 download and bf16 conversion included.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test

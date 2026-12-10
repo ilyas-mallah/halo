@@ -108,8 +108,10 @@ Halo's own packed scorer and FlashAttention 4 variable-length kernel are reused 
 - The remainder master refuses expert LoRA, gradient accumulation above 1 and any optimizer but AdamWBF16, and a model
   only resumed from its bf16 half loses the remainder; it stores one fp32 value in 2^17 one ulp lower at the lone tie of
   its split, and the expert gradient is carried in bf16. `HALO_BF16_REMAINDER_MASTER=0` restores the fp32 master.
-- The data stack's CPU numbers (27.2x tokenization, 21.1x data processing) are container reads of an earlier build, 5
-  repeats a side, not kit pairs and not of this head (`competition/results/data-stack-cpu-earlier-build-20261205/`).
+- The data stack's CPU rows were read on this head with the kit's `run`, 3 repeats a side, `kit_modified` false, verdict pass:
+  66.78x tokenization (29.326 s to 0.439 s) and 50.87x data processing (32.405 s to 0.637 s), on one die of a local AMD Ryzen 9
+  9950X3D (16 map workers on CPUs 0-7 and 16-23), not on the organizers' hardware (`competition/results/cpu-rows-head-20261210/`).
+  An earlier build read 27.2x and 21.1x in a container, 5 repeats a side (`competition/results/data-stack-cpu-earlier-build-20261205/`).
 
 ## Platforms used
 
