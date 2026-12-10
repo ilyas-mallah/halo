@@ -18,29 +18,27 @@ run:
   hardware: "H200"
   minutes: 3
 result:
-  metric: "tokens per second per GPU, geometric mean over the reference row's points"
-  unit: "tokens/s/GPU"
-  baseline: 1464.6
-  value: 7257.8
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  conditions: >-
-    Reference row nemotron-3.5-lightning-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up launch
-    per side per point, 3 interleaved repeats per side, 8x H200 (Nebius, preemptible), base db5cca3f2f529557a50dc9c76d116469dfbbdb32
-    (the manifest pins 12fac07e1; the block was not re-run there, see limitations), head 416166b4ff43a5cda103a1196a9734b8291c8667
-    unmodified (fa36c861 in this history, same files outside competition/), kit files equal on both sides. Gain 4.9554 (+395.54%): the geometric mean of
-    the speedups of the 1 point both sides fit; the point is outside the noise margin (0.01). Checks passed on every repeat:
-    finite_loss, batch_digests, order, data, signals. None of these checks can see the optimizer update: the update record reads 378
-    of 378 parameters, as the first base repeat. Peak allocated GiB base/head 75.7/45.5, peak reserved 130.2 to 130.3 / 49.39; median
-    seconds to the end of step 1 58.8/46.5; step 1 loss 2.18430 base, 2.18611 head (0.08 percent apart); loss mean over 100 steps
-    1.3900 to 1.3909 base, 1.38703 to 1.38730 head; step-1 grad norm 29.1 / 29.4 (competition/results/20261207-smpo-kitrun/result.md,
-    raw result.json and report.txt in the same directory). Not measured in this block: the hidden points 4096x1 to 4096x3 (read
-    separately on the final head, competition/results/20261208-hidden-points/result.md). This block is the judged head 416166b4f only, without
-    a checkpoint plan, a prompt skip, W26, rank balance or the buffer sizing (the tip of this branch, with
-    b70f5cb7 as the head the levers were last built on: not kit-judged, and a kit run of the tip is the number that counts for the tip; the hidden points 4096x1 to x3 ran once each on the parent of
-    b70f5cb7, which differs from it by +25/-3 lines in two files, competition/results/20261208-hidden-points/result.md).
+  baseline: 1464.6
+  value: 7257.8
+  conditions: 'reference row nemotron-3.5-lightning-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain
+    4.9554 (+395.54%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. None
+    of these checks can see the optimizer update, so read the diff for any change to what a training step computes after step
+    1. Peak allocated GiB, base/head: seq 4k, batch 4 75.7/45.5. Median seconds from launch to the end of step 1, base/head:
+    seq 4k, batch 4 58.8/46.5. Median seconds from launch to the start of the measured window, base/head: seq 4k, batch 4
+    69.5/48.8. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 4k,
+    batch 4 29.1 (29.1 to 29.1)/29.4. The update record, printed and not judged: the fewest parameters an optimizer step ran
+    over while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s:
+    seq 4k, batch 4 378/378, as the first base repeat.'
   points:
-    - {label: "seq 4k, batch 4", baseline: 1464.6, value: 7257.8}
+  - label: seq 4k, batch 4
+    baseline: 1464.6
+    value: 7257.8
 optimization:
   category: "sft-step-time"
   dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
@@ -75,6 +73,14 @@ agents:
   - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
   - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-
+  Kit block facts, as the manifest carried them before it took the kit's printed block verbatim: 8x H200 (Nebius, preemptible); judged head
+  416166b4ff43a5cda103a1196a9734b8291c8667 unmodified (fa36c861 in this history, same files outside competition/), kit files equal on both sides; the
+  point is outside the noise margin (0.01); peak reserved GiB base/head 130.2 to 130.3 / 49.39; step 1 loss 2.18430 base, 2.18611 head (0.08 percent
+  apart); loss mean over 100 steps 1.3900 to 1.3909 base, 1.38703 to 1.38730 head (competition/results/20261207-smpo-kitrun/result.md, raw result.json
+  and report.txt in the same directory). The block's base is db5cca3f2 and the manifest pins 12fac07e1 (see limitations). Not measured in the block:
+  the hidden points 4096x1 to 4096x3 (competition/results/20261208-hidden-points/result.md, read on the parent of b70f5cb7, which differs from it by
+  +25/-3 lines in two files). The block is the judged head 416166b4f only, without a checkpoint plan, a prompt skip, W26, rank balance or the buffer
+  sizing: the tip of this branch carries them, is not kit-judged, and a kit run of the tip is the number that counts for the tip.
   Main row: nemotron-3.5-lightning-smpo-ep8 as a kit step row, the kit's own block (4.955x, 1 of 1 points, 3 repeats, seed 42, judged
   head 416166b4f). run.minutes is written from the launch walls of the pair run, not from a separate timed run: the first (cold) launch of an 8
   GPU job took 138.3 s wall (the first head launch of the pair run), a warm launch 107.5 s, the data phase
@@ -99,8 +105,8 @@ limitations: >-
   we expect the block to carry over; it was not re-run on 12fac07e1. W26 agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
   The DeepEP buffer headroom 3.0 was chosen from two runs' token needs; the step-60 spike it removes (a buffer regrow, 22.58 s in one
   arm) has no GPU read of the fix. The row is labelled as the kit labels it (step-time).
-  Rank balance keeps the 32 pairs of a step but moves which rank trains which pair away from the sampler's assignment; the kit's batch digests record the
-  sampler's assignment and cannot see the move, the loss weights make the objective equal up to summation order, and HALO_SMPO_RANK_BALANCE=0 is the
+  Rank balance keeps the 32 pairs of a step but moves pairs between ranks inside the step, after the kit recorder has digested the sampler's rows, so the kit's
+  batch digests cannot see the move (on the judged head, which has no rank balance, each rank trains the digested rows), the loss weights make the objective equal up to summation order, and HALO_SMPO_RANK_BALANCE=0 is the
   unbalanced arm. The first launch on a node reads 6,033.7 tokens/s/GPU against 7,257.0 warm (Triton kernels compile inside its steps); the kit's
   discarded warm-up launch absorbs that. run.minutes is the wall of one measure launch (cold 138.3 s, warm 107.5 s) with the checkpoint on the node; a
   download from an empty cache is not in it, and the kit's run of base and head took 1,778.2 s for 8 launches. Default-on changes of the judged head
