@@ -1,0 +1,197 @@
+{
+ "launch": "37-summary-all",
+ "probe": {
+  "1024x2": {
+   "peak_res_gib": 81.47,
+   "unchecked": 48,
+   "of": 48,
+   "predicted_gib": 81.29,
+   "budget_gib": 124.53,
+   "steps": 25,
+   "step1_loss": 1.184626817703247
+  },
+  "1024x4": {
+   "peak_res_gib": 112.32,
+   "unchecked": 48,
+   "of": 48,
+   "predicted_gib": 112.3,
+   "budget_gib": 124.41,
+   "steps": 25,
+   "step1_loss": 1.105485439300537
+  },
+  "1024x5": {
+   "peak_res_gib": 123.02,
+   "unchecked": 46,
+   "of": 48,
+   "predicted_gib": 123.1,
+   "budget_gib": 124.17,
+   "steps": 25,
+   "step1_loss": 0.9782215356826782
+  },
+  "1024x6": {
+   "peak_res_gib": 122.73,
+   "unchecked": 40,
+   "of": 48,
+   "predicted_gib": 122.9,
+   "budget_gib": 124.16,
+   "steps": 25,
+   "step1_loss": 0.9227883219718933
+  },
+  "1024x7": {
+   "peak_res_gib": 121.86,
+   "unchecked": 35,
+   "of": 48,
+   "predicted_gib": 122.14,
+   "budget_gib": 123.97,
+   "steps": 25,
+   "step1_loss": 0.8555420637130737
+  },
+  "1024x8": {
+   "peak_res_gib": 123.2,
+   "unchecked": 32,
+   "of": 48,
+   "predicted_gib": 123.59,
+   "budget_gib": 123.96,
+   "steps": 25,
+   "step1_loss": 0.8486384749412537
+  },
+  "1024x9": {
+   "peak_res_gib": 122.36,
+   "unchecked": 29,
+   "of": 48,
+   "predicted_gib": 122.83,
+   "budget_gib": 124.04,
+   "steps": 25,
+   "step1_loss": 0.8629206418991089
+  },
+  "1024x10": {
+   "peak_res_gib": 122.95,
+   "unchecked": 27,
+   "of": 48,
+   "predicted_gib": 123.54,
+   "budget_gib": 123.7,
+   "steps": 25,
+   "step1_loss": 0.8168816566467285
+  },
+  "1024x11": {
+   "peak_res_gib": 122.0,
+   "unchecked": 25,
+   "of": 48,
+   "predicted_gib": 122.79,
+   "budget_gib": 123.58,
+   "steps": 25,
+   "step1_loss": 0.8527742624282837
+  },
+  "1024x12": {
+   "peak_res_gib": 120.26,
+   "unchecked": 22,
+   "of": 48,
+   "predicted_gib": 121.35,
+   "budget_gib": 123.66,
+   "steps": 25,
+   "step1_loss": 0.8596762418746948
+  },
+  "1024x13": {
+   "peak_res_gib": 122.14,
+   "unchecked": 21,
+   "of": 48,
+   "predicted_gib": 123.3,
+   "budget_gib": 123.54,
+   "steps": 25,
+   "step1_loss": 0.8711392879486084
+  },
+  "1024x14": {
+   "peak_res_gib": 119.97,
+   "unchecked": 19,
+   "of": 48,
+   "predicted_gib": 121.28,
+   "budget_gib": 123.54,
+   "steps": 25,
+   "step1_loss": 0.9224884510040283
+  },
+  "1024x15": {
+   "peak_res_gib": 121.43,
+   "unchecked": 18,
+   "of": 48,
+   "predicted_gib": 122.82,
+   "budget_gib": 123.31,
+   "steps": 25,
+   "step1_loss": 0.9354780912399292
+  },
+  "2048x2": {
+   "peak_res_gib": 112.32,
+   "unchecked": 48,
+   "of": 48,
+   "predicted_gib": 112.3,
+   "budget_gib": 124.41,
+   "steps": 25,
+   "step1_loss": 1.1974213123321533
+  },
+  "2048x3": {
+   "peak_res_gib": 122.73,
+   "unchecked": 40,
+   "of": 48,
+   "predicted_gib": 122.9,
+   "budget_gib": 124.2,
+   "steps": 25,
+   "step1_loss": 1.1503634452819824
+  },
+  "2048x4": {
+   "peak_res_gib": 123.21,
+   "unchecked": 32,
+   "of": 48,
+   "predicted_gib": 123.59,
+   "budget_gib": 123.96,
+   "steps": 25,
+   "step1_loss": 1.096866250038147
+  },
+  "2048x6": {
+   "peak_res_gib": 120.24,
+   "unchecked": 22,
+   "of": 48,
+   "predicted_gib": 121.35,
+   "budget_gib": 123.54,
+   "steps": 25,
+   "step1_loss": 0.9671765565872192
+  },
+  "2048x7": {
+   "peak_res_gib": 119.95,
+   "unchecked": 19,
+   "of": 48,
+   "predicted_gib": 121.28,
+   "budget_gib": 123.62,
+   "steps": 25,
+   "step1_loss": 0.9659122228622437
+  },
+  "4096x2": {
+   "peak_res_gib": 108.62,
+   "unchecked": 48,
+   "of": 48,
+   "predicted_gib": 109.68,
+   "budget_gib": 124.44,
+   "steps": 25,
+   "step1_loss": 1.0955753326416016
+  },
+  "4096x4": {
+   "peak_res_gib": 108.6,
+   "unchecked": 48,
+   "of": 48,
+   "predicted_gib": 109.69,
+   "budget_gib": 124.44,
+   "steps": 25,
+   "step1_loss": 0.932390034198761
+  }
+ },
+ "probe_worst": [
+  "2048x4",
+  {
+   "peak_res_gib": 123.21,
+   "unchecked": 32,
+   "of": 48,
+   "predicted_gib": 123.59,
+   "budget_gib": 123.96,
+   "steps": 25,
+   "step1_loss": 1.096866250038147
+  }
+ ]
+}
