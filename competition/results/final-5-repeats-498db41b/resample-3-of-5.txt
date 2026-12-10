@@ -1,0 +1,8 @@
+Resampling of the measured block (result.json of this folder), CPU only, no launch.
+For each point, the kit's check_loss_mean (scripts/benchmarks/reference/judging.py, the kit's own function, unmodified) is applied to
+every choice of 3 of the 5 base launches and 3 of the 5 head launches (10 x 10 = 100 subsets), using each launch's loss_mean from
+result.json (points[].base_launches[].loss_mean, points[].head_launches[].loss_mean), and once to all 5 launches a side.
+One machine's draw resampled; not independent evidence of another draw.
+
+6144x1  all 5 launches: pass (allowed 0.000853)   3-of-5 subsets passing: 100 / 100
+6144x8  all 5 launches: pass (allowed 0.003343)   3-of-5 subsets passing: 100 / 100

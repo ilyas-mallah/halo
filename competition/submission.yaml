@@ -3,9 +3,10 @@
 # samples/s/GPU, points 6144x1 and 6144x8). The kit's 5 repeat run of the whole row on commit
 # 498db41b54801c64fed257857960e8544cb963ee printed the result block below with `pass: true`
 # (competition/results/final-5-repeats-498db41b/result.json and report.txt). The SFT row qwen3-4b-sft-1gpu is an extra row.
-# The kit block was measured on commit 498db41b. The later commit of this branch changes only comments, docs, this manifest
-# and result files, and a few lines of test code; no code under halo/ (the syntax tree of every changed .py file under halo/ is
-# equal ignoring comments and docstrings).
+# The kit block was measured on commit 498db41b, which sits in the private pre-rewrite history (branch opt-hf-final of the private
+# repository) and is not an ancestor of this branch; its twin in this history is 45cc1471c. halo/ here differs from 498db41b only by
+# comments, docstrings and two plan-table provenance edits (AST equal ignoring comments and docstrings); the rest is docs, this
+# manifest, result files and a few lines of test code.
 #
 # Open items for the team lead, to settle before the final commit (delete this block then):
 #   - The writeup address, the trajectories archive address, the date of the rules acknowledgment.
@@ -25,8 +26,8 @@ description: >-
   one row per document, instead of the padded window (it refuses batch 1, sdpa, FA4, pipeline and context parallel).
   Checkpoint relief (G2) re-reads free memory before every forward and recomputes only the layers whose activations the
   free memory minus a 20 GiB margin cannot hold. The GRPO step graph, for batch-1 rows, captures the whole step (forward,
-  backward, clip) once per length bucket (256, 512, 768, 1024, 1536 tokens), pads each row to its bucket with loss and
-  gradients unchanged, and passes the scheduled min_log_prob floor as a device scalar; it is on by default at batch 1 only
+  backward, clip) once per length bucket (256, 512, 768, 1024, 1536 tokens), pads each row to its bucket (same loss and
+  gradients on CPU to 1e-5; on the H200 a replay differs from eager by up to 0.0131 loss in one of 12 steps, see notes), and passes the scheduled min_log_prob floor as a device scalar; it is on by default at batch 1 only
   and HALO_GRPO_STEP_GRAPH=0 switches it off. Varlen-once builds the flash varlen set once per forward, from the host's
   document spans through the packed-row markers, on the unpadded path (6144x8), and refuses a non-flash backend with one
   logged line; HALO_GRPO_VARLEN_ONCE=0 switches it off. The sm12x pick makes an unpinned offline run on a compute
@@ -42,9 +43,9 @@ description: >-
   Also shipped in the same branch: the SFT step time row qwen3-4b-sft-1gpu (whole step as one CUDA graph, grouped clip and
   AdamW launches, FP8 decoder projections, step 1 in bf16; kit run at three points of the row (1024x1, 16384x1, 4096x4), 3
   repeats a side, every check passes, 1.512x: competition/results/sft-3-repeats-three-points/), tokenization
-  (qwen3-4b-tokenization-cpu16, a compiled byte pair encoder, 14.27x on a Modal 16 core container), data processing
-  (qwen3-4b-data-processing-cpu16, page parallel Parquet reading and packing, 14.14x on the same container) and lazy
-  imports at start-up.
+  (qwen3-4b-tokenization-cpu16, a compiled byte pair encoder), data processing (qwen3-4b-data-processing-cpu16, page parallel
+  Parquet reading and packing) and lazy imports at start-up; the CPU row ratios (14.27x and 14.14x on a Modal 16 core
+  container) are development measurements of an earlier head, not kit blocks, with no result file in this branch (see notes).
 base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f" # the organizer commit of the kit run above (`base_commit` of its result.json)
 
 # 2. How we run it
@@ -128,6 +129,7 @@ artifacts:
   - "competition/results/sft-3-repeats-three-points/result.json"
   - "competition/results/sft-3-repeats-three-points/report.txt"
   - "competition/results/final-5-repeats-498db41b/graph-check.txt"
+  - "competition/results/final-5-repeats-498db41b/resample-3-of-5.txt"
   - "competition/results/varlen-once-determinism/compare-stdout.txt"
   - "competition/results/graph-determinism/compare-stdout.txt"
 agents:
@@ -139,8 +141,13 @@ notes: >-
   Main row: qwen3-4b-offline-grpo-1gpu, the kit's step-time row for offline GRPO (category other). The gain is the kit speedup
   of that row: 3.655x, the kit's result block of the 5 repeat run of commit 498db41b54801c64fed257857960e8544cb963ee, pass
   true, 2026-12-08, one H200 (competition/results/final-5-repeats-498db41b/). That block was measured on commit 498db41b; the
-  later commit of this branch changes only comments, docs, this manifest, result files and a few lines of test code, no code
-  under halo/ (the syntax tree of every changed .py file under halo/ is equal ignoring comments and docstrings).
+  commit sits in the private pre-rewrite history (branch opt-hf-final of the private repository, kept untouched) and is not an
+  ancestor of this branch, whose history is a rewrite with equal trees apart from the listed edits. Its twin in this history is
+  45cc1471c (halo/ AST equal to 498db41b ignoring comments and docstrings; comment lines in three .py files and one provenance key
+  and one provenance string in the two plan-table JSON files differ). This head differs from 498db41b in halo/ only by
+  comments, docstrings and those two provenance edits (10 files, +28 / -27 lines); the rest is docs, this manifest, result files
+  and a few lines of test code. The kit, rows.yaml and the row config are byte identical to the base
+  (git diff 12fac07e1 HEAD -- scripts/benchmarks/ is empty).
   Earlier kit runs of the main row, each on its own head, 2026-12-07: head 8244cb46b (no step graph), whole row, 5 repeats,
   pass true, 2.487x, result block (competition/results/ogrpo-5-repeats-8244cb46b/); graph head 53479b829, point 6144x1 only,
   3 repeats, pass true, 3.967x, no result block for a subset of points (competition/results/graph-6144x1-3-repeats/); head
@@ -148,10 +155,14 @@ notes: >-
   see limitations).
   Extra rows: qwen3-4b-sft-1gpu (1.512x over three points at 3 repeats a side with every check passing,
   competition/results/sft-3-repeats-three-points/; 1.345x to 1.377x over nine points at one repeat on two ancestor heads, steps
-  only, files not in this branch), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, files not in this branch),
-  qwen3-4b-data-processing-cpu16 (14.14x, same container, files not in this branch), lazy imports at start-up (launch 2.3 to
-  4.1 s shorter, no kit clock sees it), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, 1 launch a side, no kit result block).
-  The compiled byte pair encoder and the Parquet reader are our own earlier work.
+  only, files not in this branch), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, development measurement of an
+  earlier head over base f08583f65, not a kit block, files not in this branch), qwen3-4b-data-processing-cpu16 (14.14x, same
+  container, same status), lazy imports at start-up (launch 2.3 to
+  4.1 s shorter, no kit clock sees it), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, 1 launch a side, development measurement, no kit result block, files not in this branch).
+  The compiled byte pair encoder and the Parquet reader are our own earlier work. The offline GRPO changes build on the organizers' packed scorer
+  (packed_forward and the packed-row markers) and on the FlashAttention 3 varlen kernel (Dao-AILab) that it calls; the entry adds the
+  host-side derivation of document spans, the minimum-share gate, the varlen set built once per forward, the checkpoint relief and
+  the length-bucketed step graph.
   Every difference from the base is listed in competition/SUBMISSION.md under "Differences from the base": the offline GRPO
   code defaults (HALO_UNPADDED_GRPO on, HALO_UNPADDED_MIN_SHARE 0.10, HALO_CKPT_RELIEF on, HALO_GRPO_STEP_GRAPH on at batch 1
   only, HALO_GRPO_VARLEN_ONCE on at the unpadded path, the sdpa pick on compute capability 12 cards, the loader's attention
@@ -174,7 +185,10 @@ limitations: >-
   4 times wider (competition/results/gr1-only-3-repeats/); whole row, 5 repeats, gap -0.000333 against 0.004864 allowed, 2.487x
   (competition/results/ogrpo-5-repeats-8244cb46b/). So the verdict depends on the scatter of the launches drawn: of
   four kit judgements of the 6144x8 loss check, one failed and three passed.
-  Pass probability, estimated for the earlier heads at 3 repeats and not recomputed for the frozen head (development
+  Pass probability of the measured block: the kit's check_loss_mean over every 3 of the 5 launches of each side (10 x 10 subsets)
+  passes in 100 of 100 subsets at 6144x1 and at 6144x8, and over all 5 launches at both points
+  (competition/results/final-5-repeats-498db41b/resample-3-of-5.txt); one machine's draw resampled, not independent evidence.
+  Pass probability, estimated for the earlier heads at 3 repeats (development
   estimates, files not in this branch): at 6144x8, pooled over three machines as one population (11 base and 8 head launches),
   0.967 parametric and 0.926 bootstrap, optimistic because the machines differ in launch scatter; at 6144x1 for the graph head
   0.929 and 0.864 from one job's own launches (3 repeats, competition/results/graph-6144x1-3-repeats/); both points together
@@ -187,11 +201,18 @@ limitations: >-
   The 6144x1 point gets no gain from the unpadded step (batch 1 has no padding), only the relief and the step graph. The head's
   peak at 6144x8 is 45.9 GiB against the base's 31.6, at 6144x1 61.5 GiB against 31.5, inside 140 GiB. The unpadded step
   refuses batch 1, sdpa, FA4, pipeline and context parallel; the relief refuses MoE configs and more than one rank.
+  Window and capture: the graph is captured at step 3 and the kit's rate window starts at step 6 (MEASURED_FROM_STEP, recording.py:38),
+  so the capture time is outside the kit clock by construction; a row over 1,536 tokens turns the graph off for the run and 6144x1
+  then reads about 2.0x (the relief without the graph, 2.018x). Measured on an H200 only at two points (batches 2 to 7 and H100
+  unmeasured); on a compute capability 12 card the unpadded step declines (sdpa) and no speed is measured; CUDA graph capture and
+  the memory reads run in kit runs only, the CPU tests mock them.
   Step graph: runs only at batch 1 with sdpa, the full-logits scorer and no live reference; any other case logs Step graph off and
   runs eager, and it turns itself off above 105.3 GiB peak memory. Eager launches are not bitwise repeatable at this row (two
   eager launches differ from step 3, up to 5.5e-4 in loss in one read and 0.0050 in another), so no per step check of the
   graph against eager exists; on 12 steps the graph differs from eager by up to 0.0131 in one step, and the judged read is the
-  kit's loss_mean over repeats (competition/results/graph-determinism/compare-stdout.txt; steady step 152.8 ms eager, 49.7 ms
+  kit's loss_mean over repeats; the artifact's own verdict string reads "NUMERICS BREACH: graph loss differs from eager by more than
+  0.00075, steady step eager/graph 3.07x, eager NOT bitwise repeatable: read the graph difference against it"
+  (competition/results/graph-determinism/compare-stdout.txt; steady step 152.8 ms eager, 49.7 ms
   with the graph). The graph check of the frozen run found `5 bucket graphs captured` in all 6 head launches at 6144x1 and no
   `Step graph off` (graph-check.txt). A first build of the graph declined at capture on the real trainer; bf16 head tiles closed
   41 percent of the step 1 loss gap and not the loss_mean shift (development reads, files not in this branch).
@@ -213,4 +234,4 @@ limitations: >-
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
   reference_row: "qwen3-4b-offline-grpo-1gpu"
-  rows_also_shipped: "qwen3-4b-sft-1gpu (SFT step time, 1.512x over 3 points at 3 repeats a side with all checks passing, 1.345x to 1.377x over nine points at one repeat on two ancestor heads), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container), qwen3-4b-data-processing-cpu16 (14.14x, same container), lazy imports at start-up (no official row), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, one launch a side, no kit result block)"
+  rows_also_shipped: "qwen3-4b-sft-1gpu (SFT step time, 1.512x over 3 points at 3 repeats a side with all checks passing, 1.345x to 1.377x over nine points at one repeat on two ancestor heads), qwen3-4b-tokenization-cpu16 (14.27x, Modal 16 core container, development measurement of an earlier head, not a kit block), qwen3-4b-data-processing-cpu16 (14.14x, same container, same status), lazy imports at start-up (no official row), qwen3-4b-sft-lora-1gpu (1.3164x over 12 keys, one launch a side, development measurement, no kit result block)"
