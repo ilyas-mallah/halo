@@ -38,7 +38,8 @@ def cuda(monkeypatch):
 
     def make_graphed_callables(module, sample_args, **kwargs):
         events.append(("capture", tuple(sample_args[0].shape), kwargs["num_warmup_iters"]))
-        module.forward = lambda tensor: events.append(("replay",)) or tensor.float().unsqueeze(-1)
+        weight = next(parameter for parameter in module.parameters() if parameter.requires_grad)
+        module.forward = lambda tensor: events.append(("replay",)) or (weight.sum() * tensor.float()).unsqueeze(-1)
         return module
 
     monkeypatch.setattr(graph, "_hopper", lambda _: True)
@@ -130,15 +131,15 @@ def test_the_first_training_row_is_dry_run_then_captured_and_the_next_replays(cu
     call, runs = _call_of(text)
     for _ in range(2):
         assert entry.run(text, call, _embeds(), TRAINER_KWARGS) is not None
-    # The dry run (a first pass, a second with sync errors on, then the mode back), one capture of one warm-up, and a
-    # replay that runs no call.
+    # The dry run (a first pass, a second with sync errors on, then the mode back), one capture of one warm-up, the
+    # eager pass and the replay of the bit check, and replays that run no call.
     assert [event for event in cuda if event[0] in ("error", "default", "capture")] == [
         ("error",),
         ("default",),
         ("capture", (*TOKENS, 8), 1),
     ]
-    assert runs == [(*TOKENS, 8)] * 2
-    assert [event for event in cuda if event[0] == "replay"] == [("replay",)] * 2
+    assert runs == [(*TOKENS, 8)] * 3
+    assert [event for event in cuda if event[0] == "replay"] == [("replay",)] * 3
     assert entry.off is None
 
 
@@ -210,7 +211,7 @@ def test_a_host_read_in_the_dry_run_ends_before_any_capture_but_a_wait_on_its_fi
     passes.clear()
     waits = graph.BackboneGraph()
     waits.run(text, lambda t: reads_the_host(t, True), _embeds(), {})
-    assert waits.off is None and waits.graphed is not None and len(passes) == 2
+    assert waits.off is None and waits.graphed is not None and len(passes) == 3
 
 
 def test_the_capture_takes_a_static_input_cut_from_the_callers_graph(cuda, monkeypatch):
@@ -264,3 +265,25 @@ def test_the_kit_trainers_own_call_reaches_the_graph_as_its_embeddings_and_two_l
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+class TestReplayDiffers:
+    """The bit check a capture must pass to be kept, on a small module with a stand-in for the replay."""
+
+    def setup_method(self):
+        torch.manual_seed(0)
+        self.module = torch.nn.Linear(8, 8)
+        self.parameters = list(self.module.parameters())
+        self.inputs = torch.randn(1, 4, 8, requires_grad=True)
+
+    def test_a_replay_equal_to_eager_in_every_bit_differs_in_nothing(self):
+        assert graph.replay_differs(self.module, self.module, self.inputs, self.parameters) == ""
+        assert all(p.grad is None for p in self.parameters)
+
+    def test_a_replay_off_by_one_ulp_names_what_differs(self):
+        def off_by_ulp(x):
+            hidden = self.module(x)
+            return hidden + torch.nextafter(hidden.detach(), hidden.detach() + 1) - hidden.detach()
+
+        found = graph.replay_differs(self.module, off_by_ulp, self.inputs, self.parameters)
+        assert "the hidden states" in found

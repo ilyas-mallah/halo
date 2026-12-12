@@ -138,6 +138,9 @@ class BackboneGraph:
                 self.graphed = torch.cuda.make_graphed_callables(
                     _Backbone(model, call), (_static(inputs),), num_warmup_iters=1, allow_unused_input=True
                 )
+                differing = replay_differs(call, self.graphed, inputs, self.trainable)
+                if differing:
+                    raise RuntimeError(f"a replay differs from the eager backbone in {differing}")
             self.key = key
             logger.info(
                 f"Inkling 2 backbone graph captured for {key[0]} in {time.perf_counter() - started:.1f} s; "
@@ -181,6 +184,37 @@ def _dry_run(call: Callable[[torch.Tensor], torch.Tensor], inputs: torch.Tensor)
     finally:
         torch.cuda.set_sync_debug_mode(mode)
     torch.cuda.synchronize()
+
+
+def replay_differs(
+    call: Callable[[torch.Tensor], torch.Tensor],
+    graphed: Callable[[torch.Tensor], torch.Tensor],
+    inputs: torch.Tensor,
+    parameters: list[nn.Parameter],
+) -> str:
+    """What differs, bit for bit, between the eager backbone and one replay of its graph on the same input: the hidden
+    states, the input's gradient and every trainable parameter's gradient. Empty where nothing differs, which is the one
+    condition for keeping the capture. Both sides leave no gradient behind."""
+
+    def forward_backward(function):
+        static = _static(inputs)
+        hidden = function(static)
+        hidden.float().sum().backward()
+        grads = [None if p.grad is None else p.grad.detach().clone() for p in parameters]
+        for parameter in parameters:
+            parameter.grad = None
+        return hidden.detach().clone(), None if static.grad is None else static.grad.clone(), grads
+
+    eager, replay = forward_backward(call), forward_backward(graphed)
+    names = ["the hidden states"] * (not torch.equal(eager[0], replay[0]))
+    names += ["the input gradient"] * (not _same(eager[1], replay[1]))
+    wrong = sum(not _same(a, b) for a, b in zip(eager[2], replay[2], strict=True))
+    names += [f"{wrong} of {len(parameters)} parameter gradients"] * bool(wrong)
+    return ", ".join(names)
+
+
+def _same(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    return a is None and b is None or a is not None and b is not None and torch.equal(a, b)
 
 
 def graph_of(model: nn.Module) -> BackboneGraph:
