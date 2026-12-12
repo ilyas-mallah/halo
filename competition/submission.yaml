@@ -10,7 +10,8 @@ description: >-
   kernels. The tip of this branch, run through the kit once as a preview (1 repeat a side with the kit's warm-up, one node of 8x H200), reads 10,331.9
   against 1,468.6 tokens/s/GPU, 7.035x, with the kit's five checks passing; one launch a side has no noise margin and no kit verdict. The kit's
   judged block of the earlier head (3 repeats, base db5cca3f2) is 4.955x; the tip adds five default-on levers (prompt skip, W26, a checkpoint
-  plan priced on the real micro batch, rank balance, DeepEP buffer headroom 3.0) to that head.
+  plan priced on the real micro batch, rank balance, DeepEP buffer headroom 3.0) to that head. A second preview of the same code on another node reads 6.403x
+  (9,378.9 against 1,464.7): about 6.4x to 7.0x in two single-launch previews.
 base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f"
 run:
   command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4"
@@ -46,6 +47,11 @@ builds_on:
   - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward"
 writeup: "TODO: https address of the public writeup"
 artifacts:
+  - "competition/results/20261212-final-run-2/result.json"
+  - "competition/results/20261212-final-run-2/report.txt"
+  - "competition/results/20261212-final-run-2/status.json"
+  - "competition/results/20261212-final-run-2/machine.json"
+  - "competition/results/20261212-final-run-2/result.md"
   - "competition/results/20261210-final-run/result.json"
   - "competition/results/20261210-final-run/report.txt"
   - "competition/results/20261210-final-run/status.json"
@@ -74,7 +80,9 @@ notes: >-
   the hidden points 4096x1 to 4096x3 (competition/results/20261208-hidden-points/result.md, read on the parent of b70f5cb7, which differs from it by
   +25/-3 lines in two files). That block is the judged head 416166b4f only, without a checkpoint plan, a prompt skip, W26, rank balance or the buffer
   sizing; the tip of this branch carries them. The tip's own kit preview (competition/results/20261210-final-run/, run nemotron-smpo-final-run-nebius-20261210-195126, Nebius
-  8x H200, 39.9 min, $12.32, base 12fac07e1) is the result block above: 1 repeat a side, one node, no noise margin, no kit verdict.
+  8x H200, 39.9 min, $12.32, base 12fac07e1) is the result block above: 1 repeat a side, one node, no noise margin, no kit verdict. A second preview of the same code on another node
+  (competition/results/20261212-final-run-2/, 0.669 node hours, $27.95, same base 12fac07e1, kit unmodified) reads 9,378.9 against 1,464.7 tokens/s/GPU = 6.403x, five checks ok;
+  the head rate differs 9.2% between the two nodes (9,378.9 over 10,331.9), cause not isolated, and the manifest's result block stays the first read.
   Main row: nemotron-3.5-lightning-smpo-ep8 as a kit step row, the kit's own block (4.955x, 1 of 1 points, 3 repeats, seed 42, judged
   head 416166b4f). run.minutes is written from the launch walls of the pair run, not from a separate timed run: the first (cold) launch of an 8
   GPU job took 138.3 s wall (the first head launch of the pair run), a warm launch 107.5 s, the data phase
@@ -101,7 +109,7 @@ limitations: >-
   arm) has no GPU read of the fix. The row is labelled as the kit labels it (step-time).
   Rank balance keeps the 32 pairs of a step but moves pairs between ranks inside the step, after the kit recorder has digested the sampler's rows, so the kit's
   batch digests cannot see the move (on the judged head, which has no rank balance, each rank trains the digested rows), the loss weights make the objective equal up to summation order, and HALO_SMPO_RANK_BALANCE=0 is the
-  unbalanced arm. The first launch on a node reads 6,033.7 tokens/s/GPU against 7,257.0 warm (Triton kernels compile inside its steps); the kit's
+  unbalanced arm. Two single-launch previews on two nodes: 7.035x and 6.403x. The first launch on a node reads 6,033.7 tokens/s/GPU against 7,257.0 warm (Triton kernels compile inside its steps); the kit's
   discarded warm-up launch absorbs that. run.minutes is the wall of one measure launch (cold 138.3 s, warm 107.5 s) with the checkpoint on the node; a
   download from an empty cache is not in it, and the kit's run of base and head took 1,778.2 s for 8 launches. Default-on changes of the judged head
   that are not levers of this work (expandable segments at import, AdamWBF16's Hopper multi-tensor launch and deferred expert gradient divide, step_walk_memo)
