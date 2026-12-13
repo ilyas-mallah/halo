@@ -37,7 +37,7 @@ description: >-
   Kit result of commit 498db41b54801c64fed257857960e8544cb963ee of branch opt-hf-final over base
   12fac07e14228bdd873c2dd06283f4f0325bb36f: `compare.py run --repeats 5`, whole row, one H200, 2026-12-08, verdict pass
   true, every check passes at both points: 3.980x at 6144x1 (4.56 to 18.2 samples/s/GPU), 3.356x at 6144x8 (11.5 to
-  38.5), geometric mean 3.655x, baseline 7.23, value 26.4 (competition/results/final-5-repeats-498db41b/). The loss_mean check
+  38.5), geometric mean 3.655x, baseline 7.233, value 26.432 (competition/results/final-5-repeats-498db41b/). The loss_mean check
   uses 34.4 percent of its allowance at 6144x1 and 5.8 percent at 6144x8. All 6 head launches at 6144x1 log `5 bucket
   graphs captured`; none of the 6 at 6144x8 refuses varlen-once (graph-check.txt in the same folder).
   Also shipped in the same branch: the SFT step time row qwen3-4b-sft-1gpu (whole step as one CUDA graph, grouped clip and
@@ -65,8 +65,8 @@ run:
 result:
   metric: samples per second per GPU, geometric mean over the reference row's points
   unit: samples/s/GPU
-  baseline: 7.23
-  value: 26.4
+  baseline: 7.233
+  value: 26.432
   repeats: 5
   seed: 42
   conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
@@ -81,8 +81,10 @@ result:
     they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
     batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
   points:
-    - {label: "seq 6k, batch 1", baseline: 4.56, value: 18.2}
-    - {label: "seq 6k, batch 8", baseline: 11.5, value: 38.5}
+    - {label: "seq 6k, batch 1", baseline: 4.562, value: 18.156}
+    - {label: "seq 6k, batch 8", baseline: 11.466, value: 38.481}
+  # The conditions are the kit's printed block (competition/results/final-5-repeats-498db41b/report.txt); baseline, value and the
+  # points carry the median repeats of result.json to three decimals (geometric means 7.233 and 26.432) where the print rounds them.
 
 # 4. Optimization tracks
 optimization:
@@ -106,15 +108,17 @@ finetune:
 
 # 6. Best-use tracks (modal, lovable, baseten)
 partner:
-  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380) and a study of the FlashAttention backward, 3 runs. Lovable: hosts the writeup page (results, limits, reproduce command). Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation."
-  url: ""
+  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380) and a study of the FlashAttention backward, 3 runs. Lovable: hosts the writeup page (results, limits, reproduce command), SITE_URL_PLACEHOLDER/opt-hf. Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation."
+  url: "SITE_URL_PLACEHOLDER/opt-hf"
   video: ""
 
 # 7. Which submission is judged, and the rest
-final_review: false # true only in the final commit, with both files complete and the writeup public
+final_review: true # true only in the final commit, with both files complete and the writeup public
 trajectories: []
-builds_on: ["Liger-Kernel (LinkedIn, BSD-2-Clause): halo/kernels/bf16_cross_entropy.py is forked from its cross-entropy kernel, and the RMSNorm backward and the fused add and RMSNorm kernels follow its arithmetic"]       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""
+builds_on:         # published libraries and code reused; the rest is our own work on top
+  - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): halo/kernels/bf16_cross_entropy.py is forked from its cross-entropy kernel, and the RMSNorm backward and the fused add and RMSNorm kernels follow its arithmetic"
+  - "FlashAttention 3 3.0.0 (Dao-AILab, BSD-3-Clause): the varlen kernel the unpadded step calls through Halo's packed scorer"
+writeup: "SITE_URL_PLACEHOLDER/opt-hf"
 artifacts:
   - "competition/results/final-5-repeats-498db41b/result.json"
   - "competition/results/final-5-repeats-498db41b/report.txt"

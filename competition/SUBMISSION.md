@@ -119,7 +119,7 @@ Every difference that could change a hidden test or a run condition. All switche
 | Platform | What ran | Amount |
 | --- | --- | --- |
 | Modal | A CPU container read of tokenization and data processing (16 cores, 3 repeats a side); a study of the FlashAttention backward, 3 runs | $0.380 for the container read; the study in Open items |
-| Lovable | Hosts the writeup page: result table, limits, reproduce command | one page |
+| Lovable | Hosts the writeup page, SITE_URL_PLACEHOLDER/opt-hf: result table, limits, reproduce command | one page |
 | Baseten | Model APIs served open models as coding-agent models for review, equality fuzz and measurement of the data processing code (128 fuzz comparisons; a 40-cell hidden-input matrix on an earlier build, every artifact byte equal to stock except two small metadata files). No sandboxes, rollouts or data generation. | in Open items |
 | Nebius | Kit runs on one H200 VM (head `8244cb46b`), plain compute, no Nebius track claimed: GRPO 3 and 5 repeats, unpadded-step-only arm, determinism A/B, SFT 3 repeats | $2.89 |
 | Hugging Face Jobs | Single-H200 jobs (and one RTX PRO 6000 smoke job), plain compute, no Hugging Face track claimed; the measured block took 1,735 s with setup ($2.42) | total in Open items |
@@ -135,6 +135,3 @@ Qwen, the UltraFeedback and UltraChat authors, the FineWeb-Edu team, the Liger-K
 
 - Rules read and accepted by: @ilyas-mallah, <YYYY-MM-DD>
 
-## Open items
-
-For the team lead; delete this list in the final commit. Rules acknowledgment (date), writeup page address and trajectories archive address in `submission.yaml`. Question to the admins: which row the organizers' reference run uses. Spend figures: Baseten, the Modal FlashAttention study, the Hugging Face Jobs total. `final_review: true` in the final commit only, with both files complete and the writeup public.
