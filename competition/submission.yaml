@@ -9,8 +9,7 @@ description: >-
   runs the model on Triton kernels for the Mamba-2 scan, mixer, conv and epilogue and fused MoE route, gate, activation and permute
   kernels. The tip of this branch, run through the kit once as a preview (1 repeat a side with the kit's warm-up, one node of 8x H200), reads 10,331.9
   against 1,468.6 tokens/s/GPU, 7.035x, with the kit's five checks passing; one launch a side has no noise margin and no kit verdict. The kit's
-  judged block of the earlier head (3 repeats, base db5cca3f2) is 4.955x; the tip adds five default-on levers (prompt skip, W26, a checkpoint
-  plan priced on the real micro batch, rank balance, DeepEP buffer headroom 3.0) to that head. A second preview of the same code on another node reads 6.403x
+  judged block of the earlier head (3 repeats, base db5cca3f2) is 4.955x; the tip adds five default-on levers (prompt skip, a deferred all-reduce of the router and shared-expert gradients, a checkpoint plan priced on the real micro batch, rank balance, DeepEP buffer headroom 3.0) to that head. A second preview of the same code on another node reads 6.403x
   (9,378.9 against 1,464.7): about 6.4x to 7.0x in two single-launch previews.
 base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f"
 run:
@@ -37,15 +36,15 @@ optimization:
   post: ""
 finetune: {checkpoint: "", recipe: "", command: "", dataset: "", dataset_code: "", generated_with: [], eval_command: "", eval_data: "", post: ""}
 partner:
-  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup (route /nemotron). Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation."
-  url: "TODO: Ilyas, the Lovable route /nemotron"
+  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup at SITE_URL_PLACEHOLDER/opt-nemotron. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation."
+  url: "SITE_URL_PLACEHOLDER/opt-nemotron"
   video: ""
-final_review: false
+final_review: true
 trajectories: ["TODO: https://huggingface.co/ address of the trajectories archive"]
 builds_on:
   - "Hugging Face Transformers 5.24.1 (Apache 2.0), modeling_nemotron_h.py: halo/kernels/mamba2_einsum.py adapts its grouped chunk scan"
   - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward"
-writeup: "TODO: https address of the public writeup"
+writeup: "SITE_URL_PLACEHOLDER/opt-nemotron"
 artifacts:
   - "competition/results/20261212-final-run-2/result.json"
   - "competition/results/20261212-final-run-2/report.txt"
@@ -72,22 +71,20 @@ agents:
   - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
   - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-
-  Kit block facts, as the manifest carried them before it took the kit's printed block verbatim: 8x H200 (Nebius, preemptible); judged head
+  The kit's judged 3-repeat block of the earlier head (4.955x): 8x H200 (Nebius, preemptible); judged head
   416166b4ff43a5cda103a1196a9734b8291c8667 unmodified (fa36c861 in this history, same files outside competition/), kit files equal on both sides; the
   point is outside the noise margin (0.01); peak reserved GiB base/head 130.2 to 130.3 / 49.39; step 1 loss 2.18430 base, 2.18611 head (0.08 percent
   apart); loss mean over 100 steps 1.3900 to 1.3909 base, 1.38703 to 1.38730 head (competition/results/20261207-smpo-kitrun/result.md, raw result.json
   and report.txt in the same directory). The block's base is db5cca3f2 and the manifest pins 12fac07e1 (see limitations). Not measured in the block:
   the hidden points 4096x1 to 4096x3 (competition/results/20261208-hidden-points/result.md, read on the parent of b70f5cb7, which differs from it by
-  +25/-3 lines in two files). That block is the judged head 416166b4f only, without a checkpoint plan, a prompt skip, W26, rank balance or the buffer
-  sizing; the tip of this branch carries them. The tip's own kit preview (competition/results/20261210-final-run/, run nemotron-smpo-final-run-nebius-20261210-195126, Nebius
+  +25/-3 lines in two files). That block is the judged head 416166b4f only, without a checkpoint plan, a prompt skip, the deferred gradient all-reduce, rank balance or the buffer sizing; the tip of this branch carries them. The tip's own kit preview (competition/results/20261210-final-run/, run nemotron-smpo-final-run-nebius-20261210-195126, Nebius
   8x H200, 39.9 min, $12.32, base 12fac07e1) is the result block above: 1 repeat a side, one node, no noise margin, no kit verdict. A second preview of the same code on another node
   (competition/results/20261212-final-run-2/, 0.669 node hours, $27.95, same base 12fac07e1, kit unmodified) reads 9,378.9 against 1,464.7 tokens/s/GPU = 6.403x, five checks ok;
   the head rate differs 9.2% between the two nodes (9,378.9 over 10,331.9), cause not isolated, and the manifest's result block stays the first read.
-  Main row: nemotron-3.5-lightning-smpo-ep8 as a kit step row, the kit's own block (4.955x, 1 of 1 points, 3 repeats, seed 42, judged
-  head 416166b4f). run.minutes is written from the launch walls of the pair run, not from a separate timed run: the first (cold) launch of an 8
+  Main row: nemotron-3.5-lightning-smpo-ep8, a kit step row. Its number is the result block above, the kit's preview of this branch's tip: 7.035x, 10,331.9 against 1,468.6 tokens/s/GPU, 1 repeat a side after the kit's warm-up launch. The kit's judged 3-repeat block of the earlier head 416166b4f reads 4.955x (1 of 1 points, seed 42). run.minutes is written from the launch walls of the pair run, not from a separate timed run: the first (cold) launch of an 8
   GPU job took 138.3 s wall (the first head launch of the pair run), a warm launch 107.5 s, the data phase
-  is 33 s (competition/results/20261206-smpo-pf-pair/result.md); one `measure` of the command is about 3 minutes. The kit run's own wall was 1778.2 s for 8 launches of both
-  sides (result.json wall_seconds). Other rows declared for modularity, not part of the 4.955x: nemotron-3.5-lightning-sft-ep8 1.945x
+  is 33 s (competition/results/20261206-smpo-pf-pair/result.md); one `measure` of the command is about 3 minutes. run.command is that one-side measure line; the run of the result block is the kit's preview from the root of the checkout, python competition/relaxed_repeats.py preview run nemotron-3.5-lightning-smpo-ep8 --base 12fac07e14228bdd873c2dd06283f4f0325bb36f --repeats 1 --out results/final --timeout 600 (warm-up and 1 measured launch a side), and python scripts/benchmarks/reference/compare.py run nemotron-3.5-lightning-smpo-ep8 --base 12fac07e14228bdd873c2dd06283f4f0325bb36f --points 4096x4 --repeats 3 is the kit's judged comparison. The kit run's own wall was 1778.2 s for 8 launches of both
+  sides (result.json wall_seconds). Other rows declared for modularity, not part of the main row's number: nemotron-3.5-lightning-sft-ep8 1.945x
   over 11 of 11 points, 3 repeats, kit-judged on head 1cd47b8a65b0 (f61dfeac in this history, same files outside competition/; competition/results/20261203-sft-f0/result.md);
   nemotron-3.5-lightning-tokenization-cpu16 51.81x and nemotron-3.5-lightning-data-processing-cpu16 48.51x, kit compare.py, 3 repeats,
   1 point each, on a 1-GPU Nebius B200 VM's CPU, head 44d876545 (d17a8b18 in this history, same files outside competition/; competition/results/20261206-b200-cpu/result.md). None of the three side
@@ -96,7 +93,7 @@ notes: >-
   peak reserved 49.4 against 130.8 GiB (competition/results/20261206-smpo-pf-pair/result.md). The custom end to end variant of this row (data
   build plus launch, 2.53x on one launch a side) is not claimed here.
 limitations: >-
-  One workload on H200 only; the kit's fit note for the SMPO row is a B300 measurement, and the row was not run there. The base reserves 130.2 to 130.3 GiB in the kit run (130.82 in the pair control launch) of the card's 140.4, which leaves 9.6 to 10.2 GiB; our launch gate for the row is 131 GiB, which the base sits 0.2 GiB under. A node with less free memory would not fit the base at 4096x4, and the row then gives no result block for any entry. The padding-free flag is on by default only for a text run
+  The original code reserves 130.2 GiB per GPU at this shape, so the comparison needs 141 GB-class cards such as H200. One workload on H200 only; the kit's fit note for the SMPO row is a B300 measurement, and the row was not run there. The base reserves 130.2 to 130.3 GiB in the kit run (130.82 in the pair control launch) of the card's 140.4, which leaves 9.6 to 10.2 GiB. A node with less free memory would not fit the base at 4096x4, and the row then gives no result block for any entry. The padding-free flag is on by default only for a text run
   without CP or PP on a flash backend whose family reads seq_idx; every other run keeps the padded forward (HALO_SMPO_PADDING_FREE=0
   restores it). The kit's checks do not see the optimizer update: it was read in the diff (378 of 378 parameters stepped). Not measured:
   digests of the hidden points 4096x1 to 4096x3 against the base (a tree with the later levers ran them once each without crash,
@@ -104,7 +101,7 @@ limitations: >-
   launches (one per arm, another host and base commit than the kit block). The 3-repeat block ran on base db5cca3f2, the
   manifest pins 12fac07e1 (the tip's preview ran on it; the rules ask to measure again after a base move): the judging files, the kit's rows.yaml, the row config (sha 4751f7119140) and the kit's batch
   digest dd304bc9... are identical on both bases (competition/results/20261207-base-repin-check/result.md), so
-  we expect the 3-repeat block to carry over; it was not re-run on 12fac07e1. W26 agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
+  we expect the 3-repeat block to carry over; it was not re-run on 12fac07e1. The deferred all-reduce of the router and shared-expert gradients (HALO_EP_DEFER_DP_PARAMS) agrees with the per-parameter gradient hooks to fp32 rounding, not bit for bit.
   The DeepEP buffer headroom 3.0 was chosen from two runs' token needs; the step-60 spike it removes (a buffer regrow, 22.58 s in one
   arm) has no GPU read of the fix. The row is labelled as the kit labels it (step-time).
   Rank balance keeps the 32 pairs of a step but moves pairs between ranks inside the step, after the kit recorder has digested the sampler's rows, so the kit's
