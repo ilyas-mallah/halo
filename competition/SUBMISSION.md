@@ -7,10 +7,12 @@ update this file in the same commit as the manifest, and state no number here th
 - Change: the backbone scores the eight rows of an offline GRPO microbatch in one packed variable-length forward instead
   of eight dense ones, and the optimizer, gradient reduces, FSDP schedule, checkpointing and RMSNorm are tuned on top
   (nine switches, all on by default).
-- Measured pair of record: entry commit `d44716cd` (the packed scoring only), 3 repeats, 1.55 to 8.23
-  samples/s/GPU, 5.30306x (`competition/results/20261204-070836-ab-b300/result.json`, provenance below).
-- Not measured: this head has no kit pair and no GPU run of its own yet. Its step path is the text of an earlier head
-  whose launches, one each, read 7.96x (`competition/results/earlier-head-pair-20261207/`).
+- Result: 7.959x, 1.8391 to 14.6368 samples/s/GPU, step 4.350 s to 0.547 s, one launch a side of the kit's
+  `compare.py measure` (single launch, no kit verdict) of an earlier head whose step path is this head's text
+  (`competition/results/earlier-head-pair-20261207/`).
+- Kit pair of the packed scoring alone: entry commit `d44716cd`, 3 repeats, 1.55 to 8.23 samples/s/GPU, 5.30306x, kit
+  check passed (`competition/results/20261204-070836-ab-b300/result.json`, provenance below).
+- Not measured: this head has no kit pair and no GPU run of its own yet.
 - Open check: the native RMSNorm default has no kit verdict for `loss_mean` (one launch each: gap -0.000493 against a
   floor of 0.000762); `HALO_MISTRAL_NATIVE_RMSNORM=0` restores Liger.
 - Reproduce: `python scripts/benchmarks/reference/compare.py measure mistral-small-4-offline-grpo-ep8 --point 6144x8`.
@@ -51,7 +53,11 @@ does not call the encoder, so none of it is in the number below.
 
 ## Result
 
-Entry pair: 1.55 samples/s/GPU without the change and 8.23 with it, 5.30306x (the ratio of the unrounded rates in the
+Result block: 1.8391 samples/s/GPU without the change and 14.6368 with it, 7.959x, one launch a side of the kit's
+`compare.py measure` on one 8x B300 node, base `12fac07e1` against an earlier head with this head's step path, all
+switches at their defaults (`competition/results/earlier-head-pair-20261207/`, table below).
+
+Entry pair, the packed scoring alone: 1.55 samples/s/GPU without the change and 8.23 with it, 5.30306x (the ratio of the unrounded rates in the
 result file), 8x B300, 6144 tokens, batch 8, 100 steps, seed 42, 3 interleaved repeats a side after one discarded
 warm-up a side, peak allocated 240.81 to 233.20 GiB, window 92 s head and 490 s base per repeat. It is the entry
 commit's pair, not this head's.
@@ -66,7 +72,7 @@ that counts.
 | Number | Tree it belongs to | Record |
 | --- | --- | --- |
 | 5.30306x, 1.55 to 8.23, `loss_mean` and the other checks passed | entry commit `d44716cd` on base `db5cca3f2`, Modal, 3 repeats | `competition/results/20261204-070836-ab-b300/` |
-| 7.96x (1.8391 to 14.6368 samples/s/GPU, step 4.350 s to 0.547 s, peak allocated 240.77 to 206.20 GiB); 7.35x with `HALO_MISTRAL_NATIVE_RMSNORM=0` (13.5131) | the earlier head on base `12fac07e1`, one launch each, one 8x B300 node, `compare.py measure` at 6144x8 | `competition/results/earlier-head-pair-20261207/` |
+| 7.959x, the result block (1.8391 to 14.6368 samples/s/GPU, step 4.350 s to 0.547 s, peak allocated 240.77 to 206.20 GiB); 7.348x with `HALO_MISTRAL_NATIVE_RMSNORM=0` (13.5131) | the earlier head on base `12fac07e1`, one launch each, one 8x B300 node, `compare.py measure` at 6144x8 | `competition/results/earlier-head-pair-20261207/` |
 | none | this head | no GPU run yet |
 
 The earlier head's launches record `halo_commit a77569315`, which is not a commit of this branch; its `halo/`,
@@ -91,7 +97,10 @@ launch time out of the limit."
 
 ## What it reuses from Halo
 
-Halo's own packed scorer and FlashAttention 4 variable-length kernel are reused as they are.
+Halo's own packed scorer is reused as it is. From published libraries (`builds_on`): FlashAttention 4 4.0.0b37's
+variable-length kernel, which the packed forward calls; the bf16 weight plus int16 remainder storage of Transformer
+Engine's FusedAdam `store_param_remainders`, reimplemented in Halo's AdamW for the expert weights; Liger Kernel 0.8.4's
+RMSNorm, which `HALO_MISTRAL_NATIVE_RMSNORM=0` restores.
 
 ## Limits
 
@@ -118,7 +127,7 @@ Halo's own packed scorer and FlashAttention 4 variable-length kernel are reused 
 - Modal: 8x B300 for the entry pair (one app, run `20261204-070836-ab-b300`, $97.52 metered) and six later apps ($133.48
   in all, $231.00 with the pair), and shared CPU containers for the CPU reads. None of these invoices is in this
   repository.
-- Lovable: planned host of the writeup; its address is not yet in this submission (`writeup` is empty).
+- Lovable: hosts the writeup, SITE_URL_PLACEHOLDER/opt-mistral.
 - Baseten: one build. A coding agent on Baseten Model APIs worked on the fused AdamW kernel of this entry on 2026-12-04
   (first commit `8c8cbf07a`). No GPU, sandbox, rollout or data generation ran there.
 

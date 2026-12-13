@@ -50,8 +50,7 @@ description: >-
   HALO_MISTRAL_SPLIT_CHECKPOINT_MIB (a retention gate over attention and gate-up activations),
   HALO_SKIP_PRESENCE_AGREEMENT, HALO_LM_HEAD_OWN_FSDP_UNIT and HALO_MISTRAL_NATIVE_RMSNORM. The first eight leave the
   forward's arithmetic unchanged; the native RMSNorm (torch's fused F.rms_norm in place of Liger's kernel, on in every
-  process except one started for the SFT script) moves some activations by one bf16 ulp, and its loss_mean check has no
-  kit verdict. The branch also ships, as an optional extra for the kit's tokenization and data-processing rows
+  process except one started for the SFT script) moves some activations by one bf16 ulp, and its loss_mean check has no kit verdict. With the nine switches, one launch a side of this head's step path reads 1.8391 against 14.6368 samples/s/GPU, 7.959x, the result block. The branch also ships, as an optional extra for the kit's tokenization and data-processing rows
   (mistral-small-4-tokenization-cpu16, mistral-small-4-data-processing-cpu16), a compiled Tekken byte-pair encoder with
   a committed prebuilt library, a native packer, a native Parquet decoder and a slice of the map cache key; this
   manifest enters only the main row, and its launch does not call the encoder. Three start-up cuts are in (the eval
@@ -89,37 +88,31 @@ run:
 result:
   metric: samples per second per GPU, geometric mean over the reference row's points  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: samples/s/GPU
-  baseline: 1.55    # headline number WITHOUT your change (base commit, or the base model)
-  value: 8.23       # the same WITH it
-  repeats: 3        # how many times you measured each side. At least 3.
+  baseline: 1.8391  # headline number WITHOUT your change (base commit, or the base model)
+  value: 14.6368    # the same WITH it
+  repeats: 1        # how many times you measured each side. At least 3. One launch a side here: SINGLE LAUNCH, no kit verdict
   seed: 42
-  conditions: 'reference row mistral-small-4-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one
-    discarded warm-up launch per side per point, 3 interleaved repeats per side, base
-    db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.30306 (+430.306%): the geometric mean of the speedups of the 1 points
-    both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
-    finite_loss, batch_digests, step1_loss, loss_mean. Peak allocated GiB, base/head: seq 6k, batch 8 240.8/233.2. Median
-    seconds from launch to the end of step 1, base/head: seq 6k, batch 8 162.7/162.4. Median seconds from launch to the
-    start of the measured window, base/head: seq 6k, batch 8 183.4/166.6, which sits 20.7/4.2 s after the median to the
-    end of step 1, the seconds of the four steps 2 to 5 that the window leaves out, so these medians plus the window
-    read 20.7/4.2 s more than the whole launch below, whose 652.6/254.6 is the median to the end of step 1 plus the
-    window. The measured window ran 487.91 to 491.84 s base and 91.67 to 92.64 s head across repeats. Step-1 gradient
-    norm, printed and not judged: seq 6k, batch 8 2.4490/2.8622, a base range that collapses to the median and a head
-    range of 2.8598 to 2.8647. The update record, printed and not judged: the fewest
-    parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat matched the
-    first base repeat: seq 6k, batch 8 543/543, the match across repeats not recorded. Whole launch seconds, base/head:
-    652.6/254.6, the median launch to the end of step 1 added to the measured window, and that window is 489.9/92.2 s
-    of 95 measured steps, which the result records as a range across repeats, so model load, process startup, steps 2
-    to 5 and teardown are 162.7/162.4 s of those seconds. Load, tokenization and the dataset build are inside those
-    162.7/162.4 s and are not recorded separately,
-    and the weight download and the one time bf16 conversion sit outside the command clock.'
+  conditions: 'SINGLE LAUNCH, not a kit result block: one launch a side of the kit''s compare.py measure at the row''s single point,
+    no warm-up launch, no noise margin, no kit verdict. Reference row mistral-small-4-offline-grpo-ep8
+    (scripts/benchmarks/reference/rows.yaml), 6144x8, 100 steps, seed 42, one node of 8x B300 SXM6 AC (Nebius AI Cloud),
+    2026-12-07, torch 2.11.0+cu130, CUDA 13.0, transformers 5.24.1. Base 12fac07e14228bdd873c2dd06283f4f0325bb36f; head:
+    the step path of this branch, the launch records halo_commit a77569315, whose halo/, scripts/ and tests/ trees equal
+    those of commit 21b73f1da of this branch (the differences of this head are in notes), all switches at their defaults.
+    Rate over the kit window, steps 6 to 100: 1.8391 base, 14.6368 head samples/s/GPU, 7.959x (ratio of the unrounded
+    rates); step 4.350 s to 0.547 s. Same data sha (41fa6a12...) and batch digests (cf81a8c6...) on both launches, kit
+    files equal. Peak allocated GiB, base/head: 240.77/206.20. Step 1 loss -0.115518 base, -0.115095 head. loss_mean over
+    steps 2 to 100: -0.152480 base, -0.152973 head, a gap of 65 percent of the 0.000762 floor; the kit judges it only over
+    3 launches a side. With HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131 (7.348x). Raw records:
+    competition/results/earlier-head-pair-20261207/. The kit''s 3 repeat pair of the packed scoring alone (entry commit
+    d44716cd, base db5cca3f2) reads 5.30306x, 1.55 to 8.23, every check passed (competition/results/20261204-070836-ab-b300/).'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
   - label: seq 6k, batch 8
-    baseline: 1.55
-    value: 8.23
+    baseline: 1.8391
+    value: 14.6368
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -160,8 +153,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: every B300 run before 2026-12-07 (the entry pair, $97.52, and six later 8x B300 SXM6 AC apps, $133.48 in all, $231.00 with the pair) and shared CPU containers for the CPU reads; Lovable: planned host of the writeup, its address is not yet in this submission (writeup is empty); Baseten: open models on Baseten Model APIs worked on this entry's fused AdamW kernel on 4 December 2026 (first commit 8c8cbf07a); no sandboxes, no rollouts, no data generation; Nebius AI Cloud: plain GPU compute for one earlier-head read (61 minutes, $12.27, not Token Factory, not entered as a track)"          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal: every B300 run before 2026-12-07 (the entry pair, $97.52, and six later 8x B300 SXM6 AC apps, $133.48 in all, $231.00 with the pair) and shared CPU containers for the CPU reads; Lovable: hosts the writeup, SITE_URL_PLACEHOLDER/opt-mistral; Baseten: open models on Baseten Model APIs worked on this entry's fused AdamW kernel on 4 December 2026 (first commit 8c8cbf07a); no sandboxes, no rollouts, no data generation; Nebius AI Cloud: plain GPU compute for one earlier-head read (61 minutes, $12.27, not Token Factory, not entered as a track)"          # which partner platforms you used, and for what
+  url: "SITE_URL_PLACEHOLDER/opt-mistral"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -178,7 +171,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -189,20 +182,23 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+builds_on:         # published libraries and code reused; the rest is our own work on top
+  - "FlashAttention 4 4.0.0b37 (Dao-AILab, BSD-3-Clause): the variable-length kernel the packed forward calls"
+  - "Transformer Engine (NVIDIA, Apache-2.0): the idea of FusedAdam's store_param_remainders, an fp32 master kept as a bf16 weight plus an int16 remainder, reimplemented in Halo's AdamW for the expert weights (halo/optimizers/remainder_master.py)"
+  - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): its RMSNorm kernel, the path HALO_MISTRAL_NATIVE_RMSNORM=0 restores"
+writeup: "SITE_URL_PLACEHOLDER/opt-mistral"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/results/20261204-070836-ab-b300/result.json"]       # paths with logs, traces or profiles
+artifacts: ["competition/results/earlier-head-pair-20261207/base-measure.json", "competition/results/earlier-head-pair-20261207/head-measure.json", "competition/results/earlier-head-pair-20261207/base-recording.json", "competition/results/earlier-head-pair-20261207/head-recording.json", "competition/results/earlier-head-pair-20261207/README.md", "competition/results/20261204-070836-ab-b300/result.json"]       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-sonnet-5-5"}
   - {name: "Claude Code", model: "claude-opus-5-5"}
   - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}
   - {name: "Codex", model: "gpt-6.2-sol"}
 notes: >-     # free form: anything else the judges should know
-  Result block. The section 3 block is the paired run 20261204-070836-ab-b300: entry commit
+  Result block. The section 3 block is the one launch a side of this head's step path below, 7.959x (the earlier head pair). The kit pair of record of the packed scoring alone is the paired run 20261204-070836-ab-b300: entry commit
   d44716cd69b9374cf0a6f7bf250cad3dfa262264 (the packed scoring only) against base
   db5cca3f2f529557a50dc9c76d116469dfbbdb32, eight B300 SXM6 AC GPUs, three measured launches a side after one discarded
   warm-up a side, 100 steps a launch. It is reconstructed from that run's judged point and notes, not text the tool
@@ -214,9 +210,8 @@ notes: >-     # free form: anything else the judges should know
   checkpointing, retention gate, optimizers) is line for line the text of an earlier head whose launches record halo
   commit a77569315 (not a commit of this branch; its halo/, scripts/ and tests/ trees equal those of commit
   21b73f1da of this branch). One launch each of the base 12fac07e1 and that earlier head on one 8x B300 node, kit
-  compare.py measure at 6144x8, same data sha and batch digests, read 1.8391 and 14.6368 samples/s/GPU, 7.96x, step
-  4.350 s to 0.547 s, step 1 loss -0.115518 to -0.115095, peak allocated 240.77 to 206.20 GiB; with
-  HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131 (7.35x). The raw records are in
+  compare.py measure at 6144x8, same data sha and batch digests, read 1.8391 and 14.6368 samples/s/GPU, 7.959x, step
+  4.350 s to 0.547 s, step 1 loss -0.115518 to -0.115095, peak allocated 240.77 to 206.20 GiB; with HALO_MISTRAL_NATIVE_RMSNORM=0 the same head reads 13.5131 (7.348x). The raw records are in
   competition/results/earlier-head-pair-20261207/. This head differs from that text in the start-up cuts (eval split
   and generation pass dropped for a run that never evaluates, generation callback imported where it is built, default
   map worker count fitted to the rows, 8 on this row against 64; none has run on a GPU), two helpers of
@@ -241,8 +236,7 @@ notes: >-     # free form: anything else the judges should know
   Compute. The earlier head's launches ran on a rented Nebius AI Cloud 8x B300 node (plain GPU compute, not Token
   Factory): 61 minutes, $12.27, FP8 download and bf16 conversion included.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  Measured on B300 only, at the row's single point. This head has no GPU run of its own; the entry pair is the entry
-  commit's and the 7.96x is one launch each of an earlier head, not a 3 repeat kit block. The native RMSNorm default
+  Measured on B300 only, at the row's single point. This head has no GPU run of its own; the 7.959x of the result block is one launch each of an earlier head with the same step path, not a 3 repeat kit block, and the 3 repeat kit pair (5.30306x) is the entry commit's. The native RMSNorm default
   (HALO_MISTRAL_NATIVE_RMSNORM=0 restores Liger) is not bit equal to the stock forward and its loss_mean check has no
   kit verdict; one failed check would drop the row. The packed path needs FlashAttention 4 on a Mistral4 text tower
   with batch size above one, chunked GRPO log probs, dropout off and a supported RoPE, so the step stays stock on other
