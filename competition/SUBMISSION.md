@@ -84,7 +84,7 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - Modal: 8x H200 and 8x B300 apps for the SFT and offline GRPO paired runs and one offline GRPO smoke, 16 core containers for the CPU row reads.
 - Hugging Face Jobs: 8x H200 for the SFT lever pairs (placement, quack, FLCE, AdamW).
 - Baseten: Baseten Model APIs drove coding agents on two days; no GPU work ran there.
-- Lovable: the entry page.
+- Lovable: the entry page, SITE_URL_PLACEHOLDER/opt-gpt-oss.
 
 ## 8. What the row calls
 
