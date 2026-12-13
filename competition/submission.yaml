@@ -23,7 +23,7 @@ title: "Unpadded offline GRPO step, checkpoint relief and a length-bucketed step
 description: >-
   Main row: the kit row qwen3-4b-offline-grpo-1gpu (method grpo-offline, step time, 100 steps, points 6144x1 and 6144x8),
   one H200, samples/s/GPU. Five changes. The unpadded step (GR1) scores the batch's own tokens through the packed scorer,
-  one row per document, instead of the padded window (it refuses batch 1, sdpa, FA4, pipeline and context parallel).
+  one row per document, instead of the padded batch (it refuses batch 1, sdpa, FA4, pipeline and context parallel).
   Checkpoint relief (G2) re-reads free memory before every forward and recomputes only the layers whose activations the
   free memory minus a 20 GiB margin cannot hold. The GRPO step graph, for batch-1 rows, captures the whole step (forward,
   backward, clip) once per length bucket (256, 512, 768, 1024, 1536 tokens), pads each row to its bucket (same loss and
