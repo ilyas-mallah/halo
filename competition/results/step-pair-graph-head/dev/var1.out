@@ -1,0 +1,98 @@
+
+=============
+== PyTorch ==
+=============
+
+NVIDIA Release 26.03 (build 286725635)
+PyTorch Version 2.11.0a0+a6c236b
+Container image Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2014-2024 Facebook Inc.
+Copyright (c) 2011-2014 Idiap Research Institute (Ronan Collobert)
+Copyright (c) 2012-2014 Deepmind Technologies    (Koray Kavukcuoglu)
+Copyright (c) 2011-2012 NEC Laboratories America (Koray Kavukcuoglu)
+Copyright (c) 2011-2013 NYU                      (Clement Farabet)
+Copyright (c) 2006-2010 NEC Laboratories America (Ronan Collobert, Leon Bottou, Iain Melvin, Jason Weston)
+Copyright (c) 2006      Idiap Research Institute (Samy Bengio)
+Copyright (c) 2001-2004 Idiap Research Institute (Ronan Collobert, Samy Bengio, Johnny Mariethoz)
+Copyright (c) 2015      Google Inc.
+Copyright (c) 2015      Yangqing Jia
+Copyright (c) 2013-2016 The Caffe contributors
+All rights reserved.
+
+Various files include modifications (c) NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+
+GOVERNING TERMS: The software and materials are governed by the NVIDIA Software License Agreement
+(found at https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/)
+and the Product-Specific Terms for NVIDIA AI Products
+(found at https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/).
+
+NOTE: CUDA Forward Compatibility mode ENABLED.
+  Using CUDA 13.2 driver version 595.45.04 with kernel driver version 580.196.07.
+  See https://docs.nvidia.com/deploy/cuda-compatibility/ for details.
+
+NOTE: Mellanox network driver detected, but NVIDIA peer memory driver not
+      detected.  Multi-node communication performance may be reduced.
+
+== v0-base
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/12/2026 23:57:52 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.94, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.303}}
+== v1-no-epilogue
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/12/2026 23:58:22 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.77, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.303}}
+== v2-no-shared-read
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/12/2026 23:58:46 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.77, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.303}}
+== v3-no-minsave
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/12/2026 23:59:09 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.7, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.303}}
+== v4-no-block-residual
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/12/2026 23:59:33 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.83, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.309}}
+== v5-no-gate
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/12/2026 23:59:56 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.75, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.307}}
+== v6-no-conv-norm
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/13/2026 00:00:20 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.87, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.307}}
+== v7-no-swiglu
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/13/2026 00:00:44 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.74, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.307}}
+== v8-all-off
+[Rank 0]   PASS: hidden_states_bit_equal_to_eager
+12/13/2026 00:01:08 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: capture refused, RuntimeError: called a synchronizing CUDA operation.
+GRAPH_TEST_REASONS {"kit_call": "a row of another shape (1, 64, 128)", "host_read": "capture refused, RuntimeError: called a synchronizing CUDA operation"}
+--- metrics ---
+[Rank 0]   hidden_states_bit_equal_to_eager: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"the_kit_call_captures_once_with_the_dry_run_before": true, "three_rows_replay_with_one_capture": true, "hidden_states_bit_equal_to_eager": true, "gradients_bit_equal_to_eager": true, "gradients_within_1e-5_of_eager": true, "a_second_shape_drops_the_entry_and_runs_eager_for_good": true, "a_host_read_fails_the_dry_run_before_any_capture": true}, "metrics": {"eager_repeat_gradient_gap": 0.0, "eager_repeat_hidden_equal": 1.0, "first_row_s": 2.83, "graph_hidden_equal_rows": 3, "graph_gradient_gap_max": 0.0, "reserved_after_all_gib": 0.322}}

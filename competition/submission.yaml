@@ -68,15 +68,23 @@ description: >-
   an A/B, and a path the kernels do not hold falls back to the eager chain and says why once. The fused paths gate on
   CUDA and run upstream's eager chain on CPU.
 
-  Measured with the kit on one launch a side per point (the first launch, cold, so each ratio carries launch noise):
-  2.2324x geometric mean of the raw rate ratios over the nine points of the row, the measured head
-  (the submitted head is this head + one sm120
-  exception path commit + the 17 commit shared carve, and no pair was re-run on it because the step row never reaches the
-  changed encoder, see the notes)
-  over base db5cca3f2 (the notes below name the job and give the per point figures; a pair of the previous head read
-  2.2051x in another job, and the host bound points 1024x1 and 2048x1 moved by up to 9.5% between the two). For history,
-  an older head read 1.9666x over the same nine points. The result block of section 3 is that same pair, measured on an earlier head of this stack and not re-run on the submitted
-  tip: one launch a side per point, not a kit result block.
+  One more default, for the two points the host bounds: the backbone's forward and backward run as one CUDA graph at the
+  rows of at most 2,048 tokens whose 48 layer calls are all unchecked (1024x1 and 2048x1). The capture is kept only if
+  one replay equals the eager backbone in every bit (hidden states and every trainable gradient, on a random loss,
+  against an eager repeat as the floor) and a row it does not take runs the eager backbone as before. The forward's
+  inputs are certified once for it (halo/models/families/inkling2_graph.py, inkling2_backbone.py;
+  HALO_INKLING2_BACKBONE_GRAPH=0 keeps the eager backbone). The graph's pool holds 14 GiB more at 1024 tokens and 29 GiB
+  more at 2048 than the eager peak.
+
+  Measured with the kit, one job on one node (a rented cloud H200 with an Intel Xeon Platinum 8468 host CPU), base and head in
+  turn, one cold launch a side at each shape: 2.4669x geometric mean of the nine raw rate ratios of the row, SINGLE
+  LAUNCH (base and head on the same node; not a kit result block, which needs three repeats a side). The head measured is
+  commit d6477defc of this branch; the submitted tip adds one gate commit (the certified entry only for the relative flex
+  attention, which is the attention the measured launches ran) and files under competition/ (see the notes).
+  A confirmation of the tip itself, head only and a separate read (competition/results/step-pair-graph-head/tip-confirmation.md): the tip's code (0622c008a) on a second rented cloud H200 of the same host CPU model, one launch each at 1024x1 and 2048x1, graph captured at both, the loss series bit equal to both measured launches at both points (25 of 25 steps), 4,473.8 and 5,669.2 tokens/s/GPU against the measured launches' 4,441.7 and 4,452.1, and 5,615.7 and 5,630.2.
+  The host bound points depend on the host CPU: the base reads 1,117.2 tokens/s/GPU at 1024x1 on this node and 1,303.6 on
+  the node of an earlier read, which read 2.2324x for the earlier head of this stack (a separate pair, kept in
+  competition/results/step-pair-nine-points.md).
 
   The branch also carries the data rows: a compiled byte level encoder on the o200k grammar, a compiled packer and a
   direct artifact write (halo/data/pipeline/), with a native Parquet decode (halo/data/sources/) and the three
@@ -113,7 +121,7 @@ run:
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"
   gpus: 1           # the row's one GPU
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 1.5      # The slower side of one launch: 80.7 s from launch to end on the base at 4096x1 against 57.9 s on the head, model load and compile inside the wall, the cold first launches of the measured head's pair (launch wall times, n=1, not carried in this branch). Two repeats a side of this command read about 4.6 min (D), inside the 30 minute window. The one time 52.8 GB model download is outside those walls, so a run from an empty HF cache is longer.
+  minutes: 2.2      # The slower side of one launch: 127.4 s from launch to end on the base at 4096x1 against 97.2 s on the head, model load and compile inside the wall, the cold first launches of the measured pair (competition/results/step-pair-graph-head/arms.jsonl). Two repeats a side of this command read about 7.5 min (D, the two first launches' walls twice), inside the 30 minute window. The one time 52.8 GB model download is outside those walls, so a run from an empty HF cache is longer.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -125,24 +133,24 @@ run:
 result:
   metric: "tokens per second per GPU, geometric mean over the reference row's points"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "tokens/s/GPU"
-  baseline: 2496.53   # geometric mean over the nine points of the base's first launch rates (competition/results/step-pair-nine-points.md); one launch a side, not a kit result block
-  value: 5573.33      # the same for the head measured (an earlier head of this stack, not re-run on the submitted tip): 2.2324x
+  baseline: 2425.81   # geometric mean over the nine points of the base's first launch rates (competition/results/step-pair-graph-head.md); SINGLE LAUNCH, one launch a side, not a kit result block
+  value: 5984.14      # the same for the head measured (d6477defc): 2.4669x, one job on one node
   repeats: 1          # one launch a side per point; the kit's compare.py needs three repeats, so this is not its result block
   seed: 42          # the row's own seed and data_seed, fixed by scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml
-  conditions: "Measured on an earlier head of this stack (before the sm120 exception path commit and the shared encoder and data carve), not re-run on the submitted tip, and not a compare.py result block. Reference row inkling2-mini-sft-lora-1gpu, one H200, LoRA r16 on the text tower attention linears, EP1 on one GPU, reentrant gradient checkpointing, the row dataset HuggingFaceH4/ultrachat_200k split train_sft, seed 42, base commit db5cca3f2f529557a50dc9c76d116469dfbbdb32. One job ran the nine points on both sides, one launch a side per point (the first, cold, 25 steps), judged with the kit's own judge_point: every check the pair can feed passes, loss_mean is not computable at one launch. Rates are tokens/s/GPU."
+  conditions: "SINGLE LAUNCH, not a compare.py result block: one cold launch a side at each of the nine shapes, base and head on the same node of one job (a rented cloud H200, Intel Xeon Platinum 8468 host CPU, 16 vCPU), base first at each point, 25 steps. The head is commit d6477defc; the submitted tip adds one gate commit and competition/ files. Reference row inkling2-mini-sft-lora-1gpu, one H200, LoRA r16 on the text tower attention linears, EP1 on one GPU, reentrant gradient checkpointing, the row dataset HuggingFaceH4/ultrachat_200k split train_sft, seed 42, base commit db5cca3f2f529557a50dc9c76d116469dfbbdb32. Judged with the kit's own judge_point: every check one launch can feed passes at all nine points, loss_mean is not computable at one launch. The host bound points 1024x1 and 2048x1 depend on the host CPU. Rates are tokens/s/GPU."
   # Every point you measured, slowdowns included, and every point your category requires. The row counts twelve labels
   # that resolve to nine shapes (the two 32768 labels are not jointly fit: the base runs out of memory there); the nine
   # are measured here.
   points:
-    - {label: "1024x1", baseline: 1303.60, value: 2404.58}
-    - {label: "2048x1", baseline: 2357.41, value: 4852.41}
-    - {label: "4096x1", baseline: 2688.65, value: 6737.06}
-    - {label: "8192x1", baseline: 2750.48, value: 6670.59}
-    - {label: "16384x1", baseline: 2611.18, value: 6080.41}
-    - {label: "1024x16", baseline: 2709.22, value: 6112.61}
-    - {label: "2048x8", baseline: 2864.55, value: 5811.63}
-    - {label: "4096x5", baseline: 2901.99, value: 6945.13}
-    - {label: "8192x2", baseline: 2818.90, value: 6595.74}
+    - {label: "1024x1", baseline: 1117.23, value: 4441.74}
+    - {label: "2048x1", baseline: 2179.79, value: 5615.69}
+    - {label: "4096x1", baseline: 2669.25, value: 6340.00}
+    - {label: "8192x1", baseline: 2735.12, value: 6668.50}
+    - {label: "16384x1", baseline: 2602.84, value: 6081.25}
+    - {label: "1024x16", baseline: 2700.04, value: 6115.27}
+    - {label: "2048x8", baseline: 2858.12, value: 5795.51}
+    - {label: "4096x5", baseline: 2897.01, value: 6575.47}
+    - {label: "8192x2", baseline: 2811.51, value: 6584.38}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -218,23 +226,39 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # no kit result.json exists for this entry: the nine point pair is carried as competition/results/step-pair-nine-points.md
+artifacts: []       # no kit result.json exists for this entry: the nine point pair is carried as competition/results/step-pair-graph-head.md
 agents: [{name: "Claude Code", model: "claude-sonnet-5-5"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral"}, {name: "Codex", model: "gpt-6.2-sol"}]
 notes: >-
   Labels: M measured, D derived from measured values by arithmetic or a counting command, E estimate or code reading; an M or D figure that names no file under competition/results/ is a reading of job output this branch does not carry. Main row (the reference run clock: the e2e gain is one full run, the kit's 100k FineWeb-Edu sample of about 90M tokens
   prepared and trained once, launch out unless touched): the kit step row, so the gain is at most the step ratio,
-  2.2324x (M, competition/results/step-pair-nine-points.md); the one whole command read, on an earlier head, is the extra row below (1.847x, n=1). Extra measured row, not the main
+  2.4669x (SINGLE LAUNCH, competition/results/step-pair-graph-head.md); the one whole command read, on an earlier head, is the extra row below (1.847x, n=1). Extra measured row, not the main
   row: a custom whole command on the CPU-row head (data build and 100 steps at 16384x1 after a discarded 7 step
   launch, one job on one H200, n=1): printed e2e_wall_s base 737.919 s, head 399.430 s = 1.847x,
   cold without the discard 755.138 s and 436.935 s = 1.728x, whole process 1.609x;
   not re-run on the final head.
-  Section 3 carries the nine point pair of an earlier head of this stack (one launch a side per point, the geometric mean of
-  the first launch rates, not re-run on the submitted tip); it is not a compare.py result block, which needs three repeats a side.
-  The nine point pair is one launch a side per point (the first launch, cold, not discarded) on the measured head over base db5cca3f2f529557a50dc9c76d116469dfbbdb32, made with the kit's own
-  judge_point on one H200 in a nine point pair, 34 of 34 steps ok, 25 steps a launch
-  (competition/results/step-pair-nine-points.md).
+  Section 3 carries the nine point pair of d6477defc: one job on one node, one cold launch a side at each shape (the first,
+  not discarded), base then head, 25 steps a launch, judged with the kit's own judge_point (step 1 loss, loss band, batch
+  digests, data, order, finite loss; loss_mean needs three launches and is left out), all nine points pass
+  (competition/results/step-pair-graph-head.md). It is not a compare.py result block, which needs three repeats a side.
 
-  That pair: 2.2324x geometric mean of the raw rate ratios over the nine points; at one launch a side the kit rule reads
+  That pair: 2.4669x geometric mean of the nine raw rate ratios (SINGLE LAUNCH); geometric mean of the rates 2,425.81 base,
+  5,984.14 head. Per point, base then head in tokens/s/GPU, ratio (D): 1024x1 1,117.2 to 4,441.7 (3.9757x); 2048x1 2,179.8
+  to 5,615.7 (2.5762x); 4096x1 2,669.3 to 6,340.0 (2.3752x); 8192x1 2,735.1 to 6,668.5 (2.4381x); 16384x1 2,602.8 to 6,081.3
+  (2.3364x); 1024x16 2,700.0 to 6,115.3 (2.2649x); 2048x8 2,858.1 to 5,795.5 (2.0277x); 4096x5 2,897.0 to 6,575.5 (2.2697x);
+  8192x2 2,811.5 to 6,584.4 (2.3419x). Peak reserved memory, base then head: 54.14 to 79.41 GiB at 1024x1, 58.91 to 108.23
+  at 2048x1, 68.54 to 108.58 at 4096x1, 87.71 to 121.46 at 8192x1, 125.97 to 118.80 at 16384x1, 126.05 to 119.30 at 1024x16,
+  125.97 to 119.36 at 2048x8, 137.77 to 108.62 at 4096x5, 125.97 to 118.65 at 8192x2; no OOM. The head's graph captured at
+  the two points of at most 2,048 tokens, 48 of 48 calls unchecked there. Kit margins, thinnest: step1_loss +0.581 percent
+  at 1024x1 of a 1.0 percent half band, loss_band +3.610 percent at 1024x1 step 4 of 5 percent, single launch loss mean gaps
+  -0.0385 to +0.0508 percent (against a 0.5 percent floor, not judged at one launch). The two host bound points have second
+  launches in the same job: 1024x1 1,114.0 to 4,452.1 (3.9963x) and 2048x1 2,164.4 to 5,630.2 (2.6013x); the nine point geometric
+  mean with both read from them is 2.4709x (D). The base reads 1,117.2 at 1024x1 on this node and read 1,303.6 on the node of the
+  earlier pair, and the rates of the host bound points follow the host CPU. In an on and off pair of the graph on one node
+  the losses over 25 steps are identical and the rates 2,045.8 and 4,434.3 at 1024x1 and 3,996.9 and 5,636.1 at 2048x1 (one launch each,
+  competition/results/step-pair-graph-head/dev/). Cost of the node time of this pair and its arms, 2.84 h, about $18.39, and of the tip confirmation 0.64 h, about $4.16 (D, at $6.48 an hour).
+
+  The earlier pair, a separate read of the earlier head of this stack (before the graph) on another host (a Hugging Face Jobs H200),
+  kept in competition/results/step-pair-nine-points.md: 2.2324x geometric mean of the raw rate ratios over the nine points; at one launch a side the kit rule reads
   the same. Per point, ratio head over base: 1024x1 1.8446, 2048x1 2.0584, 4096x1 2.5057, 8192x1 2.4252, 16384x1 2.3286,
   1024x16 2.2562, 2048x8 2.0288, 4096x5 2.3932, 8192x2 2.3398. Rates in tokens/s/GPU, base then head (D, from the judged
   output): 1024x1 1,303.6 to 2,404.6; 2048x1 2,357.4 to 4,852.4; 4096x1 2,688.6 to 6,737.1; 8192x1 2,750.5 to 6,670.6;
@@ -262,13 +286,17 @@ notes: >-
   raw. The 32768x1 point is not counted: the base runs out of memory there; on the earlier head it read 5,212.1 tokens/s
   at 90.18 GiB reserved (one H200 job), not re-read on the final head.
 
-  The submitted head, in commits: the measured head + one exception path commit (the sm120 head) + the 17 commits of the
-  shared stack carve (the native encoder and data core replacing the encoder and data code of the CPU-row head). The nine point
-  pair measured the measured head. Counted over db5cca3f2: the tip of this branch +10,724 -293 (net +10,431), 65 text files, all
-  in halo/, halo/data +5,684 -99 (five C sources and one header, 1,913 lines) and the rest +5,040 -194 (D, git diff --numstat db5cca3f2
-  <submitted tip> -- halo scripts); the encoder and data lines are the declared side rows and are counted apart
-  from the step row's lines; the carve adds +1,793 -1 over the sm120 head's +8,931 -292.
-  The measured head, in commits: the head before the LoRA epilogue + the exact LoRA epilogue; that head = a plan head
+  The submitted head, in commits: the earlier head + one exception path commit (the sm120 head) + the 17 commits of the
+  shared stack carve (the native encoder and data core replacing the encoder and data code of the CPU-row head) + the
+  five commits of the backbone graph (the certified entry, the graph, the bit check of its replay, the wait for the checkpoint
+  plan, the cap at 2,048 tokens) + one gate commit + files under competition/. The nine point pair measured d6477defc, the
+  fifth graph commit; the gate commit (halo/models/families/inkling2_backbone.py, one condition, and its test) is the only
+  change of the code tree after it, and the later commits touch competition/ only. Counted over db5cca3f2: the tip of this branch
+  +11,093 -293 (net +10,800), 72 text files, all in halo/, halo/data +5,684 -99 (five C sources and one header, 1,913 lines) and the
+  rest +5,409 -194 (D, git diff --numstat db5cca3f2 <submitted tip> -- halo scripts); the encoder and data lines are the declared side
+  rows and are counted apart from the step row's lines; the carve adds +1,793 -1 over the sm120 head's +8,931 -292, and the graph
+  adds +371 -2 (D).
+  The earlier measured head, in commits: the head before the LoRA epilogue + the exact LoRA epilogue; that head = a plan head
   + two plan commits (cost ordered keep set, plan line prints each call's bytes); the plan head = the CPU-row head
   + 7 commits + 12 commits: counted
   lines +8,927 -292 over db5cca3f2 in halo/ (halo/data +3,890 -98, the rest +5,037 -194), tests apart (D, git diff
@@ -307,14 +335,14 @@ notes: >-
   Memory and the card. The kit's row text (rows.yaml) says the row fits an H200 capped at 94 GiB. Nothing in the kit
   enforces a cap, the base itself reserves 137.75 to 137.79 GiB of the 140.4 GiB card at 4096x5 (7 of 7 launches fit), and the final head peaks at most 121.46 GiB in the pair
   and the head before the epilogue 123.21 GiB over the 20 hidden shapes (2048x4; 1024x8 reads 123.20; one H200 job, all 20 complete 25 steps;
-  not re-probed on the measured head). The head is over 94 GiB at 7 of 9 points and the base
+  not re-probed on the measured head). The head is over 94 GiB at 8 of 9 points of the graph pair and the base
   at 5 of 9. Whether the judges' card is the same is an open question to the organizers.
 
-  The submitted code is the tip of the entry's branch: the submitted head plus two test-only commits, rebuilt with the
-  credit trailers stripped, which moves every sha; the tree equals the one of the submitted head plus those test lines. The
-  commits on top of it add this manifest and the files under competition/, and reword comments of a few code files and two doc pages.
-  Every step time number in these notes was measured on the measured head (or on the earlier heads named). No pair was
-  re-run on the submitted head, and the reason is the code, not a measurement of the step: the
+  The submitted code is the tip of the entry's branch: the previous tip of this entry (the sm120 and carve head with its
+  test-only and documentation commits) + the five commits of the backbone graph + the gate commit; the commits on top add this manifest
+  and the files under competition/ only.
+  Every step time number in these notes was measured on the head it names: the nine point pair on d6477defc, the per lever figures on the earlier heads named. The tip was read head only at the two graph points (see above); no other pair was
+  re-run on the submitted head, and the reason for the carve and the sm120 commit is the code, not a measurement of the step: the
   carve touches halo/data, its tests and the prebuilt libraries only (base_commit unchanged, kit files unchanged against
   the later kit base commit), the one model file in the tip is the sm120 exception path commit whose resolved tiles equal the measured head's at 1,350
   grid points, the step row reads canonical chat rows and never calls the changed encoder (the bake CLI is not imported in a
@@ -349,11 +377,14 @@ notes: >-
   the nine step points, the whole-run walls, the two CPU rows and the two memory rows,
   each with the file under competition/results/ that carries it or a note that the job output is not carried in this branch.
 limitations: >-     # free form: where it does not help, what it costs, what you did not test
-  Section 3 is the nine point pair of an earlier head of this stack, not re-run on the submitted tip and not a compare.py result block, and every figure in the notes comes from one launch a side on the measured head (an earlier head of the submitted stack) or from a pair on an
+  Section 3 is the nine point pair of d6477defc, one launch a side per point (SINGLE LAUNCH), not a compare.py result block.
+  The submitted tip differs from d6477defc by one gate commit (the certified entry takes only the forwards that run the
+  relative flex attention; the measured launches ran it, so the measured path is unchanged by code reading, E) and by files
+  under competition/. A confirmation of the tip, head only (competition/results/step-pair-graph-head/tip-confirmation.md), read the graph captured at both graph points with the loss series bit equal to the measured launches and rates +0.7 and +0.9 percent over the first measured launches (one launch each, a separate read). The per lever figures of the notes come from one launch a side on the heads they name, or from a pair on an
   earlier head. The final pair has n=1 per side, cold first launches, 25 steps and no repeat for the nine points; a single
   launch carries 2 to 3 percent noise at the GPU bound points (an identical 48 of 48 plan read +2.92 and +1.77 percent in
-  two arms at 4096x5) and more at the host bound points: 1024x1 read 2.0193x in the pair of the previous head and
-  1.8446x in the measured head's pair, 2048x1 read 1.9234x and 2.0584x (9.5 and 7.0 percent apart, D), the two geomeans (2.2051x and
+  two arms at 4096x5) and more at the host bound points: 1024x1 read 2.0193x, 1.8446x and now 3.9757x in three pairs (the last
+  with the graph, on a node whose host CPU is faster: the base reads 1,117.2 there against 1,303.6 on the node of the pair before), 2048x1 read 1.9234x, 2.0584x and 2.5762x, the first two geomeans (2.2051x and
   2.2324x) are 1.2 percent apart, and with 1024x1 and 2048x1 read from their second launches in the pair's job the nine
   point geomean is 2.2348x (D). loss_mean is
   judged by the kit at three launches a side and cannot be judged at one; P(pass) at n=3 is at least 0.99 on the observed
@@ -362,7 +393,7 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   the base in the last bits; the fused SwiGLU and gate kernels are bit identical to the base on the GPU kernels (28 of 28
   tensors) and so is the LoRA epilogue (0 differing elements in y, dx, dA, dB). The loss gaps measured are listed in the
   notes (step1_loss thinnest +0.581 percent at 1024x1 of a 1.0 percent half band, loss_band largest +3.610 percent at
-  1024x1 step 4 of 5 percent, loss_mean -0.0487 to +0.0508 percent against the 0.5 percent floor). The gain of the plan defaults, the cost
+  1024x1 step 4 of 5 percent, loss_mean -0.0487 to +0.0508 percent against the 0.5 percent floor). The graph engages only at rows of at most 2,048 tokens with all 48 calls unchecked (1024x1 and 2048x1 of the nine points); it holds 14 GiB (1024 tokens) and 29 GiB (2048 tokens) of pool beyond the eager peak, a capture costs about 6 to 7 s of the launch, a capture that fails its bit check falls back to the eager backbone with the reason logged once, and the host bound points it serves depend on the host CPU. The gain of the plan defaults, the cost
   ordered keep set and the fusion kernels is partly the plan, which keeps more calls unchecked (24 against 20 at
   8192x1 in the fusion read), so their single launch reads do not add up; the keep set at 16384x1 (+0.4 percent) is
   inside launch noise, and the LoRA epilogue (+0.33 to +1.99 percent in three arms, n=1, controls up to 1.4 percent apart; -11.4 ms of 241.0 ms in a microbench) is a small lever. The fused tanh in the gate lerp (B2) and the bias backward fusion (C) are not shipped (they move bits; the gated builds are unread on the GPU), nor is the finer checkpoint cut (no gain over the measured head in the restore read). The far
@@ -378,7 +409,7 @@ limitations: >-     # free form: where it does not help, what it costs, what you
   plan trades memory for recompute: the head peaks at most 121.46 GiB over the nine points (8192x1) and the head before the
   epilogue 123.21 GiB over the 20 hidden shapes (2048x4; 1024x8 reads 123.20; not re-probed on the measured head) of a 140.4 GiB card, the plan budgets 0.90 of the card's total memory
   (DENSE_BUDGET_FRACTION in halo/models/gradient_checkpointing_plan.py), so a smaller card gets fewer unchecked calls and
-  a smaller gain; the head is over 94 GiB at 7 of 9 points. The four-query message residual reads run eagerly; the three
+  a smaller gain; the head is over 94 GiB at 8 of 9 points. The four-query message residual reads run eagerly; the three
   query reads use the block residual kernel and the one-query read the one-program-per-token kernel, on by default
   (halo/models/families/inkling2.py). The whole step graph and the backbone CUDA graph are dropped (the second read never
   engaged on the kit rows; a third design is built and unread) and the banded window kernel

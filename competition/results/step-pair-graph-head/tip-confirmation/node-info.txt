@@ -1,0 +1,2 @@
+Cloud instance gpu-h200-sxm.1gpu-16vcpu-200gb, 1x NVIDIA H200, driver 580.196.07, host CPU Intel(R) Xeon(R) Platinum 8468 (the same model as the node of the nine point pair), image halo:hopper-1.3.0, 2026-12-13.
+Tree: the tip 0622c008a of the branch (git archive, no competition/ directory), kit measure per point, 25 steps, graph env 1, one launch per point, head only (no base side).

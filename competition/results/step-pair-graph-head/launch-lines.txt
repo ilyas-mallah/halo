@@ -1,0 +1,44 @@
+## base-1024x1
+## base-1024x16
+## base-1024x1r2
+## base-16384x1
+## base-2048x1
+## base-2048x1r2
+## base-2048x8
+## base-4096x1
+## base-4096x5
+## base-8192x1
+## base-8192x2
+## head-1024x1
+inst a 124.78 GiB budget (fully checkpointed: peak 50.89 GiB, reserved 51.01 GiB, 1024 tokens a micro-batch, one call's activations 0.207 to 0.412 GiB: [0.207, 0.211, 0.211, 0.211, 0.211, 0.245, 0.229, 0.22, 0.22, 0.22, 0.22, 0.245, 0.233, 0.22, 0.22, 0.22, 0.22, 0.245, 0.37, 0.361, 0.361, 0.361, 0.361, 0.412, 0.374, 0.361, 0.361, 0.361, 0.361, 0.412, 0.37, 0.361, 0.361, 0.361, 0.361, 0.412, 0.374, 0.361, 0.361, 0.361, 0.361, 0.412, 0.229, 0.211, 0.211, 0.211, 0.211, 0.245]).
+12/13/2026 00:58:12 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph captured for (1, 1024, 2304) in 6.2 s; reserved 50.35 -> 79.41 GiB.
+## head-1024x16
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:26:48 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (16, 1024) tokens; a layer call is checkpointed.
+123.16 GiB budget (fully checkpointed: peak 63.39 GiB, reserved 64.38 GiB, 16384 tokens a micro-batch, one call's activations 3.496 to 7.643 GiB: [3.496, 3.566, 3.566, 3.566, 3.566, 4.969, 3.848, 3.707, 3.707, 3.707, 3.707, 4.969, 3.918, 3.708, 3.708, 3.708, 3.708, 4.97, 6.099, 5.958, 5.958, 5.958, 5.958, 7.642, 6.17, 5.959, 5.959, 5.959, 5.959, 7.643, 6.099, 5.958, 5.958, 5.958, 5.958, 7.642, 6.17, 5.959, 5.959, 5.959, 5.959, 7.643, 3.848, 3.567, 3.567, 3.567, 3.567, 4.97]).
+## head-1024x1r2
+inst a 124.78 GiB budget (fully checkpointed: peak 50.89 GiB, reserved 51.01 GiB, 1024 tokens a micro-batch, one call's activations 0.207 to 0.412 GiB: [0.207, 0.211, 0.211, 0.211, 0.211, 0.245, 0.229, 0.22, 0.22, 0.22, 0.22, 0.245, 0.233, 0.22, 0.22, 0.22, 0.22, 0.245, 0.37, 0.361, 0.361, 0.361, 0.361, 0.412, 0.374, 0.361, 0.361, 0.361, 0.361, 0.412, 0.37, 0.361, 0.361, 0.361, 0.361, 0.412, 0.374, 0.361, 0.361, 0.361, 0.361, 0.412, 0.229, 0.211, 0.211, 0.211, 0.211, 0.245]).
+12/13/2026 01:45:11 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph captured for (1, 1024, 2304) in 6.0 s; reserved 50.34 -> 79.40 GiB.
+## head-16384x1
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:03:48 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (1, 16384) tokens; a layer call is checkpointed.
+3.20 GiB budget (fully checkpointed: peak 62.64 GiB, reserved 63.60 GiB, 16384 tokens a micro-batch, one call's activations 3.292 to 6.821 GiB: [3.292, 3.363, 3.363, 3.363, 3.363, 4.147, 3.645, 3.504, 3.504, 3.504, 3.504, 4.147, 3.715, 3.505, 3.505, 3.505, 3.505, 4.148, 5.896, 5.755, 5.755, 5.755, 5.755, 6.82, 5.966, 5.756, 5.756, 5.756, 5.756, 6.821, 5.896, 5.755, 5.755, 5.755, 5.755, 6.82, 5.966, 5.756, 5.756, 5.756, 5.756, 6.821, 3.645, 3.364, 3.364, 3.364, 3.364, 4.148]).
+## head-2048x1
+st a 124.60 GiB budget (fully checkpointed: peak 51.65 GiB, reserved 51.86 GiB, 2048 tokens a micro-batch, one call's activations 0.413 to 0.822 GiB: [0.413, 0.421, 0.421, 0.421, 0.421, 0.488, 0.457, 0.439, 0.439, 0.439, 0.439, 0.488, 0.465, 0.439, 0.439, 0.439, 0.439, 0.488, 0.738, 0.72, 0.72, 0.72, 0.72, 0.822, 0.747, 0.721, 0.721, 0.721, 0.721, 0.822, 0.738, 0.72, 0.72, 0.72, 0.72, 0.822, 0.747, 0.721, 0.721, 0.721, 0.721, 0.822, 0.457, 0.422, 0.422, 0.422, 0.422, 0.488]).
+12/13/2026 01:12:21 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph captured for (1, 2048, 2304) in 6.7 s; reserved 50.38 -> 108.23 GiB.
+## head-2048x1r2
+st a 124.55 GiB budget (fully checkpointed: peak 51.65 GiB, reserved 51.88 GiB, 2048 tokens a micro-batch, one call's activations 0.413 to 0.822 GiB: [0.413, 0.421, 0.421, 0.421, 0.421, 0.488, 0.457, 0.439, 0.439, 0.439, 0.439, 0.488, 0.465, 0.439, 0.439, 0.439, 0.439, 0.488, 0.738, 0.72, 0.72, 0.72, 0.72, 0.822, 0.747, 0.721, 0.721, 0.721, 0.721, 0.822, 0.738, 0.72, 0.72, 0.72, 0.72, 0.822, 0.747, 0.721, 0.721, 0.721, 0.721, 0.822, 0.457, 0.422, 0.422, 0.422, 0.422, 0.488]).
+12/13/2026 01:47:30 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph captured for (1, 2048, 2304) in 6.6 s; reserved 50.38 -> 108.21 GiB.
+## head-2048x8
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:21:07 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (8, 2048) tokens; a layer call is checkpointed.
+123.12 GiB budget (fully checkpointed: peak 63.39 GiB, reserved 64.40 GiB, 16384 tokens a micro-batch, one call's activations 3.496 to 7.643 GiB: [3.496, 3.566, 3.566, 3.566, 3.566, 4.969, 3.848, 3.707, 3.707, 3.707, 3.707, 4.969, 3.918, 3.708, 3.708, 3.708, 3.708, 4.97, 6.099, 5.958, 5.958, 5.958, 5.958, 7.642, 6.17, 5.959, 5.959, 5.959, 5.959, 7.643, 6.099, 5.958, 5.958, 5.958, 5.958, 7.642, 6.17, 5.959, 5.959, 5.959, 5.959, 7.643, 3.848, 3.567, 3.567, 3.567, 3.567, 4.97]).
+## head-4096x1
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:08:31 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (1, 4096) tokens; a layer call is checkpointed.
+ted against a 124.42 GiB budget (fully checkpointed: peak 53.25 GiB, reserved 53.54 GiB, 4096 tokens a micro-batch, one call's activations 0.824 to 1.706 GiB: [0.824, 0.842, 0.842, 0.842, 0.842, 1.038, 0.912, 0.877, 0.877, 0.877, 0.877, 1.038, 0.93, 0.877, 0.877, 0.877, 0.877, 1.038, 1.475, 1.44, 1.44, 1.44, 1.44, 1.706, 1.493, 1.44, 1.44, 1.44, 1.44, 1.706, 1.475, 1.44, 1.44, 1.44, 1.44, 1.706, 1.493, 1.44, 1.44, 1.44, 1.44, 1.706, 0.912, 0.842, 0.842, 0.842, 0.842, 1.038]).
+## head-4096x5
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:32:46 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (1, 4096) tokens; a layer call is checkpointed.
+ted against a 124.39 GiB budget (fully checkpointed: peak 53.26 GiB, reserved 53.56 GiB, 4096 tokens a micro-batch, one call's activations 0.824 to 1.706 GiB: [0.824, 0.842, 0.842, 0.842, 0.842, 1.038, 0.912, 0.877, 0.877, 0.877, 0.877, 1.038, 0.93, 0.877, 0.877, 0.877, 0.877, 1.038, 1.475, 1.44, 1.44, 1.44, 1.44, 1.706, 1.493, 1.44, 1.44, 1.44, 1.44, 1.706, 1.475, 1.44, 1.44, 1.44, 1.44, 1.706, 1.493, 1.44, 1.44, 1.44, 1.44, 1.706, 0.912, 0.842, 0.842, 0.842, 0.842, 1.038]).
+## head-8192x1
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:16:30 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (1, 8192) tokens; a layer call is checkpointed.
+.89 GiB budget (fully checkpointed: peak 56.38 GiB, reserved 56.92 GiB, 8192 tokens a micro-batch, one call's activations 1.647 to 3.411 GiB: [1.647, 1.682, 1.682, 1.682, 1.682, 2.074, 1.823, 1.753, 1.753, 1.753, 1.753, 2.074, 1.858, 1.753, 1.753, 1.753, 1.753, 2.075, 2.948, 2.878, 2.878, 2.878, 2.878, 3.411, 2.984, 2.878, 2.878, 2.878, 2.878, 3.411, 2.948, 2.878, 2.878, 2.878, 2.878, 3.411, 2.984, 2.878, 2.878, 2.878, 2.878, 3.411, 1.823, 1.683, 1.683, 1.683, 1.683, 2.075]).
+## head-8192x2
+0%|          | 0/25 [00:00<?, ?it/s]12/13/2026 01:38:15 - INFO - halo.models.families.inkling2_graph - Inkling 2 backbone graph is off: (1, 8192) tokens; a layer call is checkpointed.
+.95 GiB budget (fully checkpointed: peak 56.39 GiB, reserved 56.91 GiB, 8192 tokens a micro-batch, one call's activations 1.647 to 3.411 GiB: [1.647, 1.682, 1.682, 1.682, 1.682, 2.074, 1.823, 1.753, 1.753, 1.753, 1.753, 2.074, 1.858, 1.753, 1.753, 1.753, 1.753, 2.075, 2.948, 2.878, 2.878, 2.878, 2.878, 3.411, 2.984, 2.878, 2.878, 2.878, 2.878, 3.411, 2.948, 2.878, 2.878, 2.878, 2.878, 3.411, 2.984, 2.878, 2.878, 2.878, 2.878, 3.411, 1.823, 1.683, 1.683, 1.683, 1.683, 2.075]).

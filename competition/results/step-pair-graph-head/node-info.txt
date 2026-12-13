@@ -1,0 +1,11 @@
+CPU(s):                               16
+Model name:                           Intel(R) Xeon(R) Platinum 8468
+Thread(s) per core:                   2
+Core(s) per socket:                   8
+Socket(s):                            1
+L3 cache:                             105 MiB (1 instance)
+NVIDIA H200, 143771 MiB, 580.196.07, 1980 MHz
+Mem:             196           4         131           0          62         191
+6.11.0-1016-nvidia
+Docker version 29.10.0, build fdd4b8e
+instance: gpu-h200-sxm.1gpu-16vcpu-200gb, image halo:hopper-1.3.0 (digest in the manifest notes), kit measure per launch, 25 steps

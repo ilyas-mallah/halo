@@ -1,5 +1,7 @@
 # Nine point step pair of the measured head
 
+Earlier head (`f0bdf172`) on a Hugging Face Jobs H200 node, 2026-12-07. The headline read of this branch is `step-pair-graph-head.md`; this file is the earlier read of the same row and is kept as such.
+
 The measured head (the final stack plus the cost ordered keep set plus the
 exact LoRA epilogue) against base db5cca3f2f529557a50dc9c76d116469dfbbdb32, row `inkling2-mini-sft-lora-1gpu`, one H200, one job
 (about $3.75, 34 of 34 steps ok, 25 steps a launch). Judged with the kit's own `judge_point`, first

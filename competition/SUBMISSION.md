@@ -32,6 +32,11 @@ layer as eager fp32 chains, FlexAttention once per row and a checkpoint plan tha
   sized to the call; the exact LoRA epilogue (−11.4 ms of 241.0 ms in a microbench, 0 differing elements); the cost
   ordered keep set (small). Microbench deltas are M, in a step E.
 - Also in the diff, default on, with no step reading of their own: the four-query message read's pass-invariant norm computed once per loop pass (`halo/models/families/inkling2_message_read.py`, `HALO_INKLING2_SHARED_MESSAGE_READ=0` keeps the eager read); grouped matmul operands saved only where their gradient is wanted (`halo/kernels/grouped_mm.py`, `HALO_GROUPED_MM_MIN_SAVE=0` restores both); the checkpoint's generator stash turned off for Mini's text tower when nothing in it draws random numbers (`halo/models/gradient_checkpointing.py`). The code's own docstrings state the first two bit identical to the eager gradients; no GPU comparison is carried here.
+- Backbone CUDA graph for the host bound rows (`halo/models/families/inkling2_graph.py`, `inkling2_backbone.py`): the backbone's
+  forward and backward replay as one graph at rows of at most 2,048 tokens with all 48 layer calls unchecked (1024x1 and
+  2048x1). The capture is kept only if one replay equals the eager backbone in every bit (hidden states and every trainable
+  gradient, on a random loss, against an eager repeat); otherwise the eager backbone runs. `HALO_INKLING2_BACKBONE_GRAPH=0` turns it off.
+  On and off on one node: 2,045.8 to 4,434.3 tokens/s at 1024x1 and 3,996.9 to 5,636.1 at 2048x1, losses identical over 25 steps (M, one launch each; `competition/results/step-pair-graph-head/dev/`).
 - Data rows (declared side rows): the shared encoder and data core as 17 commits (`halo/data/`), prebuilt libraries
   committed, text bakes only (Limits, writeup 2.4). That core is the team's own shared work, carried once here (we
   claim the Inkling rows, the o200k class table and our data-row levers); the head calls FlashAttention 3, Liger
@@ -39,39 +44,37 @@ layer as eager fp32 chains, FlexAttention once per row and a checkpoint plan tha
 
 ## Result
 Main row under the reference run clock: the e2e gain is one full run of the kit's 100k
-FineWeb-Edu sample, launch out, so at most the step ratio, 2.2324x (M, below). The one whole command read, on an earlier head, is an extra row below (1.847x, n=1). Measured (M,
-`competition/results/step-pair-nine-points.md`): the 9-point step pair of the measured head over base `db5cca3f2`, one launch a side (the first, cold), judged with the
-kit's `judge_point`, one job on one H200: geomean of the raw ratios **2.2324x**, every kit check the pair can
-feed passes at all nine points, no OOM. Head over base, one launch:
+FineWeb-Edu sample, launch out, so at most the step ratio, **2.4669x SINGLE LAUNCH** (below). The one whole command read, on an earlier head, is an extra row below (1.847x, n=1).
+`competition/results/step-pair-graph-head.md`: the geometric mean of nine ratios measured in one job on one node, one cold launch a side at each shape, base and head on the same node (a rented cloud H200,
+Intel Xeon Platinum 8468 host CPU), over base `db5cca3f2`, judged with the kit's `judge_point` (loss_mean left out at one launch): every check one launch can feed passes at all nine
+points, no OOM. The result block is this pair, not a kit result block (the kit needs three repeats a side). Head over base, one launch:
 
 | 1024x1 | 2048x1 | 4096x1 | 8192x1 | 16384x1 | 1024x16 | 2048x8 | 4096x5 | 8192x2 | geomean |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1.8446x | 2.0584x | 2.5057x | 2.4252x | 2.3286x | 2.2562x | 2.0288x | 2.3932x | 2.3398x | 2.2324x |
+| 3.9757x | 2.5762x | 2.3752x | 2.4381x | 2.3364x | 2.2649x | 2.0277x | 2.2697x | 2.3419x | 2.4669x |
 
-Thinnest kit margins: `step1_loss` +0.581 percent at 1024x1 of ±1; `loss_band` +3.610 percent at 1024x1 step 4 of ±5;
-`loss_mean` (3 launches a side, not computable at one) reads −0.0487% to +0.0508% against the 0.5% floor, P(pass) at n=3
-at least 0.99 (D, a Gaussian model of the launch means). The submitted head is this head + one
-sm120 exception path commit + the shared carve; no pair was re-run on it (Limits). `result` in the manifest is this pair, measured on an earlier head of this stack and not re-run on the submitted tip: one launch a side per point, not a kit result block (the kit needs three repeats a side).
+Thinnest kit margins: `step1_loss` +0.581 percent at 1024x1 of ±1; `loss_band` +3.610 percent at 1024x1 step 4 of ±5; single launch loss mean gaps −0.0385% to +0.0508% (floor 0.5%, not judged at one launch).
+Two points are host bound (1024x1 and 2048x1) and depend on the host CPU: the base reads 1,117.2 tokens/s/GPU at 1024x1 on this node and read 1,303.6 on the node of the earlier read below.
+Measured head: commit `d6477defc`. The submitted tip differs from it by one gate commit (the certified entry takes only the forwards that run the relative flex attention, which the measured launches ran) and by files under `competition/`. A head-only confirmation of the tip (`competition/results/step-pair-graph-head/tip-confirmation.md`, a separate read, not the result): the graph captured at 1024x1 and 2048x1 with the loss series bit equal to the measured launches, rates +0.7 and +0.9 percent over the first measured launches (one launch each).
+Separate read, earlier head of this stack (before the graph), another host (Hugging Face Jobs H200): 2.2324x SINGLE LAUNCH (`competition/results/step-pair-nine-points.md`).
 
 ## How to reproduce
 ```bash
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-One H200. A launch took 80.7 s on the base and 57.9 s on the head at 4096x1 (cold first launch, n=1);
-over the nine points a whole run of 1.4724x (D, geomean of the launch wall times; the wall times are not carried in this branch). `run.minutes` carries that wall: 1.5
-minutes for one launch, about 4.6 for two repeats a side (D), inside the 30 minute window. Submitted code: the tip of
-the entry's branch; the pair ran on the measured head, an earlier head of the same stack.
-This command measures one point, 4096x1 (2.5057x in the pair); the 2.2324x is the geometric mean over the nine points, each read with its own `--point`.
+One H200. A launch took 127.4 s on the base and 97.2 s on the head at 4096x1 (cold first launch, n=1, `competition/results/step-pair-graph-head/arms.jsonl`); `run.minutes` carries that wall: 2.2
+minutes for one launch, about 7.5 for two repeats a side (D), inside the 30 minute window. Submitted code: the tip of
+the entry's branch; the pair ran on `d6477defc`, which the tip differs from by the gate commit named above.
+This command measures one point, 4096x1 (2.3752x in the pair); the 2.4669x is the geometric mean over the nine points, each read with its own `--point`.
 
 ## Limits and open items
 - Labels: M measured, D derived from measured values by arithmetic or a counting command, E estimate or code reading. An M or D figure that names no file under `competition/results/` is a reading of job output that this branch does not carry.
 
 - n=1 per side, cold first launches, 25 steps, not a kit result block. One launch carries 2 to 3 percent noise at GPU bound
-  points and up to 9.5 percent at the host bound
-  points: 1024x1 read 2.0193x then 1.8446x, 2048x1 1.9234x then 2.0584x in the previous pair and this one; the
-  geomeans (2.2051x, 2.2324x) are 1.2 percent apart; from second launches at those two points 2.2348x (D). Plan, keep
-  set and fusion gains overlap and do not add (writeup 2.2).
+  points and more at the host bound ones: in the same job the second launches read 3.9963x at 1024x1 and 2.6013x at 2048x1 (nine point geomean 2.4709x, D).
+  The earlier pair read 1.8446x and 2.0584x there on another host. Plan, keep set and fusion gains overlap and do not add (writeup 2.2).
+- The graph engages at rows of at most 2,048 tokens with all 48 calls unchecked only (two of the nine points); its pool holds 14 GiB (1024 tokens) and 29 GiB (2048 tokens) beyond the eager peak.
 - Not bit identical to the base: the far attention file, the aligned loss head, the slot tile and FlashAttention 3's
   atomic backward are ulp class (E, no GPU bit comparison of their own); the fused SwiGLU, gate kernels and the LoRA
   epilogue are bit identical on the GPU.
@@ -81,9 +84,9 @@ This command measures one point, 4096x1 (2.5057x in the pair); the 2.2324x is th
   SM100 the plan budget is larger. On SM120 (96 GB) the
   fix is in the submitted head; a smoke on one RTX PRO 6000 Blackwell (a Hugging Face job) ran 25 steps of the 1024x1
   launch (1,361.9 tokens/s, peak 64.93 GiB; M, one launch, output not carried here), no base side.
-- Memory: the head peaks at most 121.46 GiB over the nine points of a 140.4 GiB card (the base 137.73 GiB; the 20 further shapes of the previous head peak at 123.21 GiB, 2048x4); over 94 GiB
-  at 7 of 9 points (base 5 of 9), and the row text says an H200 capped at 94 GiB (open question to the organizers).
-- Submitted head against the measured one: the carve touches
+- Memory: the head peaks at most 121.46 GiB over the nine points of a 140.4 GiB card (the base 137.77 GiB; the 20 further shapes of the previous head peak at 123.21 GiB, 2048x4); over 94 GiB
+  at 8 of 9 points (base 5 of 9), and the row text says an H200 capped at 94 GiB (open question to the organizers).
+- Submitted head against the measured one: the tip adds the gate commit and `competition/` files to `d6477defc` (E for the step; M for the pair). The earlier head's carve touches
   `halo/data`, its tests and docs and the prebuilt libraries only (E for the step, M for the reads). Where the encoder runs, ids equal
   stock (digests 845dd38663fc and c7415b4f7c9a, 20,000 kit rows plus 38 handmade strings, 0 id mismatches). The
   libraries need glibc 2.34; the judge image has 2.39, else the CPU rows build in the launch (step row unaffected).
@@ -100,19 +103,21 @@ This command measures one point, 4096x1 (2.5057x in the pair); the 2.2324x is th
 ## Extra measured rows
 Evidence the judges may rerun a sample of, none of it the manifest's result block; the encoder
 and data lines are declared side rows of this entry. Per point rates and kit checks:
-`competition/results/step-pair-nine-points.md`.
+`competition/results/step-pair-graph-head.md`.
 
 | Row | Reading (label, host) | Source |
 | --- | --- | --- |
-| Step pairs of earlier heads: the head before the LoRA epilogue (a nine point pair on one H200); an older head (a nine point pair on one H200) | 2.2051x raw (M, n=1); 1.9666x raw, 1.9741x kit rule (M) | the two jobs' judged output (not carried in this branch) |
+| Step pair of the earlier head of this stack (before the graph), a Hugging Face Jobs H200 node | 2.2324x (SINGLE LAUNCH) | `competition/results/step-pair-nine-points.md` |
+| Step pairs of older heads: the head before the LoRA epilogue; an older head (nine point pairs on one H200) | 2.2051x raw (M, n=1); 1.9666x raw, 1.9741x kit rule (M) | the two jobs' judged output (not carried in this branch) |
 | Custom whole command, 16384x1, 100 steps, the CPU-row head (an earlier head, before the shared encoder and data carve), one job on one H200 | 1.847x (M, n=1) | the job's printed output (not carried in this branch) |
 | Tokenization and data processing, the CPU-row head over `db5cca3f2`, Modal 16 core container, 3 repeats a side, kit checks pass | 7.05x and 7.37x (M; margins 29.0% and 4.8%) | `competition/results/cpu-rows-timing.md` section 1 |
 | Same rows on the submitted head, kit `run` through a thin driver script, 16 pinned cores of a dual socket server with SMT siblings, 3 repeats after 2 warm-ups, host load 15 to 46, a later kit base commit (the cached `db5cca3f2` tree failed its export check), PASS | 37.79x and 30.72x (M, loaded server, not the judges' node, in a host Python environment with tokenizers 0.23.3 and datasets 5.2.0 against the image's 0.23.1 and 5.0.1; the old head 19.06x and 28.75x; the carve 2.0x and 2.1x the old head's rate, no per row switch). The host moves the figure: a container pass and a pinned die read differently | `competition/results/cpu-rows-timing.md` section 2 |
 | Memory: `--point 2048x10`; the 20 hidden shapes before the LoRA epilogue (not re-run on the measured head) | 104.23 GiB reserved of 140.40 GiB (M); all 20 complete 25 steps, worst 123.2 GiB at 1024x8 (M) | the jobs' own output (not carried in this branch) |
 
 ## Platforms used
-- **Hugging Face Jobs (H200):** every step time measurement, OOM probe and ablation, costs in writeup
-  section 7 (the measured head's pair about $3.75, the previous pair about $4.08). One job on `rtx-pro-6000`
+- **Rented cloud GPU instances (H200, not a best-use track):** the nine point pair of the graph head, the graph's on and off arms and the second launches, one interactive instance of 2.31 h, one earlier attempt of 0.53 h and the tip confirmation of 0.64 h, $22.55 (D, at $6.48 an hour; `competition/results/step-pair-graph-head/`).
+- **Hugging Face Jobs (H200):** the earlier step time measurements, OOM probes and ablations, costs in writeup
+  section 7 (the earlier head's pair about $3.75, the previous pair about $4.08). One job on `rtx-pro-6000`
   (about $0.18, pinned `halo:hopper-1.3.0` image), ran the sm120 smoke named under Limits.
 - **Modal:** the two CPU rows on a 16 core CPU container, the closest to the judges' CPUs
   ($0.359): 7.05x and 7.37x on the CPU-row head; no container pass was run on the submitted head.
