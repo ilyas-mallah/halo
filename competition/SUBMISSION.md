@@ -98,7 +98,7 @@ This command measures one point, 4096x1 (2.3752x in the pair); the 2.4669x is th
   held off during the load and the heap frozen after it (HALO_TOK_GC_FREEZE=0 pauses without freezing), and a saved
   tokenizer config without an `added_tokens_decoder` gets an empty map, which skips the legacy re-read of `tokenizer.json`
   (ids unchanged, no switch).
-- Open: no per lever split of the final pair; no container pass of the CPU rows on the submitted head; the Lovable URL. The manifest's result block is the step row's and carries no CPU row figure.
+- Open: no per lever split of the final pair; no container pass of the CPU rows on the submitted head. The manifest's result block is the step row's and carries no CPU row figure.
 
 ## Extra measured rows
 Evidence the judges may rerun a sample of, none of it the manifest's result block; the encoder
@@ -121,8 +121,7 @@ and data lines are declared side rows of this entry. Per point rates and kit che
   (about $0.18, pinned `halo:hopper-1.3.0` image), ran the sm120 smoke named under Limits.
 - **Modal:** the two CPU rows on a 16 core CPU container, the closest to the judges' CPUs
   ($0.359): 7.05x and 7.37x on the CPU-row head; no container pass was run on the submitted head.
-- **Lovable:** hosts this writeup (route /inkling), the charts and the end to end command
-  (the custom command row above). TODO: URL once the Lovable project exists.
+- **Lovable:** hosts this writeup at SITE_URL_PLACEHOLDER/opt-inkling, the charts and the end to end command (the custom command row above).
 - **Baseten:** an Inkling builder on `bt2-deepseek-v4-pro` measured the L2 clip lever at 1.1246x at 4096x1 and the
   head-ce build 1.115x at 4096x1 ($1.67; operator figures, no file carried here); the log does not split these builds between Baseten agents and Codex. Halo was the trainer; no sandbox, rollout or data generation.
 - **Compute, not a best-use track: Nebius AI Cloud.** Three stages on 1x preemptible H200 nodes, 1.69 GPU hours, $1.40 (operator figures, no file carried here);
