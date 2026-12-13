@@ -22,6 +22,10 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 MAX_GRAPH_TOKENS = 4096
+# The checkpoint plan reads the first step's memory and sets the unchecked calls from the second, so the first forwards
+# find every call checkpointed. That refusal alone is not final until this many forwards have run.
+_PLAN_PENDING = "a layer call is checkpointed"
+PLAN_WAIT_FORWARDS = 3
 # ``HALO_INKLING2_GRAPH_VERIFY=0`` skips the bit check of a capture, for a device read that measures the gap instead.
 _VERIFY = env_flag("HALO_INKLING2_GRAPH_VERIFY", True)
 MAX_REASON_CHARS = 300
@@ -51,7 +55,7 @@ def refusal(model: nn.Module, inputs: torch.Tensor, kwargs: dict) -> str | None:
             (get_global_world_size() != 1, "more than one rank"),
             (
                 unchecked < calls and any(m.gradient_checkpointing for m in model.layers),
-                "a layer call is checkpointed",
+                _PLAN_PENDING,
             ),
             (any(p.grad is not None for p in model.parameters()), "a gradient is waiting in the parameters"),
             (any(getattr(m, "balancing_biases", None) is not None for m in model.modules()), "a balancing bias is on"),
@@ -98,6 +102,7 @@ class BackboneGraph:
         self.graphed: Callable[[torch.Tensor], torch.Tensor] | None = None
         self.trainable: list[nn.Parameter] = []
         self.off: str | None = None
+        self.waited = 0
 
     def run(self, model: nn.Module, call: Callable, inputs: torch.Tensor, kwargs: dict) -> torch.Tensor | None:
         """The backbone's hidden states for ``inputs``, replayed or, on the first row, captured; None where the
@@ -110,6 +115,9 @@ class BackboneGraph:
         key = (tuple(inputs.shape), inputs.dtype, inputs.requires_grad, flags)
         if self.graphed is None:
             self.off = refusal(model, inputs, kwargs)
+            if self.off == _PLAN_PENDING and self.waited < PLAN_WAIT_FORWARDS:
+                self.off, self.waited = None, self.waited + 1
+                return None
             if self.off is None:
                 self._capture(model, call, inputs, key)
         elif key != self.key:

@@ -143,15 +143,26 @@ def test_the_first_training_row_is_dry_run_then_captured_and_the_next_replays(cu
     assert entry.off is None
 
 
-def test_a_refusal_is_final_and_an_eval_forward_changes_nothing(cuda):
+def test_a_checkpointed_call_waits_for_the_plan_then_the_refusal_is_final(cuda):
     text, entry = _backbone_with(0), graph.BackboneGraph()
     call, runs = _call_of(text)
     text.eval()
     assert entry.run(text, call, _embeds(), {}) is None and entry.off is None
     text.train()
+    for _ in range(graph.PLAN_WAIT_FORWARDS):
+        assert entry.run(text, call, _embeds(), {}) is None and entry.off is None
     assert entry.run(text, call, _embeds(), {}) is None and "checkpointed" in entry.off
     apply_call_policy(text, CALLS, CALLS)
     assert entry.run(text, call, _embeds(), {}) is None and not _captures(cuda) and not runs
+
+
+def test_a_plan_set_after_the_first_forward_takes_the_graph_on_the_next(cuda):
+    text, entry = _backbone_with(0), graph.BackboneGraph()
+    call, _ = _call_of(text)
+    assert entry.run(text, call, _embeds(), TRAINER_KWARGS) is None and entry.off is None
+    apply_call_policy(text, CALLS, CALLS)
+    assert entry.run(text, call, _embeds(), TRAINER_KWARGS) is not None and entry.off is None
+    assert _captures(cuda)
 
 
 def test_a_row_of_another_shape_or_a_gradient_drops_the_entry_and_its_pool_for_good(cuda):
