@@ -12,6 +12,7 @@ import torch
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.models.attention.inkling2_far_attention import ONE_DOCUMENT_ATTR
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families import inkling2_graph as graph
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -36,7 +37,8 @@ def certify_inputs(model, input_ids, attention_mask, position_ids, cache, inputs
     is certified by construction)."""
     reference = input_ids if inputs_embeds is None else inputs_embeds
     if (
-        torch.compiler.is_compiling()
+        model.config._attn_implementation != INKLING2_RELATIVE_FLEX  # the eager and stock paths read the masks
+        or torch.compiler.is_compiling()
         or cache is not None
         or kwargs.get("past_key_values") is not None
         or isinstance(attention_mask, dict)

@@ -109,11 +109,17 @@ def test_a_cache_or_a_use_cache_forward_is_left_alone():
     assert certify_inputs(model.model, ids, None, None, None, None, False, {"past_key_values": object()}) is None
 
 
+def test_an_eager_forward_is_not_certified_because_it_reads_the_masks():
+    model = _model()
+    model.config._attn_implementation = "eager"
+    assert certify_inputs(model.model, _ids(model, 1, LENGTH), None, None, None, None, False, {}) is None
+
+
 def test_a_certified_row_is_not_read_by_the_far_test_or_the_taps(host_reads):
     positions = torch.arange(LENGTH).unsqueeze(0)
-    assert (
-        certify_inputs(_model().model, _ids(_model(), 1, LENGTH), None, positions, None, None, False, {}) is positions
-    )
+    model = _model()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    assert certify_inputs(model.model, _ids(model, 1, LENGTH), None, positions, None, None, False, {}) is positions
     assert far._is_one_document(positions)
     assert family.crossing_taps(positions, 4) == ()
     assert len(host_reads) == 1  # the certificate's own read
