@@ -122,7 +122,7 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: 'Modal: the SFT readings (the head''s pairs on 8x H200) and the shared stack''s tokenization and data-processing container read (16 cores) ran as Modal apps; the CPU rows of the result block were read on one CPU die of a single machine. Lovable: the writeup site. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) read two Gemma 4 CPU rows on an earlier form of the encoder (data processing 2.175x, tokenization 2.183x, core only; the head''s rows are reported in the result block) as a coding agent fleet and priced the H200 route as a no go; no sandboxes, no rollouts, no data generation.'
-  url: ""           # where to look at what you built, for example a demo
+  url: "SITE_URL_PLACEHOLDER/opt-gemma"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -139,7 +139,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -151,7 +151,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: ["vipshop/ffpa-attn (pinned 8439aeb3479aad4999789391617f3688f0411406): the FFPA attention kernel the SFT row fetches and builds; the dispatch, the GQA handling and the short-row floor are ours"]       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # the address goes here once the Lovable project exists. Address of your writeup on your
+writeup: "SITE_URL_PLACEHOLDER/opt-gemma"         # address of your writeup on your
                     # HuggingFace Space or on Lovable, open to anyone without signing in. Required with
                     # final_review: true. Keep it online until results are out. Cover: what you did and why,
                     # method, results, how to reproduce, third-party materials, your team lead
