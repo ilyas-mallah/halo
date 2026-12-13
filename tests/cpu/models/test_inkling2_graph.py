@@ -298,3 +298,7 @@ class TestReplayDiffers:
 
         found = graph.replay_differs(self.module, off_by_ulp, self.inputs, self.parameters)
         assert "the hidden states" in found
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -13,6 +13,7 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.models.attention.inkling2_far_attention import ONE_DOCUMENT_ATTR
 from halo.models.families import inkling2_graph as graph
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 _FORWARD_PARAMETERS = (
@@ -114,4 +115,4 @@ def certified_forward(upstream):
 def patch_text_model(text_model: type) -> None:
     if not getattr(text_model.forward, "_certifies_inputs", False):
         verify_upstream_parameters(text_model.forward, _FORWARD_PARAMETERS, "certified_forward")
-        text_model.forward = certified_forward(text_model.forward)
+        patch_layer_forward(text_model, certified_forward(text_model.forward))

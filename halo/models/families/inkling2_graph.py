@@ -21,13 +21,13 @@ from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
-MAX_GRAPH_TOKENS = 4096
+# The graph's pool holds the whole backbone's activations beside the allocator's own (+14 GiB at 1,024 tokens and +29 GiB
+# at 2,048 on an H200), so the graph is for the rows whose step the host bounds, not for the ones the card does.
+MAX_GRAPH_TOKENS = 2048
 # The checkpoint plan reads the first step's memory and sets the unchecked calls from the second, so the first forwards
 # find every call checkpointed. That refusal alone is not final until this many forwards have run.
 _PLAN_PENDING = "a layer call is checkpointed"
 PLAN_WAIT_FORWARDS = 3
-# ``HALO_INKLING2_GRAPH_VERIFY=0`` skips the bit check of a capture, for a device read that measures the gap instead.
-_VERIFY = env_flag("HALO_INKLING2_GRAPH_VERIFY", True)
 MAX_REASON_CHARS = 300
 _GRAPH_ATTR = "_inkling2_backbone_graph"
 # The trainer's loss flags, which the trainer hands the backbone through ``**kwargs`` and no layer reads.
@@ -148,7 +148,7 @@ class BackboneGraph:
                 self.graphed = torch.cuda.make_graphed_callables(
                     _Backbone(model, call), (_static(inputs),), num_warmup_iters=1, allow_unused_input=True
                 )
-                differing = replay_differs(call, self.graphed, inputs, self.trainable) if _VERIFY else ""
+                differing = replay_differs(call, self.graphed, inputs, self.trainable)
                 if differing:
                     raise RuntimeError(f"a replay differs from the eager backbone in {differing}")
             self.key = key
