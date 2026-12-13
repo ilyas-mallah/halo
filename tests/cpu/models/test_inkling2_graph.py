@@ -132,13 +132,13 @@ def test_the_first_training_row_is_dry_run_then_captured_and_the_next_replays(cu
     for _ in range(2):
         assert entry.run(text, call, _embeds(), TRAINER_KWARGS) is not None
     # The dry run (a first pass, a second with sync errors on, then the mode back), one capture of one warm-up, the
-    # eager pass and the replay of the bit check, and replays that run no call.
+    # two eager passes and the replay of the bit check, and replays that run no call.
     assert [event for event in cuda if event[0] in ("error", "default", "capture")] == [
         ("error",),
         ("default",),
         ("capture", (*TOKENS, 8), 1),
     ]
-    assert runs == [(*TOKENS, 8)] * 3
+    assert runs == [(*TOKENS, 8)] * 4
     assert [event for event in cuda if event[0] == "replay"] == [("replay",)] * 3
     assert entry.off is None
 
@@ -211,7 +211,7 @@ def test_a_host_read_in_the_dry_run_ends_before_any_capture_but_a_wait_on_its_fi
     passes.clear()
     waits = graph.BackboneGraph()
     waits.run(text, lambda t: reads_the_host(t, True), _embeds(), {})
-    assert waits.off is None and waits.graphed is not None and len(passes) == 3
+    assert waits.off is None and waits.graphed is not None and len(passes) == 4
 
 
 def test_the_capture_takes_a_static_input_cut_from_the_callers_graph(cuda, monkeypatch):

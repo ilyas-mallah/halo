@@ -22,6 +22,8 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 MAX_GRAPH_TOKENS = 4096
+# ``HALO_INKLING2_GRAPH_VERIFY=0`` skips the bit check of a capture, for a device read that measures the gap instead.
+_VERIFY = env_flag("HALO_INKLING2_GRAPH_VERIFY", True)
 MAX_REASON_CHARS = 300
 _GRAPH_ATTR = "_inkling2_backbone_graph"
 # The trainer's loss flags, which the trainer hands the backbone through ``**kwargs`` and no layer reads.
@@ -138,7 +140,7 @@ class BackboneGraph:
                 self.graphed = torch.cuda.make_graphed_callables(
                     _Backbone(model, call), (_static(inputs),), num_warmup_iters=1, allow_unused_input=True
                 )
-                differing = replay_differs(call, self.graphed, inputs, self.trainable)
+                differing = replay_differs(call, self.graphed, inputs, self.trainable) if _VERIFY else ""
                 if differing:
                     raise RuntimeError(f"a replay differs from the eager backbone in {differing}")
             self.key = key
@@ -192,23 +194,28 @@ def replay_differs(
     inputs: torch.Tensor,
     parameters: list[nn.Parameter],
 ) -> str:
-    """What differs, bit for bit, between the eager backbone and one replay of its graph on the same input: the hidden
-    states, the input's gradient and every trainable parameter's gradient. Empty where nothing differs, which is the one
-    condition for keeping the capture. Both sides leave no gradient behind."""
+    """What differs, bit for bit, between the eager backbone and one replay of its graph on the same input and the same
+    loss weights: the hidden states, the input's gradient and every trainable parameter's gradient. A second eager run
+    sets what bit equal can mean on this device: a gradient the eager backbone does not repeat is not held against the
+    replay. Empty where nothing differs, which is the one condition for keeping the capture. No gradient is left behind."""
+    weights: list[torch.Tensor] = []
 
     def forward_backward(function):
         static = _static(inputs)
         hidden = function(static)
-        hidden.float().sum().backward()
+        if not weights:
+            generator = torch.Generator(device=hidden.device).manual_seed(0)
+            weights.append(torch.randn(hidden.shape, generator=generator, device=hidden.device))
+        (hidden.float() * weights[0]).sum().backward()
         grads = [None if p.grad is None else p.grad.detach().clone() for p in parameters]
         for parameter in parameters:
             parameter.grad = None
         return hidden.detach().clone(), None if static.grad is None else static.grad.clone(), grads
 
-    eager, replay = forward_backward(call), forward_backward(graphed)
+    eager, repeat, replay = forward_backward(call), forward_backward(call), forward_backward(graphed)
     names = ["the hidden states"] * (not torch.equal(eager[0], replay[0]))
-    names += ["the input gradient"] * (not _same(eager[1], replay[1]))
-    wrong = sum(not _same(a, b) for a, b in zip(eager[2], replay[2], strict=True))
+    names += ["the input gradient"] * (not _same(eager[1], repeat[1]) or not _same(eager[1], replay[1]))
+    wrong = sum(_same(a, b) and not _same(a, c) for a, b, c in zip(eager[2], repeat[2], replay[2], strict=True))
     names += [f"{wrong} of {len(parameters)} parameter gradients"] * bool(wrong)
     return ", ".join(names)
 
