@@ -171,7 +171,7 @@ final_review: true
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories"]
 builds_on:         # published libraries and code reused; the rest is our own work on top
   - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): its RMSNorm, SwiGLU and rotary kernels, wired for Muse Glimmer's roles on Hopper (halo/trainers/grpo/offline/liger_default.py)"
   - "veRL (ByteDance, Apache-2.0): the token balancing rule of balance_batch (verl/utils/seqlen_balancing.py), reimplemented for offline GRPO micro-batches in halo/trainers/grpo/offline/rank_balance.py"

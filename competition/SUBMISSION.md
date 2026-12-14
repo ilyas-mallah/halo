@@ -78,3 +78,4 @@ Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1
 ## Acknowledgment
 
 - Rules read and accepted by: @ilyas-mallah, 2026-12-14
+- Agent trajectories (cleaned sessions of the team's coding agents, Apache-2.0): https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories
