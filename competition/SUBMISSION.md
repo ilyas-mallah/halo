@@ -127,7 +127,7 @@ RMSNorm, which `HALO_MISTRAL_NATIVE_RMSNORM=0` restores.
 - Modal: 8x B300 for the entry pair (one app, run `20261204-070836-ab-b300`, $97.52 metered) and six later apps ($133.48
   in all, $231.00 with the pair), and shared CPU containers for the CPU reads. None of these invoices is in this
   repository.
-- Lovable: hosts the writeup, SITE_URL_PLACEHOLDER/opt-mistral.
+- Lovable: hosts the writeup, https://optimizing-halo.lovable.app/opt-mistral.
 - Baseten: one build. A coding agent on Baseten Model APIs worked on the fused AdamW kernel of this entry on 2026-12-04
 - Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
   (first commit `8c8cbf07a`). No GPU, sandbox, rollout or data generation ran there.
