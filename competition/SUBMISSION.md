@@ -101,3 +101,4 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - Branch of the public fork that holds the final code: `opt-gpt-oss-final`
 - Coding agents used: Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral), Codex (gpt-6.2-sol).
 - Rules read and accepted by: @ilyas-mallah, 2026-12-14
+- Agent trajectories (cleaned sessions of the team's coding agents, Apache-2.0): https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories
