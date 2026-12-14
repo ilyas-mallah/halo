@@ -33,7 +33,7 @@ optimization:
   dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
   subset: "data/train-00000-of-00004.parquet at revision 78a6f00785946cd24276c5dd075f83a143a3b1e6, the first pairs in file order that fit the row (prompt within 2,048 tokens, each reply within the rest of 4,096)"
   dataset_reason: "The reference row's own preference pairs; FineWeb text holds no chosen and rejected replies."
-  post: ""
+  post: "https://x.com/ilyasmdev/status/2132351384292929945"
 finetune: {checkpoint: "", recipe: "", command: "", dataset: "", dataset_code: "", generated_with: [], eval_command: "", eval_data: "", post: ""}
 partner:
   used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup at https://optimizing-halo.lovable.app/opt-nemotron. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
