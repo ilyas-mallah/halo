@@ -82,3 +82,4 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 -
 ## Acknowledgment
 
 - Rules read and accepted by: @ilyas-mallah, 2026-12-14
+- Agent trajectories (cleaned sessions of the team's coding agents, Apache-2.0): https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories
