@@ -108,7 +108,7 @@ finetune:
 
 # 6. Best-use tracks (modal, lovable, baseten)
 partner:
-  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380) and a study of the FlashAttention backward, 3 runs. Lovable: hosts the writeup page (results, limits, reproduce command), SITE_URL_PLACEHOLDER/opt-hf. Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation."
+  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380). Lovable: hosts the writeup page (results, limits, reproduce command), SITE_URL_PLACEHOLDER/opt-hf. Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
   url: "SITE_URL_PLACEHOLDER/opt-hf"
   video: ""
 
