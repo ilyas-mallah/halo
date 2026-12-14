@@ -92,7 +92,7 @@ optimization:
   dataset: "openbmb/UltraFeedback"
   subset: "train, file ultrachat.jsonl at revision 40b436560ca83a8dba36114c22ab3c66e43f6d5e, the first 2,048 groups with four distinct ratings (rows.yaml ultrafeedback_rollouts, sha256 41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5)"
   dataset_reason: "The reference row qwen3-4b-offline-grpo-1gpu fixes the UltraFeedback rollout set, and the row config stays byte identical to the base copy. FineWeb-Edu sample-10BT is the dataset of the CPU rows, tokenization and data processing; the SFT row uses HuggingFaceH4/ultrachat_200k train_sft at revision 8049631c405ae6576f93f445c6b8166f76f5505a."
-  post: ""
+  post: "https://x.com/ilyasmdev/status/2132351384292929945"
 
 # 5. Post-training tracks (not used)
 finetune:
