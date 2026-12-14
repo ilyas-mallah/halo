@@ -67,6 +67,7 @@ The compiled encoder core is also part of this team's `opt-mistral` submission.
 ## Platforms used
 
 - Hugging Face Jobs: the 8x H200 runs of `competition/results/`, the earlier kit block, small 1x H200 jobs; 8x H200 $24.67, $12.00, $35.33, $4.67, 1x H200 $0.08, $1.41, $2.25, $1.83.
+- Benchwarden, our own tool for the Modal runs: it capped each run in dollars (the cap becomes Modal's function timeout) and booked it in a shared ledger first, https://github.com/ilyas-mallah/benchwarden.
 - Modal: four 8x H200 apps, two stopped apps, a CPU container pass; 8x H200 $53.78 metered, about $11.60 estimated, CPU pass $2.985 for all of the team's heads.
 - Lovable: hosts the page for this entry, https://optimizing-halo.lovable.app/opt-meta. Baseten: coding agents on open models, shared by the team's entries, no GPU work; 351 sessions, 130.2 session hours.
 - Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
