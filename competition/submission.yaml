@@ -36,8 +36,8 @@ optimization:
   post: "https://x.com/ilyasmdev/status/2132351384292929945"
 finetune: {checkpoint: "", recipe: "", command: "", dataset: "", dataset_code: "", generated_with: [], eval_command: "", eval_data: "", post: ""}
 partner:
-  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup at https://optimizing-halo.lovable.app/opt-nemotron. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
-  url: "https://optimizing-halo.lovable.app/opt-nemotron"
+  used: "Modal (capped in dollars through Benchwarden, our own tool, https://github.com/ilyas-mallah/benchwarden): 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup at https://optimizing-halo.lovable.app/opt-nemotron. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
+  url: "https://github.com/ilyas-mallah/benchwarden"
   video: ""
 final_review: true
 trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories"]
