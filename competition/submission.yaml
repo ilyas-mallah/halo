@@ -166,7 +166,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "The reference row inkling2-mini-sft-lora-1gpu trains on its own pinned UltraChat split (revision 8049631c405ae6576f93f445c6b8166f76f5505a), so base and head score the same rows, and FineWeb raw text cannot stand in for a chat SFT set."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/ilyasmdev/status/2132351384292929945"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
