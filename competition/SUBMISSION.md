@@ -121,7 +121,7 @@ and data lines are declared side rows of this entry. Per point rates and kit che
   (about $0.18, pinned `halo:hopper-1.3.0` image), ran the sm120 smoke named under Limits.
 - **Modal:** the two CPU rows on a 16 core CPU container, the closest to the judges' CPUs
   ($0.359): 7.05x and 7.37x on the CPU-row head; no container pass was run on the submitted head.
-- **Lovable:** hosts this writeup at SITE_URL_PLACEHOLDER/opt-inkling, the charts and the end to end command (the custom command row above).
+- **Lovable:** hosts this writeup at https://optimizing-halo.lovable.app/opt-inkling, the charts and the end to end command (the custom command row above).
 - **Baseten:** an Inkling builder on `bt2-deepseek-v4-pro` measured the L2 clip lever at 1.1246x at 4096x1 and the
 - Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
   head-ce build 1.115x at 4096x1 ($1.67; operator figures, no file carried here); the log does not split these builds between Baseten agents and Codex. Halo was the trainer; no sandbox, rollout or data generation.

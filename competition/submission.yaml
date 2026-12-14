@@ -191,8 +191,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "modal: the two CPU rows read on a 16 core CPU container, tokenization 7.05x and data processing 7.37x (the CPU-row head, an earlier head before the shared encoder and data carve; the same rows on the submitted head were read on a pinned die of a dual socket server, 37.79x and 30.72x against a later kit base commit, in the notes; no container pass was run on the submitted head), two runs ($0.359 and a failed first attempt, $0.054), competition/results/cpu-rows-timing.md; lovable: hosts the writeup at SITE_URL_PLACEHOLDER/opt-inkling, the results and ablation charts and the e2e command; baseten: open models on Baseten Model APIs (DeepSeek V4 Pro, GLM) built and measured this entry's L2 clip (1.1246x at 4096x1), SwiGLU and the gate mix, reviewed the stack and built the casts and head-ce paths (1.115x at 4096x1, $1.67; operator figures, no file carried here), part of a 351 session coding agent fleet (operator's count, no file carried here); no sandboxes, no rollouts, no data generation Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
-  url: "SITE_URL_PLACEHOLDER/opt-inkling"           # where to look at what you built, for example a demo
+  used: "modal: the two CPU rows read on a 16 core CPU container, tokenization 7.05x and data processing 7.37x (the CPU-row head, an earlier head before the shared encoder and data carve; the same rows on the submitted head were read on a pinned die of a dual socket server, 37.79x and 30.72x against a later kit base commit, in the notes; no container pass was run on the submitted head), two runs ($0.359 and a failed first attempt, $0.054), competition/results/cpu-rows-timing.md; lovable: hosts the writeup at https://optimizing-halo.lovable.app/opt-inkling, the results and ablation charts and the e2e command; baseten: open models on Baseten Model APIs (DeepSeek V4 Pro, GLM) built and measured this entry's L2 clip (1.1246x at 4096x1), SwiGLU and the gate mix, reviewed the stack and built the casts and head-ce paths (1.115x at 4096x1, $1.67; operator figures, no file carried here), part of a 351 session coding agent fleet (operator's count, no file carried here); no sandboxes, no rollouts, no data generation Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
+  url: "https://optimizing-halo.lovable.app/opt-inkling"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -224,7 +224,7 @@ builds_on:         # published libraries and code reused; the rest is our own wo
   - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): the fused linear cross entropy routed to the Inkling head"
   - "FlashAttention 3 3.0.0 (Dao-AILab, BSD-3-Clause, built from commit c46b8144): the far key attention past the 1,024 key relative bias window"
   - "Triton 3.6.0 (MIT): the language and compiler of the fused glue kernels in halo/kernels/"
-writeup: "SITE_URL_PLACEHOLDER/opt-inkling"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://optimizing-halo.lovable.app/opt-inkling"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
