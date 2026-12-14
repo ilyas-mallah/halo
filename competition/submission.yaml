@@ -108,8 +108,8 @@ finetune:
 
 # 6. Best-use tracks (modal, lovable, baseten)
 partner:
-  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380). Lovable: hosts the writeup page (results, limits, reproduce command), SITE_URL_PLACEHOLDER/opt-hf. Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
-  url: "SITE_URL_PLACEHOLDER/opt-hf"
+  used: "Modal: a CPU container read of the tokenization and data processing rows (16 cores, 3 repeats a side, kit checks pass, 14.27x and 14.14x, $0.380). Lovable: hosts the writeup page (results, limits, reproduce command), https://optimizing-halo.lovable.app/opt-hf. Baseten: open models on Baseten Model APIs as coding-agent models for code review, equality fuzz and measurement of the data processing code, among them 128 fuzz comparisons and a 40 cell hidden input matrix, every produced artifact byte equal to stock except two small metadata files. No sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
+  url: "https://optimizing-halo.lovable.app/opt-hf"
   video: ""
 
 # 7. Which submission is judged, and the rest
@@ -118,7 +118,7 @@ trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajecto
 builds_on:         # published libraries and code reused; the rest is our own work on top
   - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): halo/kernels/bf16_cross_entropy.py is forked from its cross-entropy kernel, and the RMSNorm backward and the fused add and RMSNorm kernels follow its arithmetic"
   - "FlashAttention 3 3.0.0 (Dao-AILab, BSD-3-Clause): the varlen kernel the unpadded step calls through Halo's packed scorer"
-writeup: "SITE_URL_PLACEHOLDER/opt-hf"
+writeup: "https://optimizing-halo.lovable.app/opt-hf"
 artifacts:
   - "competition/results/final-5-repeats-498db41b/result.json"
   - "competition/results/final-5-repeats-498db41b/report.txt"
