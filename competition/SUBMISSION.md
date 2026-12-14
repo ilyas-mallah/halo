@@ -134,4 +134,4 @@ Coding agents ran under the participant's direction: Claude Code (claude-sonnet-
 Qwen, the UltraFeedback and UltraChat authors, the FineWeb-Edu team, the Liger-Kernel and FlashAttention authors, the Halo team for the kit and the base, and Modal, Lovable, Baseten and Nebius for the platforms.
 
 - Rules read and accepted by: @ilyas-mallah, 2026-12-14
-
+- Agent trajectories (cleaned sessions of the team's coding agents, Apache-2.0): https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories

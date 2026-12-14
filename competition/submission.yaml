@@ -114,7 +114,7 @@ partner:
 
 # 7. Which submission is judged, and the rest
 final_review: true # true only in the final commit, with both files complete and the writeup public
-trajectories: []
+trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories"]
 builds_on:         # published libraries and code reused; the rest is our own work on top
   - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): halo/kernels/bf16_cross_entropy.py is forked from its cross-entropy kernel, and the RMSNorm backward and the fused add and RMSNorm kernels follow its arithmetic"
   - "FlashAttention 3 3.0.0 (Dao-AILab, BSD-3-Clause): the varlen kernel the unpadded step calls through Halo's packed scorer"
