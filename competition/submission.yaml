@@ -144,13 +144,13 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: >-
-    Modal: 8x H200 and 8x B300 apps for the SFT paired runs, the offline GRPO paired runs and one offline GRPO smoke, and 16 core containers for
+    Modal (capped in dollars through Benchwarden, our own tool, https://github.com/ilyas-mallah/benchwarden): 8x H200 and 8x B300 apps for the SFT paired runs, the offline GRPO paired runs and one offline GRPO smoke, and 16 core containers for
     the CPU row reads.
     Lovable: the entry page, https://optimizing-halo.lovable.app/opt-gpt-oss.
     Baseten: Baseten Model APIs drove coding agents on two days; no GPU,
     sandbox, rollout or data generation ran on Baseten.
     Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
-  url: "https://optimizing-halo.lovable.app/opt-gpt-oss"
+  url: "https://github.com/ilyas-mallah/benchwarden"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------

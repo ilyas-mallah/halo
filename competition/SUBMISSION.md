@@ -81,6 +81,7 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 ## 7. Platforms used
 
 - Compute, not a partner track: preemptible 8x B300 nodes of a cloud provider for the offline GRPO pair runs and the kit run of the measured tree; preemptible 8x H200 nodes for the SFT step pair. The full spend of the entry is not tallied.
+- Benchwarden, our own tool for the Modal runs: it capped each run in dollars (the cap becomes Modal's function timeout) and booked it in a shared ledger first, https://github.com/ilyas-mallah/benchwarden.
 - Modal: 8x H200 and 8x B300 apps for the SFT and offline GRPO paired runs and one offline GRPO smoke, 16 core containers for the CPU row reads.
 - Hugging Face Jobs: 8x H200 for the SFT lever pairs (placement, quack, FLCE, AdamW).
 - Baseten: Baseten Model APIs drove coding agents on two days; no GPU work ran there.
