@@ -85,7 +85,7 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - Hugging Face Jobs: 8x H200 for the SFT lever pairs (placement, quack, FLCE, AdamW).
 - Baseten: Baseten Model APIs drove coding agents on two days; no GPU work ran there.
 - Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
-- Lovable: the entry page, SITE_URL_PLACEHOLDER/opt-gpt-oss.
+- Lovable: the entry page, https://optimizing-halo.lovable.app/opt-gpt-oss.
 
 ## 8. What the row calls
 

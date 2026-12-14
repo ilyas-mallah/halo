@@ -146,11 +146,11 @@ partner:
   used: >-
     Modal: 8x H200 and 8x B300 apps for the SFT paired runs, the offline GRPO paired runs and one offline GRPO smoke, and 16 core containers for
     the CPU row reads.
-    Lovable: the entry page, SITE_URL_PLACEHOLDER/opt-gpt-oss.
+    Lovable: the entry page, https://optimizing-halo.lovable.app/opt-gpt-oss.
     Baseten: Baseten Model APIs drove coding agents on two days; no GPU,
     sandbox, rollout or data generation ran on Baseten.
     Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
-  url: "SITE_URL_PLACEHOLDER/opt-gpt-oss"
+  url: "https://optimizing-halo.lovable.app/opt-gpt-oss"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -182,7 +182,7 @@ builds_on:         # published libraries and code reused; the rest is our own wo
   - "FlashAttention-4 4.0.0b37 (Dao-AILab, BSD-3-Clause): the varlen kernel the packed offline GRPO forward calls"
   - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): fused linear cross entropy, the head loss of the SFT side row"
   - "quack-kernels 0.6.4 in the Hopper image (Apache-2.0): the varlen expert GEMMs of the SFT side row on Hopper"
-writeup: "SITE_URL_PLACEHOLDER/opt-gpt-oss"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://optimizing-halo.lovable.app/opt-gpt-oss"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
