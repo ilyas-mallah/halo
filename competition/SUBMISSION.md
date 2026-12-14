@@ -123,6 +123,7 @@ and data lines are declared side rows of this entry. Per point rates and kit che
   ($0.359): 7.05x and 7.37x on the CPU-row head; no container pass was run on the submitted head.
 - **Lovable:** hosts this writeup at SITE_URL_PLACEHOLDER/opt-inkling, the charts and the end to end command (the custom command row above).
 - **Baseten:** an Inkling builder on `bt2-deepseek-v4-pro` measured the L2 clip lever at 1.1246x at 4096x1 and the
+- Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
   head-ce build 1.115x at 4096x1 ($1.67; operator figures, no file carried here); the log does not split these builds between Baseten agents and Codex. Halo was the trainer; no sandbox, rollout or data generation.
 - **Compute, not a best-use track: Nebius AI Cloud.** Three stages on 1x preemptible H200 nodes, 1.69 GPU hours, $1.40 (operator figures, no file carried here);
   two closed a lever, one measured nothing. GPU compute only, no Token Factory or inference API.
@@ -130,4 +131,4 @@ and data lines are declared side rows of this entry. Per point rates and kit che
 ## Acknowledgment
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: @ilyas-mallah, <!-- TODO: the date of the participant -->
+- Rules read and accepted by: @ilyas-mallah, 2026-12-14
