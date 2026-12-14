@@ -52,6 +52,7 @@ CPU rows, extra rows on the compiled data stack (the kit's own `compare.py run`,
 
 ## Platforms used
 
+- Benchwarden, our own tool for the Modal runs: it capped each run in dollars (the cap becomes Modal's function timeout) and booked it in a shared ledger first, https://github.com/ilyas-mallah/benchwarden.
 - Modal: the SFT readings (the head's pairs on 8x H200, one app) and the shared stack's tokenization and data-processing container read (16 cores) ran as Modal apps, the Halo kit's own `compare.py` is what ran there; the CPU rows reported above were read on one CPU die of a single machine, not on Modal.
 - Lovable: the writeup site, https://optimizing-halo.lovable.app/opt-gemma.
 - Platforms used: Baseten. A coding agent read two Gemma 4 CPU rows through Baseten Model APIs on an earlier form of the encoder (core only: data processing 2.175x, tokenization 2.183x); the rows of the frozen head are the ones reported above, and no claim of priority rests on these numbers. An earlier study priced a Gemma H200 entry and advised against it: B300 memory, the same work already in place. On 2026-12-04 between 11:15 and 11:28 CET two Baseten runs worked the Gemma backward pass and the softcap head design, the last Baseten use of this entry. No GPU work ran on Baseten. Credit used: the H200 study and these builds drew on one key, the CPU row read on another. No sandbox, no rollout, no data generation.
