@@ -129,6 +129,7 @@ RMSNorm, which `HALO_MISTRAL_NATIVE_RMSNORM=0` restores.
   repository.
 - Lovable: hosts the writeup, SITE_URL_PLACEHOLDER/opt-mistral.
 - Baseten: one build. A coding agent on Baseten Model APIs worked on the fused AdamW kernel of this entry on 2026-12-04
+- Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
   (first commit `8c8cbf07a`). No GPU, sandbox, rollout or data generation ran there.
 
 Compute note: the earlier head's one launch each ran on a rented Nebius AI Cloud 8x B300 node, 61 minutes, $12.27, FP8
@@ -144,4 +145,4 @@ Mistral) and Codex (gpt-6.2-sol); the same list is in `agents` of `competition/s
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: @ilyas-mallah, <!-- YYYY-MM-DD: the date is still to be filled -->
+- Rules read and accepted by: @ilyas-mallah, 2026-12-14
