@@ -96,7 +96,7 @@ optimization:
   dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
   subset: "train (data/train-00000-of-00004.parquet at the kit-pinned revision)"
   dataset_reason: "The SMPO step-time row is its reference row's workload, so it trains the Tulu 3 preference mixture at the revision the row pins. FineWeb-Edu is the text source of the CPU data-processing rows, not of a training row."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/ilyasmdev/status/2132351384292929945"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
