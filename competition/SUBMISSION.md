@@ -124,6 +124,7 @@ RMSNorm, which `HALO_MISTRAL_NATIVE_RMSNORM=0` restores.
 
 ## Platforms used
 
+- Benchwarden, our own tool for the Modal runs: it capped each run in dollars (the cap becomes Modal's function timeout) and booked it in a shared ledger first, https://github.com/ilyas-mallah/benchwarden.
 - Modal: 8x B300 for the entry pair (one app, run `20261204-070836-ab-b300`, $97.52 metered) and six later apps ($133.48
   in all, $231.00 with the pair), and shared CPU containers for the CPU reads. None of these invoices is in this
   repository.
