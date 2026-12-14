@@ -132,3 +132,4 @@ and data lines are declared side rows of this entry. Per point rates and kit che
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @ilyas-mallah, 2026-12-14
+- Agent trajectories (cleaned sessions of the team's coding agents, Apache-2.0): https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories

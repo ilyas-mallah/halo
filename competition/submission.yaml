@@ -219,7 +219,7 @@ final_review: true
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []    # TODO: the address of the cleaned export of this entry's sessions on a public Hugging Face repo, once it exists
+trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories"]
 builds_on:         # published libraries and code reused; the rest is our own work on top
   - "Liger Kernel 0.8.4 (LinkedIn, BSD-2-Clause): the fused linear cross entropy routed to the Inkling head"
   - "FlashAttention 3 3.0.0 (Dao-AILab, BSD-3-Clause, built from commit c46b8144): the far key attention past the 1,024 key relative bias window"
