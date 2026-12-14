@@ -149,6 +149,7 @@ partner:
     Lovable: the entry page, SITE_URL_PLACEHOLDER/opt-gpt-oss.
     Baseten: Baseten Model APIs drove coding agents on two days; no GPU,
     sandbox, rollout or data generation ran on Baseten.
+    Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
   url: "SITE_URL_PLACEHOLDER/opt-gpt-oss"
   video: ""
 

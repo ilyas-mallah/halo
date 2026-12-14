@@ -84,6 +84,7 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - Modal: 8x H200 and 8x B300 apps for the SFT and offline GRPO paired runs and one offline GRPO smoke, 16 core containers for the CPU row reads.
 - Hugging Face Jobs: 8x H200 for the SFT lever pairs (placement, quack, FLCE, AdamW).
 - Baseten: Baseten Model APIs drove coding agents on two days; no GPU work ran there.
+- Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied.
 - Lovable: the entry page, SITE_URL_PLACEHOLDER/opt-gpt-oss.
 
 ## 8. What the row calls
@@ -99,4 +100,4 @@ Side rows, CPU: the kit's own `compare.py run` on `gpt-oss-20b-tokenization-cpu1
 - Team lead: @ilyas-mallah
 - Branch of the public fork that holds the final code: `opt-gpt-oss-final`
 - Coding agents used: Claude Code (claude-sonnet-5-5 and claude-opus-5-5), Mistral Vibe (DeepSeek V4.1 Flash and GLM 5.3 Flash, hosted by Mistral), Codex (gpt-6.2-sol).
-- Rules read and accepted by: @ilyas-mallah, TODO date
+- Rules read and accepted by: @ilyas-mallah, 2026-12-14
