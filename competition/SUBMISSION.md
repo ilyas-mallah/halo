@@ -138,5 +138,5 @@ Figures are from our records, and a result file here carries only those of the r
 | Lovable | Hosts this writeup | SITE_URL_PLACEHOLDER/opt-nemotron |
 
 ## Agents and acknowledgment
-Claude Code with claude-sonnet-5-5 and claude-opus-5-5; Mistral Vibe with DeepSeek V4.1 Flash and GLM 5.3 Flash hosted by Mistral; Codex with gpt-6.2-sol. Trajectories: TODO: Hugging Face address of the archive.
+Claude Code with claude-sonnet-5-5 and claude-opus-5-5; Mistral Vibe with DeepSeek V4.1 Flash and GLM 5.3 Flash hosted by Mistral; Codex with gpt-6.2-sol. Trajectories: https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories.
 - Rules read and accepted by: @ilyas-mallah, 2026-12-14

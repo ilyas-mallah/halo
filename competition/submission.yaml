@@ -40,7 +40,7 @@ partner:
   url: "SITE_URL_PLACEHOLDER/opt-nemotron"
   video: ""
 final_review: true
-trajectories: ["TODO: https://huggingface.co/ address of the trajectories archive"]
+trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories"]
 builds_on:
   - "Hugging Face Transformers 5.24.1 (Apache 2.0), modeling_nemotron_h.py: halo/kernels/mamba2_einsum.py adapts its grouped chunk scan"
   - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward"
