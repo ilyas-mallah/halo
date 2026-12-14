@@ -135,7 +135,7 @@ Figures are from our records, and a result file here carries only those of the r
 | Modal | 8x H200 screens of the head's levers (run `20261205-195737-nemotron-screen-h200`, 10 launches, 2,162 s, metered $26.53, plus an earlier app, $4.86), a Modal copy of the SMPO kit run that hit its step limit before the third head repeat (about 2,615 s, $33.08, no result block, interim 4.60x with 3 base and 2 head repeats), a 3-arm lever read (774 s, $10.54) | metered total $75.01 (26.53 + 4.86 + 33.08 + 10.54); about 1.6 node hours on 8x H200 (2,162 s, the first app's 332 s, 2,615 s, 774 s) |
 | Brev (8x H200 node of another provider) | the tip's second kit preview, 2026-12-12 (0.669 node hours, $27.95) | about 5.4 GPU hours (0.669 x 8, derived); $27.95 |
 | Baseten | Open models through Baseten Model APIs for lever research and the writeup's claim check, 43 logged agent runs. No sandboxes, no rollouts, no data generation. | about $300 for the whole team, shared by all seven entries; token counts were not tallied |
-| Lovable | Hosts this writeup | SITE_URL_PLACEHOLDER/opt-nemotron |
+| Lovable | Hosts this writeup | https://optimizing-halo.lovable.app/opt-nemotron |
 
 ## Agents and acknowledgment
 Claude Code with claude-sonnet-5-5 and claude-opus-5-5; Mistral Vibe with DeepSeek V4.1 Flash and GLM 5.3 Flash hosted by Mistral; Codex with gpt-6.2-sol. Trajectories: https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories.

@@ -36,15 +36,15 @@ optimization:
   post: ""
 finetune: {checkpoint: "", recipe: "", command: "", dataset: "", dataset_code: "", generated_with: [], eval_command: "", eval_data: "", post: ""}
 partner:
-  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup at SITE_URL_PLACEHOLDER/opt-nemotron. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
-  url: "SITE_URL_PLACEHOLDER/opt-nemotron"
+  used: "Modal: 8x H200 screens of the levers of the head (10 launches, run 20261205-195737-nemotron-screen-h200) and layer tests. Lovable: hosts the writeup at https://optimizing-halo.lovable.app/opt-nemotron. Baseten: open models on Baseten Model APIs (GLM 5.4, DeepSeek V4 Pro) ran this entry's lever research and its writeup claim check, 43 logged agent runs; no sandboxes, no rollouts, no data generation. Baseten spend: about $300 for the whole team, shared by all seven entries; token counts were not tallied."
+  url: "https://optimizing-halo.lovable.app/opt-nemotron"
   video: ""
 final_review: true
 trajectories: ["https://huggingface.co/datasets/ilyas-mallah/halo-agent-trajectories"]
 builds_on:
   - "Hugging Face Transformers 5.24.1 (Apache 2.0), modeling_nemotron_h.py: halo/kernels/mamba2_einsum.py adapts its grouped chunk scan"
   - "Liger Kernel 0.8.4: the head loss adapts fused_linear_cross_entropy_backward"
-writeup: "SITE_URL_PLACEHOLDER/opt-nemotron"
+writeup: "https://optimizing-halo.lovable.app/opt-nemotron"
 artifacts:
   - "competition/results/20261212-final-run-2/result.json"
   - "competition/results/20261212-final-run-2/report.txt"
